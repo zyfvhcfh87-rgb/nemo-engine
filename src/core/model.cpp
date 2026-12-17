@@ -159,7 +159,7 @@ struct GdpW {
     TRef wq, wk, wv, w_beta, w_decay, wo_gate, wo;
     ref::GdpParams gp;
 };
-struct MoeW {
+struct NemoModel::MoeW {
     TRef gate, down, up, sh_w1, sh_w2;
     std::vector<float> bias, lat_norm;
     int layer_id = -1;  // expert_ranges key
@@ -222,15 +222,16 @@ TRef NemoModel::wref(const std::string& name, bool required) {
     else if (sc->shape.size() == 1 && sc->shape[0] > 1) sr = int(sc->shape[0]);   // per output row
     if (size_t(sr) * size_t(scn) != ns || sr <= 0 || scn <= 0 || t.rows() % sr || t.cols() % scn)
         throw std::runtime_error("model: FP8 scale shape of " + sname + " does not tile " + name);
-    own_f32_.push_back(std::move(sv));
-    t.scale = own_f32_.back().data();
+    float* scale = wmem_->make<float>(sv.size());       // page-aligned, registered: bound in place
+    std::copy(sv.begin(), sv.end(), scale);
+    t.scale = scale;
     t.s_rows = sr;
     t.s_cols = scn;
     if (t.dt == "BF16") {
         // Load-time quantization, fork quantize_weight_to_mxfp8 (nvidia/model.py:152-181):
         // code = e4m3_rne(clamp(w / scale, -448, 448)).
         const int R = t.rows(), C = t.cols(), bm = R / sr, bn = C / scn;
-        std::vector<uint8_t> codes(size_t(R) * size_t(C));
+        uint8_t* codes = wmem_->make<uint8_t>(size_t(R) * size_t(C));
         for (int r = 0; r < R; ++r)
             for (int c = 0; c < C; ++c) {
                 const size_t i = size_t(r) * size_t(C) + size_t(c);
@@ -238,8 +239,7 @@ TRef NemoModel::wref(const std::string& name, bool required) {
                 const float q = w / t.scale[size_t(r / bm) * size_t(scn) + size_t(c / bn)];
                 codes[i] = ref::fp8_e4m3_encode(std::min(std::max(q, -448.f), 448.f));
             }
-        own_u8_.push_back(std::move(codes));
-        t.p = own_u8_.back().data();
+        t.p = codes;
         t.dt = "F8_E4M3";
     }
     return t;
@@ -412,6 +412,8 @@ NemoModel::NemoModel(const WeightStore& ws, const std::string& weights_dir, Mode
     } else {
         sched_.notes.push_back("no hybrid_layer_pattern in params: schedule is manifest-only");
     }
+    wmem_ = std::make_unique<PageArena>(size_t(1) << 20);
+    act_ = std::make_unique<PageArena>(size_t(4) << 20);
     bind_weights();
 
     // ---- caches (layer counts come from the schedule, not from n_layers) -------------
@@ -496,10 +498,58 @@ void NemoModel::register_regions() {
     ix_regions(mtp_idx_.get());
     if (gdp_) be_->register_region(gdp_->base(), size_t(gdp_->reserved_bytes()));
     if (arena_) be_->register_region(arena_->base(), size_t(arena_->capacity_bytes()));
+    // Activation workspace + load-time FP8 weights: page-aligned chunks, bound in place.
+    Backend* be = be_.get();
+    wmem_->on_chunk([be](void* b, size_t n) { be->register_region(b, n); });
+    act_->on_chunk([be](void* b, size_t n) { be->register_region(b, n); });
+    // Immutable per-layer vectors the glue ops / GDP mixer read: snapshotted once instead of
+    // staged per call (they never change while the model lives).
+    auto cv = [be](const std::vector<float>& v) { if (!v.empty()) be->register_const(v.data(), v.size() * 4); };
+    auto conn = [&](const ConnW& c) { cv(c.read); cv(c.write); cv(c.retention); };
+    auto dsa = [&](const DsaW& d) { cv(d.iq_norm_w); cv(d.iq_norm_b); cv(d.ik_norm_w); cv(d.ik_norm_b); };
+    for (const BlockW& w : blocks_w_) {
+        for (const auto* v : {&w.attn_norm, &w.ffn_norm, &w.sc_norm, &w.sc_read, &w.moe.lat_norm, &w.gdp.gp.q_conv,
+                              &w.gdp.gp.k_conv, &w.gdp.gp.v_conv, &w.gdp.gp.A_log, &w.gdp.gp.dt_bias, &w.gdp.gp.o_norm})
+            cv(*v);
+        conn(w.ac);
+        conn(w.fc);
+        dsa(w.dsa);
+    }
+    cv(final_norm_);
+    cv(readout_);
+    if (mtp_) {
+        for (const auto* v : {&mtp_->norm_e, &mtp_->norm_h, &mtp_->norm, &mtp_->attn_norm, &mtp_->ffn_norm, &mtp_->sc_norm,
+                              &mtp_->moe.lat_norm})
+            cv(*v);
+        dsa(mtp_->dsa);
+    }
+    be_->set_deferred(true);   // no-op on CPU and on wrappers that keep their inner backend synchronous
 }
 
 NemoModel::~NemoModel() {
+    abort_pending();
     if (arena_) arena_->wait_idle();
+}
+
+void NemoModel::sync_to(uint64_t t) {
+    be_->wait(t);
+    size_t k = 0;
+    for (; k < pins_.size() && pins_[k].ticket <= t; ++k)
+        for (int e : pins_[k].experts) arena_->release(pins_[k].layer, e);
+    pins_.erase(pins_.begin(), pins_.begin() + long(k));
+}
+
+void NemoModel::sync_all() { sync_to(be_->submit()); }
+
+void NemoModel::abort_pending() noexcept {
+    try {
+        sync_all();
+    } catch (...) {
+        // a failed command buffer: the pins below are released regardless
+    }
+    for (const PendingPins& p : pins_)
+        for (int e : p.experts) arena_->release(p.layer, e);
+    pins_.clear();
 }
 
 CacheDims make_cache_dims(const LayerSchedule& s, const ModelParams& p, bool with_scales) {
@@ -532,17 +582,12 @@ std::vector<std::string> NemoModel::unconsumed_tensors() const {
 // small helpers
 // =====================================================================================
 namespace {
-void wide_read_norm(const float* streams, const std::vector<float>& logit, int S, int D,
-                    const std::vector<float>& norm_w, float eps, float* out) {
-    ref::wide_read_norm(streams, logit.data(), S, D, norm_w.data(), eps, out);
-}
-void wide_write(float* streams, const ConnW& c, int S, int D, float max_forget, const float* u) {
-    ref::wide_write(streams, c.write.data(), c.retention.data(), S, D, max_forget, u);
-}
 // Y[n, rows] = X[n, cols] W^T on the backend.
 void mm(Backend& be, const TRef& W, const float* X, int n, float* Y) { be.matmul(W.dense(), X, n, Y); }
 
 // RAII wall timer into OpProfile and/or the ForwardObserver (no-op when both are off).
+// On a deferred backend this is the HOST time to issue the layer (plus any wait inside it),
+// not GPU time -- device time per op comes from the backend's op timing (kernel events).
 struct ProfScope {
     OpProfile* p;
     int k, n;
@@ -567,40 +612,83 @@ struct ProfScope {
     }
 };
 
+// Backend ops issued in this scope belong to (layer id, kind) without a layer call.
+struct Attrib {
+    ForwardObserver* o;
+    Attrib(ForwardObserver* obs, int id, LayerKind k) : o(obs) { if (o) o->attribute_begin(id, k); }
+    ~Attrib() { if (o) o->attribute_end(); }
+    Attrib(const Attrib&) = delete;
+    Attrib& operator=(const Attrib&) = delete;
+};
+
+// DSA activations of one chunk, in the workspace. idx is the model-wide top-k buffer
+// [n, topk] (fork model.py:711-718): written by indexer blocks, reused by the blocks that
+// share their index_source. Reused by every DSA block of the forward (the backend runs
+// ops in issue order, so block b+1 overwriting them is ordered after block b read them).
+struct DsaBufs {
+    float *q, *k, *v, *kraw, *qn, *qi, *wi, *att;
+    int32_t* idx;
+    int idx_n = 0;   // tokens idx holds selections for (0: none yet in this forward)
+    DsaBufs(PageArena& a, const ref::DsaDims& d, int n, int D) {
+        const size_t N = size_t(n);
+        q = a.make<float>(N * size_t(d.HQ) * size_t(d.HD));
+        att = a.make<float>(N * size_t(d.HQ) * size_t(d.HD));
+        k = a.make<float>(N * size_t(d.HD));
+        v = a.make<float>(N * size_t(d.HD));
+        kraw = a.make<float>(N * size_t(d.DI));
+        qn = a.make<float>(N * size_t(D));
+        qi = a.make<float>(N * size_t(d.HI) * size_t(d.DI));
+        wi = a.make<float>(N * size_t(d.HI));
+        idx = a.make<int32_t>(N * size_t(d.topk));
+    }
+};
+
 // One DSA mixer over n tokens at rows [p0, p0+n) of (kv layer, slot). Appends K/V (and
-// indexer keys if w.has_indexer, which also rewrites idx_buf [n, topk]); attends with idx_buf.
-void dsa_mixer(Backend& be, const DsaW& w, const ref::DsaDims& d, float ln_eps, float kv_floor, KVCache& kv,
+// indexer keys if w.has_indexer, which also rewrites B.idx [n, topk]); attends with B.idx.
+void dsa_mixer(Backend& be, DsaBufs& B, const DsaW& w, const ref::DsaDims& d, float ln_eps, float kv_floor, KVCache& kv,
                int kv_layer, IndexerCache* ic, int ic_layer, int slot, int64_t p0, int n, const float* x_in, int D,
-               std::vector<int32_t>& idx_buf, float* out) {
-    const size_t rb = kv.row_bytes(), N = size_t(n);
-    std::vector<float> q(N * size_t(d.HQ * d.HD)), k(N * size_t(d.HD)), v(N * size_t(d.HD));
-    mm(be, w.wq, x_in, n, q.data());
-    mm(be, w.wk, x_in, n, k.data());
-    mm(be, w.wv, x_in, n, v.data());
+               float* out) {
+    const size_t rb = kv.row_bytes();
+    mm(be, w.wq, x_in, n, B.q);
+    mm(be, w.wk, x_in, n, B.k);
+    mm(be, w.wv, x_in, n, B.v);
     KVSpan span = kv.reserve(kv_layer, slot, n);
-    be.dsa_kv_append(d, n, k.data(), v.data(), span.k, span.v, rb, 448.f * kv_floor);
+    be.dsa_kv_append(d, n, B.k, B.v, span.k, span.v, rb, 448.f * kv_floor);
     if (w.has_indexer) {
         if (!ic) throw std::logic_error("dsa_mixer: indexer block without an indexer cache");
-        std::vector<float> kraw(N * size_t(d.DI)), qn(N * size_t(D)), qi(N * size_t(d.HI * d.DI)), wi(N * size_t(d.HI));
-        mm(be, w.iwk, x_in, n, kraw.data());
+        mm(be, w.iwk, x_in, n, B.kraw);
         IndexerSpan is = ic->reserve(ic_layer, slot, n);
-        be.dsa_indexer_k_append(d, n, kraw.data(), w.ik_norm_w.data(), w.ik_norm_b.data(), ln_eps, is.key, is.scale);
-        for (int t = 0; t < n; ++t)
-            ref::layer_norm(x_in + size_t(t) * size_t(D), w.iq_norm_w.data(), w.iq_norm_b.data(), D, ln_eps,
-                            qn.data() + size_t(t) * size_t(D));
-        mm(be, w.iwq_b, qn.data(), n, qi.data());
-        mm(be, w.iwp, x_in, n, wi.data());   // weights_proj reads the block input, not q_input_norm (S6)
+        be.dsa_indexer_k_append(d, n, B.kraw, w.ik_norm_w.data(), w.ik_norm_b.data(), ln_eps, is.key, is.scale);
+        be.layer_norm(n, D, x_in, w.iq_norm_w.data(), w.iq_norm_b.data(), ln_eps, B.qn);
+        mm(be, w.iwq_b, B.qn, n, B.qi);
+        mm(be, w.iwp, x_in, n, B.wi);   // weights_proj reads the block input, not q_input_norm (S6)
         const IndexerView iv = ic->view(ic_layer, slot, {0, p0 + n});
-        idx_buf.assign(N * size_t(d.topk), -1);
-        be.dsa_indexer_topk(d, n, p0, qi.data(), wi.data(), iv.key, iv.scale, idx_buf.data());
+        be.dsa_indexer_topk(d, n, p0, B.qi, B.wi, iv.key, iv.scale, B.idx);   // all n x topk written (-1 padded)
+        B.idx_n = n;
     }
-    if (idx_buf.size() != N * size_t(d.topk)) throw std::logic_error("dsa_mixer: no top-k indices for this chunk");
+    if (B.idx_n != n) throw std::logic_error("dsa_mixer: no top-k indices for this chunk");
     const KVView view = kv.view(kv_layer, slot, {0, p0 + n});
-    std::vector<float> att(N * size_t(d.HQ * d.HD));
-    be.dsa_sparse_mqa(d, n, p0, q.data(), view.k, view.v, rb, idx_buf.data(), att.data());
-    mm(be, w.wo, att.data(), n, out);
+    be.dsa_sparse_mqa(d, n, p0, B.q, view.k, view.v, rb, B.idx, B.att);
+    mm(be, w.wo, B.att, n, out);
 }
 }  // namespace
+
+// MoE activations of one chunk, in the workspace.
+struct NemoModel::MoeBufs {
+    float *rl, *pl, *lat, *ys, *r, *rn, *routed, *shared, *sh_h;
+    MoeBufs(PageArena& a, const ModelParams& p, int n) {
+        const size_t N = size_t(n), E = size_t(p.n_experts), L = size_t(p.expert_latent), D = size_t(p.dim);
+        rl = a.make<float>(N * E);
+        pl = a.make<float>(N * E);
+        lat = a.make<float>(N * L);
+        ys = a.make<float>(N * size_t(std::max(1, p.top_k)) * L);
+        r = a.make<float>(N * L);
+        rn = a.make<float>(N * L);
+        routed = a.make<float>(N * D);
+        shared = a.make<float>(N * D);
+        sh_h = a.make<float>(N * size_t(p.expert_hidden) * size_t(std::max(1, p.n_shared)));
+    }
+};
 
 void NemoModel::embed(int32_t tok, float* out) const {
     if (tok < 0 || tok >= p_.vocab_size) throw std::out_of_range("model: token id out of range");
@@ -611,63 +699,67 @@ void NemoModel::embed(int32_t tok, float* out) const {
 void NemoModel::logits_of(const float* h, float* out) { mm(*be_, output_, h, 1, out); }
 
 // y = w2 act(w1 x) for n tokens (ref::ffn_dense, batched: same per-token values).
-void NemoModel::dense_ffn(const TRef& w1, const TRef& w2, const float* x, int n, float* y) {
-    std::vector<float> h(size_t(n) * size_t(w1.rows()));
-    mm(*be_, w1, x, n, h.data());
-    for (float& v : h) v = ref::ffn_act(v, p_.clamp_scale);
-    mm(*be_, w2, h.data(), n, y);
+void NemoModel::dense_ffn(const TRef& w1, const TRef& w2, const float* x, int n, float* h, float* y) {
+    mm(*be_, w1, x, n, h);
+    be_->ffn_act(size_t(n) * size_t(w1.rows()), p_.clamp_scale, h);
+    mm(*be_, w2, h, n, y);
 }
 
 // =====================================================================================
 // MoE: router -> lookahead prefetch of the next MoE layer -> expert-major compute
 // =====================================================================================
-void NemoModel::run_moe(const BlockW& bw, int moe_layer, int block_index, int n, const std::vector<float>& rin,
-                        const std::vector<float>& xffn, std::vector<float>& out) {
-    const MoeW& w = bw.moe;
-    const int D = p_.dim, E = p_.n_experts, L = p_.expert_latent;
+const NemoModel::MoeW* NemoModel::next_moe(int block_index) const {
+    if (!cfg_.prefetch || block_index < 0) return nullptr;
+    for (size_t j = size_t(block_index) + 1; j < blocks_w_.size(); ++j)
+        if (blocks_w_[j].b->ffn == FfnKind::Moe) return &blocks_w_[j].moe;
+    return nullptr;
+}
+
+uint64_t NemoModel::moe_issue(const MoeW& w, const MoeW* next, int n, const float* sc, MoeBufs& b) {
+    // The BF16 gate through matmul: on CPU ref::matvec == router::router_logits (same f32
+    // multiply-add sequence), so the CPU golden is unchanged.
+    mm(*be_, w.gate, sc, n, b.rl);
+    if (next) mm(*be_, next->gate, sc, n, b.pl);   // lookahead: N+1's router on N's shortcut input
+    mm(*be_, w.down, sc, n, b.lat);
+    return be_->submit();
+}
+
+void NemoModel::moe_finish(const MoeW& w, const MoeW* next, int n, uint64_t ticket, MoeBufs& b, float* out) {
+    const int D = p_.dim, E = p_.n_experts, L = p_.expert_latent, moe_layer = w.layer_id;
+    sync_to(ticket);   // router logits are on the host now; the mixer may still be running
     std::vector<router::Selection> sel(static_cast<size_t>(n));
-    std::vector<float> lg(static_cast<size_t>(E));
-    std::vector<float> lat(size_t(n) * L);
-    for (int t = 0; t < n; ++t) {
-        const float* u = rin.data() + size_t(t) * D;
-        router::router_logits(w.gate.p, u, size_t(E), size_t(D), lg.data());
-        sel[size_t(t)] = router::select_experts_f32(lg.data(), w.bias.data(), size_t(E), p_.top_k, p_.bias_space);
-    }
-    mm(*be_, w.down, rin.data(), n, lat.data());
+    for (int t = 0; t < n; ++t)
+        sel[size_t(t)] = router::select_experts_f32(b.rl + size_t(t) * size_t(E), w.bias.data(), size_t(E), p_.top_k, p_.bias_space);
     // ---- 1+2: predict + prefetch the next MoE layer before computing this one -------------
-    if (cfg_.prefetch && block_index >= 0) {
-        const BlockW* next = nullptr;
-        for (size_t j = size_t(block_index) + 1; j < blocks_w_.size(); ++j)
-            if (blocks_w_[j].b->ffn == FfnKind::Moe) { next = &blocks_w_[j]; break; }
-        if (next) {
-            std::set<int> want;
-            for (int t = 0; t < n; ++t) {
-                router::router_logits(next->moe.gate.p, rin.data() + size_t(t) * D, size_t(E), size_t(D), lg.data());
-                for (const auto& [e, wt] : router::select_experts_f32(lg.data(), next->moe.bias.data(), size_t(E), p_.top_k, p_.bias_space))
-                    want.insert(e);
-            }
-            const std::vector<int> ids(want.begin(), want.end());
-            if (cfg_.record_events) events_.push_back({ArenaEvent::Prefetch, next->moe.layer_id, -1, int(ids.size())});
-            arena_->prefetch(next->moe.layer_id, ids);
-        }
+    if (next) {
+        std::set<int> want;
+        for (int t = 0; t < n; ++t)
+            for (const auto& [e, wt] : router::select_experts_f32(b.pl + size_t(t) * size_t(E), next->bias.data(), size_t(E),
+                                                                  p_.top_k, p_.bias_space))
+                want.insert(e);
+        const std::vector<int> ids(want.begin(), want.end());
+        if (cfg_.record_events) events_.push_back({ArenaEvent::Prefetch, next->layer_id, -1, int(ids.size())});
+        arena_->prefetch(next->layer_id, ids);
     }
     // ---- 3: expert-major compute, ascending expert id, in pinned batches ------------------
     // A batch of B experts (B = backend.expert_batch(): CPU 1 = one pinned slot at a time;
-    // Metal batches one command buffer) is fetched+pinned, computed for every chunk token
-    // that selected it, released. Per-token accumulation stays in ascending expert id.
+    // Metal 64 per dispatch) is fetched+pinned and computed for every chunk token that
+    // selected it. Synchronous backend: released right away. Deferred: the pins of the LAST
+    // batch are held until the GPU is past it (sync_to at the next wait); earlier batches
+    // of a big prefill chunk wait in place, since the arena needs their slots back.
+    // Per-token accumulation stays in ascending expert id (moe_combine walks calls in order).
     std::set<int> used_set;
     for (const auto& s : sel)
         for (const auto& [e, wt] : s) used_set.insert(e);
     const std::vector<int> used(used_set.begin(), used_set.end());
     const size_t B = size_t(std::max(1, be_->expert_batch()));
     const ExpertShape es{elay_.w1, elay_.w1s, elay_.w2, elay_.w2s, p_.expert_hidden, L, p_.clamp_scale};
-    std::vector<float> r(size_t(n) * L, 0.f), ys;
+    const bool deferred = be_->deferred();
     std::vector<ExpertCall> calls;
-    std::vector<std::pair<int, float>> who;     // (token, mixing weight) per call
+    std::vector<int32_t> tok;   // per call: token
+    std::vector<float> wt;      // per call: mixing weight * routed_scale (moe.py:188)
     for (size_t b0 = 0; b0 < used.size(); b0 += B) {
-        const size_t b1 = std::min(used.size(), b0 + B);
-        calls.clear();
-        who.clear();
+        const size_t b1 = std::min(used.size(), b0 + B), c0 = calls.size();
         for (size_t i = b0; i < b1; ++i) {
             const int e = used[i];
             if (cfg_.record_events) events_.push_back({ArenaEvent::Fetch, moe_layer, e, 1});
@@ -677,39 +769,42 @@ void NemoModel::run_moe(const BlockW& bw, int moe_layer, int block_index, int n,
                 throw std::runtime_error("model: arena fetch failed for layer " + std::to_string(moe_layer) + " expert " + std::to_string(e));
             }
             for (int t = 0; t < n; ++t)
-                for (const auto& [se, wt] : sel[size_t(t)])
+                for (const auto& [se, swt] : sel[size_t(t)])
                     if (se == e) {
-                        calls.push_back({sp, lat.data() + size_t(t) * L, nullptr});
-                        who.emplace_back(t, wt);
+                        calls.push_back({sp, b.lat + size_t(t) * size_t(L), b.ys + calls.size() * size_t(L)});
+                        tok.push_back(t);
+                        wt.push_back(swt * p_.routed_scale);
                     }
         }
-        ys.assign(calls.size() * size_t(L), 0.f);
-        for (size_t c = 0; c < calls.size(); ++c) calls[c].y = ys.data() + c * size_t(L);
         try {
-            be_->experts(es, calls.data(), int(calls.size()));
+            be_->experts(es, calls.data() + c0, int(calls.size() - c0));
         } catch (...) {
             for (size_t i = b0; i < b1; ++i) arena_->release(moe_layer, used[i]);
             throw;
         }
-        for (size_t i = b0; i < b1; ++i) arena_->release(moe_layer, used[i]);
-        for (size_t c = 0; c < calls.size(); ++c) {        // ascending expert, then token
-            const float cw = who[c].second * p_.routed_scale;   // routed_scale folded into the weight (moe.py:188)
-            float* rt = r.data() + size_t(who[c].first) * L;
-            const float* y = calls[c].y;
-            for (int i = 0; i < L; ++i) rt[i] += cw * y[i];
+        std::vector<int> batch(used.begin() + long(b0), used.begin() + long(b1));
+        if (deferred && b1 == used.size()) {
+            pins_.push_back(PendingPins{be_->submit(), moe_layer, std::move(batch)});
+        } else {
+            if (deferred) sync_all();
+            for (int e : batch) arena_->release(moe_layer, e);
         }
     }
-    out.assign(size_t(n) * D, 0.f);
-    std::vector<float> rn(size_t(n) * L), routed(size_t(n) * D), shared(size_t(n) * D);
-    for (int t = 0; t < n; ++t) ref::rmsnorm(r.data() + size_t(t) * L, w.lat_norm.data(), L, p_.norm_eps, rn.data() + size_t(t) * L);
-    mm(*be_, w.up, rn.data(), n, routed.data());
-    dense_ffn(w.sh_w1, w.sh_w2, xffn.data(), n, shared.data());
-    for (size_t i = 0; i < size_t(n) * D; ++i) out[i] = routed[i] + shared[i];
+    be_->moe_combine(n, L, int(calls.size()), tok.data(), wt.data(), b.ys, b.r);
+    be_->rmsnorm(n, L, b.r, w.lat_norm.data(), p_.norm_eps, b.rn);
+    mm(*be_, w.up, b.rn, n, b.routed);
+    be_->add(size_t(n) * size_t(D), b.routed, b.shared, out);
 }
 
 // =====================================================================================
 // forward
 // =====================================================================================
+// Every activation lives in the registered workspace (act_), so on a deferred backend the
+// whole forward is enqueued without a single readback except, per MoE block, the router
+// logits (the arena is host-managed: the host must know which experts to pin). The MoE
+// block issues its router before its mixer and waits only after the mixer + shared expert
+// are queued too, so the GPU computes those while the host routes. One more wait at the
+// end (logits). CPU: the same op sequence, executed immediately -> bitwise the old golden.
 void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<float>* logits_all,
                         std::vector<float>* hidden_all) {
     if (slot < 0 || slot >= cfg_.n_slots) throw std::out_of_range("model: bad slot");
@@ -723,81 +818,107 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
         obs->forward_begin(slot, p0, n);
         fwd_t0 = std::chrono::steady_clock::now();
     }
-    const int D = p_.dim, S = p_.n_residuals;
-    const size_t N = size_t(n);
-    std::vector<float> streams(N * S * D);
-    {
-        std::vector<float> e(static_cast<size_t>(D));
-        for (int t = 0; t < n; ++t) {
-            embed(tokens[t], e.data());
-            for (int s = 0; s < S; ++s) std::copy(e.begin(), e.end(), streams.begin() + (size_t(t) * S + s) * D);
+    try {
+        const int D = p_.dim, S = p_.n_residuals;
+        const float eps = p_.norm_eps;
+        const size_t N = size_t(n);
+        sync_all();                     // nothing queued may still use the workspace
+        act_->reset();
+        PageArena& A = *act_;
+        float* streams = A.make<float>(N * size_t(S) * size_t(D));
+        {
+            std::vector<float> e(static_cast<size_t>(D));
+            for (int t = 0; t < n; ++t) {
+                embed(tokens[t], e.data());
+                for (int s = 0; s < S; ++s) std::copy(e.begin(), e.end(), streams + (size_t(t) * size_t(S) + size_t(s)) * size_t(D));
+            }
         }
-    }
-    std::vector<float> x_in(N * D), sc, mix(N * D), xffn(N * D), u;
-    std::vector<int32_t> idx_buf;  // the model-wide top-k buffer [n, topk] (fork model.py:711-718)
-    const ref::GdpDims& g = p_.gdp;
-    std::vector<float> qp, kp, vp, bp, ap, zp, gy;
+        float *x_in = A.make<float>(N * D), *sc = A.make<float>(N * D), *mix = A.make<float>(N * D);
+        float *xffn = A.make<float>(N * D), *u = A.make<float>(N * D), *hs = A.make<float>(N * D);
+        const ref::GdpDims& g = p_.gdp;
+        float *qp = nullptr, *kp = nullptr, *vp = nullptr, *bp = nullptr, *ap = nullptr, *zp = nullptr, *gy = nullptr;
+        if (sched_.n_gdp > 0) {
+            qp = A.make<float>(N * size_t(g.cq()));
+            kp = A.make<float>(N * size_t(g.ck()));
+            vp = A.make<float>(N * size_t(g.cv()));
+            bp = A.make<float>(N * size_t(g.H * g.NH));
+            ap = A.make<float>(N * size_t(g.H));
+            zp = A.make<float>(N * size_t(g.H * g.DV));
+            gy = A.make<float>(N * size_t(g.H * g.DV));
+        }
+        std::unique_ptr<DsaBufs> dsa;
+        if (sched_.n_dsa > 0) dsa = std::make_unique<DsaBufs>(A, p_.dsa, n, D);
+        std::unique_ptr<MoeBufs> moe;
+        if (!sched_.moe_tensor_ids.empty()) moe = std::make_unique<MoeBufs>(A, p_, n);
+        float* ffn_h = A.make<float>(N * size_t(std::max(1, p_.hidden_dim)));
 
-    for (size_t bi = 0; bi < blocks_w_.size(); ++bi) {
-        const BlockW& w = blocks_w_[bi];
-        const Block& b = *w.b;
-        for (int t = 0; t < n; ++t)
-            wide_read_norm(streams.data() + size_t(t) * S * D, w.ac.read, S, D, w.attn_norm, p_.norm_eps, x_in.data() + size_t(t) * D);
-        if (b.ffn == FfnKind::Moe) {
-            sc.resize(N * D);
-            for (int t = 0; t < n; ++t)  // shortcut read: PRE-mixer streams (model.py:436-443)
-                wide_read_norm(streams.data() + size_t(t) * S * D, w.sc_read, S, D, w.sc_norm, p_.norm_eps, sc.data() + size_t(t) * D);
+        for (size_t bi = 0; bi < blocks_w_.size(); ++bi) {
+            const BlockW& w = blocks_w_[bi];
+            const Block& b = *w.b;
+            const MoeW* nxt = nullptr;
+            uint64_t route = 0;
+            if (b.ffn == FfnKind::Moe) {
+                Attrib at(obs, b.ffn_tensor_id, LayerKind::Moe);
+                // shortcut read: PRE-mixer streams (model.py:436-443)
+                be_->wide_read_norm(n, S, D, streams, w.sc_read.data(), w.sc_norm.data(), eps, sc);
+                nxt = next_moe(int(bi));
+                route = moe_issue(w.moe, nxt, n, sc, *moe);
+            }
+            if (b.mixer == MixerKind::Gdp) {
+                ProfScope ps(prof, OpProfile::GdpMixer, n, obs, int(bi), b.mixer_id, LayerKind::Gdp);
+                be_->wide_read_norm(n, S, D, streams, w.ac.read.data(), w.attn_norm.data(), eps, x_in);
+                mm(*be_, w.gdp.wq, x_in, n, qp);
+                mm(*be_, w.gdp.wk, x_in, n, kp);
+                mm(*be_, w.gdp.wv, x_in, n, vp);
+                mm(*be_, w.gdp.w_beta, x_in, n, bp);
+                mm(*be_, w.gdp.w_decay, x_in, n, ap);
+                mm(*be_, w.gdp.wo_gate, x_in, n, zp);
+                const ref::GdpState st{gdp_->S(slot, b.gdp_slot), gdp_->conv_q(slot, b.gdp_slot), gdp_->conv_k(slot, b.gdp_slot),
+                                       gdp_->conv_v(slot, b.gdp_slot)};
+                be_->gdp_mixer(g, w.gdp.gp, n, GdpProj{qp, kp, vp, bp, ap, zp}, st, gy);
+                mm(*be_, w.gdp.wo, gy, n, mix);
+                be_->wide_write(n, S, D, streams, w.ac.write.data(), w.ac.retention.data(), p_.max_forget, mix);
+            } else {
+                ProfScope ps(prof, OpProfile::DsaMixer, n, obs, int(bi), b.mixer_id, LayerKind::Dsa);
+                be_->wide_read_norm(n, S, D, streams, w.ac.read.data(), w.attn_norm.data(), eps, x_in);
+                dsa_mixer(*be_, *dsa, w.dsa, p_.dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *kv_, b.dsa_slot, idx_.get(),
+                          b.indexer_slot, slot, p0, n, x_in, D, mix);
+                be_->wide_write(n, S, D, streams, w.ac.write.data(), w.ac.retention.data(), p_.max_forget, mix);
+            }
+            if (b.ffn == FfnKind::None) continue;
+            if (b.ffn == FfnKind::Dense) {
+                ProfScope ps(prof, OpProfile::DenseFfn, n, obs, int(bi), b.ffn_tensor_id, LayerKind::Dense);
+                be_->wide_read_norm(n, S, D, streams, w.fc.read.data(), w.ffn_norm.data(), eps, xffn);
+                dense_ffn(w.ffn_w1, w.ffn_w2, xffn, n, ffn_h, u);
+                be_->wide_write(n, S, D, streams, w.fc.write.data(), w.fc.retention.data(), p_.max_forget, u);
+            } else {
+                ProfScope ps(prof, OpProfile::MoeFfn, n, obs, int(bi), b.ffn_tensor_id, LayerKind::Moe);
+                be_->wide_read_norm(n, S, D, streams, w.fc.read.data(), w.ffn_norm.data(), eps, xffn);
+                dense_ffn(w.moe.sh_w1, w.moe.sh_w2, xffn, n, moe->sh_h, moe->shared);
+                be_->submit();          // GPU: mixer + shared expert, while the host routes
+                moe_finish(w.moe, nxt, n, route, *moe, u);
+                be_->wide_write(n, S, D, streams, w.fc.write.data(), w.fc.retention.data(), p_.max_forget, u);
+            }
         }
-        if (b.mixer == MixerKind::Gdp) {
-            ProfScope ps(prof, OpProfile::GdpMixer, n, obs, int(bi), b.mixer_id, LayerKind::Gdp);
-            qp.resize(N * g.cq()); kp.resize(N * g.ck()); vp.resize(N * g.cv());
-            bp.resize(N * g.H * g.NH); ap.resize(N * g.H); zp.resize(N * g.H * g.DV); gy.resize(N * g.H * g.DV);
-            mm(*be_, w.gdp.wq, x_in.data(), n, qp.data());
-            mm(*be_, w.gdp.wk, x_in.data(), n, kp.data());
-            mm(*be_, w.gdp.wv, x_in.data(), n, vp.data());
-            mm(*be_, w.gdp.w_beta, x_in.data(), n, bp.data());
-            mm(*be_, w.gdp.w_decay, x_in.data(), n, ap.data());
-            mm(*be_, w.gdp.wo_gate, x_in.data(), n, zp.data());
-            const ref::GdpState st{gdp_->S(slot, b.gdp_slot), gdp_->conv_q(slot, b.gdp_slot), gdp_->conv_k(slot, b.gdp_slot),
-                                   gdp_->conv_v(slot, b.gdp_slot)};
-            be_->gdp_mixer(g, w.gdp.gp, n, GdpProj{qp.data(), kp.data(), vp.data(), bp.data(), ap.data(), zp.data()}, st,
-                           gy.data());
-            mm(*be_, w.gdp.wo, gy.data(), n, mix.data());
-        } else {
-            ProfScope ps(prof, OpProfile::DsaMixer, n, obs, int(bi), b.mixer_id, LayerKind::Dsa);
-            dsa_mixer(*be_, w.dsa, p_.dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *kv_, b.dsa_slot, idx_.get(), b.indexer_slot,
-                      slot, p0, n, x_in.data(), D, idx_buf, mix.data());
+        // ---- readout ------------------------------------------------------------------------
+        {
+            ProfScope ps(prof, OpProfile::Readout, n, obs, -1, -1, LayerKind::Readout);
+            be_->wide_read_norm(n, S, D, streams, readout_.data(), final_norm_.data(), eps, hs);
+            if (logits_all) {
+                logits_all->assign(N * size_t(p_.vocab_size), 0.f);
+                mm(*be_, output_, hs, n, logits_all->data());   // host output: the op flushes
+                std::copy(logits_all->end() - p_.vocab_size, logits_all->end(), logits_.begin());
+            } else {
+                logits_of(hs + (N - 1) * size_t(D), logits_.data());
+            }
+            sync_all();                 // hs is read below; releases the last expert pins
+            if (hidden_all) hidden_all->assign(hs, hs + N * size_t(D));
+            last_h_[size_t(slot)].assign(hs + (N - 1) * size_t(D), hs + N * size_t(D));
+            pos_[size_t(slot)] = p0 + n;
         }
-        for (int t = 0; t < n; ++t) wide_write(streams.data() + size_t(t) * S * D, w.ac, S, D, p_.max_forget, mix.data() + size_t(t) * D);
-        if (b.ffn == FfnKind::None) continue;
-        for (int t = 0; t < n; ++t)
-            wide_read_norm(streams.data() + size_t(t) * S * D, w.fc.read, S, D, w.ffn_norm, p_.norm_eps, xffn.data() + size_t(t) * D);
-        if (b.ffn == FfnKind::Dense) {
-            ProfScope ps(prof, OpProfile::DenseFfn, n, obs, int(bi), b.ffn_tensor_id, LayerKind::Dense);
-            u.resize(N * D);
-            dense_ffn(w.ffn_w1, w.ffn_w2, xffn.data(), n, u.data());
-        } else {
-            ProfScope ps(prof, OpProfile::MoeFfn, n, obs, int(bi), b.ffn_tensor_id, LayerKind::Moe);
-            run_moe(w, w.moe.layer_id, int(bi), n, sc, xffn, u);
-        }
-        for (int t = 0; t < n; ++t) wide_write(streams.data() + size_t(t) * S * D, w.fc, S, D, p_.max_forget, u.data() + size_t(t) * D);
-    }
-    // ---- readout ------------------------------------------------------------------------
-    {
-    ProfScope ps(prof, OpProfile::Readout, n, obs, -1, -1, LayerKind::Readout);
-    std::vector<float> hs(N * D);
-    for (int t = 0; t < n; ++t)
-        wide_read_norm(streams.data() + size_t(t) * S * D, readout_, S, D, final_norm_, p_.norm_eps, hs.data() + size_t(t) * D);
-    if (hidden_all) hidden_all->assign(hs.begin(), hs.end());
-    if (logits_all) {
-        logits_all->assign(N * size_t(p_.vocab_size), 0.f);
-        mm(*be_, output_, hs.data(), n, logits_all->data());
-        std::copy(logits_all->end() - p_.vocab_size, logits_all->end(), logits_.begin());
-    } else {
-        logits_of(hs.data() + (N - 1) * D, logits_.data());
-    }
-    last_h_[size_t(slot)].assign(hs.end() - D, hs.end());
-    pos_[size_t(slot)] = p0 + n;
+    } catch (...) {
+        abort_pending();
+        throw;
     }
     if (obs)
         obs->forward_end(slot, p0, n, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - fwd_t0).count());
@@ -823,6 +944,7 @@ const std::vector<float>& NemoModel::decode_step(int slot, int32_t token) {
 int64_t NemoModel::pos(int slot) const { return pos_.at(static_cast<size_t>(slot)); }
 
 void NemoModel::reset(int slot) {
+    sync_all();                         // host writes below (GDP zeroing): the GPU must be done
     truncate(slot, 0);
     if (gdp_) gdp_->reset(slot);
     if (mtp_) mtp_truncate(slot, 0);
@@ -836,8 +958,15 @@ void NemoModel::truncate(int slot, int64_t len) {
     pos_[size_t(slot)] = len;
 }
 
-void NemoModel::snapshot_gdp(int slot) { if (gdp_) gdp_->copy(slot, slot + cfg_.n_slots); }
-void NemoModel::restore_gdp(int slot) { if (gdp_) gdp_->copy(slot + cfg_.n_slots, slot); }
+// Host copies of GPU-written state: wait for every queued op first.
+void NemoModel::snapshot_gdp(int slot) {
+    sync_all();
+    if (gdp_) gdp_->copy(slot, slot + cfg_.n_slots);
+}
+void NemoModel::restore_gdp(int slot) {
+    sync_all();
+    if (gdp_) gdp_->copy(slot + cfg_.n_slots, slot);
+}
 const std::vector<float>& NemoModel::last_hidden(int slot) const { return last_h_.at(static_cast<size_t>(slot)); }
 
 // =====================================================================================
@@ -854,36 +983,54 @@ void NemoModel::mtp_truncate(int slot, int64_t len) {
 void NemoModel::mtp_step(int slot, const float* h, int32_t token, float* logits, float* h_out, float* h_pre) {
     if (!mtp_) throw std::logic_error("model: no MTP head");
     ProfScope ps(cfg_.profile ? &prof_ : nullptr, OpProfile::MtpHead, 1, cfg_.observer, -1, -1, LayerKind::Mtp);
-    const MtpW& M = *mtp_;
-    const int D = p_.dim;
-    std::vector<float> cat(size_t(2 * D)), x(static_cast<size_t>(D)), a(static_cast<size_t>(D)), att(static_cast<size_t>(D)), f(static_cast<size_t>(D)), uu(static_cast<size_t>(D));
-    embed(token, cat.data());                       // [embed(next token) ; h]  (mtp.py:115)
-    std::copy(h, h + D, cat.begin() + D);
-    if (!M.norm_e.empty()) {
-        ref::rmsnorm(cat.data(), M.norm_e.data(), D, p_.norm_eps, cat.data());
-        ref::rmsnorm(cat.data() + D, M.norm_h.data(), D, p_.norm_eps, cat.data() + D);
+    try {
+        const MtpW& M = *mtp_;
+        const int D = p_.dim;
+        const float eps = p_.norm_eps;
+        sync_all();                     // the workspace is rewritten below
+        act_->reset();
+        PageArena& A = *act_;
+        float* cat = A.make<float>(size_t(2 * D));
+        embed(token, cat);                              // [embed(next token) ; h]  (mtp.py:115)
+        std::copy(h, h + D, cat + D);
+        float *x = A.make<float>(size_t(D)), *a = A.make<float>(size_t(D)), *att = A.make<float>(size_t(D));
+        float *f = A.make<float>(size_t(D)), *uu = A.make<float>(size_t(D)), *hn = A.make<float>(size_t(D));
+        if (!M.norm_e.empty()) {
+            be_->rmsnorm(1, D, cat, M.norm_e.data(), eps, cat);
+            be_->rmsnorm(1, D, cat + D, M.norm_h.data(), eps, cat + D);
+        }
+        mm(*be_, M.linear, cat, 1, x);
+        be_->rmsnorm(1, D, x, M.attn_norm.data(), eps, a);
+        DsaBufs db(A, p_.mtp_dsa, 1, D);
+        dsa_mixer(*be_, db, M.dsa, p_.mtp_dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *mtp_kv_, 0, mtp_idx_.get(), 0, slot,
+                  mtp_kv_->length(0, slot), 1, a, D, att);
+        be_->add(size_t(D), x, att, x);                 // single-stream residual (mistral.py:897)
+        be_->rmsnorm(1, D, x, M.ffn_norm.data(), eps, f);
+        if (M.is_moe) {
+            MoeBufs mb(A, p_, 1);
+            float* rin = f;
+            if (!M.sc_norm.empty()) {
+                rin = A.make<float>(size_t(D));
+                be_->rmsnorm(1, D, x, M.sc_norm.data(), eps, rin);
+            }
+            const uint64_t route = moe_issue(M.moe, nullptr, 1, rin, mb);
+            dense_ffn(M.moe.sh_w1, M.moe.sh_w2, f, 1, mb.sh_h, mb.shared);
+            be_->submit();
+            moe_finish(M.moe, nullptr, 1, route, mb, uu);
+        } else {
+            float* hh = A.make<float>(size_t(M.ffn_w1.rows()));
+            dense_ffn(M.ffn_w1, M.ffn_w2, f, 1, hh, uu);
+        }
+        be_->add(size_t(D), uu, x, uu);
+        be_->rmsnorm(1, D, uu, M.norm.data(), eps, hn);
+        logits_of(hn, logits);                          // host output: the op flushes
+        sync_all();
+        std::copy(hn, hn + D, h_out);
+        if (h_pre) std::copy(uu, uu + D, h_pre);
+    } catch (...) {
+        abort_pending();
+        throw;
     }
-    mm(*be_, M.linear, cat.data(), 1, x.data());
-    ref::rmsnorm(x.data(), M.attn_norm.data(), D, p_.norm_eps, a.data());
-    std::vector<int32_t> idx;
-    dsa_mixer(*be_, M.dsa, p_.mtp_dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *mtp_kv_, 0, mtp_idx_.get(), 0, slot,
-              mtp_kv_->length(0, slot), 1, a.data(), D, idx, att.data());
-    for (int d = 0; d < D; ++d) x[size_t(d)] += att[size_t(d)];   // single-stream residual (mistral.py:897)
-    ref::rmsnorm(x.data(), M.ffn_norm.data(), D, p_.norm_eps, f.data());
-    if (M.is_moe) {
-        std::vector<float> rin(f), xf(f), out;
-        if (!M.sc_norm.empty()) ref::rmsnorm(x.data(), M.sc_norm.data(), D, p_.norm_eps, rin.data());
-        BlockW tmp;
-        tmp.moe = M.moe;
-        run_moe(tmp, 72, -1, 1, rin, xf, out);
-        std::copy(out.begin(), out.end(), uu.begin());
-    } else {
-        dense_ffn(M.ffn_w1, M.ffn_w2, f.data(), 1, uu.data());
-    }
-    for (int d = 0; d < D; ++d) uu[size_t(d)] += x[size_t(d)];
-    if (h_pre) std::copy(uu.begin(), uu.end(), h_pre);
-    ref::rmsnorm(uu.data(), M.norm.data(), D, p_.norm_eps, h_out);
-    logits_of(h_out, logits);
 }
 
 // =====================================================================================

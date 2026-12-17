@@ -447,8 +447,10 @@ void load(Engine& E) {
     diag::Tracer* tr = E.tr.get();
     const BackendKind bk = cfg.backend;
     const BackendOptions bo = cfg.backend_opts;
-    cfg.backend_factory = [lg, tr, bk, bo, kev]() -> std::unique_ptr<Backend> {
-        return std::make_unique<diag::TimedBackend>(make_backend(bk, bo), *lg, *tr, kev);
+    // Timing only when the events are written: on Metal it costs one encoder per op.
+    const bool kev_on = kev && E.log.enabled(diag::Level::Debug);
+    cfg.backend_factory = [lg, tr, bk, bo, kev_on]() -> std::unique_ptr<Backend> {
+        return std::make_unique<diag::TimedBackend>(make_backend(bk, bo), *lg, *tr, kev_on);
     };
     E.m = std::make_unique<NemoModel>(*E.ws, o.weights_dir, p, cfg);
     E.mtp_on = o.mtp == "on" || (o.mtp == "auto" && E.m->has_mtp());

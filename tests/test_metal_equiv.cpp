@@ -430,6 +430,181 @@ static void test_ops() {
     CHECK(threw);
 }
 
+// =====================================================================================
+// 1a. glue ops (host loops before the batching round) + the deferred execution contract
+// =====================================================================================
+static size_t bits_differ(const float* a, const float* b, size_t n) {
+    size_t d = 0;
+    for (size_t i = 0; i < n; ++i) d += std::memcmp(a + i, b + i, 4) != 0;
+    return d;
+}
+
+static void test_glue_ops() {
+    auto cpu = make_cpu_backend();
+    auto mtl = make_backend(BackendKind::Metal, metal_opts());
+    Gauss G(11);
+    // wide_read_norm / wide_write: S = 3 streams, D = 64 (mini) and 3072 (> one threadgroup row)
+    for (int D : {64, 3072}) {
+        const int n = 5, S = 3;
+        const std::vector<float> st = G.vec(size_t(n) * S * D), lg = G.vec(size_t(S)), nw = G.vec(size_t(D), 0.2f),
+                                 wl = G.vec(size_t(S)), rl = G.vec(size_t(S)), u = G.vec(size_t(n) * D, 0.1f);
+        std::vector<float> oc(size_t(n) * D), om(oc.size());
+        cpu->wide_read_norm(n, S, D, st.data(), lg.data(), nw.data(), 1e-5f, oc.data());
+        mtl->wide_read_norm(n, S, D, st.data(), lg.data(), nw.data(), 1e-5f, om.data());
+        const size_t dr = bits_differ(om.data(), oc.data(), oc.size());
+        const Err er = cmp(om, oc);
+        std::vector<float> sc = st, sm = st;
+        cpu->wide_write(n, S, D, sc.data(), wl.data(), rl.data(), 0.25f, u.data());
+        mtl->wide_write(n, S, D, sm.data(), wl.data(), rl.data(), 0.25f, u.data());
+        const size_t dw = bits_differ(sm.data(), sc.data(), sc.size());
+        // norms: double-float (hi+lo fp32) reductions + a Newton-refined rsqrt reproduce the
+        // CPU's f64 accumulation; allow (and report) a rare 1-ulp final rounding difference
+        CHECK(er.max_rel < 1e-6 && dw == 0);
+        std::printf("    wide_read_norm S%d D%-4d: %zu/%zu elements differ in bits (max rel %.1e); wide_write: %zu differ\n", S, D,
+                    dr, oc.size(), er.max_rel, dw);
+    }
+    {
+        const int n = 6, D = 128;
+        const std::vector<float> x = G.vec(size_t(n) * D, 3.f), w = G.vec(size_t(D)), b = G.vec(size_t(D));
+        std::vector<float> c1(x.size()), m1(x.size()), c2(x.size()), m2(x.size()), c3(x.size()), m3(x.size());
+        cpu->rmsnorm(n, D, x.data(), w.data(), 1e-6f, c1.data());
+        mtl->rmsnorm(n, D, x.data(), w.data(), 1e-6f, m1.data());
+        cpu->rmsnorm(n, D, x.data(), nullptr, 1e-6f, c2.data());
+        mtl->rmsnorm(n, D, x.data(), nullptr, 1e-6f, m2.data());
+        cpu->layer_norm(n, D, x.data(), w.data(), b.data(), 1e-5f, c3.data());
+        mtl->layer_norm(n, D, x.data(), w.data(), b.data(), 1e-5f, m3.data());
+        const Err e1 = cmp(m1, c1), e2 = cmp(m2, c2), e3 = cmp(m3, c3);
+        CHECK(e1.max_rel < 1e-6 && e2.max_rel < 1e-6 && e3.max_rel < 1e-6);
+        std::printf("    rmsnorm (w / no w) %zu+%zu, layer_norm %zu of %zu elements differ in bits (max rel %.1e %.1e %.1e)\n",
+                    bits_differ(m1.data(), c1.data(), c1.size()), bits_differ(m2.data(), c2.data(), c2.size()),
+                    bits_differ(m3.data(), c3.data(), c3.size()), c1.size(), e1.max_rel, e2.max_rel, e3.max_rel);
+    }
+    {
+        const size_t N = 3000;
+        const std::vector<float> a = G.vec(N, 4.f), b = G.vec(N);
+        std::vector<float> hc = a, hm = a, oc(N), om(N);
+        cpu->ffn_act(N, 16.f, hc.data());
+        mtl->ffn_act(N, 16.f, hm.data());
+        cpu->add(N, a.data(), b.data(), oc.data());
+        mtl->add(N, a.data(), b.data(), om.data());
+        const Err ea = cmp(hm, hc);
+        const size_t da = bits_differ(om.data(), oc.data(), N);
+        CHECK(ea.max_rel < kTolOp && da == 0);
+        std::printf("    ffn_act (ClampedReLU2, clamp 16): rel err %.1e (%zu/%zu differ in bits); add: %zu differ\n", ea.max_rel,
+                    bits_differ(hm.data(), hc.data(), N), N, da);
+    }
+    {
+        const int n = 4, L = 32, NC = 13;
+        Rng r(3);
+        std::vector<int32_t> tok(NC);
+        for (int32_t& t : tok) t = int32_t(r.next() % uint64_t(n - 1));   // token n-1 gets no call -> must be 0
+        const std::vector<float> wt = G.vec(size_t(NC)), ys = G.vec(size_t(NC) * L);
+        std::vector<float> rc(size_t(n) * L, 7.f), rm(rc.size(), 7.f);
+        cpu->moe_combine(n, L, NC, tok.data(), wt.data(), ys.data(), rc.data());
+        mtl->moe_combine(n, L, NC, tok.data(), wt.data(), ys.data(), rm.data());
+        bool zero = true;
+        for (int i = 0; i < L; ++i) zero &= rm[size_t((n - 1) * L + i)] == 0.f;
+        const size_t d = bits_differ(rm.data(), rc.data(), rc.size());
+        CHECK(d == 0 && zero);
+        std::printf("    moe_combine %d calls -> %d tokens (call order kept): %zu/%zu differ in bits; uncalled token zeroed: %s\n", NC,
+                    n, d, rc.size(), zero ? "yes" : "NO");
+    }
+}
+
+static void test_deferred() {
+    auto mtl = make_backend(BackendKind::Metal, metal_opts());
+    Gauss G(23);
+    const size_t N = 4096;
+    Pages pg(4 * N * 4);
+    float* a = reinterpret_cast<float*>(pg.p);
+    float *b = a + N, *o1 = b + N, *o2 = o1 + N;
+    const std::vector<float> av = G.vec(N), bv = G.vec(N);
+    std::memcpy(a, av.data(), N * 4);
+    std::memcpy(b, bv.data(), N * 4);
+    mtl->register_region(pg.p, pg.n);
+    mtl->set_deferred(true);
+    CHECK(mtl->deferred());
+    const Backend::BatchStats s0 = mtl->batch_stats();
+    // chain of 3 ops on registered memory: o1 = a + b; o2 = o1 + b; o1 = o2 + a (WAR on o1)
+    mtl->add(N, a, b, o1);
+    mtl->add(N, o1, b, o2);
+    mtl->add(N, o2, a, o1);
+    const bool pending = o1[0] == 0.f && o2[N - 1] == 0.f;   // not committed yet -> nothing ran
+    const uint64_t t1 = mtl->submit();
+    mtl->wait(t1);
+    bool ok = true;
+    for (size_t i = 0; i < N; ++i) {
+        const float x1 = av[i] + bv[i], x2 = x1 + bv[i], x3 = x2 + av[i];
+        ok &= o2[i] == x2 && o1[i] == x3;
+    }
+    const Backend::BatchStats s1 = mtl->batch_stats();
+    // a staged (unregistered) output is written before the op returns, even when deferred
+    std::vector<float> host(N);
+    mtl->add(N, a, b, host.data());
+    bool staged = true;
+    for (size_t i = 0; i < N; ++i) staged &= host[i] == av[i] + bv[i];
+    const uint64_t t2 = mtl->submit(), t3 = mtl->submit();
+    mtl->wait(t3);
+    // register_const: snapshot of immutable host data == staging it per call
+    std::vector<float> w = G.vec(256), xr = G.vec(256 * 3), r1(xr.size()), r2(xr.size());
+    mtl->set_deferred(false);
+    mtl->rmsnorm(3, 256, xr.data(), w.data(), 1e-6f, r1.data());
+    mtl->register_const(w.data(), w.size() * 4);
+    mtl->rmsnorm(3, 256, xr.data(), w.data(), 1e-6f, r2.data());
+    CHECK(pending && ok && staged && t2 > t1 && t3 >= t2 && r1 == r2);
+    CHECK(s1.ops - s0.ops == 3 && s1.command_buffers - s0.command_buffers == 1 && s1.waits - s0.waits == 1);
+    std::printf("    deferred: 3 dependent ops on registered memory -> 1 command buffer, 1 wait; outputs untouched before\n"
+                "    submit/wait %s, correct after %s; staged output visible on return %s; tickets %llu < %llu <= %llu;\n"
+                "    register_const snapshot == per-call staging %s\n",
+                pending ? "yes" : "NO", ok ? "yes" : "NO", staged ? "yes" : "NO", (unsigned long long)t1,
+                (unsigned long long)t2, (unsigned long long)t3, r1 == r2 ? "yes" : "NO");
+    // batched experts (one dispatch for all calls: spans in one buffer, x / y in one buffer each)
+    // == the per-call path (x split over two regions), bitwise
+    {
+        const int H = 64, L = 32, NC = 12;
+        ExpertShape es;
+        es.hidden = H; es.latent = L; es.clamp = 16.f;
+        es.w1 = 0; es.w1s = uint64_t(H * L / 2); es.w2 = 2048; es.w2s = es.w2 + uint64_t(L * H / 2);
+        const size_t span = 4096;
+        Pages arena(span * 3), xs(size_t(NC) * L * 4), xs2(size_t(NC) * L * 4), ys(size_t(NC) * L * 4 * 2);
+        Rng r(9);
+        for (size_t i = 0; i < arena.n; ++i) arena.p[i] = uint8_t(r.next());
+        for (int e = 0; e < 3; ++e) {
+            uint8_t* sp = arena.p + size_t(e) * span;
+            for (int i = 0; i < H * L / 32; ++i) sp[size_t(es.w1s) + size_t(i)] = uint8_t(122 + r.next() % 4);
+            for (int i = 0; i < L * H / 32; ++i) sp[size_t(es.w2s) + size_t(i)] = uint8_t(122 + r.next() % 4);
+        }
+        const std::vector<float> x = G.vec(size_t(NC) * L);
+        std::memcpy(xs.p, x.data(), x.size() * 4);
+        std::memcpy(xs2.p, x.data(), x.size() * 4);
+        for (Pages* pp : {&arena, &xs, &xs2, &ys}) mtl->register_region(pp->p, pp->n);
+        float* y1 = reinterpret_cast<float*>(ys.p);
+        float* y2 = y1 + size_t(NC) * L;
+        std::vector<ExpertCall> c1, c2;
+        for (int i = 0; i < NC; ++i) {
+            const uint8_t* sp = arena.p + size_t(i % 3) * span;
+            c1.push_back({sp, reinterpret_cast<float*>(xs.p) + size_t(i) * L, y1 + size_t(i) * L});
+            c2.push_back({sp, reinterpret_cast<float*>((i % 2 ? xs2 : xs).p) + size_t(i) * L, y2 + size_t(i) * L});
+        }
+        const auto d0 = mtl->batch_stats();
+        mtl->experts(es, c1.data(), NC);
+        const auto d1 = mtl->batch_stats();
+        mtl->experts(es, c2.data(), NC);
+        const auto d2 = mtl->batch_stats();
+        std::vector<float> yc(size_t(NC) * L);
+        auto cpu = make_cpu_backend();
+        std::vector<ExpertCall> cc = c1;
+        for (int i = 0; i < NC; ++i) cc[size_t(i)].y = yc.data() + size_t(i) * L;
+        cpu->experts(es, cc.data(), NC);
+        const bool bit = same_bits(y1, y2, size_t(NC) * L * 4);
+        const Err e = cmp(y1, yc.data(), yc.size());
+        CHECK(d1.dispatches - d0.dispatches == 3 && d2.dispatches - d1.dispatches == 3 * NC && bit && e.max_rel < kTolOp);
+        std::printf("    experts %d calls: batched path %llu dispatches, per-call path %llu; outputs bitwise equal %s; vs cpu %.1e\n",
+                    NC, (unsigned long long)(d1.dispatches - d0.dispatches), (unsigned long long)(d2.dispatches - d1.dispatches),
+                    bit ? "yes" : "NO", e.max_rel);
+    }
+}
+
 struct Trace {
     std::vector<std::vector<float>> logits;   // [0] = after prefill, then one per decode step
     std::vector<int32_t> tokens;              // fed tokens (teacher-forced)
@@ -456,13 +631,16 @@ static Trace run_trace(NemoModel& m, int slot, const std::vector<int32_t>& promp
 // =====================================================================================
 class LockstepBackend final : public Backend {
 public:
-    enum Op { Matmul, Gdp, GdpState, KvAppend, IdxAppend, Topk, Mqa, Experts, kOps };
+    enum Op { Matmul, Gdp, GdpState, KvAppend, IdxAppend, Topk, Mqa, Experts, ReadNorm, Write, Norm, Act, Add, Combine, kOps };
     static const char* op_name(int o) {
         static const char* n[kOps] = {"matmul", "gdp_mixer y", "gdp_mixer state", "dsa_kv_append", "dsa_indexer_k_append",
-                                      "dsa_indexer_topk", "dsa_sparse_mqa", "experts"};
+                                      "dsa_indexer_topk", "dsa_sparse_mqa", "experts", "wide_read_norm", "wide_write",
+                                      "rmsnorm/layer_norm", "ffn_act", "add", "moe_combine"};
         return n[o];
     }
-    struct Stat { size_t calls = 0, mismatched_calls = 0, bytes_diff = 0, bytes = 0; double max_rel = 0; long first_bad = -1; };
+    static bool glue(int o) { return o >= ReadNorm; }
+    // elems / elems_diff: floats whose bits differ (glue ops)
+    struct Stat { size_t calls = 0, mismatched_calls = 0, bytes_diff = 0, bytes = 0, elems = 0, elems_diff = 0; double max_rel = 0; long first_bad = -1; };
     Stat st[kOps];
     std::unique_ptr<Backend> cpu = make_cpu_backend(), mtl = make_backend(BackendKind::Metal, metal_opts());
     long call_no = 0;
@@ -544,6 +722,49 @@ public:
         }
         record(Experts, worst);
     }
+    // glue ops: same pattern (CPU result kept), plus a bit-difference count
+    void wide_read_norm(int n, int S, int D, const float* xs, const float* lg, const float* w, float eps, float* out) override {
+        std::vector<float> c(size_t(n) * size_t(D));
+        cpu->wide_read_norm(n, S, D, xs, lg, w, eps, c.data());
+        mtl->wide_read_norm(n, S, D, xs, lg, w, eps, out);
+        keepg(ReadNorm, out, c);
+    }
+    void wide_write(int n, int S, int D, float* xs, const float* wl, const float* rl, float mf, const float* u) override {
+        std::vector<float> c(xs, xs + size_t(n) * size_t(S) * size_t(D));
+        cpu->wide_write(n, S, D, c.data(), wl, rl, mf, u);
+        mtl->wide_write(n, S, D, xs, wl, rl, mf, u);
+        keepg(Write, xs, c);
+    }
+    void rmsnorm(int n, int D, const float* x, const float* w, float eps, float* out) override {
+        std::vector<float> c(size_t(n) * size_t(D));
+        cpu->rmsnorm(n, D, x, w, eps, c.data());
+        mtl->rmsnorm(n, D, x, w, eps, out);
+        keepg(Norm, out, c);
+    }
+    void layer_norm(int n, int D, const float* x, const float* w, const float* b, float eps, float* out) override {
+        std::vector<float> c(size_t(n) * size_t(D));
+        cpu->layer_norm(n, D, x, w, b, eps, c.data());
+        mtl->layer_norm(n, D, x, w, b, eps, out);
+        keepg(Norm, out, c);
+    }
+    void ffn_act(size_t count, float clamp, float* h) override {
+        std::vector<float> c(h, h + count);
+        cpu->ffn_act(count, clamp, c.data());
+        mtl->ffn_act(count, clamp, h);
+        keepg(Act, h, c);
+    }
+    void add(size_t count, const float* a, const float* b, float* out) override {
+        std::vector<float> c(count);
+        cpu->add(count, a, b, c.data());
+        mtl->add(count, a, b, out);
+        keepg(Add, out, c);
+    }
+    void moe_combine(int n, int L, int nc, const int32_t* tok, const float* wt, const float* ys, float* r) override {
+        std::vector<float> c(size_t(n) * size_t(L));
+        cpu->moe_combine(n, L, nc, tok, wt, ys, c.data());
+        mtl->moe_combine(n, L, nc, tok, wt, ys, r);
+        keepg(Combine, r, c);
+    }
 
 private:
     void record(int op, double rel) {
@@ -560,6 +781,12 @@ private:
     void keep(int op, float* m, const std::vector<float>& c) {
         record(op, cmp(m, c.data(), c.size()).max_rel);
         if (keep_cpu) std::memcpy(m, c.data(), c.size() * 4);
+    }
+    void keepg(int op, float* m, const std::vector<float>& c) {
+        Stat& s = st[op];
+        s.elems += c.size();
+        for (size_t i = 0; i < c.size(); ++i) s.elems_diff += std::memcmp(m + i, &c[i], 4) != 0;
+        keep(op, m, c);
     }
     void keep_bytes(int op, uint8_t* m, const std::vector<uint8_t>& c) {
         Stat& s = st[op];
@@ -649,13 +876,21 @@ static void test_lockstep(const char* model) {
         if (o == LockstepBackend::KvAppend || o == LockstepBackend::IdxAppend || o == LockstepBackend::Topk)
             std::printf("      %-22s %5zu calls, %zu/%zu bytes differ, %zu calls not bit-exact (first at call %ld)\n",
                         LockstepBackend::op_name(o), s.calls, s.bytes_diff, s.bytes, s.mismatched_calls, s.first_bad);
+        else if (LockstepBackend::glue(o))
+            std::printf("      %-22s %5zu calls, max rel err %.2e, %zu/%zu elements differ in bits, %zu calls >= %.0e\n",
+                        LockstepBackend::op_name(o), s.calls, s.max_rel, s.elems_diff, s.elems, s.mismatched_calls, kTolOp);
         else
             std::printf("      %-22s %5zu calls, max rel err %.2e, %zu calls >= %.0e (first at call %ld)\n",
                         LockstepBackend::op_name(o), s.calls, s.max_rel, s.mismatched_calls, kTolOp, s.first_bad);
     }
     for (int o : {LockstepBackend::Matmul, LockstepBackend::Gdp, LockstepBackend::GdpState, LockstepBackend::Mqa,
-                  LockstepBackend::Experts})
+                  LockstepBackend::Experts, LockstepBackend::ReadNorm, LockstepBackend::Write, LockstepBackend::Norm,
+                  LockstepBackend::Act, LockstepBackend::Add, LockstepBackend::Combine})
         CHECK(ls->st[o].mismatched_calls == 0);
+    for (int o = LockstepBackend::ReadNorm; o < LockstepBackend::kOps; ++o) CHECK(ls->st[o].calls > 0);
+    // bitwise glue: pure elementwise / ordered sums with host-computed coefficients
+    CHECK(ls->st[LockstepBackend::Write].elems_diff == 0 && ls->st[LockstepBackend::Add].elems_diff == 0 &&
+          ls->st[LockstepBackend::Combine].elems_diff == 0);
     CHECK(ls->st[LockstepBackend::KvAppend].bytes_diff == 0 && ls->st[LockstepBackend::Topk].bytes_diff == 0);
     if (std::getenv("NEMO_DIAG")) {   // drift trace: op-by-op CPU vs Metal outputs, each backend on its own
         std::vector<std::pair<int, std::vector<float>>> tr[2];
@@ -825,8 +1060,12 @@ static void test_metal_properties(const char* model, bool cross) {
         }
         CHECK(ordered == int(ids.size()) - 1);
         CHECK(m.arena().check_invariants().empty() && m.arena().stats().exhausted == 0);
-        std::printf("    metal forward: prefetch(N+1) before fetch(N+1) for %d/%zu successor MoE layers; arena invariants clean\n",
-                    ordered, ids.size() - 1);
+        // deferred forward: expert pins are held until a later wait covers their dispatch,
+        // and the forward ends with sync_all() -> none may survive it
+        CHECK(m.arena().pinned_slots() == 0 && m.backend().deferred());
+        std::printf("    metal forward: prefetch(N+1) before fetch(N+1) for %d/%zu successor MoE layers; arena invariants clean;\n"
+                    "    deferred backend %s, pinned slots after the forward %zu\n",
+                    ordered, ids.size() - 1, m.backend().deferred() ? "yes" : "NO", m.arena().pinned_slots());
     }
     // (b) greedy MTP self-speculation == target greedy (same backend), and == CPU's
     {
@@ -883,6 +1122,7 @@ static void test_metal_properties(const char* model, bool cross) {
         };
         const std::vector<int32_t> a = run(41, 42), b = run(41, 42), d = run(41, 43);
         CHECK(a == b && a != d);
+        CHECK(m.arena().pinned_slots() == 0 && m.arena().check_invariants().empty());
         std::printf("    sampled MTP on metal: seed (41,42) twice identical (%zu tok), (41,43) differs; rollback caches == fresh prefill\n",
                     a.size());
     }
@@ -974,45 +1214,177 @@ static void test_lower_bound() {
 }
 
 // =====================================================================================
-// 6. timing table (synthetic model; wall clock incl. host glue + per-op command buffers)
+// 6. timing table (synthetic model): CPU vs Metal one-command-buffer-per-op vs Metal batched
 // =====================================================================================
+// Forwards every op to an inner Metal backend but NOT set_deferred(): the inner backend
+// stays synchronous -- one command buffer + one wait per op, the pre-batching execution.
+struct SyncMetal final : Backend {
+    std::unique_ptr<Backend> b = make_backend(BackendKind::Metal, metal_opts());
+    BackendKind kind() const override { return BackendKind::Metal; }
+    void register_region(const void* p, size_t l) override { b->register_region(p, l); }
+    void register_const(const void* p, size_t l) override { b->register_const(p, l); }
+    BatchStats batch_stats() const override { return b->batch_stats(); }
+    void check_dims(const ref::GdpDims& g, const ref::DsaDims& d) const override { b->check_dims(g, d); }
+    int expert_batch() const override { return b->expert_batch(); }
+    void matmul(const ref::DenseW& W, const float* X, int n, float* Y) override { b->matmul(W, X, n, Y); }
+    void gdp_mixer(const ref::GdpDims& d, const ref::GdpParams& p, int n, const GdpProj& in, ref::GdpState s, float* y) override {
+        b->gdp_mixer(d, p, n, in, s, y);
+    }
+    void dsa_kv_append(const ref::DsaDims& d, int n, const float* k, const float* v, uint8_t* kr, uint8_t* vr, size_t rb,
+                       float f) override {
+        b->dsa_kv_append(d, n, k, v, kr, vr, rb, f);
+    }
+    void dsa_indexer_k_append(const ref::DsaDims& d, int n, const float* kr, const float* w, const float* bb, float e,
+                              uint8_t* k, float* sc) override {
+        b->dsa_indexer_k_append(d, n, kr, w, bb, e, k, sc);
+    }
+    void dsa_indexer_topk(const ref::DsaDims& d, int n, int64_t p0, const float* q, const float* w, const uint8_t* k,
+                          const float* sc, int32_t* idx) override {
+        b->dsa_indexer_topk(d, n, p0, q, w, k, sc, idx);
+    }
+    void dsa_sparse_mqa(const ref::DsaDims& d, int n, int64_t p0, const float* q, const uint8_t* k, const uint8_t* v,
+                        size_t rb, const int32_t* idx, float* o) override {
+        b->dsa_sparse_mqa(d, n, p0, q, k, v, rb, idx, o);
+    }
+    void experts(const ExpertShape& sh, const ExpertCall* cl, int nc) override { b->experts(sh, cl, nc); }
+    void wide_read_norm(int n, int S, int D, const float* st, const float* lg, const float* w, float eps, float* o) override {
+        b->wide_read_norm(n, S, D, st, lg, w, eps, o);
+    }
+    void wide_write(int n, int S, int D, float* st, const float* wl, const float* rl, float mf, const float* u) override {
+        b->wide_write(n, S, D, st, wl, rl, mf, u);
+    }
+    void rmsnorm(int n, int D, const float* x, const float* w, float eps, float* o) override { b->rmsnorm(n, D, x, w, eps, o); }
+    void layer_norm(int n, int D, const float* x, const float* w, const float* bb, float eps, float* o) override {
+        b->layer_norm(n, D, x, w, bb, eps, o);
+    }
+    void ffn_act(size_t c, float cl, float* h) override { b->ffn_act(c, cl, h); }
+    void add(size_t c, const float* x, const float* y, float* o) override { b->add(c, x, y, o); }
+    void moe_combine(int n, int L, int nc, const int32_t* t, const float* w, const float* y, float* r) override {
+        b->moe_combine(n, L, nc, t, w, y, r);
+    }
+};
+
+// GPU time per op class: op sequence numbers -> the layer kind active when the op was issued
+// (layer_begin / attribute_begin), joined with the backend's per-op GPU times.
+struct GpuClassTimer final : ForwardObserver {
+    Backend* be = nullptr;
+    std::vector<std::pair<uint64_t, int>> marks;   // (op_seq before the next op, kind or -1)
+    std::vector<int> stack;
+    void mark(int k) { marks.emplace_back(be->op_seq(), k); }
+    void layer_begin(int, int, LayerKind k, int) override { mark(int(k)); }
+    void layer_end(int, int, LayerKind, int, double) override { mark(-1); }
+    void attribute_begin(int, LayerKind k) override {
+        stack.push_back(marks.empty() ? -1 : marks.back().second);
+        mark(int(k));
+    }
+    void attribute_end() override {
+        mark(stack.back());
+        stack.pop_back();
+    }
+    // accumulate us per kind (index kN = unattributed) over the ops timed since the last call
+    void collect(double* us) {
+        std::vector<Backend::OpTime> t;
+        be->take_op_times(t);
+        size_t m = 0;
+        for (const Backend::OpTime& o : t) {   // seqs ascending; mark b covers ops with seq > b
+            while (m + 1 < marks.size() && marks[m + 1].first < o.seq) ++m;
+            const int k = m < marks.size() && marks[m].first < o.seq ? marks[m].second : -1;
+            us[k < 0 ? OpProfile::kN : k] += o.us;
+        }
+        marks.clear();
+    }
+};
+
 static void test_timing() {
     const std::string dir = dir_of("model");
     WeightStore ws(dir);
     const ModelParams p = ModelParams::load(dir + "/params.json");
     const std::vector<int32_t> prompt = make_prompt(64, 3, p.vocab_size);
-    OpProfile pre[2], dec[2];
-    double fwd_pre[2] = {}, fwd_dec[2] = {};
-    const int DEC = 16;
-    for (int b = 0; b < 2; ++b) {
-        EngineConfig cfg = cfg_of(b ? BackendKind::Metal : BackendKind::Cpu, 64);
+    enum { Cpu, Sync, Batched, kCfg };
+    OpProfile pre[kCfg], dec[kCfg];
+    double fwd_pre[kCfg] = {}, fwd_dec[kCfg] = {};
+    double gpu_pre[OpProfile::kN + 1] = {}, gpu_dec[OpProfile::kN + 1] = {};
+    Backend::BatchStats bs_pre[kCfg], bs_dec[kCfg];
+    const int DEC = 16, REP = 3;
+    auto sub = [](const Backend::BatchStats& a, const Backend::BatchStats& b) {
+        return Backend::BatchStats{a.ops - b.ops, a.dispatches - b.dispatches, a.command_buffers - b.command_buffers,
+                                   a.waits - b.waits};
+    };
+    for (int b = 0; b < kCfg; ++b) {
+        EngineConfig cfg = cfg_of(b == Cpu ? BackendKind::Cpu : BackendKind::Metal, 64);
         cfg.profile = true;
         cfg.arena_budget = 512ull * 16384;   // all experts resident after warm-up: time compute, not pread
+        if (b == Sync) cfg.backend_factory = [] { return std::unique_ptr<Backend>(new SyncMetal); };
         NemoModel m(ws, dir, p, cfg);
         m.prefill(prompt, 0);                 // warm-up (pipelines, page faults, arena)
+        fwd_pre[b] = fwd_dec[b] = 1e30;
+        for (int r = 0; r < REP; ++r) {      // best of REP (wall clock, shared machine)
+            m.reset(0);
+            m.clear_profile();
+            Backend::BatchStats s0 = m.backend().batch_stats();
+            auto t0 = std::chrono::steady_clock::now();
+            const std::vector<float>* lg = &m.prefill(prompt, 0);
+            const double tp = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            Backend::BatchStats s1 = m.backend().batch_stats();
+            const OpProfile pp = m.profile();
+            m.clear_profile();
+            t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < DEC; ++i) lg = &m.decode_step(0, argmax(lg->data(), p.vocab_size));
+            const double td = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / DEC;
+            if (tp < fwd_pre[b]) { fwd_pre[b] = tp; pre[b] = pp; bs_pre[b] = sub(s1, s0); }
+            if (td < fwd_dec[b]) { fwd_dec[b] = td; dec[b] = m.profile(); bs_dec[b] = sub(m.backend().batch_stats(), s1); }
+        }
+    }
+    {   // batched Metal with per-op GPU timestamps (one encoder per op: slower; separate run)
+        GpuClassTimer obs;
+        EngineConfig cfg = cfg_of(BackendKind::Metal, 64);
+        cfg.arena_budget = 512ull * 16384;
+        cfg.observer = &obs;
+        NemoModel m(ws, dir, p, cfg);
+        obs.be = &m.backend();
+        CHECK(m.backend().device_timing());
+        m.prefill(prompt, 0);
+        m.backend().set_op_timing(true);
         m.reset(0);
-        m.clear_profile();
-        auto t0 = std::chrono::steady_clock::now();
+        double junk[OpProfile::kN + 1] = {};
+        obs.collect(junk);
         const std::vector<float>* lg = &m.prefill(prompt, 0);
-        fwd_pre[b] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-        pre[b] = m.profile();
-        m.clear_profile();
-        t0 = std::chrono::steady_clock::now();
+        obs.collect(gpu_pre);
         for (int i = 0; i < DEC; ++i) lg = &m.decode_step(0, argmax(lg->data(), p.vocab_size));
-        fwd_dec[b] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / DEC;
-        dec[b] = m.profile();
+        obs.collect(gpu_dec);
+        for (double& x : gpu_dec) x /= DEC;
+        m.backend().set_op_timing(false);
     }
-    std::printf("    us per layer-call (one layer over one forward chunk), wall clock, M-series GPU via per-op command buffers:\n");
-    std::printf("    %-10s | %14s %14s | %12s %12s\n", "op class", "prefill64 cpu", "prefill64 mtl", "decode cpu", "decode mtl");
-    for (int k = 0; k < OpProfile::kN; ++k) {
+    std::printf("    us per forward by op class (prefill 64 tokens / one decode step), synthetic model, best of %d:\n"
+                "      cpu = host wall; mtl/op = one command buffer + wait per op (wall); mtl batched = GPU busy\n"
+                "      time from per-op timestamps (layer wall time is only host issue time when batched)\n", REP);
+    std::printf("    %-9s | %10s %10s %10s | %9s %9s %9s\n", "op class", "pre cpu", "pre mtl/op", "pre gpu", "dec cpu", "dec mtl/op",
+                "dec gpu");
+    for (int k = 0; k <= OpProfile::kN; ++k) {
         if (k == OpProfile::MtpHead) continue;
-        auto per = [&](const OpProfile& o) { return o.calls[k] ? o.us[k] / double(o.calls[k]) : 0.0; };
-        std::printf("    %-10s | %14.1f %14.1f | %12.1f %12.1f\n", OpProfile::name(k), per(pre[0]), per(pre[1]), per(dec[0]),
-                    per(dec[1]));
+        std::printf("    %-9s | %10.0f %10.0f %10.0f | %9.0f %9.0f %9.0f\n", k == OpProfile::kN ? "other" : OpProfile::name(k),
+                    k < OpProfile::kN ? pre[Cpu].us[k] : 0.0, k < OpProfile::kN ? pre[Sync].us[k] : 0.0, gpu_pre[k],
+                    k < OpProfile::kN ? dec[Cpu].us[k] / DEC : 0.0, k < OpProfile::kN ? dec[Sync].us[k] / DEC : 0.0, gpu_dec[k]);
     }
-    std::printf("    %-10s | %14.0f %14.0f | %12.0f %12.0f   (us per forward)\n", "forward", fwd_pre[0], fwd_pre[1], fwd_dec[0],
-                fwd_dec[1]);
-    CHECK(pre[1].calls[OpProfile::GdpMixer] == 32 && pre[1].calls[OpProfile::DsaMixer] == 8 && pre[1].calls[OpProfile::MoeFfn] == 28);
+    double gsum_p = 0, gsum_d = 0;
+    for (int k = 0; k <= OpProfile::kN; ++k) gsum_p += gpu_pre[k], gsum_d += gpu_dec[k];
+    std::printf("    %-9s | %10s %10s %10.0f | %9s %9s %9.0f\n", "gpu sum", "", "", gsum_p, "", "", gsum_d);
+    std::printf("    forward wall us: prefill64 cpu %.0f, mtl/op %.0f, mtl batched %.0f | decode cpu %.0f, mtl/op %.0f, "
+                "mtl batched %.0f\n", fwd_pre[Cpu], fwd_pre[Sync], fwd_pre[Batched], fwd_dec[Cpu], fwd_dec[Sync], fwd_dec[Batched]);
+    std::printf("    decode metal/cpu wall ratio: per-op %.2f, batched %.2f\n", fwd_dec[Sync] / fwd_dec[Cpu],
+                fwd_dec[Batched] / fwd_dec[Cpu]);
+    for (int b : {Sync, Batched})
+        std::printf("    %-11s per decode step: %5.0f ops, %5.0f dispatches, %4.0f command buffers, %4.0f waits"
+                    " (prefill64: %llu cbs, %llu waits)\n", b == Sync ? "mtl/op" : "mtl batched", double(bs_dec[b].ops) / DEC,
+                    double(bs_dec[b].dispatches) / DEC, double(bs_dec[b].command_buffers) / DEC, double(bs_dec[b].waits) / DEC,
+                    (unsigned long long)bs_pre[b].command_buffers, (unsigned long long)bs_pre[b].waits);
+    const int moe = int(pre[Sync].calls[OpProfile::MoeFfn]);
+    CHECK(pre[Sync].calls[OpProfile::GdpMixer] == 32 && pre[Sync].calls[OpProfile::DsaMixer] == 8 && moe == 28);
+    // batched: one routing wait per MoE layer + the readout flush (+ slack); per-op: one per op.
+    // Command buffers: per MoE layer router/down | mixer + shared expert | experts (+ tail)
+    CHECK(bs_dec[Batched].waits <= uint64_t(DEC) * uint64_t(moe + 3) && bs_dec[Sync].waits >= bs_dec[Sync].ops * 9 / 10);
+    CHECK(bs_dec[Batched].command_buffers <= uint64_t(DEC) * uint64_t(3 * moe + 4));
+    CHECK(fwd_dec[Batched] < fwd_dec[Sync]);
 }
 
 int main(int argc, char** argv) {
@@ -1044,6 +1416,8 @@ int main(int argc, char** argv) {
     }
     const std::vector<std::pair<const char*, std::function<void()>>> tests = {
         {"ops: Metal vs CPU on identical inputs", test_ops},
+        {"glue ops (norms, wide read/write, act, add, combine): Metal vs CPU", test_glue_ops},
+        {"deferred execution: tickets, staging, register_const, batched experts", test_deferred},
         {"lockstep (raw top-8 model): every forward op, both backends", [] { test_lockstep("model_sel"); }},
         {"lockstep (FP8 DSA projections, GDP lower bound)", [] { test_lockstep("model_f8"); test_lockstep("model_lb"); }},
         {"end to end: metal vs cpu logits, prefill chunk {1,64} + decode", test_end_to_end},
@@ -1051,7 +1425,7 @@ int main(int argc, char** argv) {
         {"metal path, conditioned model: + MTP transcripts == cpu", [] { test_metal_properties("model", true); }},
         {"FP8 projections (F8 / BF16+qscale / BF16) on both backends", test_fp8},
         {"GDP decay lower bound on both backends", test_lower_bound},
-        {"timing: us/layer by op class, both backends", test_timing},
+        {"timing: cpu vs metal per-op vs metal batched, by op class", test_timing},
     };
     int passed = 0;
     for (const auto& [name, fn] : tests) {

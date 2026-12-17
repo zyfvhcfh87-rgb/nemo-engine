@@ -10,16 +10,31 @@
 //                 (dense BF16/F32/FP8 matvec, expert activation). Built only with
 //                 -DNEMO_METAL and src/core/backend_metal.mm (tests/run_metal.sh).
 //
-// NemoModel picks one at construction (EngineConfig::backend). Every op is synchronous:
-// it returns when its outputs are in host-visible memory (unified memory; Metal waits on
-// its command buffer). The model never holds GPU objects.
+// NemoModel picks one at construction (EngineConfig::backend). The model never holds GPU
+// objects.
+//
+// Execution (batching round, REPORT-batching.md):
+//   SYNCHRONOUS (default; CPU always): every op returns with its outputs in host memory.
+//   DEFERRED (set_deferred(true); Metal): ops are ENQUEUED in issue order into an open
+//     command buffer; each op sees every earlier op's writes. An op whose outputs all lie
+//     in registered regions may return before it ran: those outputs are host-visible only
+//     after wait(t) for a ticket t = submit() issued after the op (flush() = wait(submit())).
+//     An op with an output OUTSIDE registered memory (staged) still returns with it
+//     written (the op flushes). The owner must not write registered memory that a queued
+//     op reads or writes until it has waited (NemoModel: workspace, GDP store, pins).
+//   submit() commits the queued ops (GPU starts on them) without waiting; tickets grow
+//   monotonically and wait(t) covers every op issued before the submit that returned t.
+//   Wrappers that do not forward set_deferred() keep their inner backend synchronous, so
+//   the CPU-reference defaults of the glue ops below are always safe for them.
 //
 // Memory: every pointer argument is a plain host pointer. Apple GPUs share memory with
 // the CPU, so the Metal backend binds pointers that fall inside a REGISTERED region
-// (register_region: weight mappings, KV / indexer planes, GDP state store, expert arena)
-// in place through one no-copy MTLBuffer per region -- the kernels write the KV rows and
-// the recurrent state directly in the caches. Other pointers (small per-call activations)
-// are staged through a scratch buffer. CPU ignores registration.
+// (register_region: weight mappings, KV / indexer planes, GDP state store, expert arena,
+// the model's activation workspace and load-time FP8 weights) in place through one no-copy
+// MTLBuffer per region -- the kernels write the KV rows, the recurrent state and every
+// activation directly where the host sees them. register_const() marks small immutable
+// host data (norm weights, conv taps, connection logits) that the backend may snapshot
+// once. Any other pointer is staged through a scratch buffer per call. CPU ignores both.
 //
 // Shapes / layouts (row-major, fp32 activations):
 //   matmul         X [n, cols] -> Y [n, rows]; W per ref::DenseW (BF16 | F32 | FP8+scale)
@@ -31,6 +46,13 @@
 //                  idx [n, topk] int32 (ascending, -1 padded), causal: query t sees <= p0+t
 //   dsa_sparse_mqa q [n, HQ*HD], plane rows [0, p0+n), idx [n, topk] -> out [n, HQ*HD]
 //   experts        per call: y[L] = w2 act(w1 x[L]) on one MXFP4 expert span
+//   glue ops (host code before this round; CPU defaults == the cpu_ops reference calls the
+//   model made, in the same order -> the CPU golden is unchanged):
+//   wide_read_norm out[t] = ref::wide_read_norm(streams[t] (S x D), logit, norm_w)
+//   wide_write     streams[t] = ref::wide_write(streams[t], write/retention logits, u[t])
+//   rmsnorm        out[t] = ref::rmsnorm(x[t], w (nullable))      layer_norm: ref::layer_norm
+//   ffn_act        h[i] = ref::ffn_act(h[i], clamp), in place      add: out = a + b
+//   moe_combine    r[t] = 0 + sum over calls c with tok[c] == t, IN CALL ORDER, of wt[c] * y[c]
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -78,6 +100,31 @@ public:
 
     // Host region the backend may bind in place for the lifetime of the backend.
     virtual void register_region(const void* /*base*/, size_t /*len*/) {}
+    // Immutable host data (never written again while the backend lives): may be copied
+    // once into device memory instead of being staged per call.
+    virtual void register_const(const void* /*p*/, size_t /*len*/) {}
+
+    // ---- batching (see "Execution" above). CPU: synchronous, all no-ops. -------------
+    virtual void set_deferred(bool /*on*/) {}
+    virtual bool deferred() const { return false; }
+    virtual uint64_t submit() { return 0; }
+    virtual void wait(uint64_t /*ticket*/) {}
+    void flush() { wait(submit()); }
+    // Cumulative counters (Metal; benchmarks and tests): ops that encoded work, kernel
+    // dispatches, command buffers committed, host sync points (wait() calls that blocked
+    // on >= 1 uncompleted-or-unretired command buffer).
+    struct BatchStats { uint64_t ops = 0, dispatches = 0, command_buffers = 0, waits = 0; };
+    virtual BatchStats batch_stats() const { return {}; }
+
+    // ---- device op timing (kernel events) ---------------------------------------------
+    // op_seq(): number of op calls so far (every public op call counts, including empty
+    // ones). With timing on, a backend that measures device time reports, for each op that
+    // encoded work, (seq, device us) once it completed -- in issue order.
+    virtual bool device_timing() const { return false; }
+    virtual void set_op_timing(bool /*on*/) {}
+    virtual uint64_t op_seq() const { return 0; }
+    struct OpTime { uint64_t seq; double us; };
+    virtual void take_op_times(std::vector<OpTime>& /*out*/) {}
     // Throws std::invalid_argument when the backend cannot run these dims (the Metal
     // kernels are compiled for the real head dims: DSA HQ 16 x HD 256, HI 4 x DI 128;
     // GDP DK 128, conv kernel 4).
@@ -98,6 +145,17 @@ public:
     virtual void dsa_sparse_mqa(const ref::DsaDims& d, int n, int64_t p0, const float* q, const uint8_t* k_rows,
                                 const uint8_t* v_rows, size_t row_bytes, const int32_t* idx, float* out) = 0;
     virtual void experts(const ExpertShape& s, const ExpertCall* calls, int n_calls) = 0;
+
+    // ---- glue ops (default: the CPU reference, synchronous) -------------------------
+    virtual void wide_read_norm(int n, int S, int D, const float* streams, const float* logit, const float* norm_w,
+                                float eps, float* out);
+    virtual void wide_write(int n, int S, int D, float* streams, const float* write_logit, const float* retention_logit,
+                            float max_forget, const float* u);
+    virtual void rmsnorm(int n, int D, const float* x, const float* w, float eps, float* out);
+    virtual void layer_norm(int n, int D, const float* x, const float* w, const float* b, float eps, float* out);
+    virtual void ffn_act(size_t count, float clamp, float* h);
+    virtual void add(size_t count, const float* a, const float* b, float* out);
+    virtual void moe_combine(int n, int L, int n_calls, const int32_t* tok, const float* wt, const float* ys, float* r);
 };
 
 std::unique_ptr<Backend> make_cpu_backend();

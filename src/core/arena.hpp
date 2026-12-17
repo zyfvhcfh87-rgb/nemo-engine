@@ -165,6 +165,7 @@ public:
     // backends that bind the arena once and address experts by offset (metal-wiring).
     const uint8_t* base() const { return base_; }
     size_t used_slots() const;
+    size_t pinned_slots() const;  // slots holding >= 1 caller pin
     ArenaStats stats() const;
     // LRU order, least-recently-used first, as (layer, expert).
     std::vector<std::pair<int, int>> lru_order() const;

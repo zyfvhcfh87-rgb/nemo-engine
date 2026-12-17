@@ -8,7 +8,9 @@
 // so the summary can split prefill-chunk latency from per-token latency.
 #pragma once
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <vector>
 #include <stdexcept>
 #include <string>
 
@@ -51,6 +53,8 @@ public:
     void forward_end(int slot, int64_t p0, int n, double us) override;
     void layer_begin(int block, int layer_id, LayerKind k, int n) override;
     void layer_end(int block, int layer_id, LayerKind k, int n, double us) override;
+    void attribute_begin(int layer_id, LayerKind k) override;
+    void attribute_end() override;
 
 private:
     EventLog& log_;
@@ -60,21 +64,36 @@ private:
     const char* cur_kind_ = "none";
     int last_id_ = -1;
     const char* last_kind_ = "none";
+    int saved_id_ = -1;
+    const char* saved_kind_ = "none";
     bool (*stop_)() = nullptr;
     LayerTotals tot_;
 };
 
 // Wraps a backend; emits one "kernel" event per op call when `enabled` (debug level).
+//   Host clock (CPU backend, or a backend without device timing): wall time around the
+//     synchronous op, emitted right after it ("clock":"host").
+//   GPU clock (Metal, batched): the inner backend measures each op's device time between
+//     start/end-of-encoder timestamps; the event is emitted when that op's command buffer
+//     has completed (at the next wait -- always before forward_end, since every forward ends
+//     with one), carrying the fwd / phase / layer captured when the op was ISSUED
+//     ("clock":"gpu"). Ops that encoded no work (n == 0) produce no event.
 class TimedBackend final : public Backend {
 public:
-    TimedBackend(std::unique_ptr<Backend> inner, EventLog& log, const Tracer& tr, bool enabled)
-        : in_(std::move(inner)), log_(log), tr_(tr), on_(enabled) {}
+    TimedBackend(std::unique_ptr<Backend> inner, EventLog& log, const Tracer& tr, bool enabled);
+    ~TimedBackend() override;
     Backend& inner() { return *in_; }
 
     BackendKind kind() const override { return in_->kind(); }
     void register_region(const void* base, size_t len) override { in_->register_region(base, len); }
+    void register_const(const void* p, size_t len) override { in_->register_const(p, len); }
     void check_dims(const ref::GdpDims& g, const ref::DsaDims& d) const override { in_->check_dims(g, d); }
     int expert_batch() const override { return in_->expert_batch(); }
+    void set_deferred(bool on) override { in_->set_deferred(on); }
+    bool deferred() const override { return in_->deferred(); }
+    uint64_t submit() override { return in_->submit(); }
+    void wait(uint64_t t) override;
+    BatchStats batch_stats() const override { return in_->batch_stats(); }
 
     void matmul(const ref::DenseW& W, const float* X, int n, float* Y) override;
     void gdp_mixer(const ref::GdpDims& d, const ref::GdpParams& p, int n, const GdpProj& in, ref::GdpState st,
@@ -88,13 +107,34 @@ public:
     void dsa_sparse_mqa(const ref::DsaDims& d, int n, int64_t p0, const float* q, const uint8_t* k_rows,
                         const uint8_t* v_rows, size_t row_bytes, const int32_t* idx, float* out) override;
     void experts(const ExpertShape& s, const ExpertCall* calls, int n_calls) override;
+    void wide_read_norm(int n, int S, int D, const float* streams, const float* logit, const float* norm_w, float eps,
+                        float* out) override;
+    void wide_write(int n, int S, int D, float* streams, const float* write_logit, const float* retention_logit,
+                    float max_forget, const float* u) override;
+    void rmsnorm(int n, int D, const float* x, const float* w, float eps, float* out) override;
+    void layer_norm(int n, int D, const float* x, const float* w, const float* b, float eps, float* out) override;
+    void ffn_act(size_t count, float clamp, float* h) override;
+    void add(size_t count, const float* a, const float* b, float* out) override;
+    void moe_combine(int n, int L, int n_calls, const int32_t* tok, const float* wt, const float* ys, float* r) override;
 
 private:
-    void emit(const char* name, int n, double us, int r = -1, int c = -1);
+    struct Meta {
+        uint64_t seq, fwd;
+        const char *phase, *kind, *name;
+        int id, n, r, c;
+    };
+    // Run `op` on the inner backend and account it under `name` (n tokens / calls; r, c for matmul).
+    template <class F>
+    void timed(const char* name, int n, F&& op, int r = -1, int c = -1);
+    void drain();
+    void emit(const Meta& m, double us, bool gpu);
     std::unique_ptr<Backend> in_;
     EventLog& log_;
     const Tracer& tr_;
     bool on_;
+    bool dev_ = false;                 // device (GPU) clock
+    std::deque<Meta> pend_;            // issued, device time not yet known
+    std::vector<OpTime> times_;
 };
 
 }  // namespace diag

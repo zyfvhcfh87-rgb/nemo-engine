@@ -68,6 +68,7 @@
 #include "core/cpu_ops.hpp"
 #include "core/kvcache.hpp"
 #include "core/mtp.hpp"
+#include "core/page_arena.hpp"
 #include "core/router.hpp"
 #include "core/sampler.hpp"
 #include "core/schedule.hpp"
@@ -132,6 +133,11 @@ public:
     // (mixer id, or the FFN's tensor id; -1 for readout / mtp).
     virtual void layer_begin(int /*block*/, int /*layer_id*/, LayerKind /*k*/, int /*n*/) {}
     virtual void layer_end(int /*block*/, int /*layer_id*/, LayerKind /*k*/, int /*n*/, double /*us*/) {}
+    // Backend ops issued between attribute_begin and attribute_end belong to (layer_id, k)
+    // but are not a layer call of their own (no layer event): a MoE block issues its router
+    // + down projection BEFORE its mixer so the GPU computes them while the host waits.
+    virtual void attribute_begin(int /*layer_id*/, LayerKind /*k*/) {}
+    virtual void attribute_end() {}
 };
 
 struct EngineConfig {
@@ -256,25 +262,41 @@ private:
     struct Impl;
     struct BlockW;
     struct MtpW;
+    struct MoeW;
+    struct MoeBufs;
     TRef tref(const std::string& name, bool required = true) const;
     // A matmul weight: tref + FP8 handling (F8_E4M3 + scale, or BF16 + qscale_weight
     // quantized at load when params.quant_fp8). Consumes the scale tensors.
     TRef wref(const std::string& name, bool required = true);
     std::vector<float> vecf(const std::string& name, bool required = true) const;
     void bind_weights();
-    void run_moe(const BlockW& w, int moe_layer_id, int next_block, int n, const std::vector<float>& sc,
-                 const std::vector<float>& xffn, std::vector<float>& out);
-    void dense_ffn(const TRef& w1, const TRef& w2, const float* x, int n, float* y);
+    // MoE in two halves (batching round). moe_issue: router logits (+ the next MoE layer's
+    // lookahead logits) and the down projection of the shortcut input, then submit -> ticket.
+    // moe_finish: wait for that ticket, route on the host, prefetch, expert batches through
+    // the arena, combine, latent norm, up projection, + shared (already computed) -> out.
+    uint64_t moe_issue(const MoeW& w, const MoeW* next, int n, const float* sc, MoeBufs& b);
+    void moe_finish(const MoeW& w, const MoeW* next, int n, uint64_t ticket, MoeBufs& b, float* out);
+    const MoeW* next_moe(int block_index) const;
+    // y = w2 act(w1 x); h: scratch [n, w1.rows]
+    void dense_ffn(const TRef& w1, const TRef& w2, const float* x, int n, float* h, float* y);
     void embed(int32_t tok, float* out) const;
     void logits_of(const float* h, float* out);
     void register_regions();
+    // Batching: wait for backend ticket t, then release the expert pins whose experts were
+    // issued before it. sync_all = everything issued so far. abort_pending: error paths.
+    void sync_to(uint64_t t);
+    void sync_all();
+    void abort_pending() noexcept;
 
     const WeightStore& ws_;
     ModelParams p_;
     EngineConfig cfg_;
     OpProfile prof_;
-    std::deque<std::vector<uint8_t>> own_u8_;      // load-time FP8 codes (stable addresses)
-    std::deque<std::vector<float>> own_f32_;       // FP8 block scales
+    // Page-aligned, registered with the backend (bound in place, never staged):
+    std::unique_ptr<PageArena> wmem_;              // load-time FP8 codes + block scales
+    std::unique_ptr<PageArena> act_;               // activation workspace (reset per forward / MTP step)
+    struct PendingPins { uint64_t ticket; int layer; std::vector<int> experts; };
+    std::vector<PendingPins> pins_;                // expert pins held until the GPU finished with them
     LayerSchedule sched_;
     std::vector<BlockW> blocks_w_;
     std::unique_ptr<MtpW> mtp_;
@@ -293,8 +315,8 @@ private:
     mutable std::vector<std::string> consumed_;
     TRef tok_emb_, output_;
     std::vector<float> final_norm_, readout_;
-    // Last member: destroyed FIRST, so GPU wrappers of the caches/arena/weights above are
-    // released while that memory is still mapped.
+    // Last member: destroyed FIRST, so GPU wrappers of the caches/arena/weights/workspace
+    // above are released while that memory is still mapped.
     std::unique_ptr<Backend> be_;
 };
 

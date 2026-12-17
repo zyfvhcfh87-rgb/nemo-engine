@@ -22,7 +22,10 @@
 //   phase       info   main                name (prefill|decode|turn), tokens, us, tok_s
 //   forward     debug  Tracer              fwd, phase, slot, p0, n, us
 //   layer       debug  Tracer              fwd, phase, blk, id, kind (gdp|dsa|moe|dense|readout|mtp), n, us
-//   kernel      debug  TimedBackend        fwd, phase, id, kind (layer context), name, n, us [, r, c]
+//   kernel      debug  TimedBackend        fwd, phase, id, kind (layer context), name, n, us, clock [, r, c]
+//                                          clock "host": wall time around a synchronous op (CPU);
+//                                          clock "gpu": device time of the op's encoder (Metal,
+//                                          batched), emitted once its command buffer completed
 //                                          (on by default only when backend = metal)
 //   token       info   main                step, phase, pos, emitted, ids, us, us_per_tok, fwd0, fwd1,
 //                                          arena{hits,misses,pf_issued,pf_hits,evict,read_bytes,

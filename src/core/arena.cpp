@@ -338,6 +338,13 @@ size_t ExpertArena::used_slots() const {
     return slots_.size() - free_.size();
 }
 
+size_t ExpertArena::pinned_slots() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t n = 0;
+    for (const Slot& s : slots_) n += s.pins > 0;
+    return n;
+}
+
 ArenaStats ExpertArena::stats() const {
     std::lock_guard<std::mutex> lk(mu_);
     return st_;

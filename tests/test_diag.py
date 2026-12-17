@@ -70,7 +70,9 @@ SMALL = ["--ctx", "256", "--arena-mb", "1", "--chunk", "16"]
 KNOWN_EVENTS = {"log_open", "init", "phase", "forward", "layer", "kernel", "token", "stats", "warn", "error",
                 "summary", "bench", "prefix", "reset", "residency"}
 KERNELS = {"matmul_bf16", "matmul_f32", "matmul_fp8", "gdp_mixer", "dsa_kv_append", "dsa_indexer_k_append",
-           "dsa_indexer_topk", "dsa_sparse_mqa", "experts"}
+           "dsa_indexer_topk", "dsa_sparse_mqa", "experts",
+           # glue ops (batching round: host code before, backend ops now)
+           "wide_read_norm", "wide_write", "rmsnorm", "layer_norm", "ffn_act", "add", "moe_combine"}
 
 
 def check_log_schema(evs, where):
@@ -168,6 +170,7 @@ def test_bench_schema():
     CHECK(len(gdp_ids) == 32 and dsa_ids == {5, 12, 21, 30, 39, 48, 57, 64}, "layer ids: 32 GDP, DSA @5..64")
     kern = [e for e in evs if e["ev"] == "kernel"]
     CHECK(len(kern) > 0 and {e["name"] for e in kern} <= KERNELS, "kernel events with known names")
+    CHECK(all(e.get("clock") == "host" for e in kern), "cpu kernel events: host clock")
     CHECK({"matmul_bf16", "gdp_mixer", "dsa_sparse_mqa", "experts"} <= {e["name"] for e in kern}, "core kernels seen")
     CHECK(all(e["kind"] in ("gdp", "dsa", "moe", "dense", "readout", "mtp") for e in kern), "kernel events carry a layer context")
     toks = [e for e in evs if e["ev"] == "token"]
@@ -509,9 +512,25 @@ def test_metal():
     check_log_schema(evs, "metal log")
     init = next(e for e in evs if e["ev"] == "init")
     CHECK(init["backend"] == "metal" and init["kernel_events"] is True, "metal: backend metal, kernel events auto-on")
-    names = {e["name"] for e in evs if e["ev"] == "kernel"}
-    CHECK({"matmul_bf16", "gdp_mixer", "dsa_kv_append", "dsa_indexer_topk", "dsa_sparse_mqa", "experts"} <= names,
+    kern = [e for e in evs if e["ev"] == "kernel"]
+    names = {e["name"] for e in kern}
+    CHECK({"matmul_bf16", "gdp_mixer", "dsa_kv_append", "dsa_indexer_topk", "dsa_sparse_mqa", "experts",
+           "wide_read_norm", "wide_write", "moe_combine"} <= names and names <= KERNELS,
           f"metal: kernel events for every op class ({sorted(names)})")
+    # batched Metal: device-clocked events, emitted before their forward ends, router work
+    # issued ahead of the mixer still attributed to its MoE layer, GPU time <= wall time.
+    CHECK(all(e.get("clock") == "gpu" for e in kern), "metal kernel events: gpu clock")
+    CHECK(all(e["kind"] != "none" for e in kern), "metal kernel events: every op attributed to a layer")
+    moe_mm = {(e["fwd"], e["id"]) for e in kern if e["kind"] == "moe" and e["name"] == "matmul_bf16" and e.get("r") == 16}
+    CHECK(len(moe_mm) > 0, "metal: router logits (r = n_experts) attributed to their MoE layer")
+    fwd_us = {e["fwd"]: e["us"] for e in evs if e["ev"] == "forward"}
+    gpu_us = {}
+    for e in kern:
+        gpu_us[e["fwd"]] = gpu_us.get(e["fwd"], 0) + e["us"]
+    over = [f for f, g in gpu_us.items() if f in fwd_us and g > fwd_us[f] + 50 + 0.05 * fwd_us[f]]
+    CHECK(set(gpu_us) <= set(fwd_us) and not over, f"metal: per-forward GPU kernel time <= forward wall time ({over[:5]})")
+    last_k = max(i for i, e in enumerate(evs) if e["ev"] == "kernel")
+    CHECK(any(e["ev"] == "forward" for e in evs[last_k:]), "metal: kernel events are emitted before their forward ends")
     rd = out("metal_run")
     os.makedirs(rd, exist_ok=True)
     os.replace(log, os.path.join(rd, "events.jsonl"))

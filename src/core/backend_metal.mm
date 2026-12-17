@@ -5,31 +5,49 @@
 //   kernels/gdp/gdp_kernels.metal       gdp_conv_silu, gdp_gates, gdp_recurrence_f32_c{1,2,4}, gdp_out_gate
 //   kernels/dsa/dsa_kernels.metal       dsa_kv_append, dsa_indexer_k_append, dsa_indexer_scores_q{1,8},
 //                                       dsa_topk, dsa_sparse_mqa_mma
-//   kernels/mxfp4/mxfp4_kernels.metal   mxfp4_matvec_f32
+//   kernels/mxfp4/mxfp4_kernels.metal   mxfp4_matvec_f32, mxfp4_matvec_f32_batched
 //   kernels/backend/backend_kernels.metal  dense_matvec_{bf16,f32,fp8}, ffn_act
+//   kernels/backend/glue_kernels.metal  wide_read_norm, wide_write, rmsnorm_rows, layer_norm_rows,
+//                                       vec_add, moe_combine
 //
 // Memory (unified): register_region() wraps page-aligned host regions (weight mmap, KV /
-// indexer planes, GDP state store, expert arena) in no-copy MTLBuffers. An op argument
-// inside a region is bound at its byte offset -- the kernels read weights and write KV
-// rows / recurrent state in place. Other pointers are staged through a bump-allocated
-// shared scratch buffer (inputs copied in, outputs copied back after the wait).
+// indexer planes, GDP state store, expert arena, the model's workspace + load-time FP8
+// weights) in no-copy MTLBuffers. An op argument inside a region is bound at its byte
+// offset -- the kernels read weights and write KV rows / recurrent state / activations in
+// place. register_const() snapshots small immutable host vectors once (norm weights, conv
+// taps) into device buffers. Anything else is staged through a bump-allocated shared
+// scratch buffer (inputs copied in at encode time, outputs copied back after a wait).
 //
-// Every op = one command buffer (serial compute encoder: dispatches see each other's
-// writes in order), committed and waited on. Synchronous by design (correctness-first
-// integration; fusing ops / keeping activations resident is an open item).
+// Execution (batching round, REPORT-batching.md):
+//   synchronous (default): every op = encode into the open command buffer, commit, wait --
+//     the pre-batching contract, kept for op-level tests and wrappers.
+//   deferred (set_deferred(true), what NemoModel asks for): ops are appended to ONE open
+//     command buffer (one serial compute encoder: each dispatch sees the previous ones'
+//     writes); submit() commits it and returns a ticket, wait(t) blocks until every
+//     command buffer up to t completed. Command buffers on the queue execute in commit
+//     order; every buffer is hazard-tracked, so a later command buffer never overtakes an
+//     earlier one on shared memory. An op with a STAGED output (host memory outside the
+//     registered regions) flushes before returning, so its output is visible as before.
+//   op timing (set_op_timing(true), kernel events): each op gets its own compute encoder
+//     with a start/end-of-encoder timestamp sample (stage-boundary counters; Apple GPUs
+//     cannot sample at dispatch boundaries), resolved when its command buffer completes.
+//     Costs one encoder switch per op; off by default.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "core/backend.hpp"
@@ -54,6 +72,14 @@ struct ScoreParams { uint32_t C, pos0, nkeys, ld; float weights_scale, q_amax_fl
 struct TopkParams { uint32_t C, pos0, ld, K; };
 struct MQAParams { uint32_t T, pos0, K, nsplit, dense; float sm_scale_log2; };
 struct MatvecParams { uint32_t N, K; };
+struct BatchedMatvecParams { uint32_t N, K, n_calls; };
+struct MatvecCall { uint64_t w, s, x, y; };
+constexpr uint32_t kMaxS = 16;   // == glue_kernels.metal MAXS
+struct ReadNormParams { uint32_t S, D; float eps; float coef[kMaxS]; };
+struct WriteParams { uint32_t S, D, n; float w[kMaxS]; float r[kMaxS]; };
+struct RowParams { uint32_t D; float eps; uint32_t has_w; };
+struct AddParams { uint32_t count; };
+struct CombineParams { uint32_t n, L, n_calls; };
 
 [[noreturn]] void fail(const std::string& m, NSError* e = nil) {
     throw std::runtime_error("metal backend: " + m + (e ? std::string(": ") + e.localizedDescription.UTF8String : ""));
@@ -64,6 +90,10 @@ uint32_t u32(int64_t v) {
     return uint32_t(v);
 }
 
+// Threads per row for the per-token reductions: a multiple of 32, <= 256, >= the row
+// width when it is small.
+size_t row_threads(int D) { return std::min<size_t>(256, std::max<size_t>(32, (size_t(D) + 31) / 32 * 32)); }
+
 class MetalBackend final : public Backend {
 public:
     explicit MetalBackend(const BackendOptions& o) : opt_(o) {
@@ -72,6 +102,7 @@ public:
             if (!dev_) fail("no Metal device");
             q_ = [dev_ newCommandQueue];
             page_ = size_t(getpagesize());
+            calibrate(true);
             std::string root = o.source_root;
             if (root.empty()) root = NEMO_SOURCE_ROOT;
             if (root.empty()) {
@@ -85,9 +116,23 @@ public:
             load(root + "/kernels/dsa/dsa_kernels.metal",
                  {"dsa_kv_append", "dsa_indexer_k_append", "dsa_indexer_scores_q1", "dsa_indexer_scores_q8", "dsa_topk",
                   "dsa_sparse_mqa_mma"});
-            load(root + "/kernels/mxfp4/mxfp4_kernels.metal", {"mxfp4_matvec_f32"});
+            load(root + "/kernels/mxfp4/mxfp4_kernels.metal", {"mxfp4_matvec_f32", "mxfp4_matvec_f32_batched"});
             load(root + "/kernels/backend/backend_kernels.metal",
                  {"dense_matvec_bf16", "dense_matvec_f32", "dense_matvec_fp8", "ffn_act"});
+            load(root + "/kernels/backend/glue_kernels.metal",
+                 {"wide_read_norm", "wide_write", "rmsnorm_rows", "layer_norm_rows", "vec_add", "moe_combine"});
+            if ([dev_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
+                for (id<MTLCounterSet> cs in dev_.counterSets)
+                    if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) ts_set_ = cs;
+            calibrate(true);
+        }
+    }
+
+    ~MetalBackend() override {
+        try {
+            flush();
+        } catch (...) {
+            // a failed command buffer at teardown: nothing left to report to
         }
     }
 
@@ -117,8 +162,76 @@ public:
         }
     }
 
+    void register_const(const void* p, size_t len) override {
+        if (!p || !len) return;
+        if (Arg a; resolve_in(regions_, p, len, a)) return;   // already bound in place
+        const uintptr_t b = reinterpret_cast<uintptr_t>(p);
+        const size_t need = (len + 255) / 256 * 256;
+        if (!const_buf_ || const_used_ + need > const_buf_.length) {
+            const size_t cap = std::max<size_t>(size_t(4) << 20, need);
+            const_buf_ = [dev_ newBufferWithLength:cap options:MTLResourceStorageModeShared];
+            if (!const_buf_) fail("const buffer allocation failed");
+            const_used_ = 0;
+        }
+        std::memcpy(static_cast<uint8_t*>(const_buf_.contents) + const_used_, p, len);
+        consts_[b] = Region{b, len, const_buf_, NSUInteger(const_used_)};
+        const_used_ += need;
+    }
+
+    // ------------------------------------------------------------------ batching
+    void set_deferred(bool on) override {
+        if (!on) flush();
+        deferred_ = on;
+    }
+    bool deferred() const override { return deferred_; }
+
+    uint64_t submit() override {
+        if (!cb_) return issued_;
+        end_encoder();
+        [cb_ commit];
+        ++stats_.command_buffers;
+        inflight_.push_back(Inflight{++issued_, cb_, sb_, std::move(sb_seqs_)});
+        cb_ = nil;
+        sb_ = nil;
+        sb_seqs_.clear();
+        return issued_;
+    }
+
+    void wait(uint64_t t) override {
+        if (!inflight_.empty() && inflight_.front().ticket <= t) ++stats_.waits;   // one host sync point
+        while (!inflight_.empty() && inflight_.front().ticket <= t) {
+            Inflight f = std::move(inflight_.front());
+            inflight_.pop_front();
+            @autoreleasepool {
+                [f.cb waitUntilCompleted];
+                if (f.cb.status != MTLCommandBufferStatusCompleted) fail("command buffer failed", f.cb.error);
+                if (f.sb) collect_times(f);
+            }
+        }
+        if (inflight_.empty() && !cb_) {      // nothing references the staging memory any more
+            stage_used_ = 0;
+            retired_.clear();
+        }
+    }
+
+    BatchStats batch_stats() const override { return stats_; }
+
+    // ------------------------------------------------------------------ op timing
+    bool device_timing() const override { return ts_set_ != nil; }
+    void set_op_timing(bool on) override {
+        if (on && !ts_set_) return;
+        if (on != timing_) flush();
+        timing_ = on;
+    }
+    uint64_t op_seq() const override { return seq_; }
+    void take_op_times(std::vector<OpTime>& out) override {
+        out.insert(out.end(), times_.begin(), times_.end());
+        times_.clear();
+    }
+
     // ------------------------------------------------------------------ ops
     void matmul(const ref::DenseW& W, const float* X, int n, float* Y) override {
+        ++seq_;
         if (n <= 0) return;
         Call c(*this);
         const size_t es = W.dt == ref::WDType::BF16 ? 2 : W.dt == ref::WDType::F32 ? 4 : 1;
@@ -136,6 +249,7 @@ public:
 
     void gdp_mixer(const ref::GdpDims& d, const ref::GdpParams& gp, int n, const GdpProj& in, ref::GdpState st,
                    float* y) override {
+        ++seq_;
         if (n <= 0) return;
         const size_t N = size_t(n), cq = size_t(d.cq()), ck = size_t(d.ck()), cv = size_t(d.cv()), nb = size_t(d.H * d.NH),
                      H = size_t(d.H), hv = size_t(d.H) * size_t(d.DV), K1 = size_t(d.KCONV - 1);
@@ -156,7 +270,7 @@ public:
         while (sgs > 1 && d.DV % (cps * sgs)) sgs /= 2;
         const RecParams pr{u32(n), u32(d.H), u32(d.NH), u32(d.DV), 1u, 1.f / std::sqrt(float(d.DK)), gp.l2_eps};
         const OutParams po{u32(n), u32(hv), u32(d.DV), 0u, gp.norm_eps};
-        const std::string rec = "gdp_recurrence_f32_c" + std::to_string(cps);
+        const char* rec = cps == 1 ? "gdp_recurrence_f32_c1" : cps == 2 ? "gdp_recurrence_f32_c2" : "gdp_recurrence_f32_c4";
         c.run([&](id<MTLComputeCommandEncoder> e) {
             auto conv = [&](const Arg& x, const Arg& w, const Arg& cs, const Arg& yy, const ConvParams& p) {
                 dispatch(e, "gdp_conv_silu", {x, w, cs, yy}, &p, sizeof p, MTLSizeMake((p.C + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
@@ -166,7 +280,7 @@ public:
             conv(vp, wv, csv, vc, pv);
             dispatch(e, "gdp_gates", {bp, ap, alog, dtb, beta, g}, &pg, sizeof pg,
                      MTLSizeMake((nb + H + 31) / 32, N, 1), MTLSizeMake(32, 1, 1));
-            dispatch(e, rec.c_str(), {qc, kc, vc, beta, g, S, o}, &pr, sizeof pr,
+            dispatch(e, rec, {qc, kc, vc, beta, g, S, o}, &pr, sizeof pr,
                      MTLSizeMake((size_t(d.DV) + size_t(cps * sgs) - 1) / size_t(cps * sgs), H, 1), MTLSizeMake(32 * size_t(sgs), 1, 1));
             const size_t ntg = std::min<size_t>(256, size_t(d.DV));
             dispatch(e, "gdp_out_gate", {o, zp, onw, out}, &po, sizeof po, MTLSizeMake(H, N, 1), MTLSizeMake(ntg, 1, 1));
@@ -175,6 +289,7 @@ public:
 
     void dsa_kv_append(const ref::DsaDims& d, int n, const float* k, const float* v, uint8_t* k_rows, uint8_t* v_rows,
                        size_t rb, float amax_floor) override {
+        ++seq_;
         if (n <= 0) return;
         if (rb != size_t(d.kv_plane_row_bytes())) fail("KV plane row bytes != DsaDims::kv_plane_row_bytes()");
         const size_t N = size_t(n);
@@ -189,6 +304,7 @@ public:
 
     void dsa_indexer_k_append(const ref::DsaDims& d, int n, const float* k_raw, const float* ln_w, const float* ln_b,
                               float eps, uint8_t* key_rows, float* key_scales) override {
+        ++seq_;
         if (n <= 0) return;
         const size_t N = size_t(n), DI = size_t(d.DI);
         Call c(*this);
@@ -202,6 +318,7 @@ public:
 
     void dsa_indexer_topk(const ref::DsaDims& d, int n, int64_t p0, const float* q, const float* w,
                           const uint8_t* key_rows, const float* key_scales, int32_t* idx) override {
+        ++seq_;
         if (n <= 0) return;
         const size_t N = size_t(n), nkeys = size_t(p0) + N, ld = (nkeys + 3) & ~size_t(3);
         Call c(*this);
@@ -224,6 +341,7 @@ public:
 
     void dsa_sparse_mqa(const ref::DsaDims& d, int n, int64_t p0, const float* q, const uint8_t* k_rows,
                         const uint8_t* v_rows, size_t rb, const int32_t* idx, float* out) override {
+        ++seq_;
         if (n <= 0) return;
         const size_t N = size_t(n), nrows = size_t(p0) + N, qd = size_t(d.HQ) * size_t(d.HD);
         Call c(*this);
@@ -237,77 +355,206 @@ public:
         });
     }
 
+    // Batched (3 dispatches for any number of calls) when every span lies in one weight
+    // buffer (the arena region) and every x / y in one buffer each -- always the case for
+    // NemoModel (arena + workspace). Otherwise one w1 / act / w2 triple per call.
     void experts(const ExpertShape& s, const ExpertCall* calls, int n_calls) override {
+        ++seq_;
         if (n_calls <= 0) return;
         if (s.latent % 32 || s.hidden % 32) fail("MXFP4 expert dims must be multiples of 32");
-        const size_t L = size_t(s.latent), H = size_t(s.hidden);
+        const size_t L = size_t(s.latent), H = size_t(s.hidden), NC = size_t(n_calls);
         Call c(*this);
-        struct Bound { Arg w1, w1s, w2, w2s, x, h, y; };
+        struct Bound { Arg w1, w1s, w2, w2s, x, y; };
         std::vector<Bound> bs;
-        bs.reserve(size_t(n_calls));
-        for (int i = 0; i < n_calls; ++i) {
+        bs.reserve(NC);
+        bool one = true;
+        for (size_t i = 0; i < NC; ++i) {
             const uint8_t* sp = calls[i].span;
             bs.push_back(Bound{c.in(sp + s.w1, H * L / 2), c.in(sp + s.w1s, H * L / 32), c.in(sp + s.w2, L * H / 2),
-                               c.in(sp + s.w2s, L * H / 32), c.in(calls[i].x, L * 4), c.scratch(H * 4),
-                               c.out(calls[i].y, L * 4)});
+                               c.in(sp + s.w2s, L * H / 32), c.in(calls[i].x, L * 4), c.out(calls[i].y, L * 4)});
+            const Bound& b = bs.back(), &f = bs.front();
+            one = one && b.w1.buf == f.w1.buf && b.w1s.buf == f.w1.buf && b.w2.buf == f.w1.buf && b.w2s.buf == f.w1.buf &&
+                  b.x.buf == f.x.buf && b.y.buf == f.y.buf && b.x.off % 4 == 0 && b.y.off % 4 == 0;
         }
         const MatvecParams p1{u32(int64_t(H)), u32(int64_t(L))}, p2{u32(int64_t(L)), u32(int64_t(H))};
-        const ActParams pa{u32(int64_t(H)), s.clamp};
-        c.run([&](id<MTLComputeCommandEncoder> e) {
-            constexpr size_t NSG = 4;
-            for (const Bound& b : bs) {
-                dispatch(e, "mxfp4_matvec_f32", {b.w1, b.w1s, b.x, b.h}, &p1, sizeof p1, MTLSizeMake((H + NSG - 1) / NSG, 1, 1),
+        const ActParams pa{u32(int64_t(H * (one ? NC : 1))), s.clamp};
+        constexpr size_t NSG = 4;
+        if (one) {
+            const Arg h = c.scratch(NC * H * 4);
+            std::vector<MatvecCall> t1(NC), t2(NC);
+            for (size_t i = 0; i < NC; ++i) {
+                const Bound& b = bs[i];
+                t1[i] = MatvecCall{b.w1.off, b.w1s.off, b.x.off / 4, h.off / 4 + i * H};
+                t2[i] = MatvecCall{b.w2.off, b.w2s.off, h.off / 4 + i * H, b.y.off / 4};
+            }
+            const Arg a1 = c.in(t1.data(), NC * sizeof(MatvecCall)), a2 = c.in(t2.data(), NC * sizeof(MatvecCall));
+            const Arg W{bs[0].w1.buf, 0}, X{bs[0].x.buf, 0}, Y{bs[0].y.buf, 0}, Hb{h.buf, 0};
+            const BatchedMatvecParams q1{p1.N, p1.K, u32(int64_t(NC))}, q2{p2.N, p2.K, u32(int64_t(NC))};
+            c.run([&](id<MTLComputeCommandEncoder> e) {
+                dispatch(e, "mxfp4_matvec_f32_batched", {W, X, Hb, a1}, &q1, sizeof q1, MTLSizeMake((H + NSG - 1) / NSG, NC, 1),
                          MTLSizeMake(32 * NSG, 1, 1));
-                dispatch(e, "ffn_act", {b.h}, &pa, sizeof pa, MTLSizeMake((H + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
-                dispatch(e, "mxfp4_matvec_f32", {b.w2, b.w2s, b.h, b.y}, &p2, sizeof p2, MTLSizeMake((L + NSG - 1) / NSG, 1, 1),
+                dispatch(e, "ffn_act", {h}, &pa, sizeof pa, MTLSizeMake((NC * H + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
+                dispatch(e, "mxfp4_matvec_f32_batched", {W, Hb, Y, a2}, &q2, sizeof q2, MTLSizeMake((L + NSG - 1) / NSG, NC, 1),
+                         MTLSizeMake(32 * NSG, 1, 1));
+            });
+            return;
+        }
+        std::vector<Arg> hs;
+        for (size_t i = 0; i < NC; ++i) hs.push_back(c.scratch(H * 4));
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            for (size_t i = 0; i < NC; ++i) {
+                const Bound& b = bs[i];
+                dispatch(e, "mxfp4_matvec_f32", {b.w1, b.w1s, b.x, hs[i]}, &p1, sizeof p1, MTLSizeMake((H + NSG - 1) / NSG, 1, 1),
+                         MTLSizeMake(32 * NSG, 1, 1));
+                dispatch(e, "ffn_act", {hs[i]}, &pa, sizeof pa, MTLSizeMake((H + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
+                dispatch(e, "mxfp4_matvec_f32", {b.w2, b.w2s, hs[i], b.y}, &p2, sizeof p2, MTLSizeMake((L + NSG - 1) / NSG, 1, 1),
                          MTLSizeMake(32 * NSG, 1, 1));
             }
         });
     }
 
-private:
-    struct Region { uintptr_t base; size_t len; id<MTLBuffer> buf; };
-    struct Arg { id<MTLBuffer> buf; NSUInteger off; };
+    // ------------------------------------------------------------------ glue ops
+    void wide_read_norm(int n, int S, int D, const float* streams, const float* logit, const float* norm_w, float eps,
+                        float* out) override {
+        ++seq_;
+        if (n <= 0) return;
+        if (S < 1 || S > int(kMaxS)) fail("wide_read_norm: unsupported number of residual streams");
+        ReadNormParams p{u32(S), u32(D), eps, {}};
+        for (int s = 0; s < S; ++s) p.coef[s] = ref::sigmoid(logit[s]);   // == ref::wide_read_norm's f, bit for bit
+        const size_t N = size_t(n), SD = size_t(S) * size_t(D);
+        Call c(*this);
+        const Arg st = c.in(streams, N * SD * 4), w = c.in(norm_w, size_t(D) * 4), o = c.out(out, N * size_t(D) * 4);
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            dispatch(e, "wide_read_norm", {st, w, o}, &p, sizeof p, MTLSizeMake(N, 1, 1), MTLSizeMake(row_threads(D), 1, 1));
+        });
+    }
 
-    // One op: staging (bump allocator over a shared scratch buffer), encode, wait, copy back.
+    void wide_write(int n, int S, int D, float* streams, const float* write_logit, const float* retention_logit,
+                    float max_forget, const float* u) override {
+        ++seq_;
+        if (n <= 0) return;
+        if (S < 1 || S > int(kMaxS)) fail("wide_write: unsupported number of residual streams");
+        WriteParams p{u32(S), u32(D), u32(n), {}, {}};
+        for (int s = 0; s < S; ++s) {                          // == ref::wide_write's w, r
+            p.w[s] = 2.f * ref::sigmoid(write_logit[s]);
+            p.r[s] = 1.f - max_forget * ref::sigmoid(-retention_logit[s]);
+        }
+        const size_t N = size_t(n);
+        Call c(*this);
+        const Arg st = c.io(streams, N * size_t(S) * size_t(D) * 4), ua = c.in(u, N * size_t(D) * 4);
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            dispatch(e, "wide_write", {st, ua}, &p, sizeof p, MTLSizeMake((size_t(D) + 63) / 64, N, 1), MTLSizeMake(64, 1, 1));
+        });
+    }
+
+    void rmsnorm(int n, int D, const float* x, const float* w, float eps, float* out) override {
+        ++seq_;
+        if (n <= 0) return;
+        const size_t N = size_t(n);
+        Call c(*this);
+        const Arg xa = c.in(x, N * size_t(D) * 4), wa = w ? c.in(w, size_t(D) * 4) : xa, o = c.out(out, N * size_t(D) * 4);
+        const RowParams p{u32(D), eps, w ? 1u : 0u};
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            dispatch(e, "rmsnorm_rows", {xa, wa, o}, &p, sizeof p, MTLSizeMake(N, 1, 1), MTLSizeMake(row_threads(D), 1, 1));
+        });
+    }
+
+    void layer_norm(int n, int D, const float* x, const float* w, const float* b, float eps, float* out) override {
+        ++seq_;
+        if (n <= 0) return;
+        const size_t N = size_t(n);
+        Call c(*this);
+        const Arg xa = c.in(x, N * size_t(D) * 4), wa = c.in(w, size_t(D) * 4), ba = c.in(b, size_t(D) * 4);
+        const Arg o = c.out(out, N * size_t(D) * 4);
+        const RowParams p{u32(D), eps, 1u};
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            dispatch(e, "layer_norm_rows", {xa, wa, ba, o}, &p, sizeof p, MTLSizeMake(N, 1, 1), MTLSizeMake(row_threads(D), 1, 1));
+        });
+    }
+
+    void ffn_act(size_t count, float clamp, float* h) override {
+        ++seq_;
+        if (count == 0) return;
+        Call c(*this);
+        const Arg ha = c.io(h, count * 4);
+        const ActParams p{u32(int64_t(count)), clamp};
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            dispatch(e, "ffn_act", {ha}, &p, sizeof p, MTLSizeMake((count + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
+        });
+    }
+
+    void add(size_t count, const float* a, const float* b, float* out) override {
+        ++seq_;
+        if (count == 0) return;
+        Call c(*this);
+        const Arg aa = c.in(a, count * 4), ba = c.in(b, count * 4), o = c.out(out, count * 4);
+        const AddParams p{u32(int64_t(count))};
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            dispatch(e, "vec_add", {aa, ba, o}, &p, sizeof p, MTLSizeMake((count + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
+        });
+    }
+
+    void moe_combine(int n, int L, int n_calls, const int32_t* tok, const float* wt, const float* ys, float* r) override {
+        ++seq_;
+        if (n <= 0) return;
+        const size_t N = size_t(n), LL = size_t(L), NC = size_t(std::max(0, n_calls));
+        Call c(*this);
+        // n_calls == 0 (cannot happen in the model: top_k >= 1) still zeroes r: bind r as dummies.
+        const Arg o = c.out(r, N * LL * 4);
+        const Arg ta = NC ? c.in(tok, NC * 4) : o, wa = NC ? c.in(wt, NC * 4) : o, ya = NC ? c.in(ys, NC * LL * 4) : o;
+        const CombineParams p{u32(n), u32(L), u32(int64_t(NC))};
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            dispatch(e, "moe_combine", {ta, wa, ya, o}, &p, sizeof p, MTLSizeMake((LL + 63) / 64, N, 1), MTLSizeMake(64, 1, 1));
+        });
+    }
+
+private:
+    struct Region { uintptr_t base; size_t len; id<MTLBuffer> buf; NSUInteger off = 0; };
+    struct Arg { id<MTLBuffer> buf; NSUInteger off; };
+    struct Inflight {
+        uint64_t ticket;
+        id<MTLCommandBuffer> cb;
+        id<MTLCounterSampleBuffer> sb;
+        std::vector<uint64_t> seqs;   // op seq of sample pair i
+    };
+
+    // One op: arguments (bound in place, from a const snapshot, or staged), then encode into
+    // the open command buffer. Flushes when synchronous or when an output was staged.
     class Call {
     public:
-        explicit Call(MetalBackend& b) : b_(b) { b_.stage_used_ = 0; }
+        explicit Call(MetalBackend& b) : b_(b) {}
         Arg in(const void* p, size_t bytes) {
             if (!p) fail("null input pointer");
-            if (Arg a; b_.resolve(p, bytes, a)) return a;
+            if (Arg a; resolve_in(b_.regions_, p, bytes, a) || resolve_in(b_.consts_, p, bytes, a)) return a;
             Arg a = scratch(bytes);
             std::memcpy(static_cast<uint8_t*>(a.buf.contents) + a.off, p, bytes);
             return a;
         }
         Arg out(void* p, size_t bytes) {
             if (!p) fail("null output pointer");
-            if (Arg a; b_.resolve(p, bytes, a)) return a;
+            if (Arg a; resolve_in(b_.regions_, p, bytes, a)) return a;
             Arg a = scratch(bytes);
             backs_.push_back({p, a, bytes});
             return a;
         }
         Arg io(void* p, size_t bytes) {
             if (!p) fail("null in/out pointer");
-            if (Arg a; b_.resolve(p, bytes, a)) return a;
-            Arg a = in(p, bytes);
+            if (Arg a; resolve_in(b_.regions_, p, bytes, a)) return a;
+            Arg a = scratch(bytes);
+            std::memcpy(static_cast<uint8_t*>(a.buf.contents) + a.off, p, bytes);
             backs_.push_back({p, a, bytes});
             return a;
         }
         Arg scratch(size_t bytes) { return b_.stage(bytes); }
         void run(const std::function<void(id<MTLComputeCommandEncoder>)>& encode) {
             @autoreleasepool {
-                id<MTLCommandBuffer> cb = [b_.q_ commandBuffer];
-                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
-                encode(e);
-                [e endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
-                if (cb.status != MTLCommandBufferStatusCompleted) fail("command buffer failed", cb.error);
+                encode(b_.encoder());
+                if (b_.timing_) b_.end_encoder();   // the end-of-encoder sample closes this op
             }
+            if (backs_.empty() && b_.deferred_) return;
+            b_.flush();
             for (const Back& k : backs_)
                 std::memcpy(k.host, static_cast<const uint8_t*>(k.a.buf.contents) + k.a.off, k.bytes);
-            b_.retired_.clear();
         }
 
     private:
@@ -316,21 +563,102 @@ private:
         std::vector<Back> backs_;
     };
 
-    bool resolve(const void* p, size_t bytes, Arg& a) const {
+    static bool resolve_in(const std::map<uintptr_t, Region>& m, const void* p, size_t bytes, Arg& a) {
         const uintptr_t u = reinterpret_cast<uintptr_t>(p);
-        auto it = regions_.upper_bound(u);
-        if (it == regions_.begin()) return false;
+        auto it = m.upper_bound(u);
+        if (it == m.begin()) return false;
         --it;
         const Region& r = it->second;
         if (u < r.base || u + bytes > r.base + r.len) return false;
-        a = Arg{r.buf, NSUInteger(u - r.base)};
+        a = Arg{r.buf, NSUInteger(r.off + (u - r.base))};
         return true;
+    }
+
+    // The open command buffer's encoder. Timing on: a fresh encoder per op whose start /
+    // end-of-encoder samples bracket it.
+    id<MTLComputeCommandEncoder> encoder() {
+        if (!cb_) cb_ = [q_ commandBuffer];
+        ++stats_.ops;
+        if (!timing_) {
+            if (!enc_) enc_ = [cb_ computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+            return enc_;
+        }
+        end_encoder();
+        if (sb_ && (sb_seqs_.size() + 1) * 2 > kSamples) {   // sample buffer full: close this command buffer
+            submit();
+            cb_ = [q_ commandBuffer];
+        }
+        if (!sb_) sb_ = sample_buffer();
+        MTLComputePassDescriptor* pd = [MTLComputePassDescriptor computePassDescriptor];
+        pd.dispatchType = MTLDispatchTypeSerial;
+        MTLComputePassSampleBufferAttachmentDescriptor* at = pd.sampleBufferAttachments[0];
+        at.sampleBuffer = sb_;
+        at.startOfEncoderSampleIndex = NSUInteger(2 * sb_seqs_.size());
+        at.endOfEncoderSampleIndex = NSUInteger(2 * sb_seqs_.size() + 1);
+        sb_seqs_.push_back(seq_);
+        enc_ = [cb_ computeCommandEncoderWithDescriptor:pd];
+        return enc_;
+    }
+    void end_encoder() {
+        if (enc_) [enc_ endEncoding];
+        enc_ = nil;
+    }
+
+    id<MTLCounterSampleBuffer> sample_buffer() {
+        if (!sb_pool_.empty()) {
+            id<MTLCounterSampleBuffer> b = sb_pool_.back();
+            sb_pool_.pop_back();
+            return b;
+        }
+        MTLCounterSampleBufferDescriptor* d = [MTLCounterSampleBufferDescriptor new];
+        d.counterSet = ts_set_;
+        d.storageMode = MTLStorageModeShared;
+        d.sampleCount = kSamples;
+        NSError* err = nil;
+        id<MTLCounterSampleBuffer> b = [dev_ newCounterSampleBufferWithDescriptor:d error:&err];
+        if (!b) fail("counter sample buffer", err);
+        return b;
+    }
+
+    // GPU timestamp ticks -> ns: GPU timestamps (sampleTimestamps' gpu side, the same domain as
+    // the counter samples) against steady_clock over the same interval. (The CPU side of
+    // sampleTimestamps is not used: its unit differs across OS versions -- mach ticks vs ns.)
+    // Re-calibrated at most once a second; until 1 ms has elapsed the ratio stays 1 (ns ticks).
+    void calibrate(bool force) {
+        MTLTimestamp c = 0, g = 0;
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && now - cal_at_ < std::chrono::seconds(1)) return;
+        [dev_ sampleTimestamps:&c gpuTimestamp:&g];
+        cal_at_ = now;
+        if (cal_gpu0_ == 0) {
+            cal_gpu0_ = g;
+            cal_t0_ = now;
+            return;
+        }
+        const double ns = std::chrono::duration<double, std::nano>(now - cal_t0_).count();
+        if (g > cal_gpu0_ && ns > 1e6) ns_per_tick_ = ns / double(g - cal_gpu0_);
+    }
+
+    void collect_times(Inflight& f) {
+        calibrate(false);
+        const NSUInteger n = NSUInteger(2 * f.seqs.size());
+        NSData* d = n ? [f.sb resolveCounterRange:NSMakeRange(0, n)] : nil;
+        const MTLCounterResultTimestamp* ts = d ? static_cast<const MTLCounterResultTimestamp*>(d.bytes) : nullptr;
+        for (size_t i = 0; i < f.seqs.size(); ++i) {
+            double us = 0;
+            if (ts && 2 * i + 1 < d.length / sizeof(MTLCounterResultTimestamp)) {
+                const uint64_t a = ts[2 * i].timestamp, b = ts[2 * i + 1].timestamp;
+                if (a != MTLCounterErrorValue && b != MTLCounterErrorValue && b >= a) us = double(b - a) * ns_per_tick_ * 1e-3;
+            }
+            times_.push_back(OpTime{f.seqs[i], us});
+        }
+        sb_pool_.push_back(f.sb);
     }
 
     Arg stage(size_t bytes) {
         const size_t al = 256, need = (bytes + al - 1) / al * al;
         if (!stage_buf_ || stage_used_ + need > stage_buf_.length) {
-            if (stage_buf_ && stage_used_ > 0) retired_.push_back(stage_buf_);   // still referenced by this call
+            if (stage_buf_ && stage_used_ > 0) retired_.push_back(stage_buf_);   // still referenced by queued ops
             size_t cap = stage_buf_ ? size_t(stage_buf_.length) : size_t(1) << 22;
             while (cap < need) cap *= 2;
             if (stage_buf_ && stage_used_ == 0 && size_t(stage_buf_.length) >= need) cap = stage_buf_.length;
@@ -372,17 +700,40 @@ private:
         for (const Arg& a : args) [e setBuffer:a.buf offset:a.off atIndex:i++];
         [e setBytes:params length:pbytes atIndex:i];
         [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        ++stats_.dispatches;
     }
+
+    static constexpr NSUInteger kSamples = 4096;   // timestamps per sample buffer (2 per op)
 
     BackendOptions opt_;
     id<MTLDevice> dev_ = nil;
     id<MTLCommandQueue> q_ = nil;
     size_t page_ = 16384;
-    std::map<std::string, id<MTLComputePipelineState>> pso_;
-    std::map<uintptr_t, Region> regions_;
+    std::unordered_map<std::string, id<MTLComputePipelineState>> pso_;
+    std::map<uintptr_t, Region> regions_, consts_;
+    id<MTLBuffer> const_buf_ = nil;
+    size_t const_used_ = 0;
     id<MTLBuffer> stage_buf_ = nil;
     size_t stage_used_ = 0;
     std::vector<id<MTLBuffer>> retired_;
+    // batching
+    bool deferred_ = false;
+    id<MTLCommandBuffer> cb_ = nil;
+    id<MTLComputeCommandEncoder> enc_ = nil;
+    uint64_t issued_ = 0;
+    std::deque<Inflight> inflight_;
+    BatchStats stats_;
+    // timing
+    uint64_t seq_ = 0;
+    bool timing_ = false;
+    id<MTLCounterSet> ts_set_ = nil;
+    id<MTLCounterSampleBuffer> sb_ = nil;
+    std::vector<uint64_t> sb_seqs_;
+    std::vector<id<MTLCounterSampleBuffer>> sb_pool_;
+    std::vector<OpTime> times_;
+    MTLTimestamp cal_gpu0_ = 0;
+    std::chrono::steady_clock::time_point cal_at_{}, cal_t0_{};
+    double ns_per_tick_ = 1.0;
 };
 
 }  // namespace

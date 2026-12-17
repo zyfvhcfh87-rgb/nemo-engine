@@ -122,3 +122,41 @@ kernel void mxfp4_matvec<float>(device const uint*, device const uchar*, device 
 template [[host_name("mxfp4_matvec_bf16")]]
 kernel void mxfp4_matvec<bfloat>(device const uint*, device const uchar*, device const bfloat*,
                                  device float*, constant MatvecParams&, uint, uint, uint, uint);
+
+// Batched form (batching round): one dispatch for many expert matvecs. Call c reads its
+// weights at byte offsets w / s of ONE weight buffer (the expert arena), x at element
+// offset x of X, writes y at element offset y of Y. Grid (ceil(N / nsg), n_calls). The
+// per-row arithmetic is mxfp4_matvec<float>'s, line for line (same helpers, same
+// lane-strided order, same simd_sum), so each call's y is bitwise the per-call kernel's.
+struct BatchedMatvecParams { uint N; uint K; uint n_calls; };
+struct MatvecCall { ulong w; ulong s; ulong x; ulong y; };
+
+kernel void mxfp4_matvec_f32_batched(device const uchar*      W     [[buffer(0)]],
+                                     device const float*      X     [[buffer(1)]],
+                                     device float*            Y     [[buffer(2)]],
+                                     device const MatvecCall* calls [[buffer(3)]],
+                                     constant BatchedMatvecParams& p [[buffer(4)]],
+                                     uint2 tgid [[threadgroup_position_in_grid]],
+                                     uint sgid [[simdgroup_index_in_threadgroup]],
+                                     uint nsg  [[simdgroups_per_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]])
+{
+    const uint row = tgid.x * nsg + sgid;
+    if (row >= p.N || tgid.y >= p.n_calls) return;  // uniform across the SIMD-group
+    const MatvecCall c = calls[tgid.y];
+
+    const uint words_per_row  = p.K / 8u;
+    const uint blocks_per_row = p.K / 32u;
+    device const uint*  wrow = reinterpret_cast<device const uint*>(W + c.w) + row * words_per_row;
+    device const uchar* srow = W + c.s + row * blocks_per_row;
+    device const float* x    = X + c.x;
+
+    float acc = 0.0f;
+    for (uint wi = lane; wi < words_per_row; wi += 32u) {
+        const float scale = e8m0_to_float(srow[wi >> 2]);
+        acc += scale * dot_word<float>(wrow[wi], wi, x);
+    }
+
+    acc = simd_sum(acc);
+    if (lane == 0) Y[c.y + row] = acc;
+}

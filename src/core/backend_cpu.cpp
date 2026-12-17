@@ -1,6 +1,7 @@
 // CpuBackend: the reference ops of cpu_ops.hpp behind the Backend seam. Each method is
 // the exact per-token loop NemoModel ran before the seam existed (same calls, same
 // order), so the CPU path stays bitwise identical to the reference golden.
+#include <algorithm>
 #include <stdexcept>
 
 #include "core/backend.hpp"
@@ -8,6 +9,47 @@
 namespace nemo {
 
 const char* backend_name(BackendKind k) { return k == BackendKind::Metal ? "metal" : "cpu"; }
+
+// ---- glue op defaults: exactly the host loops NemoModel ran before the batching round
+// (same ref calls, same order, same per-element arithmetic), so the CPU golden is unchanged.
+void Backend::wide_read_norm(int n, int S, int D, const float* streams, const float* logit, const float* norm_w,
+                             float eps, float* out) {
+    for (int t = 0; t < n; ++t)
+        ref::wide_read_norm(streams + size_t(t) * size_t(S) * size_t(D), logit, S, D, norm_w, eps, out + size_t(t) * size_t(D));
+}
+
+void Backend::wide_write(int n, int S, int D, float* streams, const float* write_logit, const float* retention_logit,
+                         float max_forget, const float* u) {
+    for (int t = 0; t < n; ++t)
+        ref::wide_write(streams + size_t(t) * size_t(S) * size_t(D), write_logit, retention_logit, S, D, max_forget,
+                        u + size_t(t) * size_t(D));
+}
+
+void Backend::rmsnorm(int n, int D, const float* x, const float* w, float eps, float* out) {
+    for (int t = 0; t < n; ++t) ref::rmsnorm(x + size_t(t) * size_t(D), w, D, eps, out + size_t(t) * size_t(D));
+}
+
+void Backend::layer_norm(int n, int D, const float* x, const float* w, const float* b, float eps, float* out) {
+    for (int t = 0; t < n; ++t) ref::layer_norm(x + size_t(t) * size_t(D), w, b, D, eps, out + size_t(t) * size_t(D));
+}
+
+void Backend::ffn_act(size_t count, float clamp, float* h) {
+    for (size_t i = 0; i < count; ++i) h[i] = ref::ffn_act(h[i], clamp);
+}
+
+void Backend::add(size_t count, const float* a, const float* b, float* out) {
+    for (size_t i = 0; i < count; ++i) out[i] = a[i] + b[i];
+}
+
+void Backend::moe_combine(int n, int L, int n_calls, const int32_t* tok, const float* wt, const float* ys, float* r) {
+    std::fill(r, r + size_t(n) * size_t(L), 0.f);
+    for (int c = 0; c < n_calls; ++c) {
+        const float cw = wt[c];
+        float* rt = r + size_t(tok[c]) * size_t(L);
+        const float* y = ys + size_t(c) * size_t(L);
+        for (int i = 0; i < L; ++i) rt[i] += cw * y[i];
+    }
+}
 
 namespace {
 

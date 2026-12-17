@@ -53,69 +53,135 @@ void Tracer::layer_end(int block, int layer_id, LayerKind k, int n, double us) {
     }
 }
 
+void Tracer::attribute_begin(int layer_id, LayerKind k) {
+    saved_id_ = cur_id_;
+    saved_kind_ = cur_kind_;
+    cur_id_ = last_id_ = layer_id;
+    cur_kind_ = last_kind_ = layer_kind_name(k);
+}
+
+void Tracer::attribute_end() {
+    cur_id_ = saved_id_;
+    cur_kind_ = saved_kind_;
+}
+
 // ---- TimedBackend -----------------------------------------------------------------
-void TimedBackend::emit(const char* name, int n, double us, int r, int c) {
+TimedBackend::TimedBackend(std::unique_ptr<Backend> inner, EventLog& log, const Tracer& tr, bool enabled)
+    : in_(std::move(inner)), log_(log), tr_(tr), on_(enabled) {
+    if (on_ && in_->device_timing()) {
+        in_->set_op_timing(true);
+        dev_ = true;
+    }
+}
+
+TimedBackend::~TimedBackend() = default;
+
+void TimedBackend::emit(const Meta& m, double us, bool gpu) {
     if (!log_.enabled(Level::Debug)) return;
     Json j;
-    j.u64("fwd", tr_.fwd()).str("phase", tr_.phase()).i64("id", tr_.cur_layer()).str("kind", tr_.cur_kind())
-        .str("name", name).i64("n", n).i64("us", rnd(us));
-    if (r >= 0) j.i64("r", r).i64("c", c);
+    j.u64("fwd", m.fwd).str("phase", m.phase).i64("id", m.id).str("kind", m.kind).str("name", m.name).i64("n", m.n)
+        .i64("us", rnd(us)).str("clock", gpu ? "gpu" : "host");
+    if (m.r >= 0) j.i64("r", m.r).i64("c", m.c);
     log_.emit(Level::Debug, "kernel", j);
 }
 
+template <class F>
+void TimedBackend::timed(const char* name, int n, F&& op, int r, int c) {
+    if (!on_) return op();
+    const Meta m{0, tr_.fwd(), tr_.phase(), tr_.cur_kind(), name, tr_.cur_layer(), n, r, c};
+    if (!dev_) {
+        const Clock::time_point t0 = Clock::now();
+        op();
+        emit(m, since(t0), false);
+        return;
+    }
+    op();
+    pend_.push_back(m);
+    pend_.back().seq = in_->op_seq();   // the seq the inner backend gave this call
+    drain();                            // the op may have flushed (host output)
+}
+
+// Match completed device times (issue order) to the pending metadata by op seq; metadata
+// of ops that encoded nothing (no time ever comes back) is dropped on the way.
+void TimedBackend::drain() {
+    if (!dev_) return;
+    times_.clear();
+    in_->take_op_times(times_);
+    for (const OpTime& t : times_) {
+        while (!pend_.empty() && pend_.front().seq < t.seq) pend_.pop_front();
+        if (pend_.empty() || pend_.front().seq != t.seq) continue;
+        emit(pend_.front(), t.us, true);
+        pend_.pop_front();
+    }
+}
+
+void TimedBackend::wait(uint64_t t) {
+    in_->wait(t);
+    drain();
+}
+
 void TimedBackend::matmul(const ref::DenseW& W, const float* X, int n, float* Y) {
-    if (!on_) return in_->matmul(W, X, n, Y);
-    const Clock::time_point t0 = Clock::now();
-    in_->matmul(W, X, n, Y);
     const char* nm = W.dt == ref::WDType::BF16 ? "matmul_bf16" : W.dt == ref::WDType::F32 ? "matmul_f32" : "matmul_fp8";
-    emit(nm, n, since(t0), W.rows, W.cols);
+    timed(nm, n, [&] { in_->matmul(W, X, n, Y); }, W.rows, W.cols);
 }
 
 void TimedBackend::gdp_mixer(const ref::GdpDims& d, const ref::GdpParams& p, int n, const GdpProj& in,
                              ref::GdpState st, float* y) {
-    if (!on_) return in_->gdp_mixer(d, p, n, in, st, y);
-    const Clock::time_point t0 = Clock::now();
-    in_->gdp_mixer(d, p, n, in, st, y);
-    emit("gdp_mixer", n, since(t0));
+    timed("gdp_mixer", n, [&] { in_->gdp_mixer(d, p, n, in, st, y); });
 }
 
 void TimedBackend::dsa_kv_append(const ref::DsaDims& d, int n, const float* k, const float* v, uint8_t* k_rows,
                                  uint8_t* v_rows, size_t row_bytes, float amax_floor) {
-    if (!on_) return in_->dsa_kv_append(d, n, k, v, k_rows, v_rows, row_bytes, amax_floor);
-    const Clock::time_point t0 = Clock::now();
-    in_->dsa_kv_append(d, n, k, v, k_rows, v_rows, row_bytes, amax_floor);
-    emit("dsa_kv_append", n, since(t0));
+    timed("dsa_kv_append", n, [&] { in_->dsa_kv_append(d, n, k, v, k_rows, v_rows, row_bytes, amax_floor); });
 }
 
 void TimedBackend::dsa_indexer_k_append(const ref::DsaDims& d, int n, const float* k_raw, const float* ln_w,
                                         const float* ln_b, float eps, uint8_t* key_rows, float* key_scales) {
-    if (!on_) return in_->dsa_indexer_k_append(d, n, k_raw, ln_w, ln_b, eps, key_rows, key_scales);
-    const Clock::time_point t0 = Clock::now();
-    in_->dsa_indexer_k_append(d, n, k_raw, ln_w, ln_b, eps, key_rows, key_scales);
-    emit("dsa_indexer_k_append", n, since(t0));
+    timed("dsa_indexer_k_append", n, [&] { in_->dsa_indexer_k_append(d, n, k_raw, ln_w, ln_b, eps, key_rows, key_scales); });
 }
 
 void TimedBackend::dsa_indexer_topk(const ref::DsaDims& d, int n, int64_t p0, const float* q, const float* w,
                                     const uint8_t* key_rows, const float* key_scales, int32_t* idx) {
-    if (!on_) return in_->dsa_indexer_topk(d, n, p0, q, w, key_rows, key_scales, idx);
-    const Clock::time_point t0 = Clock::now();
-    in_->dsa_indexer_topk(d, n, p0, q, w, key_rows, key_scales, idx);
-    emit("dsa_indexer_topk", n, since(t0));
+    timed("dsa_indexer_topk", n, [&] { in_->dsa_indexer_topk(d, n, p0, q, w, key_rows, key_scales, idx); });
 }
 
 void TimedBackend::dsa_sparse_mqa(const ref::DsaDims& d, int n, int64_t p0, const float* q, const uint8_t* k_rows,
                                   const uint8_t* v_rows, size_t row_bytes, const int32_t* idx, float* out) {
-    if (!on_) return in_->dsa_sparse_mqa(d, n, p0, q, k_rows, v_rows, row_bytes, idx, out);
-    const Clock::time_point t0 = Clock::now();
-    in_->dsa_sparse_mqa(d, n, p0, q, k_rows, v_rows, row_bytes, idx, out);
-    emit("dsa_sparse_mqa", n, since(t0));
+    timed("dsa_sparse_mqa", n, [&] { in_->dsa_sparse_mqa(d, n, p0, q, k_rows, v_rows, row_bytes, idx, out); });
 }
 
 void TimedBackend::experts(const ExpertShape& s, const ExpertCall* calls, int n_calls) {
-    if (!on_) return in_->experts(s, calls, n_calls);
-    const Clock::time_point t0 = Clock::now();
-    in_->experts(s, calls, n_calls);
-    emit("experts", n_calls, since(t0));
+    timed("experts", n_calls, [&] { in_->experts(s, calls, n_calls); });
+}
+
+void TimedBackend::wide_read_norm(int n, int S, int D, const float* streams, const float* logit, const float* norm_w,
+                                  float eps, float* out) {
+    timed("wide_read_norm", n, [&] { in_->wide_read_norm(n, S, D, streams, logit, norm_w, eps, out); });
+}
+
+void TimedBackend::wide_write(int n, int S, int D, float* streams, const float* write_logit, const float* retention_logit,
+                              float max_forget, const float* u) {
+    timed("wide_write", n, [&] { in_->wide_write(n, S, D, streams, write_logit, retention_logit, max_forget, u); });
+}
+
+void TimedBackend::rmsnorm(int n, int D, const float* x, const float* w, float eps, float* out) {
+    timed("rmsnorm", n, [&] { in_->rmsnorm(n, D, x, w, eps, out); });
+}
+
+void TimedBackend::layer_norm(int n, int D, const float* x, const float* w, const float* b, float eps, float* out) {
+    timed("layer_norm", n, [&] { in_->layer_norm(n, D, x, w, b, eps, out); });
+}
+
+void TimedBackend::ffn_act(size_t count, float clamp, float* h) {
+    timed("ffn_act", int(count), [&] { in_->ffn_act(count, clamp, h); });
+}
+
+void TimedBackend::add(size_t count, const float* a, const float* b, float* out) {
+    timed("add", int(count), [&] { in_->add(count, a, b, out); });
+}
+
+void TimedBackend::moe_combine(int n, int L, int n_calls, const int32_t* tok, const float* wt, const float* ys, float* r) {
+    timed("moe_combine", n, [&] { in_->moe_combine(n, L, n_calls, tok, wt, ys, r); });
 }
 
 }  // namespace diag
