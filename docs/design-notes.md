@@ -62,6 +62,11 @@ over chunks is proven bit-exact by the GDP tests, so chunking is safe).
   reference or merged llama.cpp (#35028). Forbidden on this box until memory frees.
 - Offline `xcrun metal` compile: Metal Toolchain not installed (`xcodebuild
   -downloadComponent MetalToolchain`, large download, user's call).
-- GDP recurrence variant + householder role: child's documented assumptions vs
-  Mistral's vLLM fork source when we can read it without a GPU (source reading is free).
+- ~~GDP recurrence variant + householder role~~ RESOLVED by `REPORT-crosscheck.md`
+  against fork SHA 16916ca8: our checkpoint matches the fork's ML5 native schema;
+  G1 (k/v/beta channel order) DIFFERED — reference is head-major (h n d) — patched +
+  tested (36/36); G2 decay-before-steps, G3 per-head norm (64 ch), G4 norm-before-gate,
+  and router R1-R4 (bias in score space for selection only, unbiased renormalized
+  mixing weights, shared expert ungated weight 1, routed_scale equivalent placement)
+  all AGREE with file:line citations.
 - mistral-common tokenizer config parity (child verified against tiktoken directly).
