@@ -116,8 +116,26 @@ struct ModelParams {
     static ModelParams load(const std::string& path);
 };
 
+// Diagnostics hook (diag round): told about every forward and every layer call with its
+// wall time. Pure observation -- it never sees or changes numerics, so a run with an
+// observer is bitwise identical to one without. All callbacks run on the forward's
+// thread. "Layer call" = one mixer or FFN of one block over one forward chunk (the same
+// granularity as OpProfile); readout = final norm + output head; mtp = one mtp_step.
+enum class LayerKind : uint8_t { Gdp, Dsa, Moe, Dense, Readout, Mtp };
+const char* layer_kind_name(LayerKind k);   // "gdp" "dsa" "moe" "dense" "readout" "mtp"
+class ForwardObserver {
+public:
+    virtual ~ForwardObserver() = default;
+    virtual void forward_begin(int /*slot*/, int64_t /*p0*/, int /*n*/) {}
+    virtual void forward_end(int /*slot*/, int64_t /*p0*/, int /*n*/, double /*us*/) {}
+    // block = schedule block index (-1 for readout / mtp); layer_id = manifest layer id
+    // (mixer id, or the FFN's tensor id; -1 for readout / mtp).
+    virtual void layer_begin(int /*block*/, int /*layer_id*/, LayerKind /*k*/, int /*n*/) {}
+    virtual void layer_end(int /*block*/, int /*layer_id*/, LayerKind /*k*/, int /*n*/, double /*us*/) {}
+};
+
 struct EngineConfig {
-    int n_slots = 1;                     // sequences (each also gets a GDP snapshot slot)
+    int n_slots = 1;                   // sequences (each also gets a GDP snapshot slot)
     int64_t capacity = 4096;             // tokens per slot (KV / indexer reservation)
     int prefill_chunk = 64;
     uint64_t arena_budget = 64ull << 20;
@@ -131,6 +149,7 @@ struct EngineConfig {
     // backends, e.g. tests/test_metal_equiv.cpp's per-op CPU-vs-Metal differ).
     std::function<std::unique_ptr<Backend>()> backend_factory;
     bool profile = false;                // per-op-class wall time (NemoModel::profile())
+    ForwardObserver* observer = nullptr; // diagnostics hook (not owned; must outlive the model)
 };
 
 // Wall-clock time per op class, accumulated over forwards when EngineConfig::profile.

@@ -126,6 +126,18 @@ ref::DenseW TRef::dense() const {
     return w;
 }
 
+const char* layer_kind_name(LayerKind k) {
+    switch (k) {
+        case LayerKind::Gdp: return "gdp";
+        case LayerKind::Dsa: return "dsa";
+        case LayerKind::Moe: return "moe";
+        case LayerKind::Dense: return "dense";
+        case LayerKind::Readout: return "readout";
+        case LayerKind::Mtp: return "mtp";
+    }
+    return "?";
+}
+
 const char* OpProfile::name(int k) {
     static const char* n[kN] = {"GDP mixer", "DSA mixer", "MoE FFN", "dense FFN", "readout", "MTP head"};
     return k >= 0 && k < kN ? n[k] : "?";
@@ -530,17 +542,26 @@ void wide_write(float* streams, const ConnW& c, int S, int D, float max_forget, 
 // Y[n, rows] = X[n, cols] W^T on the backend.
 void mm(Backend& be, const TRef& W, const float* X, int n, float* Y) { be.matmul(W.dense(), X, n, Y); }
 
-// RAII wall timer into OpProfile (no-op when profiling is off).
+// RAII wall timer into OpProfile and/or the ForwardObserver (no-op when both are off).
 struct ProfScope {
     OpProfile* p;
     int k, n;
+    ForwardObserver* obs = nullptr;
+    int blk = -1, lid = -1;
+    LayerKind lk = LayerKind::Readout;
     std::chrono::steady_clock::time_point t0;
-    ProfScope(OpProfile* prof, int kind, int ntok) : p(prof), k(kind), n(ntok) {
-        if (p) t0 = std::chrono::steady_clock::now();
+    ProfScope(OpProfile* prof, int kind, int ntok, ForwardObserver* o = nullptr, int block = -1, int layer_id = -1,
+              LayerKind lkind = LayerKind::Readout)
+        : p(prof), k(kind), n(ntok), obs(o), blk(block), lid(layer_id), lk(lkind) {
+        if (obs) obs->layer_begin(blk, lid, lk, n);
+        if (p || obs) t0 = std::chrono::steady_clock::now();
     }
     ~ProfScope() {
+        if (!p && !obs) return;
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        if (obs) obs->layer_end(blk, lid, lk, n, us);
         if (!p) return;
-        p->us[k] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        p->us[k] += us;
         ++p->calls[k];
         p->tokens[k] += uint64_t(n);
     }
@@ -696,6 +717,12 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
     const int64_t p0 = pos_[size_t(slot)];
     if (p0 + n > cfg_.capacity) throw std::length_error("model: slot capacity exceeded");
     OpProfile* prof = cfg_.profile ? &prof_ : nullptr;
+    ForwardObserver* obs = cfg_.observer;
+    std::chrono::steady_clock::time_point fwd_t0;
+    if (obs) {
+        obs->forward_begin(slot, p0, n);
+        fwd_t0 = std::chrono::steady_clock::now();
+    }
     const int D = p_.dim, S = p_.n_residuals;
     const size_t N = size_t(n);
     std::vector<float> streams(N * S * D);
@@ -722,7 +749,7 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
                 wide_read_norm(streams.data() + size_t(t) * S * D, w.sc_read, S, D, w.sc_norm, p_.norm_eps, sc.data() + size_t(t) * D);
         }
         if (b.mixer == MixerKind::Gdp) {
-            ProfScope ps(prof, OpProfile::GdpMixer, n);
+            ProfScope ps(prof, OpProfile::GdpMixer, n, obs, int(bi), b.mixer_id, LayerKind::Gdp);
             qp.resize(N * g.cq()); kp.resize(N * g.ck()); vp.resize(N * g.cv());
             bp.resize(N * g.H * g.NH); ap.resize(N * g.H); zp.resize(N * g.H * g.DV); gy.resize(N * g.H * g.DV);
             mm(*be_, w.gdp.wq, x_in.data(), n, qp.data());
@@ -737,7 +764,7 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
                            gy.data());
             mm(*be_, w.gdp.wo, gy.data(), n, mix.data());
         } else {
-            ProfScope ps(prof, OpProfile::DsaMixer, n);
+            ProfScope ps(prof, OpProfile::DsaMixer, n, obs, int(bi), b.mixer_id, LayerKind::Dsa);
             dsa_mixer(*be_, w.dsa, p_.dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *kv_, b.dsa_slot, idx_.get(), b.indexer_slot,
                       slot, p0, n, x_in.data(), D, idx_buf, mix.data());
         }
@@ -746,17 +773,18 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
         for (int t = 0; t < n; ++t)
             wide_read_norm(streams.data() + size_t(t) * S * D, w.fc.read, S, D, w.ffn_norm, p_.norm_eps, xffn.data() + size_t(t) * D);
         if (b.ffn == FfnKind::Dense) {
-            ProfScope ps(prof, OpProfile::DenseFfn, n);
+            ProfScope ps(prof, OpProfile::DenseFfn, n, obs, int(bi), b.ffn_tensor_id, LayerKind::Dense);
             u.resize(N * D);
             dense_ffn(w.ffn_w1, w.ffn_w2, xffn.data(), n, u.data());
         } else {
-            ProfScope ps(prof, OpProfile::MoeFfn, n);
+            ProfScope ps(prof, OpProfile::MoeFfn, n, obs, int(bi), b.ffn_tensor_id, LayerKind::Moe);
             run_moe(w, w.moe.layer_id, int(bi), n, sc, xffn, u);
         }
         for (int t = 0; t < n; ++t) wide_write(streams.data() + size_t(t) * S * D, w.fc, S, D, p_.max_forget, u.data() + size_t(t) * D);
     }
     // ---- readout ------------------------------------------------------------------------
-    ProfScope ps(prof, OpProfile::Readout, n);
+    {
+    ProfScope ps(prof, OpProfile::Readout, n, obs, -1, -1, LayerKind::Readout);
     std::vector<float> hs(N * D);
     for (int t = 0; t < n; ++t)
         wide_read_norm(streams.data() + size_t(t) * S * D, readout_, S, D, final_norm_, p_.norm_eps, hs.data() + size_t(t) * D);
@@ -770,6 +798,9 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
     }
     last_h_[size_t(slot)].assign(hs.end() - D, hs.end());
     pos_[size_t(slot)] = p0 + n;
+    }
+    if (obs)
+        obs->forward_end(slot, p0, n, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - fwd_t0).count());
 }
 
 const std::vector<float>& NemoModel::prefill(const std::vector<int32_t>& tokens, int slot) {
@@ -822,7 +853,7 @@ void NemoModel::mtp_truncate(int slot, int64_t len) {
 
 void NemoModel::mtp_step(int slot, const float* h, int32_t token, float* logits, float* h_out, float* h_pre) {
     if (!mtp_) throw std::logic_error("model: no MTP head");
-    ProfScope ps(cfg_.profile ? &prof_ : nullptr, OpProfile::MtpHead, 1);
+    ProfScope ps(cfg_.profile ? &prof_ : nullptr, OpProfile::MtpHead, 1, cfg_.observer, -1, -1, LayerKind::Mtp);
     const MtpW& M = *mtp_;
     const int D = p_.dim;
     std::vector<float> cat(size_t(2 * D)), x(static_cast<size_t>(D)), a(static_cast<size_t>(D)), att(static_cast<size_t>(D)), f(static_cast<size_t>(D)), uu(static_cast<size_t>(D));
