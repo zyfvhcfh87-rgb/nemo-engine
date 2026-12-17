@@ -1,0 +1,756 @@
+// Tests for src/core/router.* and src/core/arena.*. Synthetic data only: the
+// router golden file comes from tests/router_oracle.py (std-only Python); the
+// arena reads a few-hundred-KB synthetic "experts.bin" written into build/.
+//
+// usage: test_router_arena <router_golden.txt> <synthetic experts file to create>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "core/arena.hpp"
+#include "core/router.hpp"
+
+using namespace nemo;
+using router::Selection;
+
+static int g_fail = 0, g_checks = 0;
+#define CHECK(c)                                                                  \
+    do {                                                                          \
+        ++g_checks;                                                               \
+        if (!(c)) {                                                               \
+            ++g_fail;                                                             \
+            std::fprintf(stderr, "  FAIL %s:%d  %s\n", __FILE__, __LINE__, #c);   \
+        }                                                                         \
+    } while (0)
+
+static int g_tests = 0, g_tests_failed = 0;
+template <class F>
+static void run(const char* name, F fn) {
+    int f0 = g_fail;
+    auto t0 = std::chrono::steady_clock::now();
+    fn();
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ++g_tests;
+    bool ok = g_fail == f0;
+    if (!ok) ++g_tests_failed;
+    std::printf("[%s] %-58s %8.2f ms\n", ok ? "PASS" : "FAIL", name, ms);
+}
+
+static std::string g_golden, g_synth;
+
+// =============================== router =========================================
+
+// Independent brute-force reference (double precision, full sort).
+static void brute_force(const std::vector<float>& logits, const std::vector<float>& bias, int k,
+                        std::vector<int>* ids, std::vector<double>* w, std::vector<double>* sel_out) {
+    size_t n = logits.size();
+    std::vector<double> s(n), sel(n);
+    for (size_t i = 0; i < n; ++i) {
+        s[i] = 1.0 / (1.0 + std::exp(-static_cast<double>(logits[i])));
+        sel[i] = s[i] + (bias.empty() ? 0.0 : bias[i]);
+    }
+    std::vector<int> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = static_cast<int>(i);
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return sel[a] != sel[b] ? sel[a] > sel[b] : a < b; });
+    ids->assign(order.begin(), order.begin() + std::min<size_t>(k, n));
+    double d = 0;
+    for (int i : *ids) d += s[i];
+    w->clear();
+    for (int i : *ids) w->push_back(s[i] / d);
+    if (sel_out) *sel_out = sel;
+}
+
+static double wsum(const Selection& s) {
+    double t = 0;
+    for (auto& p : s) t += p.second;
+    return t;
+}
+
+static void put_bf16(std::vector<uint8_t>& b, uint16_t h) { b.push_back(h & 0xFF); b.push_back(h >> 8); }
+static void put_f32(std::vector<uint8_t>& b, float f) {
+    uint32_t u; std::memcpy(&u, &f, 4);
+    for (int i = 0; i < 4; ++i) b.push_back((u >> (8 * i)) & 0xFF);
+}
+
+struct GoldenCase {
+    std::string name, mode;
+    int n = 0, k = 0, dim = 0;
+    double tol = 0, margin = 0;
+    std::vector<uint8_t> logits, gate, bias;  // raw little-endian bytes
+    std::vector<float> x;
+    std::vector<int> ids;
+    std::vector<double> w;
+};
+
+static bool kv(const std::string& tok, const char* key, std::string* v) {
+    size_t L = std::strlen(key);
+    if (tok.compare(0, L, key) != 0 || tok.size() <= L || tok[L] != '=') return false;
+    *v = tok.substr(L + 1);
+    return true;
+}
+
+static std::vector<GoldenCase> load_golden(const std::string& path) {
+    std::vector<GoldenCase> out;
+    std::ifstream f(path);
+    if (!f) return out;
+    std::string tok;
+    while (f >> tok) {
+        if (tok != "case") continue;
+        GoldenCase c;
+        f >> c.name;
+        for (int i = 0; i < 6; ++i) {
+            f >> tok;
+            std::string v;
+            if (kv(tok, "mode", &v)) c.mode = v;
+            else if (kv(tok, "n", &v)) c.n = std::stoi(v);
+            else if (kv(tok, "k", &v)) c.k = std::stoi(v);
+            else if (kv(tok, "dim", &v)) c.dim = std::stoi(v);
+            else if (kv(tok, "tol", &v)) c.tol = std::stod(v);
+            else if (kv(tok, "margin", &v)) c.margin = v == "inf" ? INFINITY : std::stod(v);
+        }
+        while (f >> tok && tok != "end") {
+            if (tok == "logits" || tok == "gate") {
+                size_t cnt = tok == "logits" ? c.n : static_cast<size_t>(c.n) * c.dim;
+                auto& dst = tok == "logits" ? c.logits : c.gate;
+                dst.reserve(cnt * 2);
+                for (size_t i = 0; i < cnt; ++i) { std::string h; f >> h; put_bf16(dst, static_cast<uint16_t>(std::stoul(h, nullptr, 16))); }
+            } else if (tok == "x") {
+                for (int i = 0; i < c.dim; ++i) {
+                    std::string h; f >> h; uint32_t u = static_cast<uint32_t>(std::stoul(h, nullptr, 16));
+                    float v; std::memcpy(&v, &u, 4); c.x.push_back(v);
+                }
+            } else if (tok == "bias") {
+                for (int i = 0; i < c.n; ++i) {
+                    std::string h; f >> h; uint32_t u = static_cast<uint32_t>(std::stoul(h, nullptr, 16));
+                    for (int b = 0; b < 4; ++b) c.bias.push_back((u >> (8 * b)) & 0xFF);
+                }
+            } else if (tok == "ids") {
+                for (int i = 0; i < c.k; ++i) { int v; f >> v; c.ids.push_back(v); }
+            } else if (tok == "w") {
+                for (int i = 0; i < c.k; ++i) { double v; f >> v; c.w.push_back(v); }
+            }
+        }
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+static void test_bf16_helpers() {
+    using router::bf16_to_f32;
+    using router::f32_to_bf16;
+    CHECK(bf16_to_f32(0x3F80) == 1.0f);
+    CHECK(bf16_to_f32(0xC000) == -2.0f);
+    CHECK(bf16_to_f32(0x0000) == 0.0f);
+    CHECK(std::isinf(bf16_to_f32(0x7F80)));
+    CHECK(std::isnan(bf16_to_f32(0x7FC0)));
+    // round-to-nearest-even at the exact halfway point
+    float h1, h2, up;
+    uint32_t u1 = 0x3F808000u, u2 = 0x3F818000u, u3 = 0x3F808001u;
+    std::memcpy(&h1, &u1, 4); std::memcpy(&h2, &u2, 4); std::memcpy(&up, &u3, 4);
+    CHECK(f32_to_bf16(h1) == 0x3F80);  // tie -> even (down)
+    CHECK(f32_to_bf16(h2) == 0x3F82);  // tie -> even (up)
+    CHECK(f32_to_bf16(up) == 0x3F81);  // above half -> up
+    CHECK(f32_to_bf16(1.0f) == 0x3F80);
+    CHECK(f32_to_bf16(NAN) & 0x0040);
+    // every bf16 round-trips exactly through f32
+    int bad = 0;
+    for (uint32_t h = 0; h < 0x10000; ++h) {
+        float f = bf16_to_f32(static_cast<uint16_t>(h));
+        if (!std::isnan(f) && f32_to_bf16(f) != h) ++bad;
+    }
+    CHECK(bad == 0);
+    // unaligned little-endian loads
+    uint8_t buf[9] = {0xAA, 0x80, 0x3F, 0x00, 0x00, 0x80, 0x3F, 0, 0};
+    CHECK(router::load_bf16(buf + 1) == 1.0f);
+    CHECK(router::load_f32(buf + 3) == 1.0f);
+}
+
+static void test_golden_replay() {
+    auto cases = load_golden(g_golden);
+    CHECK(cases.size() == 9);
+    for (const auto& c : cases) {
+        Selection got;
+        if (c.mode == "logits") {
+            CHECK(c.logits.size() == static_cast<size_t>(c.n) * 2);
+            got = router::select_experts(c.logits.data(), c.bias.data(), c.n, c.k);
+        } else {
+            CHECK(c.gate.size() == static_cast<size_t>(c.n) * c.dim * 2);
+            router::RouterParams p;
+            p.n_experts = c.n;
+            p.top_k = c.k;
+            auto r = router::route(c.gate.data(), c.x.data(), c.dim, c.bias.data(), p);
+            got = r.experts;
+            CHECK(r.routed_scale == 3.16f);
+            CHECK(r.shared_weight == 1.0f);
+        }
+        bool ids_ok = got.size() == c.ids.size();
+        double max_err = 0;
+        for (size_t i = 0; ids_ok && i < got.size(); ++i) {
+            ids_ok = got[i].first == c.ids[i];
+            max_err = std::max(max_err, std::fabs(got[i].second - c.w[i]));
+        }
+        CHECK(ids_ok);
+        CHECK(max_err <= c.tol);
+        CHECK(std::fabs(wsum(got) - 1.0) < 1e-5);
+        std::printf("       %-26s k=%-3d ids %s  max|dw|=%.2e (tol %.0e)  margin=%.2e\n", c.name.c_str(), c.k,
+                    ids_ok ? "==" : "!=", max_err, c.tol, c.margin);
+    }
+}
+
+static void test_brute_force() {
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> lg(0.0f, 2.0f), bs(0.0f, 0.05f);
+    int bad_set = 0, bad_order = 0, bad_sum = 0, trials = 300;
+    for (int t = 0; t < trials; ++t) {
+        int n = (t % 3 == 0) ? 64 : 512;
+        int k = 1 + t % 16;
+        std::vector<float> logits(n), bias(n);
+        for (auto& v : logits) v = router::bf16_to_f32(router::f32_to_bf16(lg(rng)));
+        for (auto& v : bias) v = bs(rng);
+        Selection s = router::select_experts_f32(logits.data(), bias.data(), n, k);
+        std::vector<int> ref_ids;
+        std::vector<double> ref_w, sel;
+        brute_force(logits, bias, k, &ref_ids, &ref_w, &sel);
+        // set property: every selected biased score >= every unselected one
+        // (within f32 rounding of the score), plus unique ids and count k.
+        std::set<int> chosen;
+        for (auto& p : s) chosen.insert(p.first);
+        double min_in = 1e9, max_out = -1e9;
+        for (int i = 0; i < n; ++i) {
+            if (chosen.count(i)) min_in = std::min(min_in, sel[i]);
+            else max_out = std::max(max_out, sel[i]);
+        }
+        if (chosen.size() != static_cast<size_t>(k) || min_in < max_out - 1e-6) ++bad_set;
+        for (size_t j = 1; j < s.size(); ++j)
+            if (sel[s[j].first] > sel[s[j - 1].first] + 1e-6) ++bad_order;
+        if (std::fabs(wsum(s) - 1.0) > 1e-5) ++bad_sum;
+    }
+    CHECK(bad_set == 0);
+    CHECK(bad_order == 0);
+    CHECK(bad_sum == 0);
+    std::printf("       %d random rows (n=64/512, k=1..16): set/order/sum violations %d/%d/%d\n", trials, bad_set,
+                bad_order, bad_sum);
+}
+
+static void test_bias_in_score_space() {
+    // Two experts: A logit 0.0 (s=0.5), B logit 0.2 (s=0.5498). Bias A=+0.1.
+    //   score space: sel_A = 0.6     > sel_B = 0.5498  -> A wins
+    //   logit space: sel_A = s(0.1)=0.525 < 0.5498     -> B wins
+    float logits[2] = {0.0f, 0.2f}, bias[2] = {0.1f, 0.0f};
+    auto s = router::select_experts_f32(logits, bias, 2, 1, router::BiasSpace::Score);
+    CHECK(s.size() == 1 && s[0].first == 0 && s[0].second == 1.0f);
+    auto l = router::select_experts_f32(logits, bias, 2, 1, router::BiasSpace::Logit);
+    CHECK(l.size() == 1 && l[0].first == 1);
+    // k=2: the weights use the UNBIASED sigmoid, not s+b
+    auto s2 = router::select_experts_f32(logits, bias, 2, 2);
+    double sa = 0.5, sb = 1.0 / (1.0 + std::exp(-0.2));
+    CHECK(s2[0].first == 0 && s2[1].first == 1);
+    CHECK(std::fabs(s2[0].second - sa / (sa + sb)) < 1e-6);
+    CHECK(std::fabs(s2[1].second - sb / (sa + sb)) < 1e-6);
+    // A negative bias can push the top expert out entirely.
+    float bias3[2] = {0.0f, -1.0f};
+    auto s3 = router::select_experts_f32(logits, bias3, 2, 1);
+    CHECK(s3[0].first == 0);
+    // Raw-byte entry point agrees with the f32 one.
+    std::vector<uint8_t> lb, bb;
+    for (float v : logits) put_bf16(lb, router::f32_to_bf16(v));
+    for (float v : bias) put_f32(bb, v);
+    auto r = router::select_experts(lb.data(), bb.data(), 2, 1);
+    CHECK(r.size() == 1 && r[0].first == 0);
+}
+
+static void test_determinism_and_edges() {
+    std::mt19937 rng(99);
+    std::uniform_int_distribution<int> coarse(0, 2);
+    std::vector<float> logits(512), bias(512, 0.0f);
+    for (auto& v : logits) v = static_cast<float>(coarse(rng));  // massive ties
+    auto a = router::select_experts_f32(logits.data(), bias.data(), 512, 10);
+    bool same = true;
+    for (int rep = 0; rep < 20; ++rep) {
+        auto b = router::select_experts_f32(logits.data(), bias.data(), 512, 10);
+        same = same && b.size() == a.size() &&
+               std::equal(a.begin(), a.end(), b.begin(), [](auto& x, auto& y) {
+                   return x.first == y.first && std::memcmp(&x.second, &y.second, 4) == 0;
+               });
+    }
+    CHECK(same);
+    // ties -> ascending id among equal top scores
+    std::vector<int> twos;
+    for (int i = 0; i < 512; ++i) if (logits[i] == 2.0f) twos.push_back(i);
+    bool tie_ok = twos.size() >= 10;
+    for (int i = 0; tie_ok && i < 10; ++i) tie_ok = a[i].first == twos[i];
+    CHECK(tie_ok);
+    // all-equal logits -> experts 0..9, uniform weights
+    std::vector<float> zeros(512, 0.0f);
+    auto z = router::select_experts_f32(zeros.data(), nullptr, 512, 10);
+    bool uni = z.size() == 10;
+    for (int i = 0; uni && i < 10; ++i) uni = z[i].first == i && std::fabs(z[i].second - 0.1f) < 1e-7f;
+    CHECK(uni);
+    // edges: k=0, k>n, n=0, null biases, NaN logit never selected over finite ones
+    CHECK(router::select_experts_f32(zeros.data(), nullptr, 512, 0).empty());
+    CHECK(router::select_experts_f32(zeros.data(), nullptr, 0, 10).empty());
+    auto all = router::select_experts_f32(zeros.data(), nullptr, 4, 10);
+    CHECK(all.size() == 4 && std::fabs(wsum(all) - 1.0) < 1e-6);
+    float withnan[4] = {NAN, -3.0f, -2.0f, -1.0f};
+    auto nn = router::select_experts_f32(withnan, nullptr, 4, 3);
+    CHECK(nn.size() == 3 && nn[0].first == 3 && nn[1].first == 2 && nn[2].first == 1);
+    // full underflow of every selected score -> uniform fallback, still sums to 1
+    float deep[3] = {-200.0f, -200.0f, -200.0f};
+    auto d = router::select_experts_f32(deep, nullptr, 3, 2);
+    CHECK(d.size() == 2 && std::fabs(wsum(d) - 1.0) < 1e-6);
+}
+
+static void test_bf16_rounding_tolerance() {
+    // f32 logits vs their bf16-rounded copies: with a clear margin the selection
+    // is identical and weights move by at most bf16 relative precision (2^-8).
+    std::mt19937 rng(7);
+    std::normal_distribution<float> lg(0.0f, 2.0f);
+    int compared = 0, ambiguous = 0, id_mismatch = 0;
+    double max_rel = 0;
+    for (int t = 0; t < 200; ++t) {
+        std::vector<float> f(512), b(512);
+        for (auto& v : f) v = lg(rng);
+        for (size_t i = 0; i < f.size(); ++i) b[i] = router::bf16_to_f32(router::f32_to_bf16(f[i]));
+        std::vector<int> ids; std::vector<double> w, sel;
+        brute_force(f, {}, 10, &ids, &w, &sel);
+        std::vector<double> ss(sel);
+        std::sort(ss.rbegin(), ss.rend());
+        // bf16 moves a logit by <= |x|*2^-9, so a score by <= max(x*s'(x))*2^-9
+        // ~= 0.224*2^-9 = 4.4e-4; two experts moving apart: <= 8.8e-4. A boundary
+        // gap >= 1e-3 therefore cannot flip; closer rows are legitimately ambiguous.
+        if (ss[9] - ss[10] < 1e-3) { ++ambiguous; continue; }
+        ++compared;
+        auto a = router::select_experts_f32(f.data(), nullptr, 512, 10);
+        auto c = router::select_experts_f32(b.data(), nullptr, 512, 10);
+        std::set<int> sa, sc;
+        for (auto& p : a) sa.insert(p.first);
+        for (auto& p : c) sc.insert(p.first);
+        if (sa != sc) { ++id_mismatch; continue; }
+        std::map<int, float> wc;
+        for (auto& p : c) wc[p.first] = p.second;
+        for (auto& p : a) max_rel = std::max(max_rel, static_cast<double>(std::fabs(p.second - wc[p.first]) / p.second));
+    }
+    CHECK(compared > 50);
+    CHECK(id_mismatch == 0);
+    CHECK(max_rel < 1.0 / 256);
+    std::printf("       %d/200 rows with boundary gap>=1e-3 (%d ambiguous skipped): id-set mismatches %d, "
+                "max rel weight change %.2e (< 2^-8)\n",
+                compared, ambiguous, id_mismatch, max_rel);
+}
+
+// =============================== arena ==========================================
+
+static uint8_t synth_byte(uint64_t off) {  // content is a function of the file offset
+    uint64_t z = off * 0x9E3779B97F4A7C15ull;
+    z ^= z >> 29;
+    z *= 0xBF58476D1CE4E5B9ull;
+    return static_cast<uint8_t>(z >> 56);
+}
+
+struct Synth {
+    std::vector<int> layers = {1, 5, 9};  // non-contiguous MoE layer ids, like the real model
+    int experts = 24;
+    std::map<std::pair<int, int>, ExpertRange> spans;
+    uint64_t file_size = 0;
+    uint64_t max_span = 0;
+};
+
+static Synth make_synth(const std::string& path) {
+    Synth s;
+    uint64_t off = 0;
+    for (int l : s.layers)
+        for (int e = 0; e < s.experts; ++e) {
+            uint64_t n = 3000 + 97 * e + 13 * l;  // unequal sizes, not page multiples
+            s.spans[{l, e}] = {off, n};
+            s.max_span = std::max(s.max_span, n);
+            off = (off + n + 63) & ~63ull;  // 64 B aligned like experts.bin
+        }
+    s.file_size = off;
+    std::vector<uint8_t> buf(off);
+    for (uint64_t i = 0; i < off; ++i) buf[i] = synth_byte(i);
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f || std::fwrite(buf.data(), 1, buf.size(), f) != buf.size()) { std::perror("synth write"); std::exit(2); }
+    std::fclose(f);
+    return s;
+}
+
+static SpanResolver resolver(const Synth& s) {
+    return [&s](int l, int e, ExpertRange* out) {
+        auto it = s.spans.find({l, e});
+        if (it == s.spans.end()) return false;
+        *out = it->second;
+        return true;
+    };
+}
+
+static bool bytes_match(const Synth& s, int l, int e, const uint8_t* p) {
+    if (!p) return false;
+    const ExpertRange& r = s.spans.at({l, e});
+    for (uint64_t i = 0; i < r.n; ++i)
+        if (p[i] != synth_byte(r.off + i)) return false;
+    return true;
+}
+
+static ArenaConfig cfg_slots(const Synth& s, int n_slots, uint64_t extra = 0) {
+    ArenaConfig c;
+    c.slot_bytes = s.max_span;
+    c.slot_align = 16384;
+    c.budget_bytes = n_slots * 16384ull + extra;
+    c.moe_layers = s.layers;
+    return c;
+}
+
+static Synth* g_s = nullptr;
+
+static void test_arena_budget() {
+    const Synth& s = *g_s;
+    auto rd = std::make_shared<PreadReader>(g_synth);
+    ExpertArena a(cfg_slots(s, 4, 16383), resolver(s), rd);  // 4.99 slots of budget -> 4 slots
+    CHECK(a.slot_count() == 4);
+    CHECK(a.slot_bytes() == 16384);
+    CHECK(a.capacity_bytes() <= 4 * 16384ull + 16383);
+    size_t max_used = 0;
+    bool aligned = true;
+    for (int e = 0; e < s.experts; ++e) {
+        const uint8_t* p = a.fetch(1, e);
+        CHECK(bytes_match(s, 1, e, p));
+        aligned = aligned && (reinterpret_cast<uintptr_t>(p) % 16384 == 0);
+        max_used = std::max(max_used, a.used_slots());
+    }
+    CHECK(aligned);
+    CHECK(max_used == 4);
+    CHECK(a.stats().evictions == static_cast<uint64_t>(s.experts - 4));
+    bool threw = false;
+    try { ExpertArena tiny(cfg_slots(s, 0, 1000), resolver(s), rd); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+    std::printf("       budget %llu B -> %zu slots x %llu B; max used %zu; evictions %llu\n",
+                (unsigned long long)(4 * 16384ull + 16383), a.slot_count(), (unsigned long long)a.slot_bytes(),
+                max_used, (unsigned long long)a.stats().evictions);
+}
+
+static void test_arena_miss_hit() {
+    const Synth& s = *g_s;
+    ExpertArena a(cfg_slots(s, 4), resolver(s), std::make_shared<PreadReader>(g_synth));
+    const uint8_t* p = a.fetch(5, 7);
+    CHECK(bytes_match(s, 5, 7, p));  // miss filled the slot with the exact file bytes
+    ArenaStats st = a.stats();
+    CHECK(st.misses == 1 && st.hits == 0);
+    CHECK(st.bytes_read == s.spans.at({5, 7}).n);
+    const uint8_t* q = a.fetch(5, 7);
+    CHECK(q == p);  // hit returns the same pointer
+    st = a.stats();
+    CHECK(st.hits == 1 && st.misses == 1 && st.bytes_read == s.spans.at({5, 7}).n);
+    CHECK(a.try_fetch(5, 7) == p);
+    // cross-check against an independent pread of the same span
+    const ExpertRange& r = s.spans.at({5, 7});
+    std::vector<uint8_t> ref(r.n);
+    PreadReader direct(g_synth);
+    CHECK(direct.read(r.off, r.n, ref.data()));
+    CHECK(std::memcmp(ref.data(), p, r.n) == 0);
+}
+
+static void test_arena_lru() {
+    const Synth& s = *g_s;
+    ExpertArena a(cfg_slots(s, 4), resolver(s), std::make_shared<PreadReader>(g_synth));
+    for (int e = 0; e < 4; ++e) a.fetch(1, e);
+    a.fetch(1, 0);  // touch e0 -> LRU order: e1 e2 e3 e0
+    auto o = a.lru_order();
+    CHECK(o.size() == 4 && o[0].second == 1 && o[1].second == 2 && o[2].second == 3 && o[3].second == 0);
+    a.fetch(1, 4);  // evicts the oldest: e1
+    CHECK(!a.resident(1, 1));
+    CHECK(a.resident(1, 0) && a.resident(1, 2) && a.resident(1, 3) && a.resident(1, 4));
+    a.fetch(1, 5);  // next oldest: e2
+    CHECK(!a.resident(1, 2) && a.resident(1, 3));
+    CHECK(a.stats().evictions == 2);
+    // the re-fetched evictee comes back with correct bytes
+    CHECK(bytes_match(s, 1, 1, a.fetch(1, 1)));
+    CHECK(!a.resident(1, 3));  // ...and evicted e3, now the oldest
+}
+
+static void test_arena_pins() {
+    const Synth& s = *g_s;
+    ExpertArena a(cfg_slots(s, 3), resolver(s), std::make_shared<PreadReader>(g_synth));
+    const uint8_t* pinned = a.fetch(9, 0, /*pin=*/true);
+    for (int e = 1; e < 8; ++e) a.fetch(9, e);
+    CHECK(a.resident(9, 0));                 // oldest, but pinned: never evicted
+    CHECK(a.fetch(9, 0) == pinned);
+    CHECK(a.fetch(9, 10, true) && a.fetch(9, 11, true));
+    CHECK(a.fetch(9, 1) == nullptr);         // every slot pinned -> exhausted
+    CHECK(a.stats().exhausted == 1);
+    a.release(9, 10);
+    CHECK(bytes_match(s, 9, 1, a.fetch(9, 1)));  // evicts the one released slot
+    CHECK(!a.resident(9, 10) && a.resident(9, 0) && a.resident(9, 11));
+    a.release_all();
+    for (int e = 2; e < 5; ++e) a.fetch(9, e);
+    CHECK(!a.resident(9, 0));                // unpinned -> evictable again
+}
+
+static void test_arena_prefetch_sync() {
+    const Synth& s = *g_s;
+    ExpertArena a(cfg_slots(s, 8), resolver(s), std::make_shared<PreadReader>(g_synth));
+    CHECK(a.next_moe_layer(1) == 5 && a.next_moe_layer(5) == 9 && a.next_moe_layer(9) == -1);
+    CHECK(a.next_moe_layer(3) == 5);  // from a non-MoE layer: next MoE layer
+    // layer 1 computing with experts {0,1}; lookahead says layer 5 wants {2,3,4}
+    a.fetch(1, 0, true);
+    a.fetch(1, 1, true);
+    size_t issued = a.prefetch_next_layer(1, {2, 3, 4});
+    CHECK(issued == 3);
+    CHECK(a.resident(5, 2) && a.resident(5, 3) && a.resident(5, 4));  // warmed
+    CHECK(!a.resident(1, 2));  // the prefetch targets the NEXT layer, not this one
+    a.release_all();
+    ArenaStats before = a.stats();
+    for (int e : {2, 3, 4}) CHECK(bytes_match(s, 5, e, a.fetch(5, e)));
+    ArenaStats after = a.stats();
+    CHECK(after.misses == before.misses);  // all hits
+    CHECK(after.prefetch_hits == 3);
+    CHECK(a.prefetch_next_layer(5, {2, 3}) == 2);  // layer 9 {2,3}
+    CHECK(a.prefetch_next_layer(5, {2, 3}) == 0);  // already resident: touched only
+    CHECK(a.stats().prefetch_resident == 2);
+    CHECK(a.prefetch_next_layer(9, {0}) == 0);     // last MoE layer: no-op
+    CHECK(a.prefetch(5, {99}) == 0 && a.stats().prefetch_skipped == 1);  // unknown expert
+}
+
+static void test_arena_prefetch_guards() {
+    // 4 slots; 2 pinned by the current layer; prefetch 5 -> only 2 can land, and
+    // the prefetch must not evict its own just-issued slots nor the pinned ones.
+    const Synth& s = *g_s;
+    ExpertArena a(cfg_slots(s, 4), resolver(s), std::make_shared<PreadReader>(g_synth));
+    const uint8_t* p0 = a.fetch(1, 0, true);
+    const uint8_t* p1 = a.fetch(1, 1, true);
+    size_t issued = a.prefetch_next_layer(1, {0, 1, 2, 3, 4});
+    CHECK(issued == 2);
+    CHECK(a.resident(5, 0) && a.resident(5, 1));
+    CHECK(!a.resident(5, 2) && !a.resident(5, 3) && !a.resident(5, 4));
+    CHECK(a.stats().prefetch_skipped == 3);
+    CHECK(a.fetch(1, 0) == p0 && a.fetch(1, 1) == p1 && bytes_match(s, 1, 0, p0) && bytes_match(s, 1, 1, p1));
+}
+
+static void test_arena_async() {
+    const Synth& s = *g_s;
+    auto rd = std::make_shared<ThreadedPreadReader>(g_synth, 3);
+    ExpertArena a(cfg_slots(s, 8), resolver(s), rd);
+    size_t issued = a.prefetch_next_layer(1, {0, 1, 2, 3, 4, 5});
+    CHECK(issued == 6);
+    // fetch blocks only until that slot lands, then returns the exact bytes
+    for (int e : {5, 0, 3}) CHECK(bytes_match(s, 5, e, a.fetch(5, e)));
+    // try_fetch: non-blocking poll; starts the read on a miss
+    const uint8_t* p = a.try_fetch(9, 7);
+    CHECK(p == nullptr);
+    int spins = 0;
+    while (!(p = a.try_fetch(9, 7)) && spins < 100000) { ++spins; std::this_thread::yield(); }
+    CHECK(bytes_match(s, 9, 7, p));
+    a.wait_idle();
+    for (int e : {1, 2, 4}) CHECK(a.resident(5, e));
+    CHECK(a.stats().prefetch_hits == 3);  // fetches of 5,0,3; resident() is not a use
+}
+
+static void test_arena_io_errors() {
+    Synth bad = *g_s;
+    bad.spans[{9, 50}] = {bad.file_size - 100, 1000};  // runs past EOF
+    bad.spans[{9, 51}] = {0, 20000};                   // larger than a slot
+    ExpertArena a(cfg_slots(bad, 4), resolver(bad), std::make_shared<PreadReader>(g_synth));
+    size_t used0 = a.used_slots();
+    CHECK(a.fetch(9, 50) == nullptr);
+    CHECK(a.stats().io_errors == 1);
+    CHECK(a.used_slots() == used0);       // failed slot returned to the free list
+    CHECK(!a.resident(9, 50) && !a.loading(9, 50));
+    CHECK(a.fetch(9, 51) == nullptr);     // oversize span rejected up front
+    CHECK(a.fetch(9, 999) == nullptr);    // unknown expert
+    CHECK(bytes_match(bad, 9, 3, a.fetch(9, 3)));  // arena still healthy
+    // async path: failure arrives via the completion callback on a worker thread
+    ExpertArena b(cfg_slots(bad, 4), resolver(bad), std::make_shared<ThreadedPreadReader>(g_synth, 2));
+    CHECK(b.prefetch(9, {50}) == 1);  // nobody waiting: slot freed by complete()
+    b.wait_idle();
+    CHECK(b.stats().io_errors == 1 && b.used_slots() == 0);
+    CHECK(b.fetch(9, 50, true) == nullptr);  // a blocked fetch() waiter: slot freed by the waiter
+    CHECK(b.stats().io_errors == 2 && b.used_slots() == 0 && !b.loading(9, 50));
+}
+
+static void test_arena_decode_sim() {
+    // Mini decode loop wiring router + arena: per MoE layer, route (synthetic
+    // logits, n=24, k=3), fetch+pin the selection, prefetch the next layer's
+    // predicted selection, "compute" (verify bytes), release. 4 client threads
+    // hammer the same arena concurrently through a 3-thread async reader.
+    const Synth& s = *g_s;
+    auto rd = std::make_shared<ThreadedPreadReader>(g_synth, 3);
+    // 32 slots for 72 experts: forces eviction, yet 4 threads x (3 pinned + 3
+    // prefetching) + 4 blocking misses = 28 < 32 can never exhaust it.
+    ExpertArena a(cfg_slots(s, 32), resolver(s), rd);
+    std::atomic<int> bad{0}, null_ptrs{0};
+    auto client = [&](int seed) {
+        std::mt19937 rng(seed);
+        std::normal_distribution<float> lg(0.0f, 1.5f);
+        auto route_layer = [&](std::vector<float>& logits) {
+            for (auto& v : logits) v = lg(rng);
+            std::vector<int> ids;
+            for (auto& p : router::select_experts_f32(logits.data(), nullptr, s.experts, 3)) ids.push_back(p.first);
+            return ids;
+        };
+        std::vector<float> logits(s.experts);
+        for (int tok = 0; tok < 60; ++tok) {
+            std::vector<int> cur = route_layer(logits);
+            for (size_t li = 0; li < s.layers.size(); ++li) {
+                int L = s.layers[li];
+                std::vector<int> next = route_layer(logits);  // stand-in for the lookahead predictor
+                std::vector<const uint8_t*> ptrs;
+                for (int e : cur) ptrs.push_back(a.fetch(L, e, true));
+                a.prefetch_next_layer(L, next);
+                for (size_t j = 0; j < cur.size(); ++j) {
+                    if (!ptrs[j]) { ++null_ptrs; continue; }
+                    if (!bytes_match(s, L, cur[j], ptrs[j])) ++bad;
+                }
+                for (int e : cur) a.release(L, e);
+                cur = next;
+            }
+        }
+    };
+    std::vector<std::thread> th;
+    for (int i = 0; i < 4; ++i) th.emplace_back(client, 100 + i);
+    for (auto& t : th) t.join();
+    a.wait_idle();
+    ArenaStats st = a.stats();
+    CHECK(bad == 0);
+    CHECK(null_ptrs == 0);
+    CHECK(st.exhausted == 0);
+    CHECK(st.io_errors == 0);
+    CHECK(a.used_slots() <= a.slot_count());
+    CHECK(a.check_invariants().empty());
+    std::printf("       4 threads x 60 tok x 3 layers: hits %llu misses %llu prefetch issued %llu / hit %llu, "
+                "evictions %llu, %.1f KB read\n",
+                (unsigned long long)st.hits, (unsigned long long)st.misses, (unsigned long long)st.prefetch_issued,
+                (unsigned long long)st.prefetch_hits, (unsigned long long)st.evictions, st.bytes_read / 1024.0);
+}
+
+static void test_arena_release_all_race() {
+    // release_all() while other threads sit blocked in fetch() on Loading slots:
+    // caller pins and the internal waiter hold must stay separate (a shared
+    // counter went negative here). Unpinned fetches; content checked only via
+    // pinned re-fetch at the end, since an unpinned pointer may be recycled.
+    const Synth& s = *g_s;
+    ExpertArena a(cfg_slots(s, 8), resolver(s), std::make_shared<ThreadedPreadReader>(g_synth, 2));
+    std::atomic<bool> stop{false};
+    std::atomic<int> nulls{0};
+    std::thread rel([&] { while (!stop) { a.release_all(); std::this_thread::yield(); } });
+    std::vector<std::thread> th;
+    for (int t = 0; t < 3; ++t)
+        th.emplace_back([&, t] {
+            std::mt19937 rng(t);
+            for (int i = 0; i < 3000; ++i) {
+                int L = s.layers[rng() % 3], e = static_cast<int>(rng() % s.experts);
+                if (rng() % 4 == 0) a.prefetch(L, {e, (e + 1) % s.experts});
+                else if (!a.fetch(L, e, rng() % 2 == 0)) ++nulls;
+            }
+        });
+    for (auto& x : th) x.join();
+    stop = true;
+    rel.join();
+    a.wait_idle();
+    std::string inv = a.check_invariants();
+    CHECK(inv.empty());
+    if (!inv.empty()) std::printf("       invariant: %s\n", inv.c_str());
+    a.release_all();
+    for (int e = 0; e < 8; ++e) CHECK(bytes_match(s, 9, e, a.fetch(9, e, true)));
+    CHECK(a.check_invariants().empty());
+    std::printf("       3 fetch threads x 3000 ops vs release_all spinner: %d exhausted fetches, invariants %s\n",
+                nulls.load(), inv.empty() ? "ok" : "BROKEN");
+}
+
+// Reader whose completions fire only when the test says so (deterministic IO timing).
+struct GatedReader : ExpertReader {
+    PreadReader inner;
+    std::mutex m;
+    struct J { uint64_t off, n; uint8_t* dst; Done done; };
+    std::vector<J> q;
+    explicit GatedReader(const std::string& path) : inner(path) {}
+    bool read(uint64_t off, uint64_t n, uint8_t* dst) override { return inner.read(off, n, dst); }
+    void read_async(uint64_t off, uint64_t n, uint8_t* dst, Done done) override {
+        std::lock_guard<std::mutex> lk(m);
+        q.push_back({off, n, dst, std::move(done)});
+    }
+    size_t pending() { std::lock_guard<std::mutex> lk(m); return q.size(); }
+    void fire_all() {
+        std::vector<J> jobs;
+        { std::lock_guard<std::mutex> lk(m); jobs.swap(q); }
+        for (auto& j : jobs) j.done(inner.read(j.off, j.n, j.dst));
+    }
+};
+
+static void test_arena_release_all_vs_waiter() {
+    // Targeted regression: a fetch() blocked on a Loading slot; the read
+    // completes and release_all() races the waiter's wake-up. The internal
+    // waiter hold must be independent of caller pins: with one shared counter,
+    // release_all() zeroed it and the waiter's own decrement drove it to -1
+    // (pre-fix code: 400/400 iterations broken). Unpinned fetches, so the check
+    // is sound whichever thread wins the lock. (A pinned variant cannot be
+    // judged from outside: if fetch() returns first, release_all() may legally
+    // drop that pin.)
+    const Synth& s = *g_s;
+    auto gr = std::make_shared<GatedReader>(g_synth);
+    ExpertArena a(cfg_slots(s, 4), resolver(s), gr);
+    int broken = 0, bad_bytes = 0;
+    for (int it = 0; it < 400; ++it) {
+        int L = s.layers[it % 3], e = (it / 3) % s.experts;  // 72 keys through 4 slots: always a miss
+        const uint8_t* p = nullptr;
+        std::thread t([&] { p = a.fetch(L, e); });
+        while (gr->pending() == 0) std::this_thread::yield();
+        gr->fire_all();
+        a.release_all();  // usually lands before the waiter wakes up
+        t.join();
+        if (!bytes_match(s, L, e, p)) ++bad_bytes;  // single client: nothing can evict it yet
+        if (!a.check_invariants().empty()) ++broken;
+    }
+    CHECK(broken == 0);
+    CHECK(bad_bytes == 0);
+    std::printf("       400 gated completions raced with release_all: invariant breaks %d, bad bytes %d\n", broken,
+                bad_bytes);
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        std::fprintf(stderr, "usage: test_router_arena <router_golden.txt> <synthetic experts file>\n");
+        return 2;
+    }
+    g_golden = argv[1];
+    g_synth = argv[2];
+    Synth synth = make_synth(g_synth);
+    g_s = &synth;
+    std::printf("synthetic experts file: %s (%llu bytes, %zu experts)\n", g_synth.c_str(),
+                (unsigned long long)synth.file_size, synth.spans.size());
+
+    std::printf("-- router --\n");
+    run("bf16 helpers (exact decode, RNE encode, unaligned loads)", test_bf16_helpers);
+    run("golden replay vs Python oracle", test_golden_replay);
+    run("top-k vs brute force (random rows)", test_brute_force);
+    run("bias added in score space (vs logit space)", test_bias_in_score_space);
+    run("determinism, tie-break, edge cases", test_determinism_and_edges);
+    run("bf16 rounding tolerated", test_bf16_rounding_tolerance);
+    std::printf("-- arena --\n");
+    run("budget respected, page-aligned slots", test_arena_budget);
+    run("miss -> exact file bytes; hit -> same pointer", test_arena_miss_hit);
+    run("LRU evicts oldest", test_arena_lru);
+    run("pins block eviction; exhaustion", test_arena_pins);
+    run("prefetch_next_layer warms next layer (sync)", test_arena_prefetch_sync);
+    run("prefetch respects pins, no self-eviction", test_arena_prefetch_guards);
+    run("async reader: prefetch + fetch/try_fetch", test_arena_async);
+    run("IO errors / unknown / oversize experts", test_arena_io_errors);
+    run("decode sim: router+arena, 4 threads, async IO", test_arena_decode_sim);
+    run("release_all vs blocked fetch(): gated completion", test_arena_release_all_vs_waiter);
+    run("release_all spinner vs 3 fetch threads; invariants", test_arena_release_all_race);
+
+    std::printf("%d/%d tests passed, %d checks, %d failed checks\n", g_tests - g_tests_failed, g_tests, g_checks,
+                g_fail);
+    return g_fail ? 1 : 0;
+}
