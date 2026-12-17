@@ -96,6 +96,40 @@ def load_jsonl(path):
     return rows, bad
 
 
+# layer / kernel events (the bulk of a debug log) are kept as compact tuples, not dicts:
+#   layer  (t, phase_group, kind, id, us)        kernel  (t, phase_group, name, kind, id, us)
+def load_events(path):
+    events, layers, kernels, bad = [], [], [], 0
+    try:
+        f = open(path, encoding="utf-8", errors="replace")
+    except OSError:
+        return events, layers, kernels, 0
+    with f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                bad += 1
+                continue
+            ev = e.get("ev")
+            if ev == "layer":
+                layers.append((e.get("t", 0), phase_group(e.get("phase")), e.get("kind"), e.get("id"), e.get("us", 0)))
+            elif ev == "kernel":
+                kernels.append((e.get("t", 0), phase_group(e.get("phase")), e.get("name"), e.get("kind"), e.get("id"), e.get("us", 0)))
+            else:
+                events.append(e)
+    return events, layers, kernels, bad
+
+
+def quarters(seq):
+    """Split into 4 contiguous parts on i*n//4 boundaries (no remainder dropped)."""
+    n = len(seq)
+    return [seq[i * n // 4:(i + 1) * n // 4] for i in range(4) if (i + 1) * n // 4 > i * n // 4]
+
+
 def read_text(path, limit=None):
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -144,8 +178,7 @@ def phase_group(p):
 # ----------------------------------------------------------------------------- main
 def build(run_dir):
     P = lambda n: os.path.join(run_dir, n)  # noqa: E731
-    events, bad_lines = load_jsonl(P("events.jsonl"))
-    events = events or []
+    events, layers, kernels, bad_lines = load_events(P("events.jsonl"))
     stdout_txt = read_text(P("stdout.txt"))
     stderr_txt = read_text(P("stderr.txt"))
     pre = load_json(P("preflight.json")) or {}
@@ -163,8 +196,6 @@ def build(run_dir):
     init = (by.get("init") or [{}])[0]
     wall0 = log_open.get("wall_epoch_us")
     tokens = by.get("token", [])
-    layers = by.get("layer", [])
-    kernels = by.get("kernel", [])
     warns = by.get("warn", [])
     errors = by.get("error", [])
     phases = by.get("phase", [])
@@ -177,7 +208,10 @@ def build(run_dir):
       "Times: µs in the log, ms here unless noted. Percentiles are nearest-rank.\n")
 
     # ---------------------------------------------------------------- derived quantities
-    step_ms = [t.get("us_per_tok", t.get("us", 0)) / 1e3 for t in tokens]
+    # Stutter is judged on RAW step time: with MTP a step costs ~the same whether it emits 1 or
+    # 4 tokens, so per-token time would rank low-acceptance steps as "stalls".
+    step_ms = [t.get("us", 0) / 1e3 for t in tokens]
+    tok_ms = [t.get("us_per_tok", t.get("us", 0)) / 1e3 for t in tokens]
     p50 = pct(step_ms, 50)
     p99 = pct(step_ms, 99)
     hits = sum(t.get("arena", {}).get("hits", 0) for t in tokens)
@@ -203,7 +237,7 @@ def build(run_dir):
     if errors:
         flags.append(f"{len(errors)} error event(s)")
     if p50 and p99 and p99 > 2.0 * p50:
-        flags.append(f"stutter: p99/p50 = {p99 / p50:.1f}x")
+        flags.append(f"stutter: step p99/p50 = {p99 / p50:.1f}x")
     if summary.get("slow_steps"):
         flags.append(f"{summary.get('slow_steps')} slow step(s) flagged by the engine")
     if flagged:
@@ -219,7 +253,8 @@ def build(run_dir):
         ["exit code", exit_code if exit_code is not None else "n/a"],
         ["generated tokens", summary.get("generated_tokens", len(tokens) and sum(t.get("emitted", 1) for t in tokens))],
         ["decode tok/s", fmt(summary.get("decode_tok_s"))],
-        ["ms/token p50 / p99 / max", f"{fmt(p50)} / {fmt(p99)} / {fmt(max(step_ms) if step_ms else None)}"],
+        ["ms/step p50 / p99 / max", f"{fmt(p50)} / {fmt(p99)} / {fmt(max(step_ms) if step_ms else None)}"],
+        ["ms/token p50 / p99", f"{fmt(pct(tok_ms, 50))} / {fmt(pct(tok_ms, 99))}"],
         ["arena hit-rate (run)", fmt(100 * run_hit, 1, "%") if run_hit is not None else "n/a"],
         ["MTP acceptance", fmt((summary.get("mtp") or {}).get("acceptance"), 3) if (summary.get("mtp") or {}).get("enabled") else "off"],
         ["min memory free", fmt(min(free), 0, "%") if free else "n/a"],
@@ -237,8 +272,9 @@ def build(run_dir):
         ["log level", log_open.get("level", "n/a")],
         ["started (wall)", harness.get("start_iso", "n/a")],
         ["wall time", fmt((summary.get("wall_ms") or 0) / 1e3, 2, " s") if summary.get("wall_ms") else "n/a"],
-        ["events", f"{len(events)} parsed, {bad_lines} unparseable line(s)"],
-        ["event counts", ", ".join(f"{k} {len(v)}" for k, v in sorted(by.items()))],
+        ["events", f"{len(events) + len(layers) + len(kernels)} parsed, {bad_lines} unparseable line(s)"],
+        ["event counts", ", ".join(f"{k} {n}" for k, n in sorted({**{k: len(v) for k, v in by.items()},
+                                                                  "layer": len(layers), "kernel": len(kernels)}.items()) if n)],
     ]
     if summary.get("error"):
         rows.append(["error", summary["error"]])
@@ -320,14 +356,18 @@ def build(run_dir):
     w("")
     if step_ms:
         c, a, b, d, mx, mean, _ = stats_row(step_ms)
+        w("Per-step latency (`token.us`, raw step wall time: the stutter metric):\n")
+        w(table(["steps", "p50 ms", "p95 ms", "p99 ms", "max ms", "mean ms", "p99/p50"],
+                [[c, fmt(a), fmt(b), fmt(d), fmt(mx), fmt(mean), fmt(d / a if a else None)]]))
+        w("")
+        c, a, b, d, mx, mean, _ = stats_row(tok_ms)
         w("Per-token latency over decode steps (`token.us_per_tok`):\n")
         w(table(["steps", "p50 ms", "p95 ms", "p99 ms", "max ms", "mean ms", "p99/p50"],
                 [[c, fmt(a), fmt(b), fmt(d), fmt(mx), fmt(mean), fmt(d / a if a else None)]]))
         # quartile drift: is it getting slower over the run?
-        q = max(1, len(step_ms) // 4)
-        segs = [step_ms[i:i + q] for i in range(0, len(step_ms), q)][:4]
+        segs = quarters(step_ms)
         w("")
-        w("Drift across the run (steps split in quarters):\n")
+        w("Drift across the run (step ms, steps split in quarters):\n")
         w(table(["quarter", "steps", "p50 ms", "p99 ms"], [[i + 1, len(s), fmt(pct(s, 50)), fmt(pct(s, 99))] for i, s in enumerate(segs)]))
     else:
         w("No decode steps recorded.")
@@ -346,17 +386,17 @@ def build(run_dir):
             wall = (wall0 + t_us) / 1e6
             return min(samples, key=lambda s: abs(s.get("wall", 0) - wall))
 
-        layer_ts = sorted(layers, key=lambda e: e["t"])
-        kern_ts = sorted(kernels, key=lambda e: e["t"])
-        lt = [e["t"] for e in layer_ts]
-        kt = [e["t"] for e in kern_ts]
+        layer_ts = sorted(layers)
+        kern_ts = sorted(kernels)
+        lt = [e[0] for e in layer_ts]
+        kt = [e[0] for e in kern_ts]
 
         def slowest_in(arr, keys, lo, hi):
             i, j = bisect.bisect_right(keys, lo), bisect.bisect_right(keys, hi)
-            return max(arr[i:j], key=lambda e: e.get("us", 0)) if j > i else None
+            return max(arr[i:j], key=lambda e: e[-1]) if j > i else None
 
         med = pct(step_ms, 50) or 0
-        ranked = sorted(tokens, key=lambda t: -t.get("us_per_tok", 0))[:10]
+        ranked = sorted(tokens, key=lambda t: -t.get("us", 0))[:10]
         rows = []
         for t in ranked:
             lo, hi = window(t)
@@ -366,10 +406,10 @@ def build(run_dir):
             a = t.get("arena", {})
             rows.append([
                 t.get("step"), t.get("pos"), t.get("emitted"), fmt(t.get("us", 0) / 1e3), fmt(t.get("us_per_tok", 0) / 1e3),
-                fmt(t.get("us_per_tok", 0) / 1e3 / med, 1, "x") if med else "n/a",
+                fmt(t.get("us", 0) / 1e3 / med, 1, "x") if med else "n/a",
                 a.get("misses", 0), fmt(mb(a.get("read_bytes", 0)), 2), a.get("evict", 0),
-                f"{sl['kind']}:{sl['id']} {sl['us'] / 1e3:.2f}" if sl else "n/a",
-                f"{sk['name']}@{sk['kind']}:{sk['id']} {sk['us'] / 1e3:.2f}" if sk else "n/a",
+                f"{sl[2]}:{sl[3]} {sl[4] / 1e3:.2f}" if sl else "n/a",
+                f"{sk[2]}@{sk[3]}:{sk[4]} {sk[5] / 1e3:.2f}" if sk else "n/a",
                 fmt(sm.get("mem_free_pct"), 0, "%") if sm else "n/a",
                 fmt(sm.get("swap_used_mb"), 0) if sm else "n/a",
                 fmt(t["t"] / 1e6, 2),
@@ -377,7 +417,9 @@ def build(run_dir):
         w(table(["step", "pos", "emitted", "step ms", "ms/tok", "x median", "arena misses", "read MB", "evict",
                  "slowest layer (ms)", "slowest kernel (ms)", "mem free", "swap MB", "t (s)"], rows))
         w("")
-        w("Read: `x median` is the stutter factor. Misses/read MB high => expert streaming (NVMe/arena). "
+        w("Ranked by raw step time (`step ms`); `x median` is the stutter factor against the median step. "
+          "With MTP a step emits 1..4 tokens (`emitted`), so compare steps, not ms/tok. "
+          "Read: `x median` is the stutter factor. Misses/read MB high => expert streaming (NVMe/arena). "
           "Misses ~0 but slow => compute or the system (compare mem free / swap and the timeline in section 11).")
     else:
         w("No decode steps recorded.")
@@ -388,7 +430,7 @@ def build(run_dir):
     if layers:
         g = defaultdict(list)
         for e in layers:
-            g[(phase_group(e.get("phase")), e.get("kind"))].append(e.get("us", 0) / 1e3)
+            g[(e[1], e[2])].append(e[4] / 1e3)
         rows = []
         for (ph, k), v in sorted(g.items()):
             c, a, b, d, mx, mean, tot = stats_row(v)
@@ -398,8 +440,8 @@ def build(run_dir):
         w("")
         g2 = defaultdict(list)
         for e in layers:
-            if phase_group(e.get("phase")) == "generate":
-                g2[(e.get("kind"), e.get("id"))].append(e.get("us", 0) / 1e3)
+            if e[1] == "generate":
+                g2[(e[2], e[3])].append(e[4] / 1e3)
         rows = []
         for (k, i), v in sorted(g2.items(), key=lambda kv: -(pct(kv[1], 99) or 0)):
             c, a, b, d, mx, mean, tot = stats_row(v)
@@ -418,7 +460,7 @@ def build(run_dir):
     if kernels:
         g = defaultdict(list)
         for e in kernels:
-            g[(phase_group(e.get("phase")), e.get("name"))].append(e.get("us", 0) / 1e3)
+            g[(e[1], e[2])].append(e[5] / 1e3)
         grand = sum(sum(v) for v in g.values()) or 1.0
         rows = []
         for (ph, n), v in sorted(g.items(), key=lambda kv: (kv[0][0], -sum(kv[1]))):
@@ -445,8 +487,7 @@ def build(run_dir):
             ["io errors / exhausted", f"{s_arena.get('io_errors', 'n/a')} / {s_arena.get('exhausted', 'n/a')}"],
         ]))
         if tokens:
-            q = max(1, len(tokens) // 4)
-            segs = [tokens[i:i + q] for i in range(0, len(tokens), q)][:4]
+            segs = quarters(tokens)
             rows = []
             for i, s in enumerate(segs):
                 h = sum(t.get("arena", {}).get("hits", 0) for t in s)
@@ -539,8 +580,9 @@ def build(run_dir):
           f"({fmt(swap_pre, 1)} -> {fmt(swap_post, 1)} MB)")
         w("")
         step = max(1, len(samples) // 30)
-        t0 = samples[0].get("wall", 0)
-        w("Timeline (downsampled to <= 30 rows):\n")
+        t0 = wall0 / 1e6 if wall0 is not None else samples[0].get("wall", 0)
+        w("Timeline (downsampled to <= 30 rows; t on the same clock as the event log, i.e. comparable with "
+          "section 5 and 12; negative = before the engine started):\n")
         w(table(["t (s)", "free %", "level", "swap MB", "compressor MB", "nemo RSS MB"],
                 [[fmt(s.get("wall", 0) - t0, 1), s.get("mem_free_pct", "n/a"), s.get("pressure_level", "n/a"),
                   fmt(s.get("swap_used_mb"), 0), fmt((s.get("vm", {}).get("compressor_pages") or 0) * pgsz / 1e6, 0),

@@ -247,7 +247,33 @@ def test_errors():
     err = [e for e in evs if e["ev"] == "error"]
     CHECK(len(err) == 1 and err[0]["ctx"].get("phase") in ("verify", "decode", "draft", "commit"), "capacity: error ctx.phase")
     CHECK(any(e["ev"] == "warn" and "--ctx" in e["msg"] for e in evs), "capacity: pre-run budget warning")
-    print(f"    errors: missing-dir / usage / empty-dir / capacity-after-{s.get('generated_tokens')}-tokens all summarised")
+    # e. I/O failure INSIDE a layer: a copy of the synthetic model whose manifest points layer
+    #    21's expert spans past the end of experts.bin (WeightStore does not validate
+    #    expert_ranges) -> the arena read fails in MoE layer 21; the error context must name
+    #    that layer (not -1 / none).
+    trunc = out("badspan_model")
+    os.makedirs(trunc, exist_ok=True)
+    for f in os.listdir(cpu_model()):
+        with open(os.path.join(cpu_model(), f), "rb") as src:
+            data = src.read()
+        if f == "manifest.json":
+            m = json.loads(data)
+            for r in m["expert_ranges"]["21"].values():
+                r["off"] += 1 << 30
+            data = json.dumps(m).encode()
+        with open(os.path.join(trunc, f), "wb") as dst:
+            dst.write(data)
+    log = out("err_io.jsonl")
+    rc, so, se = run([ARGS.nemo, "bench", "--weights-dir", trunc, "--tokens", "4", "--prompt", "8", "--io-threads", "0",
+                      "--log-file", log] + SMALL)
+    s2 = last_json(so)
+    CHECK(rc == 1 and "arena fetch failed" in s2.get("error", ""), f"bad span: arena error ({s2.get('error')})")
+    err = [e for e in read_log(log) if e["ev"] == "error"]
+    CHECK(err and err[0]["ctx"].get("layer_kind") == "moe" and err[0]["ctx"].get("layer", -1) >= 0,
+          f"bad span: error ctx names the MoE layer ({err and err[0]['ctx']})")
+    CHECK(err and err[0]["ctx"].get("layer") == 21, "bad span: failing layer is 21")
+    print(f"    errors: missing-dir / usage / empty-dir / capacity-after-{s.get('generated_tokens')}-tokens / "
+          f"in-layer IO error @{err and err[0]['ctx'].get('layer_kind')}:{err and err[0]['ctx'].get('layer')} all summarised")
 
 
 def test_signals():
@@ -262,6 +288,22 @@ def test_signals():
     s = last_json(so)
     CHECK(p.returncode == 130 and s and s["status"] == "interrupted", f"SIGINT: rc 130 + interrupted (rc {p.returncode})")
     CHECK(read_log(log)[-1]["ev"] == "summary", "SIGINT: log closed by summary")
+    # SIGINT during a long prefill: interrupted at the next forward boundary, not after it
+    log = out("sigint_prefill.jsonl")
+    p = subprocess.Popen([ARGS.nemo, "bench", "--weights-dir", cpu_model(), "--tokens", "4", "--prompt", "150000",
+                          "--ctx", "160000", "--chunk", "16", "--arena-mb", "1", "--log-file", log],
+                         stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    time.sleep(1.0)
+    t0 = time.time()
+    p.send_signal(signal.SIGINT)
+    so, _ = p.communicate(timeout=60)
+    s = last_json(so)
+    evs = read_log(log)
+    w = [e for e in evs if e["ev"] == "warn" and "interrupted" in e["msg"]]
+    CHECK(p.returncode == 130 and s and s["status"] == "interrupted", f"SIGINT in prefill: rc 130 + interrupted (rc {p.returncode})")
+    CHECK(w and w[0]["ctx"].get("phase") == "prefill", "SIGINT in prefill: phase prefill recorded")
+    CHECK(time.time() - t0 < 5.0, "SIGINT in prefill: stopped promptly")
+    CHECK(evs[-1]["ev"] == "summary", "SIGINT in prefill: log closed by summary")
     # SIGSEGV -> crash record (stdout JSON + error line in the log), process dies by the signal
     log = out("crash.jsonl")
     p = subprocess.Popen([ARGS.nemo, "bench", "--weights-dir", cpu_model(), "--tokens", "100000", "--prompt", "16",
@@ -346,12 +388,12 @@ def check_summary_md(md, where, expect_tokens=True):
         n7 = check_percentile_tables(md, "## 7. Latency percentiles per kernel")
         n4 = check_percentile_tables(md, "## 4. Throughput and per-token latency")
         CHECK(n6 > 5 and n4 >= 1, f"{where}: layer/step percentile rows present ({n6}, {n4})")
-        top = [t for t in tables(section(md, "## 5. Top-10 slowest steps")) if "ms/tok" in t[0]]
+        top = [t for t in tables(section(md, "## 5. Top-10 slowest steps")) if "step ms" in t[0]]
         CHECK(top and 1 <= len(top[0][1]) <= 10, f"{where}: top-10 table has 1..10 rows")
         if top:
-            i = top[0][0].index("ms/tok")
+            i = top[0][0].index("step ms")
             v = [num(r[i]) for r in top[0][1]]
-            CHECK(v == sorted(v, reverse=True), f"{where}: top-10 sorted by ms/token desc")
+            CHECK(v == sorted(v, reverse=True), f"{where}: top-10 sorted by raw step ms desc")
         ar = section(md, "## 8. Expert arena")
         m = re.search(r"hit-rate over the run \(prefill \+ decode\) \| ([0-9.]+)%", ar)
         CHECK(m and 0.0 <= float(m.group(1)) <= 100.0, f"{where}: arena hit-rate within 0..100% ({m and m.group(1)})")
@@ -429,6 +471,30 @@ def test_harness_chat_and_error():
         CHECK("run status **error**" in md, "harness error: verdict flags the error")
 
 
+def test_harness_killed():
+    logs = out("logs_killed")
+    h = subprocess.Popen(["bash", os.path.join(ROOT, "tools", "live_diag.sh"), "--weights-dir", cpu_model(), "--backend", "cpu",
+                          "--interval", "1", "--tokens", "100000", "--prompt", "16", "--out", logs, "--nemo", ARGS.nemo,
+                          "--no-build", "--", "--ctx", "200000", "--arena-mb", "1"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    samples = None
+    for _ in range(100):
+        time.sleep(0.2)
+        got = glob.glob(os.path.join(logs, "*", "samples.jsonl"))
+        if got and os.path.getsize(got[0]) > 0:
+            samples = got[0]
+            break
+    CHECK(samples is not None, "killed harness: sampler started")
+    h.kill()                                    # SIGKILL: no trap can run
+    h.wait()
+    rd = os.path.dirname(samples) if samples else ""
+    subprocess.run(["pkill", "-f", f"--log-file {rd}/events.jsonl"], capture_output=True)   # the engine (own process)
+    time.sleep(2.5)                             # > interval: an orphaned sampler would append again
+    n0 = os.path.getsize(samples) if samples else 0
+    time.sleep(2.5)
+    CHECK(samples and os.path.getsize(samples) == n0, "killed harness: the sampler exits instead of being orphaned")
+
+
 def test_metal():
     log = out("metal.jsonl")
     rc, so, se = run([ARGS.nemo, "bench", "--backend", "metal", "--weights-dir", metal_model(), "--tokens", "12", "--prompt", "24",
@@ -481,13 +547,34 @@ def test_summarizer_math():
     run([sys.executable, "-I", os.path.join(ROOT, "tools", "diag_summary.py"), rd])
     md = open(os.path.join(rd, "DIAGNOSTIC_SUMMARY.md")).read()
     CHECK("| 100 | 50.00 | 95.00 | 99.00 | 100.00 |" in md, "nearest-rank p50/p95/p99/max of 1..100 ms")
-    top = [x for x in tables(section(md, "## 5. Top-10 slowest steps")) if "ms/tok" in x[0]][0]
+    top = [x for x in tables(section(md, "## 5. Top-10 slowest steps")) if "step ms" in x[0]][0]
     CHECK([int(r[0]) for r in top[1]] == list(range(100, 90, -1)), "top-10 = steps 100..91")
     CHECK(top[1][0][9].startswith("moe:7 1.00"), "top-10: slowest layer of the step attributed by time window")
     exp = 100.0 * hits / (hits + misses)
     CHECK(f"| hit-rate over the run (prefill + decode) | {exp:.1f}% |" in md, f"hit-rate {exp:.1f}%")
     CHECK("slow step" in section(md, "## 12. Warn / error inventory"), "warn inventoried")
     CHECK(diag_summary.pct([1, 2, 3, 4], 50) == 2 and diag_summary.pct([7], 99) == 7, "pct() nearest rank")
+    # MTP: equal-cost steps emitting 4 vs 1 tokens are NOT stutter; one 5x step IS, and ranks first.
+    rd = out("synthetic_mtp_log")
+    os.makedirs(rd, exist_ok=True)
+    evs = [{"t": 0, "ev": "log_open", "lvl": "info", "schema": "nemo-diag-v1", "wall_epoch_us": 1, "argv": ["x"]}]
+    t = 0
+    for i in range(1, 8):
+        us = 50_000 if i == 5 else 10_000
+        em = 4 if i % 2 else 1
+        t += us
+        evs.append({"t": t, "ev": "token", "lvl": "info", "step": i, "pos": i, "emitted": em, "ids": [5] * em, "us": us,
+                    "us_per_tok": us / em, "arena": {}, "mtp": {"drafted": 3, "accepted": em - 1, "rejected": 4 - em}})
+    evs.append({"t": t + 1, "ev": "summary", "lvl": "info", "status": "ok", "exit_code": 0, "mtp": {"enabled": True}})
+    with open(os.path.join(rd, "events.jsonl"), "w") as f:
+        f.write("\n".join(json.dumps(e) for e in evs) + "\n")
+    run([sys.executable, "-I", os.path.join(ROOT, "tools", "diag_summary.py"), rd])
+    md = open(os.path.join(rd, "DIAGNOSTIC_SUMMARY.md")).read()
+    top = [x for x in tables(section(md, "## 5. Top-10 slowest steps")) if "step ms" in x[0]][0]
+    CHECK(top[1][0][0] == "5", f"MTP: the 5x step ranks first (got step {top[1][0][0]})")
+    CHECK(top[1][1][5] == "1.0x", "MTP: a 1-token step of median cost is 1.0x, not 4x")
+    drift = [x for x in tables(section(md, "## 4. Throughput and per-token latency")) if x[0][0] == "quarter"][0]
+    CHECK(sum(int(r[1]) for r in drift[1]) == 7, "quarter tables keep every step (7 = sum of quarters)")
 
 
 def main():
@@ -512,6 +599,7 @@ def main():
             ("summarizer: percentiles / top-10 / hit-rate math", test_summarizer_math),
             ("harness: live_diag.sh bench -> DIAGNOSTIC_SUMMARY.md", test_harness_bench),
             ("harness: chat piped + engine error path", test_harness_chat_and_error),
+            ("harness: kill -9 leaves no orphaned sampler", test_harness_killed),
             ("metal backend: kernel events + summary", test_metal),
         ]
     passed = 0

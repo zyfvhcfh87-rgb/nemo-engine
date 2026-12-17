@@ -99,15 +99,22 @@ public:
     void error(const std::string& msg, const Json& ctx = Json());
 
     int64_t now_us() const;
+    // Events are kept in memory until flush() (the driver calls it at step boundaries, so no
+    // disk write lands inside a timed layer); warn/error flush immediately. maybe_flush bounds
+    // the buffer during long prefills.
     void flush();
+    void maybe_flush(size_t limit);
     uint64_t n_warn() const { return n_warn_; }
     uint64_t n_error() const { return n_error_; }
     const std::string& path() const { return path_; }
-    // Raw fd of the log file (-1 if none), for the fatal-signal handler.
+    // Raw fd of the log file (-1 if none), for the fatal-signal handler (which appends after
+    // the last flush; events still pending in memory at a crash are lost -- at most one step).
     int fd() const;
 
 private:
     void emit_impl(Level l, const char* ev, const Json& fields, const std::string* msg, const Json* ctx);
+    void flush_locked();
+    std::string pending_;
     std::chrono::steady_clock::time_point t0_;
     int64_t wall0_us_ = 0;
     Level level_ = Level::Info;

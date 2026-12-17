@@ -196,24 +196,34 @@ const char* volatile g_phase = "startup";
 const char* g_cmd = "?";
 std::chrono::steady_clock::time_point g_t0;
 
+// Async-signal-safe: one complete JSON line appended to the log fd with write(2).
+void write_signal_record(const char* what, int sig) {
+    char buf[384];
+    const long long t = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - g_t0).count();
+    const int n = std::snprintf(buf, sizeof buf,
+                                "{\"t\":%lld,\"ev\":\"error\",\"lvl\":\"error\",\"msg\":\"%s %d\",\"ctx\":{\"phase\":\"%s\",\"signal\":%d}}\n",
+                                t, what, sig, g_phase, sig);
+    if (g_log_fd >= 0 && n > 0) (void)!write(g_log_fd, buf, size_t(n));
+}
+
 void on_stop(int sig) {
-    if (g_stop.fetch_add(1) > 0) {   // second signal: die now
+    if (g_stop.fetch_add(1) > 0) {   // second signal: record it, then die now
+        write_signal_record("second stop signal, exiting without summary: signal", sig);
         std::signal(sig, SIG_DFL);
         std::raise(sig);
     }
 }
 
-// Async-signal-safe-ish crash record: one error line in the log + the crash summary on
-// stdout, written with write(2) from fixed buffers. (fflush first: we are dying anyway.)
+// Crash record: one error line appended to the log (after its last flush -- events still
+// pending in memory, at most the current step, are lost) + the crash summary on stdout.
+// write(2) from a fixed buffer only: no stdio flush (its locks may be held by the crashed
+// thread). alarm(2) is a watchdog in case anything here still blocks. Runs on an alternate
+// stack, so a stack overflow is recorded too.
 void on_crash(int sig) {
-    std::fflush(nullptr);
-    char buf[512];
-    const long long t = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - g_t0).count();
-    int n = std::snprintf(buf, sizeof buf,
-                          "{\"t\":%lld,\"ev\":\"error\",\"lvl\":\"error\",\"msg\":\"fatal signal %d\",\"ctx\":{\"phase\":\"%s\",\"signal\":%d}}\n",
-                          t, sig, g_phase, sig);
-    if (g_log_fd >= 0 && n > 0) (void)!write(g_log_fd, buf, size_t(n));
-    n = std::snprintf(buf, sizeof buf, "{\"status\":\"crash\",\"cmd\":\"%s\",\"signal\":%d,\"phase\":\"%s\",\"exit_code\":%d}\n",
+    alarm(2);
+    write_signal_record("fatal signal", sig);
+    char buf[384];
+    const int n = std::snprintf(buf, sizeof buf, "{\"status\":\"crash\",\"cmd\":\"%s\",\"signal\":%d,\"phase\":\"%s\",\"exit_code\":%d}\n",
                       g_cmd, sig, g_phase, 128 + sig);
     if (n > 0) (void)!write(1, buf, size_t(n));
     std::signal(sig, SIG_DFL);
@@ -227,8 +237,21 @@ void install_signals() {
     sa.sa_flags = 0;   // no SA_RESTART: a blocked stdin read returns EINTR
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
-    for (int s : {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE}) std::signal(s, on_crash);
+    sigaction(SIGHUP, &sa, nullptr);    // terminal closed: same graceful stop
+    std::signal(SIGPIPE, SIG_IGN);      // a dead stdout reader -> EPIPE, not a silent death
+    static std::vector<char> alt(size_t(1) << 16);
+    stack_t ss {};
+    ss.ss_sp = alt.data();
+    ss.ss_size = alt.size();
+    sigaltstack(&ss, nullptr);
+    struct sigaction ca {};
+    ca.sa_handler = on_crash;
+    sigemptyset(&ca.sa_mask);
+    ca.sa_flags = SA_ONSTACK | SA_RESETHAND;
+    for (int s : {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE}) sigaction(s, &ca, nullptr);
 }
+
+bool stop_in_prefill() { return g_stop.load() > 0 && std::strcmp(g_phase, "prefill") == 0; }
 
 // =====================================================================================
 // small system probes
@@ -278,6 +301,7 @@ struct Stats {
     int64_t turns = 0;
     double prefill_us = 0, decode_us = 0, ttft_us = -1;
     std::vector<double> step_us_per_tok;
+    std::vector<double> step_us;   // raw step wall time (stall detection / ranking: MTP-neutral)
     uint64_t peak_kv = 0, peak_rss = 0, peak_fp = 0, peak_arena_used = 0;
     int64_t slow_steps = 0;
 };
@@ -372,6 +396,10 @@ Json summary_json(Engine& E) {
         .num("p99", pct(s.step_us_per_tok, 99) / 1e3)
         .num("max", s.step_us_per_tok.empty() ? 0.0 : *std::max_element(s.step_us_per_tok.begin(), s.step_us_per_tok.end()) / 1e3);
     j.obj("ms_per_token", lat);
+    Json ls;
+    ls.num("p50", pct(s.step_us, 50) / 1e3).num("p95", pct(s.step_us, 95) / 1e3).num("p99", pct(s.step_us, 99) / 1e3)
+        .num("max", s.step_us.empty() ? 0.0 : *std::max_element(s.step_us.begin(), s.step_us.end()) / 1e3);
+    j.obj("ms_per_step", ls);
     j.i64("slow_steps", s.slow_steps);
     j.raw("arena", arena_json(E.arena_stats()));
     j.raw("mtp", mtp_json(E));
@@ -413,6 +441,7 @@ void load(Engine& E) {
     cfg.backend_opts.source_root = o.kernels_dir;
     const bool kev = o.kernel_events == "on" || (o.kernel_events == "auto" && o.backend == "metal");
     E.tr = std::make_unique<diag::Tracer>(E.log);
+    E.tr->set_stop(stop_in_prefill);   // a long prefill is interruptible at forward boundaries
     cfg.observer = E.tr.get();
     diag::EventLog* lg = &E.log;
     diag::Tracer* tr = E.tr.get();
@@ -610,22 +639,26 @@ public:
         s.decode_us += us;
         ++s.steps;
         const double per = us / double(out.size());
-        // slow-step detector: vs the running median of the last 32 steps
-        if (s.step_us_per_tok.size() >= 8) {
-            const size_t k = std::min<size_t>(32, s.step_us_per_tok.size());
-            std::vector<double> w(s.step_us_per_tok.end() - std::ptrdiff_t(k), s.step_us_per_tok.end());
+        // slow-step detector on RAW step time vs the running median of the last 32 steps. Not
+        // per token: with MTP a step's cost is ~constant while it emits 1..4 tokens, so a
+        // per-token criterion would flag low-acceptance steps instead of stalls.
+        if (s.step_us.size() >= 8) {
+            const size_t k = std::min<size_t>(32, s.step_us.size());
+            std::vector<double> w(s.step_us.end() - std::ptrdiff_t(k), s.step_us.end());
             std::nth_element(w.begin(), w.begin() + std::ptrdiff_t(k / 2), w.end());
             const double med = w[k / 2];
-            if (per > E.o.stall_factor * med) {
+            if (us > E.o.stall_factor * med) {
                 ++s.slow_steps;
                 if (s.slow_steps <= 20)
-                    E.log.warn("slow step", Json().i64("step", s.steps).num("us_per_tok", per).num("median_us", med)
-                                                .num("factor", per / med).u64("fwd0", fwd0).u64("fwd1", fwd1));
+                    E.log.warn("slow step", Json().i64("step", s.steps).num("us", us).num("median_us", med)
+                                                .num("factor", us / med).i64("emitted", int64_t(out.size()))
+                                                .u64("fwd0", fwd0).u64("fwd1", fwd1));
                 else if (s.slow_steps == 21)
                     E.log.warn("further slow-step warnings suppressed (see token events)");
             }
         }
         s.step_us_per_tok.push_back(per);
+        s.step_us.push_back(us);
         // ---- token event ------------------------------------------------------------------
         const ArenaStats a = E.arena_stats();
         const ArenaStats& la = E.arena_last;
@@ -708,6 +741,8 @@ void print_stats(Engine& E, std::FILE* f) {
                  (long long)st.prompt_tokens, (long long)st.reused, (long long)st.generated, (long long)st.steps,
                  st.prefill_us > 0 ? double(st.prefilled) / (st.prefill_us / 1e6) : 0.0,
                  st.decode_us > 0 ? double(std::max<int64_t>(0, st.generated - st.turns)) / (st.decode_us / 1e6) : 0.0);
+    std::fprintf(f, "[stats] ms/step p50 %.2f p99 %.2f max %.2f\n", pct(st.step_us, 50) / 1e3, pct(st.step_us, 99) / 1e3,
+                 st.step_us.empty() ? 0.0 : *std::max_element(st.step_us.begin(), st.step_us.end()) / 1e3);
     std::fprintf(f, "[stats] ms/token p50 %.2f p95 %.2f p99 %.2f | slow steps %lld | arena hit %.1f%% (%llu/%llu), evictions %llu, read %.1f MB\n",
                  pct(st.step_us_per_tok, 50) / 1e3, pct(st.step_us_per_tok, 95) / 1e3, pct(st.step_us_per_tok, 99) / 1e3,
                  (long long)st.slow_steps, acc ? 100.0 * double(a.hits) / double(acc) : 0.0, (unsigned long long)a.hits,
@@ -942,6 +977,10 @@ int main(int argc, char** argv) {
             E.exit_code = 130;
             E.log.warn("interrupted by signal", Json().str("phase", g_phase));
         }
+    } catch (const diag::Interrupted&) {
+        E.status = "interrupted";
+        E.exit_code = 130;
+        E.log.warn("interrupted by signal", Json().str("phase", g_phase).i64("pos", E.m ? E.m->pos(0) : 0));
     } catch (const std::exception& e) {
         E.status = "error";
         E.error = e.what();
@@ -949,7 +988,7 @@ int main(int argc, char** argv) {
         Json ctx;
         ctx.str("phase", g_phase).i64("step", E.st.steps).i64("generated", E.st.generated);
         if (E.m) ctx.i64("pos", E.m->pos(0)).i64("capacity", E.o.ctx);
-        if (E.tr) ctx.u64("fwd", E.tr->fwd()).i64("layer", E.tr->cur_layer()).str("layer_kind", E.tr->cur_kind());
+        if (E.tr) ctx.u64("fwd", E.tr->fwd()).i64("layer", E.tr->last_layer()).str("layer_kind", E.tr->last_kind());
         E.log.error(e.what(), ctx);
     }
     sample_mem(E);

@@ -9,6 +9,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 #include "core/backend.hpp"
@@ -17,6 +18,12 @@
 
 namespace nemo {
 namespace diag {
+
+// Thrown from a forward boundary when the stop predicate fires (SIGINT/SIGTERM/SIGHUP), so a
+// long prefill can be interrupted and still end with the normal summary path.
+struct Interrupted : std::runtime_error {
+    Interrupted() : std::runtime_error("interrupted by signal") {}
+};
 
 // Running per-kind totals for /stats (cheap; always on, independent of the log level).
 struct LayerTotals {
@@ -27,11 +34,17 @@ struct LayerTotals {
 class Tracer final : public ForwardObserver {
 public:
     explicit Tracer(EventLog& log) : log_(log) {}
+    // Checked at every forward_end; true -> throw Interrupted (after the forward completed,
+    // so the caches are consistent).
+    void set_stop(bool (*should_stop)()) { stop_ = should_stop; }
     void set_phase(const char* p) { phase_ = p; }
     const char* phase() const { return phase_; }
     uint64_t fwd() const { return fwd_; }               // forwards begun so far
     int cur_layer() const { return cur_id_; }
     const char* cur_kind() const { return cur_kind_; }
+    // Last layer BEGUN in the current forward (survives exception unwinding: error context).
+    int last_layer() const { return last_id_; }
+    const char* last_kind() const { return last_kind_; }
     const LayerTotals& totals() const { return tot_; }
 
     void forward_begin(int slot, int64_t p0, int n) override;
@@ -45,6 +58,9 @@ private:
     uint64_t fwd_ = 0;
     int cur_id_ = -1;
     const char* cur_kind_ = "none";
+    int last_id_ = -1;
+    const char* last_kind_ = "none";
+    bool (*stop_)() = nullptr;
     LayerTotals tot_;
 };
 

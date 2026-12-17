@@ -1,6 +1,7 @@
 #include "diag/tracer.hpp"
 
 #include <chrono>
+#include <exception>
 
 namespace nemo {
 namespace diag {
@@ -14,33 +15,42 @@ int64_t rnd(double us) { return int64_t(us + 0.5); }
 // ---- Tracer -----------------------------------------------------------------------
 void Tracer::forward_begin(int, int64_t, int) {
     ++fwd_;
-    cur_id_ = -1;
-    cur_kind_ = "none";
+    cur_id_ = last_id_ = -1;
+    cur_kind_ = last_kind_ = "none";
 }
 
 void Tracer::forward_end(int slot, int64_t p0, int n, double us) {
-    if (!log_.enabled(Level::Debug)) return;
-    Json j;
-    j.u64("fwd", fwd_).str("phase", phase_).i64("slot", slot).i64("p0", p0).i64("n", n).i64("us", rnd(us));
-    log_.emit(Level::Debug, "forward", j);
+    if (log_.enabled(Level::Debug)) {
+        Json j;
+        j.u64("fwd", fwd_).str("phase", phase_).i64("slot", slot).i64("p0", p0).i64("n", n).i64("us", rnd(us));
+        log_.emit(Level::Debug, "forward", j);
+        log_.maybe_flush(size_t(4) << 20);   // bounds memory in long prefills; decode steps flush per token
+    }
+    if (stop_ && stop_()) throw Interrupted();
 }
 
 void Tracer::layer_begin(int, int layer_id, LayerKind k, int) {
-    cur_id_ = layer_id;
-    cur_kind_ = layer_kind_name(k);
+    cur_id_ = last_id_ = layer_id;
+    cur_kind_ = last_kind_ = layer_kind_name(k);
 }
 
+// Called from a destructor (model.cpp ProfScope): must not throw, and emits nothing while
+// an exception unwinds (the error event carries last_layer instead).
 void Tracer::layer_end(int block, int layer_id, LayerKind k, int n, double us) {
     const int ki = int(k);
     tot_.us[ki] += us;
     ++tot_.calls[ki];
     cur_id_ = -1;
     cur_kind_ = "none";
-    if (!log_.enabled(Level::Debug)) return;
-    Json j;
-    j.u64("fwd", fwd_).str("phase", phase_).i64("blk", block).i64("id", layer_id).str("kind", layer_kind_name(k))
-        .i64("n", n).i64("us", rnd(us));
-    log_.emit(Level::Debug, "layer", j);
+    if (!log_.enabled(Level::Debug) || std::uncaught_exceptions() > 0) return;
+    try {
+        Json j;
+        j.u64("fwd", fwd_).str("phase", phase_).i64("blk", block).i64("id", layer_id).str("kind", layer_kind_name(k))
+            .i64("n", n).i64("us", rnd(us));
+        log_.emit(Level::Debug, "layer", j);
+    } catch (...) {
+        // out of memory while logging: drop the event rather than terminate
+    }
 }
 
 // ---- TimedBackend -----------------------------------------------------------------

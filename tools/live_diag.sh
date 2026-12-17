@@ -95,6 +95,8 @@ json_str() {  # JSON string literal of $1 (bash 3.2-safe)
   s=${s//$'\r'/}
   printf '"%s"' "$s"
 }
+# Wall clock with ms resolution (perl ships with macOS; bash 3.2's date has whole seconds only).
+now_wall() { perl -MTime::HiRes=time -e 'printf "%.3f", time' 2>/dev/null || date +%s; }
 mem_free_pct() { memory_pressure -Q 2>/dev/null | awk -F': ' '/free percentage/ { gsub(/%/, "", $2); print $2 + 0; f = 1 } END { if (!f) print "null" }'; }
 pressure_level() { sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null || echo null; }
 swap_used_mb() { sysctl -n vm.swapusage 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i == "used") { v = $(i + 2); gsub(/M/, "", v); print v + 0; f = 1 } } END { if (!f) print "null" }'; }
@@ -149,7 +151,7 @@ snapshot_json() {  # $1 = label
   avail_kb="$(printf '%s' "$df_line" | awk '{ print $4 + 0 }')"
   wsize_kb="$(du -sk "$WEIGHTS" 2>/dev/null | awk '{ print $1 + 0 }')"
   printf '{"label":%s,"wall":%s,"mem_free_pct":%s,"pressure_level":%s,"swap":{"used_mb":%s,"total_mb":%s},"hw_memsize":%s,"page_size":%s,"wired_bytes":%s,"compressed_bytes":%s,"vm":%s,"disk":{"path":%s,"avail_gb":%s},"weights_gb":%s,"processes":%s}\n' \
-    "$(json_str "$1")" "$(date +%s)" "${free:-null}" "${lvl:-null}" "${su:-null}" "${st:-null}" \
+    "$(json_str "$1")" "$(now_wall)" "${free:-null}" "${lvl:-null}" "${su:-null}" "${st:-null}" \
     "$(sysctl -n hw.memsize 2>/dev/null || echo null)" "${ps_sz:-16384}" \
     "$(( ${wired:-0} * ${ps_sz:-16384} ))" "$(( ${comp:-0} * ${ps_sz:-16384} ))" "$vm" \
     "$(json_str "$WEIGHTS")" "$(awk -v k="${avail_kb:-0}" 'BEGIN { printf "%.2f", k / 1048576 }')" \
@@ -193,15 +195,17 @@ case "$PRE_SWAP" in ''|null) ;; *) awk -v s="$PRE_SWAP" 'BEGIN { exit !(s > 1024
 # ---- sampler (background) -----------------------------------------------------------------
 STOP="$RUN/.sampler.stop"
 PS_SZ="$(page_size)"
+HARNESS_PID=$$
 sampler() {
-  trap '' INT
+  trap '' INT HUP
   local pid rss
   while :; do
+    kill -0 "$HARNESS_PID" 2>/dev/null || break   # harness gone (even kill -9): do not orphan
     pid="$(pgrep -n -f -- "--log-file $RUN/events.jsonl" 2>/dev/null | head -1)"
     rss=null
     [ -n "$pid" ] && rss="$(ps -o rss= -p "$pid" 2>/dev/null | awk '{ print $1 + 0 }')"
     printf '{"wall":%s,"mem_free_pct":%s,"pressure_level":%s,"swap_used_mb":%s,"page_size":%s,"vm":%s,"nemo_pid":%s,"nemo_rss_kb":%s}\n' \
-      "$(date +%s)" "$(mem_free_pct)" "$(pressure_level)" "$(swap_used_mb)" "${PS_SZ:-16384}" "$(vm_json)" \
+      "$(now_wall)" "$(mem_free_pct)" "$(pressure_level)" "$(swap_used_mb)" "${PS_SZ:-16384}" "$(vm_json)" \
       "${pid:-null}" "${rss:-null}" >>"$RUN/samples.jsonl"
     [ -e "$STOP" ] && break
     sleep "$INTERVAL"
@@ -209,6 +213,7 @@ sampler() {
 }
 sampler &
 SAMPLER_PID=$!
+trap 'touch "$STOP" 2>/dev/null; kill "$SAMPLER_PID" 2>/dev/null' EXIT
 
 # ---- launch --------------------------------------------------------------------------------
 CMD=("$NEMO" "$MODE" --weights-dir "$WEIGHTS" --backend "$BACKEND" --log-file "$RUN/events.jsonl"
@@ -228,7 +233,9 @@ elif [ ! -t 0 ]; then
 fi
 printf 'live_diag: %s\n' "${CMD[*]}" >&2
 INTERRUPTED=0
-trap 'INTERRUPTED=1' INT
+# Ctrl-C / kill / terminal closed: the engine stops gracefully on its own signal; the
+# harness keeps going to post-flight + the report.
+trap 'INTERRUPTED=1' INT TERM HUP
 RC=127
 if [ -x "$NEMO" ]; then
   "${CMD[@]}" <"$STDIN_SRC" > >(tee -i "$RUN/stdout.txt") 2> >(tee -i "$RUN/stderr.txt" >&2)
@@ -245,7 +252,7 @@ wait "$SAMPLER_PID" 2>/dev/null
 rm -f "$STOP"
 snapshot_json postflight >"$RUN/postflight.json"
 [ "$RC" -ne 0 ] && hwarn "engine exited with code $RC"
-[ "$INTERRUPTED" = 1 ] && hwarn "run interrupted (Ctrl-C)"
+[ "$INTERRUPTED" = 1 ] && hwarn "run interrupted (INT/TERM/HUP)"
 [ -s "$RUN/summary.json" ] || hwarn "no summary.json (crash? see stderr.txt and the last lines of events.jsonl)"
 POST_SWAP="$(swap_used_mb)"
 case "$PRE_SWAP$POST_SWAP" in *null*) ;; *) awk -v a="$PRE_SWAP" -v b="$POST_SWAP" 'BEGIN { exit !(b - a > 64) }' &&

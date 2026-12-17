@@ -93,8 +93,20 @@ EventLog::EventLog() : t0_(std::chrono::steady_clock::now()) {
 
 EventLog::~EventLog() {
     std::lock_guard<std::mutex> g(mu_);
+    flush_locked();
     if (f_) std::fclose(f_);
     f_ = nullptr;
+}
+
+// Writes the in-memory pending lines and flushes stdio: after this returns, every event so
+// far is in the kernel's page cache (a later crash cannot lose it).
+void EventLog::flush_locked() {
+    if (!f_) return;
+    if (!pending_.empty()) {
+        std::fwrite(pending_.data(), 1, pending_.size(), f_);
+        pending_.clear();
+    }
+    std::fflush(f_);
 }
 
 int64_t EventLog::now_us() const {
@@ -110,7 +122,7 @@ bool EventLog::open(const std::string& path, Level level, const std::vector<std:
             if (err) *err = "cannot open log file '" + path + "': " + std::strerror(errno);
             return false;
         }
-        std::setvbuf(f, nullptr, _IOFBF, 1 << 16);
+        std::setvbuf(f, nullptr, _IOFBF, 1 << 20);
         std::lock_guard<std::mutex> g(mu_);
         f_ = f;
     }
@@ -157,8 +169,10 @@ void EventLog::emit_impl(Level l, const char* ev, const Json& fields, const std:
             line += fields.body();
         }
         line += "}\n";
-        std::fwrite(line.data(), 1, line.size(), f_);
-        if (warnish) std::fflush(f_);
+        // Buffered in memory: no disk write happens inside a timed layer/kernel. The driver
+        // flushes at step boundaries; warn/error flush at once (they matter most on a crash).
+        pending_ += line;
+        if (warnish) flush_locked();
     }
     if (warnish && mirror_) {
         if (msg)
@@ -186,7 +200,12 @@ void EventLog::error(const std::string& msg, const Json& ctx) {
 
 void EventLog::flush() {
     std::lock_guard<std::mutex> g(mu_);
-    if (f_) std::fflush(f_);
+    flush_locked();
+}
+
+void EventLog::maybe_flush(size_t limit) {
+    std::lock_guard<std::mutex> g(mu_);
+    if (pending_.size() >= limit) flush_locked();
 }
 
 int EventLog::fd() const { return f_ ? fileno(f_) : -1; }
