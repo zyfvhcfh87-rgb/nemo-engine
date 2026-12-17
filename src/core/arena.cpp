@@ -125,7 +125,7 @@ void ExpertArena::touch_locked(int s) {
 int ExpertArena::victim_locked(uint64_t gen_guard) {
     for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
         const Slot& sl = slots_[*it];
-        if (sl.st != St::Ready || sl.pins > 0) continue;
+        if (sl.st != St::Ready || sl.pins > 0 || sl.waiters > 0) continue;
         if (gen_guard != 0 && sl.gen == gen_guard) continue;  // loaded by this prefetch call
         return *it;
     }
@@ -149,6 +149,7 @@ int ExpertArena::claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard)
     sl.key = key;
     sl.st = St::Loading;
     sl.pins = 0;
+    sl.waiters = 0;
     sl.prefetched = false;
     sl.gen = gen_guard;
     sl.nbytes = nbytes;
@@ -175,7 +176,7 @@ void ExpertArena::complete(int s, uint64_t key, bool ok) {
         ++st_.io_errors;
         map_.erase(key);
         lru_.erase(sl.lru);
-        if (sl.pins == 0) {
+        if (sl.waiters == 0) {
             sl = Slot{};
             free_.push_back(s);
         } else {
@@ -200,7 +201,7 @@ const uint8_t* ExpertArena::fetch(int layer, int expert, bool pin) {
             sl.prefetched = false;
         }
         touch_locked(s);
-        ++sl.pins;  // hold across a possible wait on Loading
+        ++sl.waiters;  // hold across a possible wait on Loading
     } else {
         ExpertRange r;
         if (!resolve_(layer, expert, &r) || r.n > slot_bytes_) return nullptr;
@@ -210,21 +211,22 @@ const uint8_t* ExpertArena::fetch(int layer, int expert, bool pin) {
             return nullptr;
         }
         ++st_.misses;
-        ++slots_[s].pins;
+        ++slots_[s].waiters;
         lk.unlock();
         submit(s, key, r);
         lk.lock();
     }
     cv_.wait(lk, [&] { return slots_[s].st != St::Loading; });
     Slot& sl = slots_[s];
+    --sl.waiters;
     if (sl.st == St::Failed) {
-        if (--sl.pins == 0) {
+        if (sl.waiters == 0) {
             sl = Slot{};
             free_.push_back(s);
         }
         return nullptr;
     }
-    if (!pin) --sl.pins;
+    if (pin) ++sl.pins;
     return slot_ptr(s);
 }
 
@@ -264,9 +266,7 @@ void ExpertArena::release(int layer, int expert) {
 
 void ExpertArena::release_all() {
     std::lock_guard<std::mutex> lk(mu_);
-    // Only Ready slots: Loading/Failed slots hold internal pins of blocked fetch() callers.
-    for (auto& sl : slots_)
-        if (sl.st == St::Ready) sl.pins = 0;
+    for (auto& sl : slots_) sl.pins = 0;  // waiters (blocked fetches) are tracked separately
 }
 
 size_t ExpertArena::prefetch(int layer, const std::vector<int>& expert_ids) {
@@ -351,6 +351,30 @@ std::vector<std::pair<int, int>> ExpertArena::lru_order() const {
         out.emplace_back(static_cast<int>(k >> 32), static_cast<int>(static_cast<uint32_t>(k)));
     }
     return out;
+}
+
+std::string ExpertArena::check_invariants() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (free_.size() + lru_.size() != slots_.size()) return "free + lru != slots";
+    std::vector<int> seen(slots_.size(), 0);
+    for (int s : free_) {
+        if (seen[s]++) return "slot twice in free/lru";
+        if (slots_[s].st != St::Empty) return "free slot not Empty";
+    }
+    size_t loading = 0;
+    for (int s : lru_) {
+        if (seen[s]++) return "slot twice in free/lru";
+        const Slot& sl = slots_[s];
+        if (sl.st != St::Ready && sl.st != St::Loading) return "lru slot not Ready/Loading";
+        auto it = map_.find(sl.key);
+        if (it == map_.end() || it->second != s) return "lru slot missing from map";
+        if (sl.st == St::Loading) ++loading;
+    }
+    if (map_.size() != lru_.size()) return "map size != lru size";
+    for (const Slot& sl : slots_)
+        if (sl.pins < 0 || sl.waiters < 0) return "negative pin/waiter count";
+    if (loading != inflight_) return "Loading slots != in-flight reads";
+    return "";
 }
 
 }  // namespace nemo

@@ -142,7 +142,7 @@ public:
     // flight) and returns nullptr. The streaming layer polls this.
     const uint8_t* try_fetch(int layer, int expert);
     void release(int layer, int expert);  // drop one pin
-    void release_all();                   // drop every caller pin on Ready slots
+    void release_all();                   // drop every caller pin (blocked fetches keep their hold)
 
     // Warm slots for `layer`'s experts without blocking (with an async reader).
     // Returns the number of reads issued. A prefetch never evicts a pinned or
@@ -165,13 +165,17 @@ public:
     ArenaStats stats() const;
     // LRU order, least-recently-used first, as (layer, expert).
     std::vector<std::pair<int, int>> lru_order() const;
+    // Structural self-check (map <-> slots <-> LRU <-> free list, counts >= 0).
+    // Empty string if consistent, else a description of the first violation.
+    std::string check_invariants() const;
 
 private:
     enum class St : uint8_t { Empty, Loading, Ready, Failed };
     struct Slot {
         uint64_t key = 0;
         St st = St::Empty;
-        int pins = 0;
+        int pins = 0;     // caller pins (fetch(..., true) / release)
+        int waiters = 0;  // fetch() calls blocked on this slot (internal hold)
         bool prefetched = false;  // loaded by prefetch, not yet fetched
         uint64_t gen = 0;         // prefetch-call stamp
         uint64_t nbytes = 0;

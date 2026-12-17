@@ -627,10 +627,107 @@ static void test_arena_decode_sim() {
     CHECK(st.exhausted == 0);
     CHECK(st.io_errors == 0);
     CHECK(a.used_slots() <= a.slot_count());
+    CHECK(a.check_invariants().empty());
     std::printf("       4 threads x 60 tok x 3 layers: hits %llu misses %llu prefetch issued %llu / hit %llu, "
                 "evictions %llu, %.1f KB read\n",
                 (unsigned long long)st.hits, (unsigned long long)st.misses, (unsigned long long)st.prefetch_issued,
                 (unsigned long long)st.prefetch_hits, (unsigned long long)st.evictions, st.bytes_read / 1024.0);
+}
+
+static void test_arena_release_all_race() {
+    // release_all() while other threads sit blocked in fetch() on Loading slots:
+    // caller pins and the internal waiter hold must stay separate (a shared
+    // counter went negative here). Unpinned fetches; content checked only via
+    // pinned re-fetch at the end, since an unpinned pointer may be recycled.
+    const Synth& s = *g_s;
+    ExpertArena a(cfg_slots(s, 8), resolver(s), std::make_shared<ThreadedPreadReader>(g_synth, 2));
+    std::atomic<bool> stop{false};
+    std::atomic<int> nulls{0};
+    std::thread rel([&] { while (!stop) { a.release_all(); std::this_thread::yield(); } });
+    std::vector<std::thread> th;
+    for (int t = 0; t < 3; ++t)
+        th.emplace_back([&, t] {
+            std::mt19937 rng(t);
+            for (int i = 0; i < 3000; ++i) {
+                int L = s.layers[rng() % 3], e = static_cast<int>(rng() % s.experts);
+                if (rng() % 4 == 0) a.prefetch(L, {e, (e + 1) % s.experts});
+                else if (!a.fetch(L, e, rng() % 2 == 0)) ++nulls;
+            }
+        });
+    for (auto& x : th) x.join();
+    stop = true;
+    rel.join();
+    a.wait_idle();
+    std::string inv = a.check_invariants();
+    CHECK(inv.empty());
+    if (!inv.empty()) std::printf("       invariant: %s\n", inv.c_str());
+    a.release_all();
+    for (int e = 0; e < 8; ++e) CHECK(bytes_match(s, 9, e, a.fetch(9, e, true)));
+    CHECK(a.check_invariants().empty());
+    std::printf("       3 fetch threads x 3000 ops vs release_all spinner: %d exhausted fetches, invariants %s\n",
+                nulls.load(), inv.empty() ? "ok" : "BROKEN");
+}
+
+// Reader whose completions fire only when the test says so (deterministic IO timing).
+struct GatedReader : ExpertReader {
+    PreadReader inner;
+    std::mutex m;
+    struct J { uint64_t off, n; uint8_t* dst; Done done; };
+    std::vector<J> q;
+    explicit GatedReader(const std::string& path) : inner(path) {}
+    bool read(uint64_t off, uint64_t n, uint8_t* dst) override { return inner.read(off, n, dst); }
+    void read_async(uint64_t off, uint64_t n, uint8_t* dst, Done done) override {
+        std::lock_guard<std::mutex> lk(m);
+        q.push_back({off, n, dst, std::move(done)});
+    }
+    size_t pending() { std::lock_guard<std::mutex> lk(m); return q.size(); }
+    void fire_all() {
+        std::vector<J> jobs;
+        { std::lock_guard<std::mutex> lk(m); jobs.swap(q); }
+        for (auto& j : jobs) j.done(inner.read(j.off, j.n, j.dst));
+    }
+};
+
+static void test_arena_release_all_vs_waiter() {
+    // Targeted: a fetch() blocked on a Loading slot; the read completes and
+    // release_all() races the waiter's wake-up. The waiter's hold must survive
+    // (no negative count, slot not evictable until the waiter returns).
+    const Synth& s = *g_s;
+    auto gr = std::make_shared<GatedReader>(g_synth);
+    ExpertArena a(cfg_slots(s, 4), resolver(s), gr);
+    int broken = 0, bad_bytes = 0, lost_pins = 0;
+    for (int it = 0; it < 400; ++it) {
+        int L = s.layers[it % 3], e = (it / 3) % s.experts;  // 72 keys through 4 slots: always a miss
+        const bool pin = it % 2 == 1;
+        const uint8_t* p = nullptr;
+        std::thread t([&] { p = a.fetch(L, e, pin); });
+        while (gr->pending() == 0) std::this_thread::yield();
+        gr->fire_all();
+        a.release_all();  // usually lands before the waiter wakes up
+        t.join();
+        if (!bytes_match(s, L, e, p)) ++bad_bytes;
+        if (!a.check_invariants().empty()) ++broken;  // pin=false: hold must not go negative
+        if (pin) {
+            // pin=true: the pin granted by this fetch must survive eviction pressure
+            for (int j = 1; j <= 4; ++j) {
+                int e2 = (e + 30 + j) % s.experts;
+                if (!a.resident(L, e2)) {
+                    std::thread f([&] { a.fetch(L, e2); });
+                    while (gr->pending() == 0 && !a.resident(L, e2)) std::this_thread::yield();
+                    gr->fire_all();
+                    f.join();
+                }
+            }
+            if (!a.resident(L, e) || !bytes_match(s, L, e, p)) ++lost_pins;
+            a.release(L, e);
+        }
+    }
+    CHECK(broken == 0);
+    CHECK(bad_bytes == 0);
+    CHECK(lost_pins == 0);
+    std::printf("       400 gated completions raced with release_all: invariant breaks %d, lost pins %d, "
+                "bad bytes %d\n",
+                broken, lost_pins, bad_bytes);
 }
 
 int main(int argc, char** argv) {
@@ -662,6 +759,8 @@ int main(int argc, char** argv) {
     run("async reader: prefetch + fetch/try_fetch", test_arena_async);
     run("IO errors / unknown / oversize experts", test_arena_io_errors);
     run("decode sim: router+arena, 4 threads, async IO", test_arena_decode_sim);
+    run("release_all vs blocked fetch(): gated completion", test_arena_release_all_vs_waiter);
+    run("release_all spinner vs 3 fetch threads; invariants", test_arena_release_all_race);
 
     std::printf("%d/%d tests passed, %d checks, %d failed checks\n", g_tests - g_tests_failed, g_tests, g_checks,
                 g_fail);
