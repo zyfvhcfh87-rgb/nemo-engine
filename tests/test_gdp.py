@@ -105,7 +105,7 @@ def m_conv(x, w, cs=None, iters=0, label=None):
     return f32(y).reshape(T, C), f32(csn).reshape(3, C)
 
 
-def m_gates(b, a, A_log, dt_bias, neg=False, iters=0, native=False):
+def m_gates(b, a, A_log, dt_bias, neg=False, iters=0, native=False, lower_bound=None):
     """b in native w_beta (h n) order. Returns beta as [T,NH,H] (ref convention), or
     with native=True as the kernel wrote it, [T,H,NH] (what the recurrence reads)."""
     T = b.shape[0]
@@ -114,7 +114,8 @@ def m_gates(b, a, A_log, dt_bias, neg=False, iters=0, native=False):
                   [("in", b.astype(np.float32)), ("in", a.astype(np.float32)),
                    ("in", A_log.astype(np.float32)), ("in", dt_bias.astype(np.float32)),
                    ("out", T * nb * 4), ("out", T * H * 4)],
-                  struct.pack("<4I", T, H, nb // H, int(neg)), iters, "gdp_gates", T)
+                  struct.pack("<5If", T, H, nb // H, int(neg), int(lower_bound is not None),
+                              0.0 if lower_bound is None else lower_bound), iters, "gdp_gates", T)
     beta = f32(beta).reshape(T, H, nb // H)
     return (beta if native else ref.split_beta(beta.reshape(T, nb), H)), f32(g).reshape(T, H)
 
@@ -212,6 +213,17 @@ def test_gates(rng):
         br, gr = ref.gdp_gates(b, a, p["A_log"], p["dt_bias"], neg)
         cmp(f"gates T=256 (beta=sigmoid{' x2' if neg else ''}, g=-exp(A_log)softplus(a+dt_bias))"
             " incl. |logit| up to 88", [("beta", beta, br), ("g", g, gr)])
+    # gdp.decay.lower_bound (metal-wiring): g = max(g, lb); pick lb at the median of g so
+    # about half the entries clamp, and check the clamp is exact (the bound is an f32).
+    _, g0 = ref.gdp_gates(b, a, p["A_log"], p["dt_bias"])
+    lb = float(np.float32(np.median(g0)))
+    beta, g = m_gates(b, a, p["A_log"], p["dt_bias"], lower_bound=lb)
+    br, gr = ref.gdp_gates(b, a, p["A_log"], p["dt_bias"], lower_bound=lb)
+    clamped = g0 < lb
+    check(f"gates lower_bound={lb:.4f}: clamped entries == lb exactly, others unchanged",
+          np.all(g[clamped] == np.float32(lb)) and clamped.sum() > 0 and np.all(g[~clamped] > np.float32(lb) - 1e-6),
+          f"{int(clamped.sum())}/{clamped.size} clamped")
+    cmp("gates with lower_bound vs reference", [("beta", beta, br), ("g", g, gr)])
 
 
 def test_recurrence(rng):

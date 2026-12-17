@@ -5,6 +5,7 @@
 //
 //   gdp_conv_silu      causal depthwise conv (kernel 4) + SiLU, conv state carried
 //   gdp_gates          beta = sigmoid(b) [x2 if neg-eigval], g = -exp(A_log)*softplus(a+dt_bias)
+//                      [g = max(g, lower_bound) when gdp.decay.lower_bound is set]
 //   gdp_recurrence_*   per-token Gated DeltaProduct state update over a chunk
 //                        S <- exp(g_t) S;  for j<NH: S <- S + b k (v - S^T k)^T;  o = S^T q
 //   gdp_out_gate       mamba2 gated RMSNorm: RMSNorm_G(o*silu(z))*w  (or norm-before-gate)
@@ -152,7 +153,9 @@ kernel void gdp_conv_silu(device const float* x [[buffer(0)]], device const floa
 }
 
 // ------------------------------------------------------------------ gates
-struct GateParams { uint T; uint H; uint NH; uint neg_eig; };
+// has_lb / lb: gdp.decay.lower_bound (params.json; null in released configs). When set,
+// g = max(g, lb) on the LOG decay (fork gdp_log_decay.py:35). metal-wiring round.
+struct GateParams { uint T; uint H; uint NH; uint neg_eig; uint has_lb; float lb; };
 
 // grid (NH*H + H, T): columns [0, NH*H) -> beta, [NH*H, NH*H+H) -> g.
 // Elementwise, so beta keeps w_beta's native (h n) order = the recurrence's [T, H, NH].
@@ -175,7 +178,8 @@ kernel void gdp_gates(device const float* b_logit [[buffer(0)]],  // [T, H*NH] (
         const uint h = i - nb;
         const float x = a_logit[t * p.H + h] + dt_bias[h];
         const float sp = max(x, 0.0f) + log(1.0f + exp(-fabs(x)));  // stable softplus
-        g[t * p.H + h] = -exp(A_log[h]) * sp;
+        const float gv = -exp(A_log[h]) * sp;
+        g[t * p.H + h] = p.has_lb ? max(gv, p.lb) : gv;
     }
 }
 

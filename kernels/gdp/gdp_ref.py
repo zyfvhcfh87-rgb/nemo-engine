@@ -114,13 +114,18 @@ def split_beta(b, h=H, layout="hnd"):
     return np.asarray(b).reshape(T, -1, h)
 
 
-def gdp_gates(b_logits, a_logits, A_log, dt_bias, allow_neg_eigval=False, layout="hnd"):
-    """b_logits [T, H*NH] in native (h n) order, a_logits [T, H] -> beta [T,NH,H], g [T,H]."""
+def gdp_gates(b_logits, a_logits, A_log, dt_bias, allow_neg_eigval=False, layout="hnd",
+              lower_bound=None):
+    """b_logits [T, H*NH] in native (h n) order, a_logits [T, H] -> beta [T,NH,H], g [T,H].
+    lower_bound (gdp.decay.lower_bound; None = no clamp): g = max(g, lower_bound) on the log
+    decay (fork gdp_log_decay.py:35)."""
     beta = split_beta(sigmoid(b_logits), a_logits.shape[1], layout)
     if allow_neg_eigval:
         beta = 2.0 * beta
     g = -np.exp(np.asarray(A_log, np.float64)) * softplus(np.asarray(a_logits, np.float64)
                                                           + np.asarray(dt_bias, np.float64))
+    if lower_bound is not None:
+        g = np.maximum(g, float(lower_bound))
     return beta, g
 
 
