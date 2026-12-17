@@ -452,7 +452,8 @@ NemoModel::NemoModel(const WeightStore& ws, const std::string& weights_dir, Mode
     logits_.resize(static_cast<size_t>(p_.vocab_size));
 
     // ---- compute backend ------------------------------------------------------------------
-    be_ = make_backend(cfg_.backend, cfg_.backend_opts);
+    be_ = cfg_.backend_factory ? cfg_.backend_factory() : make_backend(cfg_.backend, cfg_.backend_opts);
+    if (!be_) throw std::invalid_argument("EngineConfig::backend_factory returned null");
     if (sched_.n_gdp > 0 || sched_.n_dsa > 0) be_->check_dims(p_.gdp, p_.dsa);
     if (mtp_) be_->check_dims(p_.gdp, p_.mtp_dsa);
     register_regions();

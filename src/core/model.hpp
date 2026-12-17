@@ -58,6 +58,7 @@
 #pragma once
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -126,6 +127,9 @@ struct EngineConfig {
     bool record_events = false;          // arena event log (tests)
     BackendKind backend = BackendKind::Cpu;  // compute backend, chosen at construction
     BackendOptions backend_opts;
+    // Optional: builds the backend instead of make_backend(backend, backend_opts) (tests wrap
+    // backends, e.g. tests/test_metal_equiv.cpp's per-op CPU-vs-Metal differ).
+    std::function<std::unique_ptr<Backend>()> backend_factory;
     bool profile = false;                // per-op-class wall time (NemoModel::profile())
 };
 

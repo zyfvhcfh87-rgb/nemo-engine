@@ -133,6 +133,23 @@ struct MiniDims {
     float clamp = 16.f, max_forget = 0.25f, routed_scale = 3.16f;
     std::string sharing;  // dsa.sharing ("" = none)
     bool mtp = true;
+    // DSA attention projections wq/wk/wv/wo (quantize_attn_projections), metal-wiring:
+    //   ""      BF16 (random normals)
+    //   "f8"    F8_E4M3 codes + F32 qscale_weight [rows, cols/32] (pow2, OCP MXFP8 block)
+    //           + a params.json quantization block
+    //   "bf16q" BF16 holding exactly e4m3(code)*scale + the same qscale_weight + quantization
+    //           block -> the loader quantizes back to the identical codes
+    //   "bf16"  the same dequantized BF16 values, no scale tensors, no quantization block
+    // All four draw the same random stream, so f8 / bf16q / bf16 describe the same weights.
+    std::string fp8;
+    bool gdp_lb = false;        // gdp.decay.lower_bound (false -> null)
+    float gdp_lower_bound = 0.f;
+    // Conditioning (metal-wiring, tests/test_metal_equiv.cpp): multiplies every residual-
+    // update OUTPUT projection (GDP/DSA wo, dense/shared FFN w2, routed_expert_up_proj).
+    // 1 = the historical random model, which is chaotic: 1e-6 relative noise on one matmul
+    // grows to O(1) logit differences over 40 layers. < 1 makes each block a small update
+    // on a persistent residual (with a small max_forget), like a trained network.
+    float out_gain = 1.f;
 };
 
 class Writer {
@@ -158,6 +175,40 @@ public:
             b[2 * i + 1] = char(h >> 8);
         }
         put("dense", name, "BF16", shape, b, layer, -1);
+    }
+    // A [rows, cols] projection in one of MiniDims::fp8's encodings (cols % 32 == 0).
+    void proj(const std::string& name, std::vector<int64_t> shape, std::function<float()> gen, int layer,
+              const std::string& mode) {
+        if (mode.empty()) return bf16(name, shape, gen, layer);
+        const int64_t R = shape[0], C = shape[1], NB = C / 32;
+        if (C % 32) throw std::invalid_argument("synth: FP8 projection cols % 32 != 0");
+        std::vector<uint8_t> codes(size_t(R * C));
+        std::vector<float> sc(size_t(R * NB));
+        float x[32];
+        for (int64_t r = 0; r < R; ++r)
+            for (int64_t b = 0; b < NB; ++b) {
+                for (int j = 0; j < 32; ++j) x[j] = gen();
+                sc[size_t(r * NB + b)] = nemo::ref::quantize_group(x, 32, codes.data() + r * C + b * 32);
+            }
+        const std::string base = name.substr(0, name.size() - 6);   // strip "weight"
+        if (mode == "f8") {
+            put("dense", name, "F8_E4M3", shape, std::string(codes.begin(), codes.end()), layer, -1);
+        } else {
+            std::string bb(size_t(R * C) * 2, '\0');
+            for (int64_t i = 0; i < R * C; ++i) {
+                const float v = nemo::ref::fp8_e4m3_decode(codes[size_t(i)]) * sc[size_t(i / C * NB + (i % C) / 32)];
+                const uint16_t h = nemo::ref::f32_to_bf16(v);
+                if (nemo::ref::bf16_to_f32(h) != v) throw std::logic_error("synth: dequantized FP8 value not bf16-exact");
+                bb[size_t(2 * i)] = char(h & 0xFF);
+                bb[size_t(2 * i + 1)] = char(h >> 8);
+            }
+            put("dense", name, "BF16", shape, bb, layer, -1);
+        }
+        if (mode == "f8" || mode == "bf16q") {
+            std::string sb(sc.size() * 4, '\0');
+            std::memcpy(&sb[0], sc.data(), sb.size());
+            put("dense", base + "qscale_weight", "F32", {R, NB}, sb, layer, -1);
+        }
     }
     void f32(const std::string& name, std::vector<int64_t> shape, std::function<float()> gen, int layer) {
         size_t n = 1;
@@ -237,13 +288,17 @@ inline std::string params_json(const MiniDims& d) {
       << ", \"layer_naming_convention\": \"megatron\", \"ffn_type\": \"squared_relu\", \"nope\": \"nope\""
       << ", \"gdp\": {\"n_qk_heads\": " << d.gH << ", \"n_v_heads\": " << d.gH << ", \"qk_head_dim\": " << d.gDK << ", \"v_head_dim\": " << d.gDV
       << ", \"num_householder\": " << d.gNH << ", \"conv_kernel_size\": " << d.gK
-      << ", \"output_gate\": \"mamba2\", \"decay\": {\"activation\": \"softplus\", \"lower_bound\": null}}"
+      << ", \"output_gate\": \"mamba2\", \"decay\": {\"activation\": \"softplus\", \"lower_bound\": "
+      << (d.gdp_lb ? std::to_string(d.gdp_lower_bound) : std::string("null")) << "}}"
       << ", \"residual\": {\"wide_residual\": {\"num_residuals\": " << d.S << ", \"retention\": {\"max_forget\": " << d.max_forget << "}}}"
       << ", \"moe\": {\"num_experts\": " << d.E << ", \"num_experts_per_tok\": " << d.topk_e << ", \"expert_hidden_dim\": " << d.ehidden
       << ", \"expert_latent_dim\": " << d.latent << ", \"num_shared_experts\": 1, \"routed_scale\": " << d.routed_scale
       << ", \"router_bias_space\": \"score\", \"renorm_strategy\": \"NORMALIZED_SIGMOID\", \"shortcut_moe_pos1\": true, \"expert_latent_rms_norm\": true}"
       << ", \"dsa\": {\"topk\": " << d.topk << ", \"n_heads\": " << d.HI << ", \"head_dim\": " << d.DI << ", \"norm_eps\": 1e-06"
       << (d.sharing.empty() ? std::string() : ", \"sharing\": \"" + d.sharing + "\"") << "}";
+    if (d.fp8 == "f8" || d.fp8 == "bf16q")
+        o << ", \"quantization\": {\"qformat_weight\": \"fp8_e4m3\", \"qscheme_weight\": \"BLOCK\", \"block_size_out\": 1"
+             ", \"block_size_in\": 32, \"use_ue8m0_for_qscales\": true}";
     if (d.mtp)
         o << ", \"mtp\": {\"n_layers\": 1, \"depth\": 3, \"is_moe\": true, \"shortcut_moe\": false, \"norm_strategy\": \"eagle\""
           << ", \"dsa\": {\"topk\": " << d.topk << ", \"n_heads\": " << d.HI << ", \"head_dim\": " << d.DI << "}}";
@@ -264,10 +319,10 @@ inline size_t write_synth_model(const std::string& dir, const MiniDims& d, uint6
     };
     const float sD = 1.f / std::sqrt(float(D));
     auto dsa = [&](const std::string& a, int layer) {
-        w.bf16(a + "wq.weight", {d.HQ * d.HD, D}, rn(sD), layer);
-        w.bf16(a + "wk.weight", {d.HD, D}, rn(sD), layer);
-        w.bf16(a + "wv.weight", {d.HD, D}, rn(sD), layer);
-        w.bf16(a + "wo.weight", {D, d.HQ * d.HD}, rn(1.f / std::sqrt(float(d.HQ * d.HD))), layer);
+        w.proj(a + "wq.weight", {d.HQ * d.HD, D}, rn(sD), layer, d.fp8);
+        w.proj(a + "wk.weight", {d.HD, D}, rn(sD), layer, d.fp8);
+        w.proj(a + "wv.weight", {d.HD, D}, rn(sD), layer, d.fp8);
+        w.proj(a + "wo.weight", {D, d.HQ * d.HD}, rn(d.out_gain / std::sqrt(float(d.HQ * d.HD))), layer, d.fp8);
         const std::string ix = a + "indexer.";
         w.bf16(ix + "q_input_norm.weight", {D}, near1, layer);
         w.bf16(ix + "q_input_norm.bias", {D}, rn(0.05f), layer);
@@ -293,9 +348,9 @@ inline size_t write_synth_model(const std::string& dir, const MiniDims& d, uint6
         w.f32(l + "router_biases", {d.E}, rn(0.01f), layer);
         w.bf16(l + "routed_expert_down_proj.weight", {d.latent, D}, rn(sD), layer);
         w.bf16(l + "routed_expert_norm.weight", {d.latent}, near1, layer);
-        w.bf16(l + "routed_expert_up_proj.weight", {D, d.latent}, rn(1.f / std::sqrt(float(d.latent))), layer);
+        w.bf16(l + "routed_expert_up_proj.weight", {D, d.latent}, rn(d.out_gain / std::sqrt(float(d.latent))), layer);
         w.bf16(l + "shared_experts.w1.weight", {d.ehidden, D}, rn(sD), layer);
-        w.bf16(l + "shared_experts.w2.weight", {D, d.ehidden}, rn(0.5f / std::sqrt(float(d.ehidden))), layer);
+        w.bf16(l + "shared_experts.w2.weight", {D, d.ehidden}, rn(d.out_gain * 0.5f / std::sqrt(float(d.ehidden))), layer);
     };
 
     // Dense tensors are written top-level first, then layer-major (converter order).
@@ -323,7 +378,7 @@ inline size_t write_synth_model(const std::string& dir, const MiniDims& d, uint6
                 w.bf16(a + "w_beta.weight", {d.gH * d.gNH, D}, rn(sD), i);
                 w.bf16(a + "w_decay.weight", {d.gH, D}, rn(sD), i);
                 w.bf16(a + "wo_gate.weight", {d.gH * d.gDV, D}, rn(sD), i);
-                w.bf16(a + "wo.weight", {D, d.gH * d.gDV}, rn(1.f / std::sqrt(float(d.gH * d.gDV))), i);
+                w.bf16(a + "wo.weight", {D, d.gH * d.gDV}, rn(d.out_gain / std::sqrt(float(d.gH * d.gDV))), i);
                 w.bf16(a + "q_conv1d.weight", {cq, 1, d.gK}, rn(0.5f), i);
                 w.bf16(a + "k_conv1d.weight", {ck, 1, d.gK}, rn(0.5f), i);
                 w.bf16(a + "v_conv1d.weight", {cv, 1, d.gK}, rn(0.5f), i);
@@ -345,7 +400,7 @@ inline size_t write_synth_model(const std::string& dir, const MiniDims& d, uint6
             w.bf16(L + "ffn_norm.weight", {D}, near1, i);
             conn(L + "ffn_connection", i);
             w.bf16(L + "ffn.ffn.w1.weight", {d.hidden_dim, D}, rn(sD), i);
-            w.bf16(L + "ffn.ffn.w2.weight", {D, d.hidden_dim}, rn(0.5f / std::sqrt(float(d.hidden_dim))), i);
+            w.bf16(L + "ffn.ffn.w2.weight", {D, d.hidden_dim}, rn(d.out_gain * 0.5f / std::sqrt(float(d.hidden_dim))), i);
         }
         // 'E': no tensors under this id
     }
