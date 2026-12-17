@@ -11,7 +11,8 @@ testing; live smoke tests only after memory is freed.
 |---|---|---|
 | OS + Hermes + desktop | ~5 GB | measured idle pressure on this box |
 | `dense.bin` resident | 13.66 GB | attention, GDP, norms, router, shared experts, embeddings, vision |
-| KV cache (DSA layers only) | see ladder | 40 DSA layers × (1 KV head × 256 dim × 2) = 20 KB/token fp8; GDP layers are O(1) state |
+| KV cache (DSA layers only) | see ladder | 40 DSA layers × (1 KV head × 256 dim × 2) = 20,480 B/token fp8; GDP layers are O(1) state |
+| Indexer K cache (DSA) | ~+6.5% of KV | indexer exists on only 8 layers (5,12,21,30,39,48,57,64 = the `full` slots of `dsa.sharing`): shared per group, NOT per DSA layer; 4 key heads × 128 fp8 + fp32 scale per head is the DeepSeek-V3.2 reading, pending fork confirmation |
 | Expert arena | configurable | default target ~20 GB; expert span = 3.34 MB (w1+w1s+w2+w2s) |
 | Headroom | ~5 GB | fragmentation + Metal command buffers |
 
@@ -69,4 +70,8 @@ over chunks is proven bit-exact by the GDP tests, so chunking is safe).
   and router R1-R4 (bias in score space for selection only, unbiased renormalized
   mixing weights, shared expert ungated weight 1, routed_scale equivalent placement)
   all AGREE with file:line citations.
-- mistral-common tokenizer config parity (child verified against tiktoken directly).
+- Mistral-common tokenizer config parity (child verified against tiktoken directly).
+- Indexer cache layout: 8 shared instances (the `full` slots of `dsa.sharing`) — confirm
+  against the fork whether groups share one K cache or each group layer stores its own;
+  kvsam's `cache_budget()` currently assumes per-layer (conservative, +26%); per-group
+  is ~+6.5%. DSA kernel child may assume either — reconcile at integration.
