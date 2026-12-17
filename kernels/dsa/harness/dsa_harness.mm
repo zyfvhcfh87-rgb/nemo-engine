@@ -125,18 +125,19 @@ int main(int argc, const char** argv) {
         }
 
         id<MTLCommandQueue> q = [dev newCommandQueue];
-        auto run = [&](int first, int last) -> double {   // steps [first, last)
+        auto run = [&](int first, int last, int reps = 1) -> double {   // steps [first, last)
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            for (int k = first; k < last; ++k) {
-                const Step& S = steps[k];
-                [enc setComputePipelineState:S.pso];
-                for (size_t i = 0; i < S.bind.size(); ++i)
-                    [enc setBuffer:bufs[S.bind[i]].mtl offset:0 atIndex:i];
-                if (S.params) [enc setBytes:S.params.bytes length:S.params.length atIndex:S.bind.size()];
-                [enc dispatchThreadgroups:S.grid threadsPerThreadgroup:S.tg];
-                if (k + 1 < last) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            }
+            for (int r = 0; r < reps; ++r)
+                for (int k = first; k < last; ++k) {
+                    const Step& S = steps[k];
+                    [enc setComputePipelineState:S.pso];
+                    for (size_t i = 0; i < S.bind.size(); ++i)
+                        [enc setBuffer:bufs[S.bind[i]].mtl offset:0 atIndex:i];
+                    if (S.params) [enc setBytes:S.params.bytes length:S.params.length atIndex:S.bind.size()];
+                    [enc dispatchThreadgroups:S.grid threadsPerThreadgroup:S.tg];
+                    if (k + 1 < last || r + 1 < reps) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -164,13 +165,18 @@ int main(int argc, const char** argv) {
         };
         double mn;
         const double planMed = median(0, n, &mn);
+        const double planMin = mn;
+        // steady state: the whole plan `iters` times back-to-back in one command buffer
+        const double planBatched = run(0, n, iters) / iters;
         printf("{\"device\":\"%s\",\"compile\":\"%s\",\"iters\":%d,\"plan_median_us\":%.3f,"
-               "\"plan_min_us\":%.3f,\"steps\":[",
-               dev.name.UTF8String, precompiled ? "metallib" : "runtime-source", iters, planMed, mn);
+               "\"plan_min_us\":%.3f,\"plan_batched_us\":%.3f,\"steps\":[",
+               dev.name.UTF8String, precompiled ? "metallib" : "runtime-source", iters, planMed,
+               planMin, planBatched);
         for (int k = 0; k < n; ++k) {
             const double med = n == 1 ? planMed : median(k, k + 1, &mn);
-            printf("%s{\"kernel\":\"%s\",\"median_us\":%.3f,\"min_us\":%.3f}", k ? "," : "",
-                   steps[k].kernel.c_str(), med, mn);
+            const double bat = n == 1 ? planBatched : run(k, k + 1, iters) / iters;
+            printf("%s{\"kernel\":\"%s\",\"median_us\":%.3f,\"min_us\":%.3f,\"batched_us\":%.3f}",
+                   k ? "," : "", steps[k].kernel.c_str(), med, mn, bat);
         }
         printf("]}\n");
     }

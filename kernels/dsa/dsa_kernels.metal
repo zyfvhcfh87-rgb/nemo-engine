@@ -301,6 +301,26 @@ kernel void dsa_topk(device const float* scores [[buffer(0)]],
 // its log2-sum-exp; with nsplit == 1 that IS the final output.
 struct MQAParams { uint T; uint pos0; uint K; uint nsplit; uint dense; float sm_scale_log2; };
 
+// e4m3 byte -> fp16 holding value * 2^-8, exactly (fp16 has e4m3's 3 mantissa bits and
+// covers its subnormals: m * 2^-9 * 2^-8 = m * 2^-17 is an fp16 subnormal). The 2^8 is
+// folded into the per-group scale. One shift/mask/or per element.
+inline half fp8_to_half_div256(uint b) {
+    return as_type<half>(ushort(((b & 0x80u) << 8) | ((b & 0x7Fu) << 7)));
+}
+
+// Tiled: per tile of 16 selected keys the whole threadgroup decodes K (transposed, [dim][key])
+// and V ([key][dim]) once into threadgroup memory as fp16. Simdgroup h = query head; lane l
+// scores key (l & 15) over dims [128*(l>>4), +128) -- exactly one fp8 scale group -- using q
+// broadcast by simd_shuffle from the lanes that hold it; the two halves are joined with one
+// shuffle_xor. Online softmax per tile; P.V with lane = 8 output dims. 2 barriers / tile.
+constant constexpr uint TK = 16;
+
+inline int slot_pos(uint j, uint j1, uint tabs, bool dense, device const int* irow) {
+    if (j >= j1) return -1;
+    const int ps = dense ? int(j) : irow[j];
+    return ps > int(tabs) ? -1 : ps;
+}
+
 kernel void dsa_sparse_mqa(device const float* q [[buffer(0)]],
                            device const uchar* cache [[buffer(1)]],
                            device const int* idx [[buffer(2)]],
@@ -308,12 +328,16 @@ kernel void dsa_sparse_mqa(device const float* q [[buffer(0)]],
                            device float* lse_part [[buffer(4)]],
                            constant MQAParams& p [[buffer(5)]],
                            uint2 tg [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]],
                            uint h [[simdgroup_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half Kt[D * TK + TK];      // [dim][key]; dims >= 128 shifted by TK (banks)
+    threadgroup half Vs[TK * D];           // [key][dim]
     const uint split = tg.x, t = tg.y;
     if (t >= p.T) return;
     const uint tabs = p.pos0 + t;
-    const uint n = p.dense ? tabs + 1 : min(p.K, tabs + 1);
+    const bool dense = p.dense != 0;
+    const uint n = dense ? tabs + 1 : min(p.K, tabs + 1);
     const uint ch = (n + p.nsplit - 1) / p.nsplit;
     const uint j0 = min(split * ch, n), j1 = min(j0 + ch, n);
     device const int* irow = idx + ulong(t) * p.K;
@@ -325,45 +349,60 @@ kernel void dsa_sparse_mqa(device const float* q [[buffer(0)]],
         qv[0] = a.x; qv[1] = a.y; qv[2] = a.z; qv[3] = a.w;
         qv[4] = b.x; qv[5] = b.y; qv[6] = b.z; qv[7] = b.w;
     }
-    const uint g = lane >> 4;                                        // 128-group of my 8 dims
+    const uint jl = lane & 15u, g = lane >> 4, hi = lane & 16u;
     float m = -INFINITY, l = 0.0f, o[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-    for (uint j = j0; j < j1; j += 4) {
-        float s[4];
-        int pos[4];
-        for (uint u = 0; u < 4; ++u) {
-            const uint jj = j + u;
-            int ps = -1;
-            if (jj < j1) ps = p.dense ? int(jj) : irow[jj];
-            if (ps > int(tabs)) ps = -1;
-            pos[u] = ps;
-            s[u] = -INFINITY;
-            if (ps >= 0) {                                           // uniform across the tg
-                device const uchar* rw = cache + ulong(ps) * ROW;
-                const uint2 kr = *(device const uint2*)(rw + lane * 8);
-                float dt = 0.0f;
-                for (uint i = 0; i < 4; ++i) dt = fma(qv[i], fp8_decode((kr.x >> (8 * i)) & 0xFFu), dt);
-                for (uint i = 0; i < 4; ++i) dt = fma(qv[4 + i], fp8_decode((kr.y >> (8 * i)) & 0xFFu), dt);
-                dt *= *(device const float*)(rw + 2 * D + 4 * g);
-                s[u] = simd_sum(dt) * p.sm_scale_log2;
+    for (uint jt = j0; jt < j1; jt += TK) {
+        // ---- cooperative decode of the tile (512 threads, 2 K words + 2 V words each)
+        for (uint u = tid; u < TK * (D / 4); u += 512) {
+            const uint j = u & (TK - 1), w = u >> 4;                  // K: key-fastest
+            const int ps = slot_pos(jt + j, j1, tabs, dense, irow);
+            const uint kw = ps >= 0 ? *(device const uint*)(cache + ulong(ps) * ROW + 4 * w) : 0u;
+            threadgroup half* kd = Kt + (4 * w) * TK + j + (w >= 32 ? TK : 0);
+            for (uint b = 0; b < 4; ++b) kd[b * TK] = fp8_to_half_div256((kw >> (8 * b)) & 0xFFu);
+            const uint jv = u >> 6, wv = u & 63u;                     // V: dim-fastest
+            const int pv = slot_pos(jt + jv, j1, tabs, dense, irow);
+            const uint vw = pv >= 0 ? *(device const uint*)(cache + ulong(pv) * ROW + D + 4 * wv) : 0u;
+            threadgroup half* vd = Vs + jv * D + 4 * wv;
+            for (uint b = 0; b < 4; ++b) vd[b] = fp8_to_half_div256((vw >> (8 * b)) & 0xFFu);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // ---- scores: lane (jl, g) = key jl, dims [128g, 128g+128)
+        const int ps = slot_pos(jt + jl, j1, tabs, dense, irow);
+        float part = 0.0f;
+        threadgroup const half* kcol = Kt + (128 * g) * TK + jl + g * TK;
+        for (uint dd = 0; dd < 16; ++dd)
+            for (uint i = 0; i < 8; ++i)
+                part = fma(simd_shuffle(qv[i], ushort(hi | dd)), float(kcol[(8 * dd + i) * TK]), part);
+        float ksc = 0.0f, vsc = 0.0f;
+        if (ps >= 0) {
+            device const float* sc = (device const float*)(cache + ulong(ps) * ROW + 2 * D);
+            ksc = sc[g] * 256.0f;
+            vsc = sc[2 + g] * 256.0f;
+        }
+        float s = part * ksc;
+        s += simd_shuffle_xor(s, ushort(16));
+        const float s2 = ps >= 0 ? s * p.sm_scale_log2 : -INFINITY;
+        const float mx = max(m, simd_max(s2));
+        if (mx != -INFINITY) {                                        // uniform per simdgroup
+            const float alpha = exp2(m - mx);
+            const float pj = exp2(s2 - mx);                           // 0 for invalid keys
+            l = l * alpha + simd_sum(lane < 16 ? pj : 0.0f);
+            for (uint i = 0; i < 8; ++i) o[i] *= alpha;
+            m = mx;
+            const float pvr = pj * vsc;                               // lane (j, g): p_j * vscale_j,g
+            for (uint j = 0; j < TK; ++j) {
+                const float wj = simd_shuffle(pvr, ushort(j | hi));
+                threadgroup const half4* vr = (threadgroup const half4*)(Vs + j * D + 8 * lane);
+                const float4 v0 = float4(vr[0]), v1 = float4(vr[1]);
+                o[0] = fma(wj, v0.x, o[0]); o[1] = fma(wj, v0.y, o[1]);
+                o[2] = fma(wj, v0.z, o[2]); o[3] = fma(wj, v0.w, o[3]);
+                o[4] = fma(wj, v1.x, o[4]); o[5] = fma(wj, v1.y, o[5]);
+                o[6] = fma(wj, v1.z, o[6]); o[7] = fma(wj, v1.w, o[7]);
             }
         }
-        const float mx = max(m, max(max(s[0], s[1]), max(s[2], s[3])));
-        if (mx == -INFINITY) continue;
-        const float alpha = exp2(m - mx);
-        for (uint i = 0; i < 8; ++i) o[i] *= alpha;
-        l *= alpha;
-        for (uint u = 0; u < 4; ++u) {
-            if (pos[u] < 0) continue;
-            const float pu = exp2(s[u] - mx);
-            l += pu;
-            device const uchar* rw = cache + ulong(pos[u]) * ROW;
-            const uint2 vr = *(device const uint2*)(rw + D + lane * 8);
-            const float pv = pu * *(device const float*)(rw + 2 * D + 4 * (2 + g));
-            for (uint i = 0; i < 4; ++i) o[i] = fma(pv, fp8_decode((vr.x >> (8 * i)) & 0xFFu), o[i]);
-            for (uint i = 0; i < 4; ++i) o[4 + i] = fma(pv, fp8_decode((vr.y >> (8 * i)) & 0xFFu), o[4 + i]);
-        }
-        m = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const ulong base = (ulong(t) * p.nsplit + split) * HQ + h;
     const float inv = l > 0.0f ? 1.0f / l : 0.0f;
@@ -407,6 +446,11 @@ kernel void dsa_fp8_encode(device const float* x [[buffer(0)]], device uchar* y 
 kernel void dsa_fp8_decode(device const uchar* x [[buffer(0)]], device float* y [[buffer(1)]],
                            constant NParams& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (i < p.n) y[i] = fp8_decode(x[i]);
+}
+
+kernel void dsa_fp8_decode_h(device const uchar* x [[buffer(0)]], device float* y [[buffer(1)]],
+                             constant NParams& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < p.n) y[i] = float(fp8_to_half_div256(x[i])) * 256.0f;
 }
 
 kernel void dsa_pow2_scale(device const float* x [[buffer(0)]], device float* y [[buffer(1)]],

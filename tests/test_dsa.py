@@ -221,6 +221,10 @@ def test_fp8_helpers(rng):
     fin = np.isfinite(ref.fp8_e4m3_table())
     check("fp8 decode: all 254 finite codes bit-exact vs table (incl. -0, subnormals)",
           np.array_equal(dec[fin].view(np.uint32), ref._TABLE32[fin].view(np.uint32)), "exact")
+    dech = elementwise("dsa_fp8_decode_h", codes, np.float32)
+    check("fp8 -> fp16 (value * 2^-8) shift decode used by attention: all 254 codes exact",
+          np.array_equal(dech[fin].view(np.uint32), ref._TABLE32[fin].view(np.uint32)),
+          "fp16 subnormals preserved (e4m3 subnormal m*2^-9 -> fp16 m*2^-17)")
 
     pos = ref.fp8_e4m3_table()[:0x7F]
     mids = ((pos[:-1] + pos[1:]) / 2).astype(np.float32)
@@ -510,7 +514,7 @@ def bench(rng, Ts):
         for C, label in ((1, "decode"), (64, "prefill64")):
             pos0 = N - C
             Pn = ref.synth_inputs(rng, C)
-            nsplit = 16 if C == 1 else 1
+            nsplit = 32 if C == 1 else 8          # best of the sweep in REPORT-dsa.md
             P = Plan()
             bq = P.inp(Pn["q"])
             bk, bv, bqi, bwi, bki = (P.inp(Pn[x]) for x in ("kv_k", "kv_v", "qI", "wI", "kI"))
@@ -529,11 +533,13 @@ def bench(rng, Ts):
                 bo = P.out(C * HQ * D * 4)
                 P.mqa(bq, brows, bidx, bo1, bl, C, pos0, ref.TOPK, nsplit)
                 P.merge(bo1, bl, bo, C, nsplit)
-            r = P.run(iters=30 if N > 8192 else 50, label=f"DSA layer {label} T={N}")
-            assert np.isfinite(f32(r[bo])).all()
-        # dense causal decode over all N keys (what a sharing='off'-style dense layer would cost)
+            r = P.run(iters=30 if N > 8192 else 50,
+                      label=f"DSA layer {label} T={N} (C={C} at pos {pos0}, nsplit={nsplit})")
+            check(f"timing run DSA layer {label} T={N}: output finite", np.isfinite(f32(r[bo])).all(),
+                  f"{C} x 16 x 256")
+        # dense causal decode over all N keys (reference cost of attending without selection)
         Pn = ref.synth_inputs(rng, 1)
-        for ns in (16, 64):
+        for ns in (32, 128):
             P = Plan()
             bq, brows = P.inp(Pn["q"]), P.inp(rows)
             bi = P.inp(np.zeros(1, np.int32))
@@ -563,13 +569,16 @@ def main():
     test_pipeline(rng)
 
     bench(rng, (4096,) if fast else (4096, 65536))
-    print("\nTimings (GPU time, MTLCommandBuffer GPUStart/EndTime, median; synthetic data; "
-          "'plan' = all steps in one command buffer with barriers, steps timed alone):")
+    print("\nTimings (GPU time from MTLCommandBuffer GPUStart/EndTime; synthetic data, cache-warm).\n"
+          "  plan    = all steps in one command buffer with barriers (median / min of single runs)\n"
+          "  batched = the same thing repeated back-to-back in one command buffer, per repetition\n"
+          "  per-step rows: that kernel alone, single-run median and batched")
     for label, t in timings:
-        print(f"  {label}: plan {t['plan_median_us']:.1f} us (min {t['plan_min_us']:.1f})")
+        print(f"  {label}: plan median {t['plan_median_us']:.1f} us, min {t['plan_min_us']:.1f}, "
+              f"batched {t['plan_batched_us']:.1f} us")
         if len(t["steps"]) > 1:
             for s in t["steps"]:
-                print(f"      {s['kernel']:<24} {s['median_us']:9.1f} us")
+                print(f"      {s['kernel']:<24} median {s['median_us']:8.1f} us   batched {s['batched_us']:8.1f} us")
     if timings:
         print(f"  device: {timings[0][1]['device']}, compile: {timings[0][1]['compile']}")
 
