@@ -41,6 +41,12 @@ MTP depth-3 self-speculation amortizes the weight reads across up to 4 tokens/st
 Measured cache-warm matvec: ~5 µs per expert (300–365 GB/s) — compute is never the
 bottleneck; reads are.
 
+GDP linear-attention layers (measured, M5 Max): 1.3–1.7 µs/token/layer prefill,
+4–28 µs/token/layer decode. 32 GDP layers → ~50 µs/token of GDP compute in prefill,
+i.e. a 1M-token prompt spends ~50 s there alone before DSA layers and MoE — long
+prompts need a chunked/parallel prefill kernel for the recurrence (state-advancing
+over chunks is proven bit-exact by the GDP tests, so chunking is safe).
+
 ## 3. Integration order
 
 1. router + arena (child: `router-arena`) — selection math + cache/prefetch
