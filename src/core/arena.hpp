@@ -1,0 +1,208 @@
+// ExpertArena: fixed-budget cache of routed-expert byte spans (experts.bin) with
+// LRU eviction and next-layer prefetch.
+//
+// Layout. One page-aligned allocation of `budget_bytes`, cut into equal slots of
+// `slot_bytes` (the largest expert span, rounded up to `slot_align`, 16 KiB =
+// the Apple Silicon page). All routed experts of this model share one shape
+// (w1 [4096,384] U8 + scale [4096,24] + w2 [768,2048] U8 + scale [768,128] ~= 3.3 MB),
+// so fixed slots waste nothing and eviction never fragments. Every slot pointer
+// is page-aligned, which is what MTLDevice newBufferWithBytesNoCopy and
+// F_NOCACHE/direct reads want.
+//
+// IO. The arena never touches files itself: it talks to an ExpertReader. Readers:
+//   - PreadReader          synchronous pread() on an fd (tests, simple engines)
+//   - ThreadedPreadReader  pread() on N worker threads (async; overlaps compute)
+// A future NVMe/dispatch_io/Metal IO reader only has to implement read_async().
+//
+// Concurrency. All public methods are thread-safe (one mutex). IO runs outside
+// the lock; completions may arrive on any thread. A slot that is Loading or
+// pinned is never evicted. A pointer from fetch() stays valid until that slot is
+// evicted. Pin it (fetch(..., /*pin=*/true) ... release()) for as long as a
+// kernel reads it, e.g. while the next layer is being prefetched.
+#pragma once
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "core/weights.hpp"  // ExpertRange {off, n}
+
+namespace nemo {
+
+// ---- IO backends --------------------------------------------------------------
+
+class ExpertReader {
+public:
+    using Done = std::function<void(bool ok)>;
+    virtual ~ExpertReader() = default;
+    // Blocking read of exactly n bytes at file offset off into dst.
+    virtual bool read(uint64_t off, uint64_t n, uint8_t* dst) = 0;
+    // Asynchronous read. done(ok) is called exactly once, on any thread, possibly
+    // inline before read_async returns. Default: synchronous read() then done().
+    virtual void read_async(uint64_t off, uint64_t n, uint8_t* dst, Done done) {
+        done(read(off, n, dst));
+    }
+};
+
+// pread() loop (handles short reads / EINTR). Owns the fd if opened by path.
+class PreadReader : public ExpertReader {
+public:
+    // no_cache=true sets F_NOCACHE (macOS): bypass the unified buffer cache so
+    // streaming 50 GB of experts does not evict the resident set.
+    explicit PreadReader(const std::string& path, bool no_cache = false);
+    explicit PreadReader(int fd);  // borrowed fd, not closed
+    ~PreadReader() override;
+    PreadReader(const PreadReader&) = delete;
+    PreadReader& operator=(const PreadReader&) = delete;
+    bool read(uint64_t off, uint64_t n, uint8_t* dst) override;
+    int fd() const { return fd_; }
+
+protected:
+    int fd_ = -1;
+    bool owns_ = false;
+};
+
+// PreadReader + a worker pool. read_async() enqueues and returns immediately.
+class ThreadedPreadReader : public PreadReader {
+public:
+    ThreadedPreadReader(const std::string& path, int n_threads = 2, bool no_cache = false);
+    ~ThreadedPreadReader() override;  // drains the queue, then joins
+    void read_async(uint64_t off, uint64_t n, uint8_t* dst, Done done) override;
+
+private:
+    struct Job { uint64_t off, n; uint8_t* dst; Done done; };
+    void worker();
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Job> q_;
+    bool stop_ = false;
+    std::vector<std::thread> threads_;
+};
+
+// ---- arena --------------------------------------------------------------------
+
+// (layer, expert) -> span in experts.bin; false if no such expert.
+using SpanResolver = std::function<bool(int layer, int expert, ExpertRange* out)>;
+
+// Adapter for WeightStore (template so arena.o does not link weights.o).
+template <class Store>
+SpanResolver span_resolver(const Store& s) {
+    return [&s](int layer, int expert, ExpertRange* out) {
+        const ExpertRange* r = s.expert_range(layer, expert);
+        if (!r) return false;
+        *out = *r;
+        return true;
+    };
+}
+
+struct ArenaConfig {
+    uint64_t budget_bytes = 0;     // hard cap on arena memory
+    uint64_t slot_bytes = 0;       // >= the largest expert span
+    uint64_t slot_align = 16384;   // slot size/address alignment (power of two)
+    // MoE layer ids in execution order (e.g. the 28 routed layers, then 72 for
+    // MTP). prefetch_next_layer(L) targets the entry after L. Empty -> L + 1.
+    std::vector<int> moe_layers;
+};
+
+struct ArenaStats {
+    uint64_t hits = 0;              // fetch found the expert Ready (or Loading -> waited)
+    uint64_t misses = 0;            // fetch had to start a read
+    uint64_t prefetch_hits = 0;     // fetch hit a slot that a prefetch loaded and nobody had used yet
+    uint64_t prefetch_issued = 0;   // reads started by prefetch
+    uint64_t prefetch_resident = 0; // prefetch target already resident/loading (just touched)
+    uint64_t prefetch_skipped = 0;  // prefetch target dropped (no evictable slot / unknown expert)
+    uint64_t evictions = 0;
+    uint64_t bytes_read = 0;
+    uint64_t io_errors = 0;
+    uint64_t exhausted = 0;         // fetch found no evictable slot (all pinned/loading)
+};
+
+class ExpertArena {
+public:
+    ExpertArena(const ArenaConfig& cfg, SpanResolver resolve, std::shared_ptr<ExpertReader> reader);
+    ~ExpertArena();  // waits for in-flight reads (they write into the arena)
+    ExpertArena(const ExpertArena&) = delete;
+    ExpertArena& operator=(const ExpertArena&) = delete;
+
+    // Hit: pointer to the expert's bytes (span.n valid bytes, slot-aligned).
+    // Miss: evicts the LRU unpinned slot, reads the span through the reader and
+    // blocks until it lands. With pin=true the slot cannot be evicted until
+    // release(). nullptr if the expert is unknown, the read failed, or every slot
+    // is pinned/loading.
+    const uint8_t* fetch(int layer, int expert, bool pin = false);
+    // Non-blocking: pointer if Ready, else starts the read (if not already in
+    // flight) and returns nullptr. The streaming layer polls this.
+    const uint8_t* try_fetch(int layer, int expert);
+    void release(int layer, int expert);  // drop one pin
+    void release_all();                   // drop every caller pin on Ready slots
+
+    // Warm slots for `layer`'s experts without blocking (with an async reader).
+    // Returns the number of reads issued. A prefetch never evicts a pinned or
+    // loading slot, nor a slot this same call loaded.
+    size_t prefetch(int layer, const std::vector<int>& expert_ids);
+    // MacSeek-style lookahead: while `layer` computes, warm next_moe_layer(layer)
+    // for the predicted ids (e.g. the next router applied to the current hidden).
+    size_t prefetch_next_layer(int layer, const std::vector<int>& selected_ids);
+    int next_moe_layer(int layer) const;  // -1 if `layer` is the last MoE layer
+
+    void wait_idle();  // block until no read is in flight
+
+    // Introspection (tests / telemetry).
+    bool resident(int layer, int expert) const;  // Ready
+    bool loading(int layer, int expert) const;
+    size_t slot_count() const { return slots_.size(); }
+    uint64_t slot_bytes() const { return slot_bytes_; }
+    uint64_t capacity_bytes() const { return slot_bytes_ * slots_.size(); }
+    size_t used_slots() const;
+    ArenaStats stats() const;
+    // LRU order, least-recently-used first, as (layer, expert).
+    std::vector<std::pair<int, int>> lru_order() const;
+
+private:
+    enum class St : uint8_t { Empty, Loading, Ready, Failed };
+    struct Slot {
+        uint64_t key = 0;
+        St st = St::Empty;
+        int pins = 0;
+        bool prefetched = false;  // loaded by prefetch, not yet fetched
+        uint64_t gen = 0;         // prefetch-call stamp
+        uint64_t nbytes = 0;
+        std::list<int>::iterator lru;
+    };
+    static uint64_t key_of(int layer, int expert) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(layer)) << 32) | static_cast<uint32_t>(expert);
+    }
+    uint8_t* slot_ptr(int s) const { return base_ + static_cast<uint64_t>(s) * slot_bytes_; }
+    void touch_locked(int s);
+    int victim_locked(uint64_t gen_guard);  // -1 if none
+    // Claim a slot for `key` (state Loading). -1 if none evictable.
+    int claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard);
+    void submit(int s, uint64_t key, const ExpertRange& r);
+    void complete(int s, uint64_t key, bool ok);
+
+    ArenaConfig cfg_;
+    SpanResolver resolve_;
+    std::shared_ptr<ExpertReader> reader_;
+    uint8_t* base_ = nullptr;
+    uint64_t slot_bytes_ = 0;
+
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<Slot> slots_;
+    std::vector<int> free_;
+    std::list<int> lru_;  // front = most recently used; only Loading/Ready slots
+    std::unordered_map<uint64_t, int> map_;
+    size_t inflight_ = 0;
+    uint64_t gen_ = 0;
+    ArenaStats st_;
+};
+
+}  // namespace nemo
