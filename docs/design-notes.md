@@ -1,0 +1,61 @@
+# nemo-engine design notes — memory budget, streaming policy, integration order
+
+Status: working document. Numbers derived from the released `params.json`, the
+converted manifest (`weights/manifest.json`), and measured kernel timings.
+Hard constraint from the user: this Mac (64 GB) must never load full weights for
+testing; live smoke tests only after memory is freed.
+
+## 1. Memory budget (64 GB unified)
+
+| Bucket | Size | Notes |
+|---|---|---|
+| OS + Hermes + desktop | ~5 GB | measured idle pressure on this box |
+| `dense.bin` resident | 13.66 GB | attention, GDP, norms, router, shared experts, embeddings, vision |
+| KV cache (DSA layers only) | see ladder | 40 DSA layers × (1 KV head × 256 dim × 2) = 20 KB/token fp8; GDP layers are O(1) state |
+| Expert arena | configurable | default target ~20 GB; expert span = 3.34 MB (w1+w1s+w2+w2s) |
+| Headroom | ~5 GB | fragmentation + Metal command buffers |
+
+Context ladder (KV fp8, DSA layers only):
+
+| Context | KV | dense + KV + OS | Arena left |
+|---|---|---|---|
+| 32K | 0.65 GB | ~19 GB | ~40 GB (everything resident) |
+| 128K | 2.6 GB | ~21 GB | ~38 GB |
+| 512K | 10.5 GB | ~29 GB | ~30 GB |
+| 1M | 21 GB | ~40 GB | ~20 GB |
+
+So full 1M context is reachable on 64 GB **only** with experts streamed from NVMe and
+an arena of ~20 GB — which is the plan anyway for decode speed.
+
+## 2. Streaming / decode cost model
+
+Per token, per MoE layer: top-10 of 512 experts = 10 × 3.34 MB = 33.4 MB touched
+if every expert misses the arena. 28 MoE layers → ~935 MB/token worst case.
+NVMe read path ~14 GB/s → ~67 ms/token → ~15 tok/s ceiling with a 0% arena hit rate.
+Every arena hit removes 3.34 MB from that path; at 70% hits the read path drops to
+~280 MB/token (~20 ms → ~50 tok/s). The hit rate is the whole game; prefetch (router
+of layer N predicts layer N+1's experts) plus an LRU arena sized ~20 GB is the
+mitigation, MacSeek-style.
+MTP depth-3 self-speculation amortizes the weight reads across up to 4 tokens/step.
+
+Measured cache-warm matvec: ~5 µs per expert (300–365 GB/s) — compute is never the
+bottleneck; reads are.
+
+## 3. Integration order
+
+1. router + arena (child: `router-arena`) — selection math + cache/prefetch
+2. KV cache manager (this doc's ladder; fp8 K/V, per-layer alloc, DSA indexer buffers)
+3. sampling + decode loop (temp 1.0, top_p 1.0, min_p 0.005; MTP speculative verify)
+4. DSA sparse-attention layer (indexer fp8 → top-2048 → sparse MQA) — next delegation round
+5. GDP linear attention merge (child: `gdp-attn`) into the hybrid layer schedule
+6. chat template + vision encoder last
+
+## 4. Open questions to pin before a live run
+
+- MXFP4 nibble order (interleaved vs split-half) — needs one real expert vs the CUDA
+  reference or merged llama.cpp (#35028). Forbidden on this box until memory frees.
+- Offline `xcrun metal` compile: Metal Toolchain not installed (`xcodebuild
+  -downloadComponent MetalToolchain`, large download, user's call).
+- GDP recurrence variant + householder role: child's documented assumptions vs
+  Mistral's vLLM fork source when we can read it without a GPU (source reading is free).
+- mistral-common tokenizer config parity (child verified against tiktoken directly).
