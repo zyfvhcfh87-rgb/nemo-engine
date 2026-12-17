@@ -143,9 +143,10 @@ struct CacheBudget {
 CacheBudget cache_budget(const CacheDims& dims, int64_t ctx_tokens, int batch);
 
 // docs/design-notes.md section 1 context ladder, verbatim. kv_gb is the KV column in
-// decimal GB. Those figures reproduce as ctx * 40 * 20,000 B ("20 KB/token", decimal),
-// while the exact size is 20,480 B/token. So the table understates KV by 2.4%,
-// and it leaves out the indexer cache. The table-driven test pins both facts.
+// decimal GB. Those figures reproduce as ctx * 20,000 B (the "20 KB/token" 40-layer
+// total read as decimal), while the exact size is 20,480 B/token. So the table
+// understates KV by 2.4% (2.3-3.2% after its rounding), and it leaves out the
+// indexer cache. The table-driven test pins both facts.
 struct LadderRung {
     const char* label;
     int64_t ctx_tokens;

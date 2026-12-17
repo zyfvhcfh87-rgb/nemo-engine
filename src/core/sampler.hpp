@@ -12,7 +12,10 @@
 //   4. top_p (only if top_p < 1): sort the kept tokens by probability
 //      descending, ties by token id ascending. Keep the shortest prefix whose
 //      mass reaches top_p * kept_mass. The first token is always kept.
-//   5. renormalise. probs[i] = 0 for every filtered token.
+//   5. renormalise. probs[i] = 0 for every filtered token. A kept token whose
+//      probability is below the smallest float denormal (~1.4e-45, e.g.
+//      T = 0.01 with a logit gap > 1) also rounds to 0, so it is never sampled.
+//      The lost mass is < V * 1.4e-45.
 // The dense processed distribution (sampler_probs) is also the p / q that the
 // MTP verifier consumes (mtp.hpp). Target and draft must use the same params.
 //
