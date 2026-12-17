@@ -386,10 +386,36 @@ def test_unicode_version_edge():
     excl = sorted(unicode_version_split())
     rng = random.Random(7)
     sample = rng.sample(excl, min(300, len(excl)))
-    texts = ["x" + "".join(chr(c) for c in sample[i : i + 5]) + " 1" for i in range(0, len(sample), 5)]
+    texts = ["x" + "".join(sample[i : i + 5]) + " 1" for i in range(0, len(sample), 5)]
+    # also each split code point in a letter/space/digit context
+    texts += [f"ab{c}cd {c}1{c} {c}{c}" for c in sample[:100]]
+    assert all(ord(c) > 0x7F for c in sample)
     _, res, _ = run_cli([t.encode() for t in texts])
     for t, r in zip(texts, res):
         assert r["ids"] == tik_encode(t), [hex(ord(c)) for c in t]
+
+
+TRICKY = [
+    " ", " ", "  ", "\t", "\n", "\r", "\r\n", "\u00a0", "\u3000", "\u2028", "\x0b", "\x1c",
+    "a", "z", "B", "Q", "\u01c5", "\u02b0", "\u4e2d", "\u0103", "\u0218",  # Ll Lu Lt Lm Lo Romanian
+    "\u0301", "\u0903", "\u20dd",  # Mn Mc Me
+    "1", "7", "\u0663", "\u00bd", "\u216b", "\uff11",  # Nd No Nl fullwidth
+    ".", "/", "!", "'", "_", "-", "\u2014", "\U0001F600", "\u200d", "\ufe0f", "$", "\x00",
+]
+
+
+def test_adversarial_fuzz():
+    """3000 short strings over a dense alphabet of the pattern's class
+    boundaries (prefix chars, marks, case classes, CR/LF/space mixes, digit
+    runs) -- the matcher's backtracking corner cases."""
+    rng = random.Random(4242)
+    texts = ["".join(rng.choice(TRICKY) for _ in range(rng.randint(1, 24))) for _ in range(3000)]
+    _, res, _ = run_cli([t.encode() for t in texts])
+    bad = [t for t, r in zip(texts, res) if r["ids"] != ref().encode(t) or r["dec"] != t.encode()]
+    assert not bad, f"{len(bad)} mismatches, e.g. {bad[:3]!r}"
+    if tik() is not None:
+        bad = [t for t, r in zip(texts, res) if r["ids"] != tik_encode(t)]
+        assert not bad, f"{len(bad)} tiktoken mismatches, e.g. {bad[:3]!r}"
 
 
 def test_invalid_utf8_roundtrip():
@@ -412,6 +438,7 @@ TESTS = [
     test_add_special,
     test_specials_not_parsed_from_text,
     test_unicode_version_edge,
+    test_adversarial_fuzz,
     test_invalid_utf8_roundtrip,
 ]
 
@@ -430,9 +457,9 @@ def main():
         try:
             t()
             print(f"PASS {t.__name__}")
-        except AssertionError as e:
+        except Exception as e:  # noqa: BLE001 -- report every failure, keep going
             failed += 1
-            print(f"FAIL {t.__name__}: {e}")
+            print(f"FAIL {t.__name__}: {type(e).__name__}: {e}")
     print(f"{len(TESTS) - failed}/{len(TESTS)} passed")
     return 1 if failed else 0
 
