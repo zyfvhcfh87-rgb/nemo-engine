@@ -11,8 +11,8 @@ testing; live smoke tests only after memory is freed.
 |---|---|---|
 | OS + Hermes + desktop | ~5 GB | measured idle pressure on this box |
 | `dense.bin` resident | 13.66 GB | attention, GDP, norms, router, shared experts, embeddings, vision |
-| KV cache (DSA layers only) | see ladder | 40 DSA layers × (1 KV head × 256 dim × 2) = 20,480 B/token fp8; GDP layers are O(1) state |
-| Indexer K cache (DSA) | ~+6.5% of KV | indexer exists on only 8 layers (5,12,21,30,39,48,57,64 = the `full` slots of `dsa.sharing`): shared per group, NOT per DSA layer; 4 key heads × 128 fp8 + fp32 scale per head is the DeepSeek-V3.2 reading, pending fork confirmation |
+| KV cache (DSA layers only) | see ladder | **8 DSA layers** (5,12,21,30,39,48,57,64) × 512 B/token fp8 = 4,096 B/token; the 32 GDP layers carry O(1) state (~30 MB/sequence); declared `n_layers: 72` counts sublayers — the manifest materializes 44 layer ids (32 GDP + 8 DSA + 4 other), 28 ids hold zero tensors |
+| Indexer K cache (DSA) | ~+26% of KV | indexer lives on the same 8 DSA layers (`full` slots of `dsa.sharing`); 4 key heads × 128 fp8 + fp32 scale per head is the DeepSeek-V3.2 reading, pending fork confirmation |
 | Expert arena | configurable | default target ~20 GB; expert span = 3.34 MB (w1+w1s+w2+w2s) |
 | Headroom | ~5 GB | fragmentation + Metal command buffers |
 
@@ -20,13 +20,13 @@ Context ladder (KV fp8, DSA layers only):
 
 | Context | KV | dense + KV + OS | Arena left |
 |---|---|---|---|
-| 32K | 0.65 GB | ~19 GB | ~40 GB (everything resident) |
-| 128K | 2.6 GB | ~21 GB | ~38 GB |
-| 512K | 10.5 GB | ~29 GB | ~30 GB |
-| 1M | 21 GB | ~40 GB | ~20 GB |
+| 32K | 0.13 GB | ~19 GB | ~35 GB |
+| 128K | 0.52 GB | ~19 GB | ~35 GB |
+| 512K | 2.1 GB | ~21 GB | ~33 GB |
+| 1M | 4.3 GB | ~23 GB | ~31 GB |
 
-So full 1M context is reachable on 64 GB **only** with experts streamed from NVMe and
-an arena of ~20 GB — which is the plan anyway for decode speed.
+So full 1M context fits 64 GB with room to spare once the indexer cache (+~26% of KV)
+is counted; the arena can grow past the default 20 GB at long contexts.
 
 ## 2. Streaming / decode cost model
 
@@ -75,3 +75,6 @@ over chunks is proven bit-exact by the GDP tests, so chunking is safe).
   against the fork whether groups share one K cache or each group layer stores its own;
   kvsam's `cache_budget()` currently assumes per-layer (conservative, +26%); per-group
   is ~+6.5%. DSA kernel child may assume either — reconcile at integration.
+- The 4 materialized layer ids with tensors but neither conv1d nor wk (44 ids = 32 GDP +
+  8 DSA + 4 other): identify their role (dense FFN? connection blocks?) before wiring
+  the layer schedule in the orchestrator.
