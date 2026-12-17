@@ -2,3 +2,4 @@ weights/
 __pycache__/
 *.pyc.venv/
 build/
+logs/

@@ -1,0 +1,939 @@
+// nemo -- the runnable engine CLI.
+//
+//   nemo chat  --weights-dir DIR [--backend cpu|metal] [--log-file F] [--chunk N] ...
+//   nemo bench --weights-dir DIR --tokens N --prompt T [--backend cpu|metal] ...
+//   nemo help
+//
+// chat   REPL over the orchestrator loop: each stdin line is a user message; the whole
+//        conversation is rendered with the Mistral v5 chat template (n4-v6 tokenizer,
+//        <weights-dir>/tekken.json), prefilled (reusing the cached prefix when possible),
+//        decoded (MTP self-speculation when the model has an MTP head), and the generated
+//        text is streamed to stdout. Commands: /stats, /reset, /quit (EOF = /quit).
+// bench  a synthetic prompt of T tokens (deterministic ids, no specials), then N
+//        generated tokens; prints throughput. The stutter-diagnosis run.
+//
+// Exit protocol (machine readable, ALSO on error paths): the LAST line of stdout is one
+// JSON object {"status": ok|error|usage_error|interrupted, "cmd": .., "exit_code": .., ...};
+// the same object is the "summary" event closing the JSONL log, and is written to
+// --summary-file when given. A fatal signal writes {"status":"crash","signal":N} instead.
+// Exit codes: 0 ok, 1 runtime error, 2 usage error, 130 interrupted, 128+N crash.
+//
+// Logging: src/diag/log.hpp is the schema (REPORT-diag.md section 1).
+// Memory: nothing is read eagerly -- WeightStore mmaps, the arena streams experts.
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "core/chat_template.hpp"
+#include "core/model.hpp"
+#include "core/mtp.hpp"
+#include "core/sampler.hpp"
+#include "core/weights.hpp"
+#include "diag/log.hpp"
+#include "diag/tracer.hpp"
+#include "tokenizer/nemo_tokenizer.hpp"
+
+using namespace nemo;
+using diag::Json;
+using diag::Level;
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+double us_since(Clock::time_point t0) { return std::chrono::duration<double, std::micro>(Clock::now() - t0).count(); }
+
+// =====================================================================================
+// options
+// =====================================================================================
+struct Opts {
+    std::string cmd;
+    std::string weights_dir;
+    std::string backend = "cpu";
+    std::string log_file, summary_file, kernels_dir, tekken;
+    std::string log_level = "info";
+    std::string kernel_events = "auto";   // auto = on iff backend == metal
+    std::string mtp = "auto";             // auto = on iff the model has an MTP head
+    int chunk = 64;
+    int64_t ctx = 8192;
+    int64_t arena_mb = 16384;
+    int io_threads = 4;
+    bool prefetch = true;
+    float temp = 1.0f, top_p = 1.0f, min_p = 0.005f;
+    uint64_t seed = 1234;
+    double stall_factor = 3.0;
+    // bench
+    int tokens = 128, prompt = 512;
+    // chat
+    int max_tokens = 512;
+    std::string system, reasoning_effort = "high";
+    bool echo = false;
+};
+
+const char* kUsage =
+    "usage: nemo chat  --weights-dir DIR [options]\n"
+    "       nemo bench --weights-dir DIR [--tokens N] [--prompt T] [options]\n"
+    "       nemo help\n"
+    "common options:\n"
+    "  --backend cpu|metal        compute backend (default cpu)\n"
+    "  --log-file F               JSONL event log (schema nemo-diag-v1)\n"
+    "  --log-level L              error|warn|info|debug|trace (default info; layer/kernel events need debug)\n"
+    "  --kernel-events auto|on|off  per-backend-op events (auto: on for metal)\n"
+    "  --summary-file F           also write the exit summary JSON here\n"
+    "  --chunk N                  prefill chunk tokens (default 64)\n"
+    "  --ctx N                    KV capacity per sequence, tokens (default 8192)\n"
+    "  --arena-mb N               expert arena budget, MiB (default 16384)\n"
+    "  --io-threads N             expert read threads, 0 = synchronous (default 4)\n"
+    "  --no-prefetch              disable next-layer expert prefetch\n"
+    "  --mtp auto|on|off          MTP self-speculative decode (auto: on if the model has an MTP head)\n"
+    "  --temp T --top-p P --min-p M --seed S   sampling (defaults 1.0 / 1.0 / 0.005 / 1234)\n"
+    "  --kernels-dir DIR          source root holding kernels/*/*.metal (metal)\n"
+    "  --tekken PATH              tokenizer (default <weights-dir>/tekken.json)\n"
+    "  --stall-factor X           warn when a step is X times slower than the running median (default 3)\n"
+    "bench:  --tokens N (generated, default 128)  --prompt T (prompt tokens, default 512)\n"
+    "chat:   --max-tokens N (per turn, default 512)  --system TEXT  --reasoning-effort low|high|max  --echo\n"
+    "chat commands: /stats  /reset  /quit\n";
+
+struct UsageError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+int64_t to_i64(const std::string& flag, const std::string& v) {
+    char* end = nullptr;
+    errno = 0;
+    const long long x = std::strtoll(v.c_str(), &end, 10);
+    if (errno || !end || *end || v.empty()) throw UsageError("bad integer for " + flag + ": '" + v + "'");
+    return x;
+}
+double to_f64(const std::string& flag, const std::string& v) {
+    char* end = nullptr;
+    errno = 0;
+    const double x = std::strtod(v.c_str(), &end);
+    if (errno || !end || *end || v.empty()) throw UsageError("bad number for " + flag + ": '" + v + "'");
+    return x;
+}
+
+// Fills o as far as it gets before throwing, so an error can still use --log-file etc.
+void parse_args(int argc, char** argv, Opts& o) {
+    if (argc < 2) throw UsageError("missing command");
+    o.cmd = argv[1];
+    if (o.cmd == "help" || o.cmd == "--help" || o.cmd == "-h") return;
+    if (o.cmd != "chat" && o.cmd != "bench") throw UsageError("unknown command '" + o.cmd + "'");
+    std::vector<std::string> deferred;   // errors after the scan, so log flags are honoured
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto val = [&]() -> std::string {
+            if (i + 1 >= argc) throw UsageError("missing value for " + a);
+            return argv[++i];
+        };
+        try {
+            if (a == "--weights-dir") o.weights_dir = val();
+            else if (a == "--backend") o.backend = val();
+            else if (a == "--log-file") o.log_file = val();
+            else if (a == "--log-level") o.log_level = val();
+            else if (a == "--kernel-events") o.kernel_events = val();
+            else if (a == "--summary-file") o.summary_file = val();
+            else if (a == "--chunk") o.chunk = int(to_i64(a, val()));
+            else if (a == "--ctx") o.ctx = to_i64(a, val());
+            else if (a == "--arena-mb") o.arena_mb = to_i64(a, val());
+            else if (a == "--io-threads") o.io_threads = int(to_i64(a, val()));
+            else if (a == "--no-prefetch") o.prefetch = false;
+            else if (a == "--mtp") o.mtp = val();
+            else if (a == "--temp") o.temp = float(to_f64(a, val()));
+            else if (a == "--top-p") o.top_p = float(to_f64(a, val()));
+            else if (a == "--min-p") o.min_p = float(to_f64(a, val()));
+            else if (a == "--seed") o.seed = uint64_t(to_i64(a, val()));
+            else if (a == "--kernels-dir") o.kernels_dir = val();
+            else if (a == "--tekken") o.tekken = val();
+            else if (a == "--stall-factor") o.stall_factor = to_f64(a, val());
+            else if (a == "--tokens") o.tokens = int(to_i64(a, val()));
+            else if (a == "--prompt") o.prompt = int(to_i64(a, val()));
+            else if (a == "--max-tokens") o.max_tokens = int(to_i64(a, val()));
+            else if (a == "--system") o.system = val();
+            else if (a == "--reasoning-effort") o.reasoning_effort = val();
+            else if (a == "--echo") o.echo = true;
+            else deferred.push_back("unknown option '" + a + "'");
+        } catch (const UsageError& e) {
+            deferred.push_back(e.what());
+        }
+    }
+    Level lv;
+    if (!diag::parse_level(o.log_level, &lv)) {
+        deferred.push_back("bad --log-level '" + o.log_level + "'");
+        o.log_level = "info";
+    }
+    if (!deferred.empty()) throw UsageError(deferred.front());
+    if (o.weights_dir.empty()) throw UsageError("--weights-dir is required");
+    if (o.backend != "cpu" && o.backend != "metal") throw UsageError("--backend must be cpu or metal");
+    if (o.kernel_events != "auto" && o.kernel_events != "on" && o.kernel_events != "off")
+        throw UsageError("--kernel-events must be auto, on or off");
+    if (o.mtp != "auto" && o.mtp != "on" && o.mtp != "off") throw UsageError("--mtp must be auto, on or off");
+    if (o.chunk <= 0 || o.ctx <= 0 || o.arena_mb <= 0 || o.io_threads < 0) throw UsageError("sizes must be positive");
+    if (o.cmd == "bench" && (o.tokens <= 0 || o.prompt <= 0)) throw UsageError("--tokens and --prompt must be > 0");
+    if (o.cmd == "chat" && o.max_tokens <= 0) throw UsageError("--max-tokens must be > 0");
+}
+
+// =====================================================================================
+// signals
+// =====================================================================================
+std::atomic<int> g_stop{0};          // SIGINT / SIGTERM: finish the current step, then stop
+int g_log_fd = -1;
+const char* volatile g_phase = "startup";
+const char* g_cmd = "?";
+std::chrono::steady_clock::time_point g_t0;
+
+void on_stop(int sig) {
+    if (g_stop.fetch_add(1) > 0) {   // second signal: die now
+        std::signal(sig, SIG_DFL);
+        std::raise(sig);
+    }
+}
+
+// Async-signal-safe-ish crash record: one error line in the log + the crash summary on
+// stdout, written with write(2) from fixed buffers. (fflush first: we are dying anyway.)
+void on_crash(int sig) {
+    std::fflush(nullptr);
+    char buf[512];
+    const long long t = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - g_t0).count();
+    int n = std::snprintf(buf, sizeof buf,
+                          "{\"t\":%lld,\"ev\":\"error\",\"lvl\":\"error\",\"msg\":\"fatal signal %d\",\"ctx\":{\"phase\":\"%s\",\"signal\":%d}}\n",
+                          t, sig, g_phase, sig);
+    if (g_log_fd >= 0 && n > 0) (void)!write(g_log_fd, buf, size_t(n));
+    n = std::snprintf(buf, sizeof buf, "{\"status\":\"crash\",\"cmd\":\"%s\",\"signal\":%d,\"phase\":\"%s\",\"exit_code\":%d}\n",
+                      g_cmd, sig, g_phase, 128 + sig);
+    if (n > 0) (void)!write(1, buf, size_t(n));
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+
+void install_signals() {
+    struct sigaction sa {};
+    sa.sa_handler = on_stop;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;   // no SA_RESTART: a blocked stdin read returns EINTR
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+    for (int s : {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE}) std::signal(s, on_crash);
+}
+
+// =====================================================================================
+// small system probes
+// =====================================================================================
+uint64_t sysctl_u64(const char* name) {
+    uint64_t v = 0;
+    size_t len = sizeof v;
+    if (sysctlbyname(name, &v, &len, nullptr, 0) != 0) return 0;
+    return v;
+}
+
+// Fraction of a mapping resident in memory (mincore: no page is faulted in).
+double resident_frac(const uint8_t* base, size_t len) {
+    if (!base || !len) return 0.0;
+    const size_t pg = size_t(getpagesize());
+    const size_t np = (len + pg - 1) / pg;
+    std::vector<char> v(np);
+    if (mincore(const_cast<uint8_t*>(base), len, v.data()) != 0) return -1.0;
+    size_t r = 0;
+    for (char c : v) r += (c & 1) ? 1 : 0;
+    return double(r) / double(np);
+}
+
+uint64_t file_size(const std::string& p) {
+    struct stat st {};
+    return stat(p.c_str(), &st) == 0 ? uint64_t(st.st_size) : 0;
+}
+
+double pct(std::vector<double> v, double q) {   // nearest rank
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    size_t k = size_t(q / 100.0 * double(v.size()) + 0.999999);
+    if (k < 1) k = 1;
+    if (k > v.size()) k = v.size();
+    return v[k - 1];
+}
+
+// =====================================================================================
+// run state
+// =====================================================================================
+struct Stats {
+    int64_t prompt_tokens = 0;     // tokens in the (last) prompt
+    int64_t prefilled = 0;         // tokens actually forwarded by prefill (prefix reuse skips some)
+    int64_t reused = 0;            // prompt tokens served from the cached prefix
+    int64_t generated = 0;
+    int64_t steps = 0;
+    int64_t turns = 0;
+    double prefill_us = 0, decode_us = 0, ttft_us = -1;
+    std::vector<double> step_us_per_tok;
+    uint64_t peak_kv = 0, peak_rss = 0, peak_fp = 0, peak_arena_used = 0;
+    int64_t slow_steps = 0;
+};
+
+struct Engine {
+    Opts o;
+    diag::EventLog log;
+    std::unique_ptr<diag::Tracer> tr;
+    std::unique_ptr<WeightStore> ws;
+    std::unique_ptr<NemoModel> m;
+    std::unique_ptr<NemoTokenizer> tok;
+    std::unique_ptr<chat::ChatTemplate> tmpl;
+    bool mtp_on = false;
+    Stats st;
+    MtpStats mtp_total;
+    ArenaStats arena_last{};
+    MtpStats mtp_last{};
+    const char* status = "ok";
+    std::string error;
+    int exit_code = 0;
+    Clock::time_point t_start = Clock::now();
+    std::vector<int32_t> cached;   // tokens forwarded into slot 0 (chat prefix reuse)
+    double init_dense_res = -1, init_experts_res = -1;
+
+    void phase(const char* p) {
+        g_phase = p;
+        if (tr) tr->set_phase(p);
+    }
+    uint64_t kv_bytes() const {
+        if (!m) return 0;
+        uint64_t b = 0;
+        const KVCache& kv = m->kv();
+        for (int l = 0; l < kv.n_layers(); ++l) b += uint64_t(kv.length(l, 0)) * kv.row_bytes() * 2;
+        if (m->schedule().n_indexer > 0) {
+            const IndexerCache& ic = m->indexer();
+            for (int l = 0; l < ic.n_layers(); ++l) b += uint64_t(ic.length(l, 0)) * (ic.key_row_bytes() + 4);
+        }
+        if (m->has_mtp()) {
+            const ref::DsaDims& d = m->params().mtp_dsa;
+            b += uint64_t(m->mtp_len(0)) * uint64_t(2 * d.kv_plane_row_bytes() + d.DI + 4);
+        }
+        return b;
+    }
+    uint64_t gdp_bytes() const { return m && m->schedule().n_gdp > 0 ? m->gdp_state().reserved_bytes() : 0; }
+    bool has_arena() const { return m && !m->schedule().moe_tensor_ids.empty(); }
+    ArenaStats arena_stats() const { return has_arena() ? m->arena().stats() : ArenaStats{}; }
+    uint64_t arena_used() const { return has_arena() ? uint64_t(m->arena().used_slots()) * m->arena().slot_bytes() : 0; }
+};
+
+std::string arena_json(const ArenaStats& a) {
+    Json j;
+    const uint64_t acc = a.hits + a.misses;
+    j.u64("hits", a.hits).u64("misses", a.misses).num("hit_rate", acc ? double(a.hits) / double(acc) : 0.0)
+        .u64("prefetch_issued", a.prefetch_issued).u64("prefetch_hits", a.prefetch_hits)
+        .u64("prefetch_resident", a.prefetch_resident).u64("prefetch_skipped", a.prefetch_skipped)
+        .u64("evictions", a.evictions).u64("bytes_read", a.bytes_read).u64("io_errors", a.io_errors)
+        .u64("exhausted", a.exhausted);
+    return j.text();
+}
+
+std::string mtp_json(const Engine& E) {
+    const MtpStats& s = E.mtp_total;
+    Json j;
+    j.b("enabled", E.mtp_on).u64("steps", s.steps).u64("drafted", s.drafted).u64("accepted", s.accepted)
+        .u64("rejected", s.drafted - s.accepted).num("acceptance", s.acceptance_rate())
+        .num("tokens_per_step", s.tokens_per_step());
+    std::string at = "[";
+    for (int i = 0; i < kMtpDepth; ++i) {
+        char b[32];
+        std::snprintf(b, sizeof b, "%s%.4f", i ? "," : "", s.acceptance_at(i));
+        at += b;
+    }
+    j.raw("acceptance_at_depth", at + "]");
+    return j.text();
+}
+
+Json summary_json(Engine& E) {
+    Stats& s = E.st;
+    Json j;
+    j.str("status", E.status).str("cmd", E.o.cmd).i64("exit_code", E.exit_code);
+    if (!E.error.empty()) j.str("error", E.error);
+    j.str("backend", E.o.backend).str("weights_dir", E.o.weights_dir).str("log_file", E.o.log_file);
+    j.i64("prompt_tokens", s.prompt_tokens).i64("prefilled_tokens", s.prefilled).i64("reused_tokens", s.reused)
+        .i64("generated_tokens", s.generated).i64("steps", s.steps);
+    if (E.o.cmd == "chat") j.i64("turns", s.turns);
+    j.num("prefill_ms", s.prefill_us / 1e3).num("prefill_tok_s", s.prefill_us > 0 ? double(s.prefilled) / (s.prefill_us / 1e6) : 0.0);
+    j.num("ttft_ms", s.ttft_us >= 0 ? s.ttft_us / 1e3 : -1.0);
+    const int64_t dec_tok = std::max<int64_t>(0, s.generated - s.turns);   // first token of a turn comes from prefill
+    j.num("decode_ms", s.decode_us / 1e3).num("decode_tok_s", s.decode_us > 0 ? double(dec_tok) / (s.decode_us / 1e6) : 0.0);
+    Json lat;
+    lat.num("p50", pct(s.step_us_per_tok, 50) / 1e3).num("p95", pct(s.step_us_per_tok, 95) / 1e3)
+        .num("p99", pct(s.step_us_per_tok, 99) / 1e3)
+        .num("max", s.step_us_per_tok.empty() ? 0.0 : *std::max_element(s.step_us_per_tok.begin(), s.step_us_per_tok.end()) / 1e3);
+    j.obj("ms_per_token", lat);
+    j.i64("slow_steps", s.slow_steps);
+    j.raw("arena", arena_json(E.arena_stats()));
+    j.raw("mtp", mtp_json(E));
+    Json pk;
+    pk.u64("kv_bytes", s.peak_kv).u64("gdp_bytes", E.gdp_bytes()).u64("arena_used_bytes", s.peak_arena_used)
+        .u64("rss", s.peak_rss).u64("footprint", s.peak_fp);
+    j.obj("peak", pk);
+    j.u64("warnings", E.log.n_warn()).u64("errors", E.log.n_error());
+    j.num("wall_ms", us_since(E.t_start) / 1e3);
+    return j;
+}
+
+void sample_mem(Engine& E) {
+    const diag::ProcMem pm = diag::proc_mem();
+    E.st.peak_rss = std::max(E.st.peak_rss, pm.rss);
+    E.st.peak_fp = std::max(E.st.peak_fp, pm.footprint);
+}
+
+// =====================================================================================
+// init
+// =====================================================================================
+void load(Engine& E) {
+    const Opts& o = E.o;
+    E.phase("load");
+    const Clock::time_point t0 = Clock::now();
+    struct stat sd {};
+    if (stat(o.weights_dir.c_str(), &sd) != 0 || !S_ISDIR(sd.st_mode))
+        throw std::runtime_error("weights dir '" + o.weights_dir + "' does not exist or is not a directory");
+    E.ws = std::make_unique<WeightStore>(o.weights_dir);
+    const ModelParams p = ModelParams::load(o.weights_dir + "/params.json");
+    EngineConfig cfg;
+    cfg.n_slots = 1;
+    cfg.capacity = o.ctx;
+    cfg.prefill_chunk = o.chunk;
+    cfg.arena_budget = uint64_t(o.arena_mb) << 20;
+    cfg.io_threads = o.io_threads;
+    cfg.prefetch = o.prefetch;
+    cfg.backend = o.backend == "metal" ? BackendKind::Metal : BackendKind::Cpu;
+    cfg.backend_opts.source_root = o.kernels_dir;
+    const bool kev = o.kernel_events == "on" || (o.kernel_events == "auto" && o.backend == "metal");
+    E.tr = std::make_unique<diag::Tracer>(E.log);
+    cfg.observer = E.tr.get();
+    diag::EventLog* lg = &E.log;
+    diag::Tracer* tr = E.tr.get();
+    const BackendKind bk = cfg.backend;
+    const BackendOptions bo = cfg.backend_opts;
+    cfg.backend_factory = [lg, tr, bk, bo, kev]() -> std::unique_ptr<Backend> {
+        return std::make_unique<diag::TimedBackend>(make_backend(bk, bo), *lg, *tr, kev);
+    };
+    E.m = std::make_unique<NemoModel>(*E.ws, o.weights_dir, p, cfg);
+    E.mtp_on = o.mtp == "on" || (o.mtp == "auto" && E.m->has_mtp());
+    if (o.mtp == "on" && !E.m->has_mtp()) throw std::runtime_error("--mtp on but the model has no MTP head");
+
+    // tokenizer: required for chat; optional for bench (keeps synthetic ids off the specials)
+    const std::string tk = o.tekken.empty() ? o.weights_dir + "/tekken.json" : o.tekken;
+    if (o.cmd == "chat" || file_size(tk) > 0) {
+        E.tok = std::make_unique<NemoTokenizer>(tk);
+        if (int(E.tok->vocab_size()) != E.m->vocab())
+            E.log.warn("tokenizer vocab != model vocab", Json().i64("tokenizer", E.tok->vocab_size()).i64("model", E.m->vocab()));
+        chat::TemplateConfig tc;
+        tc.default_reasoning_effort = o.reasoning_effort;
+        tc.allowed_reasoning_efforts = {"low", "high", "max"};
+        E.tmpl = std::make_unique<chat::ChatTemplate>(*E.tok, tc);
+    }
+    const double init_us = us_since(t0);
+
+    // ---- init event --------------------------------------------------------------------
+    const LayerSchedule& sc = E.m->schedule();
+    const auto dm = E.ws->mapping("dense");
+    const auto xm = E.ws->mapping("experts");
+    E.init_dense_res = resident_frac(dm.first, dm.second);
+    E.init_experts_res = resident_frac(xm.first, xm.second);
+    Json mm;
+    mm.u64("dense_bytes", E.ws->dense_bytes()).u64("experts_bytes", E.ws->experts_bytes())
+        .u64("dense_mapped", dm.second).u64("experts_mapped", xm.second)
+        .num("dense_resident_frac", E.init_dense_res).num("experts_resident_frac", E.init_experts_res);
+    Json ar;
+    if (E.has_arena()) {
+        ExpertArena& a = E.m->arena();
+        ar.u64("budget_bytes", cfg.arena_budget).u64("capacity_bytes", a.capacity_bytes()).u64("slots", a.slot_count())
+            .u64("slot_bytes", a.slot_bytes()).u64("expert_span_bytes", E.m->expert_layout().span)
+            .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).b("reader_nocache", false);
+    } else {
+        ar.u64("budget_bytes", 0).u64("slots", 0);
+    }
+    Json kv;
+    const uint64_t kv_res = sc.n_dsa > 0 ? E.m->kv().reserved_bytes() : 0;
+    const uint64_t ix_res = sc.n_indexer > 0 ? E.m->indexer().reserved_bytes() : 0;
+    const CacheDims cd = E.m->cache_dims(true);
+    kv.i64("capacity_tokens", o.ctx).u64("kv_reserved_bytes", kv_res).u64("indexer_reserved_bytes", ix_res)
+        .u64("budget_bytes", kv_res + ix_res).u64("kv_bytes_per_token", cd.kv_bytes_per_token())
+        .u64("indexer_bytes_per_token", cd.indexer_bytes_per_token()).i64("dsa_layers", sc.n_dsa);
+    Json sj;
+    sj.i64("sublayers", sc.n_sublayers).i64("blocks", int64_t(sc.blocks.size())).i64("gdp", sc.n_gdp).i64("dsa", sc.n_dsa)
+        .i64("moe", sc.n_moe).i64("dense_ffn", sc.n_dense_ffn).i64("indexer", sc.n_indexer).str("pattern", sc.pattern)
+        .i64("notes", int64_t(sc.notes.size()));
+    Json mt;
+    mt.b("present", E.m->has_mtp()).i64("depth", p.mtp_depth).b("enabled", E.mtp_on);
+    Json pj;
+    pj.i64("dim", p.dim).i64("vocab", p.vocab_size).i64("experts", p.n_experts).i64("top_k", p.top_k)
+        .i64("expert_hidden", p.expert_hidden).i64("expert_latent", p.expert_latent);
+    Json smp;
+    smp.num("temperature", o.temp).num("top_p", o.top_p).num("min_p", o.min_p).u64("seed", o.seed);
+    const diag::ProcMem pm = diag::proc_mem();
+    Json j;
+    j.str("cmd", o.cmd).str("backend", E.m->backend().name()).str("weights_dir", o.weights_dir).obj("mmap", mm)
+        .obj("arena", ar).obj("kv", kv).u64("gdp_bytes", E.gdp_bytes()).obj("schedule", sj).obj("mtp", mt)
+        .obj("params", pj).obj("sampler", smp).i64("prefill_chunk", o.chunk)
+        .b("kernel_events", kev).b("tokenizer", bool(E.tok)).u64("hw_memsize", sysctl_u64("hw.memsize"))
+        .u64("rss", pm.rss).u64("footprint", pm.footprint).num("init_us", init_us);
+    E.log.emit(Level::Info, "init", j);
+    for (const std::string& n : sc.notes) E.log.warn("schedule note", Json().str("note", n));
+
+    // ---- budget sanity warnings (warn loudly, never refuse) ------------------------------
+    const uint64_t mem = sysctl_u64("hw.memsize");
+    const uint64_t want = E.ws->dense_bytes() + (E.has_arena() ? E.m->arena().capacity_bytes() : 0) + kv_res + ix_res + E.gdp_bytes();
+    if (mem && double(want) > 0.85 * double(mem))
+        E.log.warn("planned resident set exceeds 85% of physical memory",
+                   Json().u64("planned_bytes", want).u64("hw_memsize", mem).u64("dense", E.ws->dense_bytes())
+                       .u64("arena", E.has_arena() ? E.m->arena().capacity_bytes() : 0).u64("kv", kv_res + ix_res));
+    if (E.has_arena() && E.m->arena().slot_count() < size_t(p.top_k) * 2)
+        E.log.warn("arena holds fewer than 2 layers' worth of selected experts: expect constant misses",
+                   Json().u64("slots", E.m->arena().slot_count()).i64("top_k", p.top_k));
+    if (o.cmd == "bench" && int64_t(o.prompt) + o.tokens + kMtpDepth + 1 > o.ctx)
+        E.log.warn("--ctx is smaller than prompt + tokens: the run will hit the capacity limit",
+                   Json().i64("ctx", o.ctx).i64("prompt", o.prompt).i64("tokens", o.tokens));
+    sample_mem(E);
+    E.log.flush();
+}
+
+// =====================================================================================
+// generation (shared by chat and bench)
+// =====================================================================================
+// Names the MtpDecoder's sub-calls for the tracer (draft | verify | commit).
+class PhasedSession final : public SpecSession {
+public:
+    PhasedSession(MtpSession& s, Engine& e) : s_(s), e_(e) {}
+    void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) override {
+        e_.phase("draft");
+        s_.propose(seq, max_n, out);
+    }
+    void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) override {
+        e_.phase("verify");
+        s_.verify(seq, d, p_out);
+    }
+    void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override {
+        e_.phase("commit");
+        s_.commit(seq_after, r);
+        e_.phase("decode");
+    }
+
+private:
+    MtpSession& s_;
+    Engine& e_;
+};
+
+class Generator {
+public:
+    explicit Generator(Engine& e)
+        : E_(e), sp_{e.o.temp, e.o.top_p, e.o.min_p}, sampler_(sp_, e.o.seed) {}
+
+    // Prefill `prompt` (reusing the cached prefix when it is an exact prefix and MTP is
+    // off) and sample the first token. Returns it.
+    int32_t start(const std::vector<int32_t>& prompt) {
+        Engine& E = E_;
+        NemoModel& m = *E.m;
+        E.phase("prefill");
+        E.st.prompt_tokens = int64_t(prompt.size());
+        const Clock::time_point t0 = Clock::now();
+        size_t reuse = 0;
+        int32_t first;
+        if (E.mtp_on) {
+            sess_ = std::make_unique<MtpSession>(m, 0, sp_, E.o.seed ^ 0x9E3779B97F4A7C15ull);
+            phased_ = std::make_unique<PhasedSession>(*sess_, E);
+            dec_ = std::make_unique<MtpDecoder>(*phased_, m.vocab(), E.o.seed + 1);
+            seq_ = sess_->start(prompt, sampler_);
+            first = seq_.back();
+            E.mtp_last = MtpStats{};
+        } else {
+            while (reuse < E.cached.size() && reuse < prompt.size() && E.cached[reuse] == prompt[reuse]) ++reuse;
+            if (reuse < E.cached.size() || reuse == prompt.size()) {   // not a strict extension: start over
+                if (!E.cached.empty())
+                    E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(reuse))
+                                                         .str("action", "reset"));
+                reuse = 0;
+                m.reset(0);
+                E.cached.clear();
+            }
+            const std::vector<int32_t> rest(prompt.begin() + std::ptrdiff_t(reuse), prompt.end());
+            const std::vector<float>& lg = m.prefill(rest, 0);
+            first = sampler_.sample(lg.data(), m.vocab());
+            E.cached = prompt;
+            next_ = first;
+        }
+        const double us = us_since(t0);
+        const int64_t fwd_tok = int64_t(prompt.size() - reuse);
+        E.st.prefill_us += us;
+        E.st.prefilled += fwd_tok;
+        E.st.reused += int64_t(reuse);
+        if (E.st.ttft_us < 0) E.st.ttft_us = us;
+        E.st.peak_kv = std::max(E.st.peak_kv, E.kv_bytes());
+        sample_mem(E);
+        E.log.emit(Level::Info, "phase",
+                   Json().str("name", "prefill").i64("tokens", fwd_tok).i64("reused", int64_t(reuse)).i64("us", int64_t(us))
+                       .num("tok_s", us > 0 ? double(fwd_tok) / (us / 1e6) : 0.0).i64("first_token", first)
+                       .u64("kv_bytes", E.kv_bytes()).raw("arena", arena_json(E.arena_stats())));
+        E.arena_last = E.arena_stats();
+        E.log.flush();
+        E.phase("decode");
+        return first;
+    }
+
+    // One decode step: forwards the pending token(s) and returns the newly emitted ones
+    // (1 without MTP, 1..depth+1 with).
+    std::vector<int32_t> step() {
+        Engine& E = E_;
+        NemoModel& m = *E.m;
+        E.phase("decode");
+        const uint64_t fwd0 = E.tr->fwd() + 1;
+        const Clock::time_point t0 = Clock::now();
+        std::vector<int32_t> out;
+        if (E.mtp_on) {
+            const size_t before = seq_.size();
+            dec_->step(seq_);
+            out.assign(seq_.begin() + std::ptrdiff_t(before), seq_.end());
+        } else {
+            const std::vector<float>& lg = m.decode_step(0, next_);
+            E.cached.push_back(next_);
+            next_ = sampler_.sample(lg.data(), m.vocab());
+            out.push_back(next_);
+        }
+        const double us = us_since(t0);
+        E.phase("decode");
+        const uint64_t fwd1 = E.tr->fwd();
+        Stats& s = E.st;
+        s.decode_us += us;
+        ++s.steps;
+        const double per = us / double(out.size());
+        // slow-step detector: vs the running median of the last 32 steps
+        if (s.step_us_per_tok.size() >= 8) {
+            const size_t k = std::min<size_t>(32, s.step_us_per_tok.size());
+            std::vector<double> w(s.step_us_per_tok.end() - std::ptrdiff_t(k), s.step_us_per_tok.end());
+            std::nth_element(w.begin(), w.begin() + std::ptrdiff_t(k / 2), w.end());
+            const double med = w[k / 2];
+            if (per > E.o.stall_factor * med) {
+                ++s.slow_steps;
+                if (s.slow_steps <= 20)
+                    E.log.warn("slow step", Json().i64("step", s.steps).num("us_per_tok", per).num("median_us", med)
+                                                .num("factor", per / med).u64("fwd0", fwd0).u64("fwd1", fwd1));
+                else if (s.slow_steps == 21)
+                    E.log.warn("further slow-step warnings suppressed (see token events)");
+            }
+        }
+        s.step_us_per_tok.push_back(per);
+        // ---- token event ------------------------------------------------------------------
+        const ArenaStats a = E.arena_stats();
+        const ArenaStats& la = E.arena_last;
+        Json aj;
+        aj.u64("hits", a.hits - la.hits).u64("misses", a.misses - la.misses)
+            .u64("pf_issued", a.prefetch_issued - la.prefetch_issued).u64("pf_hits", a.prefetch_hits - la.prefetch_hits)
+            .u64("evict", a.evictions - la.evictions).u64("read_bytes", a.bytes_read - la.bytes_read)
+            .u64("used_bytes", E.arena_used());
+        E.arena_last = a;
+        Json mj;
+        if (E.mtp_on) {
+            const MtpStats& ms = dec_->stats();
+            const MtpStats& lm = E.mtp_last;
+            mj.u64("drafted", ms.drafted - lm.drafted).u64("accepted", ms.accepted - lm.accepted)
+                .u64("rejected", (ms.drafted - ms.accepted) - (lm.drafted - lm.accepted));
+            accumulate_mtp(ms, lm);
+            E.mtp_last = ms;
+        } else {
+            mj.u64("drafted", 0).u64("accepted", 0).u64("rejected", 0);
+        }
+        const uint64_t kvb = E.kv_bytes();
+        const diag::ProcMem pm = diag::proc_mem();
+        s.peak_kv = std::max(s.peak_kv, kvb);
+        s.peak_rss = std::max(s.peak_rss, pm.rss);
+        s.peak_fp = std::max(s.peak_fp, pm.footprint);
+        s.peak_arena_used = std::max(s.peak_arena_used, E.arena_used());
+        Json j;
+        j.i64("step", s.steps).str("phase", "decode").i64("pos", m.pos(0)).i64("emitted", int64_t(out.size())).ints("ids", out)
+            .i64("us", int64_t(us)).num("us_per_tok", per).u64("fwd0", fwd0).u64("fwd1", fwd1).obj("arena", aj)
+            .u64("hits_total", a.hits).u64("misses_total", a.misses).obj("mtp", mj).u64("kv_bytes", kvb)
+            .u64("gdp_bytes", E.gdp_bytes()).u64("rss", pm.rss).u64("footprint", pm.footprint);
+        E.log.emit(Level::Info, "token", j);
+        E.log.flush();
+        return out;
+    }
+
+private:
+    void accumulate_mtp(const MtpStats& now, const MtpStats& last) {
+        MtpStats& t = E_.mtp_total;
+        t.steps += now.steps - last.steps;
+        t.drafted += now.drafted - last.drafted;
+        t.accepted += now.accepted - last.accepted;
+        t.emitted += now.emitted - last.emitted;
+        t.all_accept_steps += now.all_accept_steps - last.all_accept_steps;
+        t.zero_accept_steps += now.zero_accept_steps - last.zero_accept_steps;
+        for (int i = 0; i < kMtpDepth; ++i) {
+            t.drafted_at[i] += now.drafted_at[i] - last.drafted_at[i];
+            t.accepted_at[i] += now.accepted_at[i] - last.accepted_at[i];
+        }
+        for (int i = 0; i <= kMtpDepth; ++i) t.accept_len_hist[i] += now.accept_len_hist[i] - last.accept_len_hist[i];
+    }
+
+    Engine& E_;
+    SamplerParams sp_;
+    Sampler sampler_;
+    std::unique_ptr<MtpSession> sess_;
+    std::unique_ptr<PhasedSession> phased_;
+    std::unique_ptr<MtpDecoder> dec_;
+    std::vector<int32_t> seq_;
+    int32_t next_ = 0;
+};
+
+// Bytes to show for one generated token (control specials hidden, [THINK] etc. shown).
+std::string token_text(const Engine& E, int32_t id) {
+    if (!E.tok || id < 0 || uint32_t(id) >= E.tok->vocab_size()) return "<" + std::to_string(id) + ">";
+    if (E.tok->is_control(uint32_t(id))) return "";
+    return E.tok->token_bytes(uint32_t(id));
+}
+
+void print_stats(Engine& E, std::FILE* f) {
+    Json s = summary_json(E);
+    E.log.emit(Level::Info, "stats", s);
+    const Stats& st = E.st;
+    const ArenaStats a = E.arena_stats();
+    const uint64_t acc = a.hits + a.misses;
+    const diag::LayerTotals& lt = E.tr->totals();
+    double tot = 0;
+    for (double u : lt.us) tot += u;
+    std::fprintf(f, "[stats] prompt %lld tok (reused %lld) | generated %lld tok in %lld steps | prefill %.1f tok/s | decode %.2f tok/s\n",
+                 (long long)st.prompt_tokens, (long long)st.reused, (long long)st.generated, (long long)st.steps,
+                 st.prefill_us > 0 ? double(st.prefilled) / (st.prefill_us / 1e6) : 0.0,
+                 st.decode_us > 0 ? double(std::max<int64_t>(0, st.generated - st.turns)) / (st.decode_us / 1e6) : 0.0);
+    std::fprintf(f, "[stats] ms/token p50 %.2f p95 %.2f p99 %.2f | slow steps %lld | arena hit %.1f%% (%llu/%llu), evictions %llu, read %.1f MB\n",
+                 pct(st.step_us_per_tok, 50) / 1e3, pct(st.step_us_per_tok, 95) / 1e3, pct(st.step_us_per_tok, 99) / 1e3,
+                 (long long)st.slow_steps, acc ? 100.0 * double(a.hits) / double(acc) : 0.0, (unsigned long long)a.hits,
+                 (unsigned long long)acc, (unsigned long long)a.evictions, double(a.bytes_read) / 1e6);
+    std::fprintf(f, "[stats] MTP %s: acceptance %.3f, %.2f tok/step | KV %.2f MB | RSS %.1f MB (peak %.1f MB)\n",
+                 E.mtp_on ? "on" : "off", E.mtp_total.acceptance_rate(), E.mtp_total.tokens_per_step(),
+                 double(E.kv_bytes()) / 1e6, double(diag::proc_mem().rss) / 1e6, double(st.peak_rss) / 1e6);
+    if (tot > 0) {
+        std::fprintf(f, "[stats] layer time:");
+        for (int k = 0; k < 6; ++k)
+            if (lt.calls[k])
+                std::fprintf(f, " %s %.1f%% (%.0f us/call)", layer_kind_name(LayerKind(k)), 100.0 * lt.us[k] / tot,
+                             lt.us[k] / double(lt.calls[k]));
+        std::fprintf(f, "\n");
+    }
+    std::fflush(f);
+}
+
+// =====================================================================================
+// commands
+// =====================================================================================
+void run_bench(Engine& E) {
+    const Opts& o = E.o;
+    const int V = E.m->vocab();
+    int lo = std::min(1000, V / 2);
+    if (E.tok) lo = int(std::min<uint32_t>(E.tok->num_special_tokens(), uint32_t(V - 1)));
+    Rng r(o.seed ^ 0xB5ADull);
+    std::vector<int32_t> prompt(size_t(o.prompt));
+    for (int32_t& t : prompt) t = int32_t(lo + int(r.next() % uint64_t(V - lo)));
+    if (E.tok) prompt[0] = int32_t(E.tok->bos_id());
+    E.log.emit(Level::Info, "bench", Json().i64("prompt_tokens", o.prompt).i64("tokens", o.tokens).i64("id_lo", lo));
+    Generator g(E);
+    g.start(prompt);
+    E.st.turns = 1;
+    E.st.generated = 1;
+    while (E.st.generated < o.tokens) {
+        if (g_stop.load()) { E.status = "interrupted"; break; }
+        const std::vector<int32_t> out = g.step();
+        E.st.generated += int64_t(out.size());
+    }
+    const Stats& s = E.st;
+    E.log.emit(Level::Info, "phase",
+               Json().str("name", "decode").i64("tokens", s.generated - 1).i64("us", int64_t(s.decode_us))
+                   .num("tok_s", s.decode_us > 0 ? double(s.generated - 1) / (s.decode_us / 1e6) : 0.0));
+    std::printf("bench: backend %s | prompt %d tok, prefill %.1f ms (%.1f tok/s) | generated %lld tok in %lld steps, decode %.1f ms (%.2f tok/s)\n",
+                o.backend.c_str(), o.prompt, s.prefill_us / 1e3, s.prefill_us > 0 ? double(s.prefilled) / (s.prefill_us / 1e6) : 0.0,
+                (long long)s.generated, (long long)s.steps, s.decode_us / 1e3,
+                s.decode_us > 0 ? double(s.generated - 1) / (s.decode_us / 1e6) : 0.0);
+    print_stats(E, stdout);
+}
+
+bool read_line(std::string& line) {
+    line.clear();
+    for (;;) {
+        const int c = std::fgetc(stdin);
+        if (c == EOF) {
+            if (ferror(stdin) && errno == EINTR) return false;
+            return !line.empty();
+        }
+        if (c == '\n') return true;
+        line += char(c);
+    }
+}
+
+void run_chat(Engine& E) {
+    const Opts& o = E.o;
+    const bool tty = isatty(0);
+    std::vector<chat::Message> history;
+    if (!o.system.empty()) history.push_back(chat::Message::system(o.system));
+    Generator g(E);
+    std::string line;
+    for (;;) {
+        if (tty) { std::fprintf(stderr, "> "); std::fflush(stderr); }
+        E.phase("input");
+        if (!read_line(line)) {
+            if (g_stop.load()) E.status = "interrupted";
+            break;
+        }
+        if (g_stop.load()) { E.status = "interrupted"; break; }
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (line.empty()) continue;
+        if (o.echo) std::printf("> %s\n", line.c_str());
+        if (line == "/quit" || line == "/exit") break;
+        if (line == "/stats") { print_stats(E, stdout); continue; }
+        if (line == "/reset") {
+            history.clear();
+            if (!o.system.empty()) history.push_back(chat::Message::system(o.system));
+            E.m->reset(0);
+            E.cached.clear();
+            E.log.emit(Level::Info, "reset");
+            std::printf("[reset]\n");
+            std::fflush(stdout);
+            continue;
+        }
+        if (line[0] == '/') {
+            E.log.warn("unknown chat command", Json().str("line", line));
+            std::printf("[unknown command %s: /stats /reset /quit]\n", line.c_str());
+            continue;
+        }
+        history.push_back(chat::Message::user(line));
+        chat::Request rq;
+        rq.messages = history;
+        const chat::Encoded enc = E.tmpl->encode(rq);
+        const std::vector<int32_t> ids(enc.ids.begin(), enc.ids.end());
+        const int64_t gen0 = E.st.generated;
+        const Clock::time_point t0 = Clock::now();
+        ++E.st.turns;
+        std::vector<int32_t> reply;
+        int32_t t = g.start(ids);
+        const uint32_t eos = E.tok->eos_id();
+        bool done = false;
+        auto emit_tok = [&](int32_t id) {
+            if (done) return;
+            if (uint32_t(id) == eos) { done = true; return; }
+            reply.push_back(id);
+            ++E.st.generated;
+            const std::string s = token_text(E, id);
+            std::fwrite(s.data(), 1, s.size(), stdout);
+            if (int(reply.size()) >= o.max_tokens) done = true;
+        };
+        emit_tok(t);
+        std::fflush(stdout);
+        while (!done) {
+            if (g_stop.load()) { E.status = "interrupted"; break; }
+            for (int32_t id : g.step()) emit_tok(id);
+            std::fflush(stdout);
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+        std::vector<uint32_t> rid(reply.begin(), reply.end());
+        history.push_back(chat::Message::assistant(E.tok->decode(rid)));
+        const double us = us_since(t0);
+        E.log.emit(Level::Info, "phase",
+                   Json().str("name", "turn").i64("turn", E.st.turns).i64("prompt_tokens", int64_t(ids.size()))
+                       .i64("generated", E.st.generated - gen0).i64("us", int64_t(us))
+                       .b("eos", done && int(reply.size()) < o.max_tokens));
+        if (std::string(E.status) == "interrupted") break;
+    }
+}
+
+void write_summary(Engine& E) {
+    const Json s = summary_json(E);
+    E.log.emit(Level::Info, "summary", s);
+    E.log.flush();
+    if (!E.o.summary_file.empty()) {
+        if (std::FILE* f = std::fopen(E.o.summary_file.c_str(), "w")) {
+            std::fprintf(f, "%s\n", s.text().c_str());
+            std::fclose(f);
+        }
+    }
+    std::fflush(stdout);
+    std::printf("%s\n", s.text().c_str());
+    std::fflush(stdout);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    g_t0 = Clock::now();
+    Engine E;
+    std::vector<std::string> args(argv, argv + argc);
+    install_signals();
+    try {
+        parse_args(argc, argv, E.o);
+    } catch (const UsageError& e) {
+        // Honour --log-file / --summary-file even on a usage error, when they were parsed.
+        if (!E.o.log_file.empty()) {
+            std::string err;
+            Level lv = Level::Info;
+            diag::parse_level(E.o.log_level, &lv);
+            E.log.open(E.o.log_file, lv, args, &err);
+        }
+        std::fprintf(stderr, "nemo: %s\n%s", e.what(), kUsage);
+        E.log.set_stderr_mirror(false);
+        E.log.error(std::string("usage: ") + e.what());
+        E.status = "usage_error";
+        E.error = e.what();
+        E.exit_code = 2;
+        if (E.o.cmd.empty()) E.o.cmd = "?";
+        write_summary(E);
+        return 2;
+    }
+    if (E.o.cmd == "help" || E.o.cmd == "--help" || E.o.cmd == "-h") {
+        std::fputs(kUsage, stdout);
+        return 0;
+    }
+    g_cmd = E.o.cmd == "chat" ? "chat" : "bench";
+    Level lv = Level::Info;
+    diag::parse_level(E.o.log_level, &lv);
+    std::string err;
+    if (!E.log.open(E.o.log_file, lv, args, &err)) {
+        std::fprintf(stderr, "nemo: %s\n", err.c_str());
+        E.status = "error";
+        E.error = err;
+        E.exit_code = 1;
+        write_summary(E);
+        return 1;
+    }
+    g_log_fd = E.log.fd();
+    try {
+        load(E);
+        if (E.o.cmd == "bench") run_bench(E);
+        else run_chat(E);
+        if (std::string(E.status) == "interrupted") {
+            E.exit_code = 130;
+            E.log.warn("interrupted by signal", Json().str("phase", g_phase));
+        }
+    } catch (const std::exception& e) {
+        E.status = "error";
+        E.error = e.what();
+        E.exit_code = 1;
+        Json ctx;
+        ctx.str("phase", g_phase).i64("step", E.st.steps).i64("generated", E.st.generated);
+        if (E.m) ctx.i64("pos", E.m->pos(0)).i64("capacity", E.o.ctx);
+        if (E.tr) ctx.u64("fwd", E.tr->fwd()).i64("layer", E.tr->cur_layer()).str("layer_kind", E.tr->cur_kind());
+        E.log.error(e.what(), ctx);
+    }
+    sample_mem(E);
+    if (E.ws) {
+        const auto dm = E.ws->mapping("dense");
+        const auto xm = E.ws->mapping("experts");
+        E.log.emit(Level::Info, "residency",
+                   Json().num("dense_resident_frac_start", E.init_dense_res).num("dense_resident_frac_end", resident_frac(dm.first, dm.second))
+                       .num("experts_resident_frac_start", E.init_experts_res)
+                       .num("experts_resident_frac_end", resident_frac(xm.first, xm.second)));
+    }
+    write_summary(E);
+    return E.exit_code;
+}
