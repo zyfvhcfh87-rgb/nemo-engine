@@ -7,9 +7,10 @@ of assumptions A1..A12). Per GDP layer, for one sequence, with x_t in R^3072:
 
   projections (engine matmuls, not part of the Metal kernels here)
     q_t = wq x_t            [3072]  = H x DK            (H=24, DK=128)
-    k_t = wk x_t            [9216]  = NH x H x DK       (NH=num_householder=3)
-    v_t = wv x_t            [4608]  = NH x H x DV       (DV=64)
-    b_t = w_beta x_t        [72]    = NH x H
+    k_t = wk x_t            [9216]  = H x NH x DK       (NH=num_householder=3)
+    v_t = wv x_t            [4608]  = H x NH x DV       (DV=64)
+    b_t = w_beta x_t        [72]    = H x NH
+    (head-major channel order, settled against the reference: REPORT-crosscheck.md Q1)
     a_t = w_decay x_t       [24]    = H
     z_t = wo_gate x_t       [1536]  = H x DV
 
@@ -103,10 +104,19 @@ def causal_conv1d_silu(x, w, conv_state=None, activation=True):
     return (silu(y) if activation else y), xp[T:].copy()
 
 
-def gdp_gates(b_logits, a_logits, A_log, dt_bias, allow_neg_eigval=False):
-    """b_logits [T, NH*H] in (n h) order, a_logits [T, H] -> beta [T,NH,H], g [T,H]."""
-    T = b_logits.shape[0]
-    beta = sigmoid(b_logits).reshape(T, -1, a_logits.shape[1])
+def split_beta(b, h=H, layout="hnd"):
+    """w_beta output rows [T, H*NH] -> [T, NH, H] (internal convention).
+    Native checkpoint order is (h n), head-major (REPORT-crosscheck.md Q1);
+    layout="nhd" is the superseded (n h) reading, kept only for negative controls."""
+    T = b.shape[0]
+    if layout == "hnd":
+        return np.asarray(b).reshape(T, h, -1).transpose(0, 2, 1)
+    return np.asarray(b).reshape(T, -1, h)
+
+
+def gdp_gates(b_logits, a_logits, A_log, dt_bias, allow_neg_eigval=False, layout="hnd"):
+    """b_logits [T, H*NH] in native (h n) order, a_logits [T, H] -> beta [T,NH,H], g [T,H]."""
+    beta = split_beta(sigmoid(b_logits), a_logits.shape[1], layout)
     if allow_neg_eigval:
         beta = 2.0 * beta
     g = -np.exp(np.asarray(A_log, np.float64)) * softplus(np.asarray(a_logits, np.float64)
@@ -180,14 +190,29 @@ def output_gate(o, z, w, group=DV, eps=NORM_EPS, norm_before_gate=False):
 
 
 # ----------------------------------------------------------------------------- layer
-def split_qkv(qc, kc, vc):
-    """Conv outputs -> head tensors. Channel order (n h d) (assumption A2)."""
+def split_qkv(qc, kc, vc, layout="hnd"):
+    """Conv outputs -> head tensors q [T,H,DK], k [T,NH,H,DK], v [T,NH,H,DV].
+
+    Native channel order of wk / wv (and of their convs) is (h n d), head-major:
+    channel c of k is head c // (NH*DK), Householder step (c // DK) % NH. This is the
+    reference vLLM ML5 mixer's `k.view(T, heads, num_householder, head_k_dim)`
+    (REPORT-crosscheck.md Q1). The [T,NH,H,.] return shape is only this file's
+    internal convention. layout="nhd" = superseded A2 reading (negative controls)."""
     T = qc.shape[0]
-    return (qc.reshape(T, H, DK), kc.reshape(T, NH, H, DK), vc.reshape(T, NH, H, DV))
+    q = qc.reshape(T, H, DK)
+    if layout == "hnd":
+        return (q, kc.reshape(T, H, NH, DK).transpose(0, 2, 1, 3),
+                vc.reshape(T, H, NH, DV).transpose(0, 2, 1, 3))
+    return q, kc.reshape(T, NH, H, DK), vc.reshape(T, NH, H, DV)
+
+
+def to_native(x):
+    """Internal [T, NH, H, ...] -> native head-major [T, H, NH, ...] (Metal layout)."""
+    return np.ascontiguousarray(np.swapaxes(x, 1, 2))
 
 
 def gdp_core(qp, kp, vp, bp, ap, zp, prm, cache=None, o_norm_group=DV,
-             norm_before_gate=False, allow_neg_eigval=False):
+             norm_before_gate=False, allow_neg_eigval=False, layout="hnd"):
     """Everything between the input projections and wo, from projected rows.
     qp [T,3072] kp [T,9216] vp [T,4608] bp [T,72] ap [T,24] zp [T,1536].
     prm: dict with q_conv, k_conv, v_conv ([C,4]), A_log, dt_bias ([24]), o_norm ([1536]).
@@ -196,8 +221,8 @@ def gdp_core(qp, kp, vp, bp, ap, zp, prm, cache=None, o_norm_group=DV,
     qc, cq = causal_conv1d_silu(qp, prm["q_conv"], cache.get("conv_q"))
     kc, ck = causal_conv1d_silu(kp, prm["k_conv"], cache.get("conv_k"))
     vc, cv = causal_conv1d_silu(vp, prm["v_conv"], cache.get("conv_v"))
-    q, k, v = split_qkv(qc, kc, vc)
-    beta, g = gdp_gates(bp, ap, prm["A_log"], prm["dt_bias"], allow_neg_eigval)
+    q, k, v = split_qkv(qc, kc, vc, layout)
+    beta, g = gdp_gates(bp, ap, prm["A_log"], prm["dt_bias"], allow_neg_eigval, layout)
     o, S = gdp_recurrence(q, k, v, beta, g, cache.get("S"))
     y = output_gate(o.reshape(o.shape[0], -1), zp, prm["o_norm"], o_norm_group,
                     norm_before_gate=norm_before_gate)
@@ -374,6 +399,29 @@ def selftest(verbose=True):
     yc, c = gdp_layer(x[6:], W, c)
     e = np.abs(np.concatenate([ya, yb, yc]) - y).max() / np.abs(y).max()
     rep("full-layer prefill(5)+decode(1)+prefill(26) == one-shot", e < 1e-12, f"rel {e:.1e}")
+
+    # 7. channel order (REPORT-crosscheck.md Q1). Label every wk / wv / w_beta output
+    # channel with the (head, step, dim) the reference assigns it - vLLM ML5
+    # `k.view(T, heads, NH, DK)` on a contiguous row, i.e. c = (h*NH + j)*D + d,
+    # written out as explicit loops (independent of split_qkv's reshape) - and check
+    # split_qkv / split_beta put each label at [t, j, h, d].
+    def labels(D):
+        lab = np.zeros(H * NH * D)
+        for hh in range(H):
+            for j in range(NH):
+                for d in range(D):
+                    lab[(hh * NH + j) * D + d] = hh * 1e6 + j * 1e4 + d
+        return np.tile(lab, (2, 1))
+    _, kl, vl = split_qkv(np.zeros((2, C_Q)), labels(DK), labels(DV))
+    bl = split_beta(labels(1), H)
+    hh, jj = np.meshgrid(np.arange(H), np.arange(NH))            # [NH, H]
+    ok = all(np.array_equal(x[1], hh[..., None] * 1e6 + jj[..., None] * 1e4 + np.arange(D))
+             for x, D in ((kl, DK), (vl, DV)))
+    ok &= np.array_equal(bl[1], hh * 1e6 + jj * 1e4)
+    _, kold, _ = split_qkv(np.zeros((2, C_Q)), labels(DK), labels(DV), layout="nhd")
+    rep("native channel order (h n d) for wk/wv, (h n) for w_beta [crosscheck Q1]",
+        ok and not np.array_equal(kold, kl),
+        "every channel lands at its reference (head, step, dim); old (n h d) reading differs")
     return res
 
 

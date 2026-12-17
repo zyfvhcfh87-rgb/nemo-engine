@@ -13,12 +13,27 @@
 //   sel_i   = s_i + router_biases[i]             load-balancing bias in SCORE space
 //   topk    = k experts with the largest sel_i   ties -> lower expert id first
 //   w_i     = s_i / sum_{j in topk} s_j          renormalize the UNBIASED s over top-k
-//   y       = shared(h) + routed_scale * sum_{i in topk} w_i * E_i(h)
 //
 // The bias only steers selection; it never enters the mixing weights. This is
 // the DeepSeek-V3 aux-loss-free convention, and "bias in score space" means it is
 // added after the sigmoid. select_experts() returns weights that sum to 1;
 // routed_scale is applied at the combine step (RouteResult::routed_scale).
+// All of the above matches the reference (REPORT-crosscheck.md, router section:
+// vLLM ML5 moe.py sigmoid_bias_routing / _sigmoid_bias_topk_kernel).
+//
+// Combine contract (reference ML5 MistralLatentMoE.forward + decoder layer). The
+// routed experts run in a LATENT space, and the router reads the block's
+// shortcut input, not the FFN input:
+//   u       = shortcut_moe_pre_norm(shortcut read of the block input)
+//   logit   = gate.weight . u                    (h above is this u)
+//   r       = routed_scale * sum_{i in topk} w_i * E_i(routed_expert_down_proj u)
+//   routed  = routed_expert_up_proj(routed_expert_norm(r))   RMSNorm over latent
+//   shared  = shared_experts(ffn_norm(ffn read))             weight 1, ungated
+//   update  = shared + routed
+// routed_scale must therefore scale r BEFORE routed_expert_norm. The reference
+// folds it into the top-k weights. Since the RMSNorm follows, it only acts
+// through the norm's eps. Applying it after the up-projection would be wrong by
+// a factor of 3.16.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -79,8 +94,8 @@ void router_logits(const uint8_t* gate_w_bf16, const float* x, size_t n_experts,
 
 struct RouteResult {
     Selection experts;          // normalized weights, sum to 1
-    float routed_scale = 1.0f;  // multiply the routed sum by this
-    float shared_weight = 1.0f; // shared expert: always on, ungated (see REPORT)
+    float routed_scale = 1.0f;  // multiply the LATENT routed sum by this, before routed_expert_norm
+    float shared_weight = 1.0f; // shared expert: always on, ungated (confirmed, REPORT-crosscheck.md)
 };
 
 // Full path for one token: logits from gate.weight, then select.

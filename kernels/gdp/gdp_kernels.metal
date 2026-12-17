@@ -10,8 +10,12 @@
 //   gdp_out_gate       mamba2 gated RMSNorm: RMSNorm_G(o*silu(z))*w  (or norm-before-gate)
 //
 // Layouts (row-major, fp32 unless noted):
-//   q    [T, H, DK]          k    [T, NH, H, DK]      v [T, NH, H, DV]
-//   beta [T, NH, H]          g    [T, H]  (log decay, <= 0)
+//   q    [T, H, DK]          k    [T, H, NH, DK]      v [T, H, NH, DV]
+//   beta [T, H, NH]          g    [T, H]  (log decay, <= 0)
+//   k / v / beta are HEAD-MAJOR, i.e. exactly the channel order of the native
+//   checkpoint's wk / wv / w_beta rows (and so of the conv / gates outputs, which
+//   are consumed in place). Settled against the reference vLLM ML5 GDP mixer
+//   (`k.view(T, heads, num_householder, head_k_dim)`); see REPORT-crosscheck.md Q1.
 //   S    [H, DK, DV]  fp32 state, read at chunk start and written at chunk end
 //   o    [T, H, DV]
 //
@@ -56,7 +60,8 @@ static inline void gdp_recurrence_impl(device const Tin* q, device const Tin* k,
             for (int c = 0; c < CPS; ++c) s[r][c] *= alpha;
 
         for (uint j = 0; j < p.NH; ++j) {
-            const ulong kv = (ulong)(t * p.NH + j) * p.H + h;
+            // head-major (h n d): native checkpoint channel order, REPORT-crosscheck.md Q1
+            const ulong kv = ((ulong)t * p.H + h) * p.NH + j;
             device const Tin* kp = k + kv * GDP_DK;
             float kr[GDP_ROWS];
             float ss = 0.0f;
@@ -150,11 +155,12 @@ kernel void gdp_conv_silu(device const float* x [[buffer(0)]], device const floa
 struct GateParams { uint T; uint H; uint NH; uint neg_eig; };
 
 // grid (NH*H + H, T): columns [0, NH*H) -> beta, [NH*H, NH*H+H) -> g.
-kernel void gdp_gates(device const float* b_logit [[buffer(0)]],  // [T, NH*H]
+// Elementwise, so beta keeps w_beta's native (h n) order = the recurrence's [T, H, NH].
+kernel void gdp_gates(device const float* b_logit [[buffer(0)]],  // [T, H*NH] (h n)
                       device const float* a_logit [[buffer(1)]],  // [T, H]
                       device const float* A_log [[buffer(2)]],    // [H]
                       device const float* dt_bias [[buffer(3)]],  // [H]
-                      device float* beta [[buffer(4)]],           // [T, NH*H]
+                      device float* beta [[buffer(4)]],           // [T, H*NH] (h n)
                       device float* g [[buffer(5)]],              // [T, H]
                       constant GateParams& p [[buffer(6)]],
                       uint2 gid [[thread_position_in_grid]]) {

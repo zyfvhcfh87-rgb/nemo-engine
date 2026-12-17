@@ -11,8 +11,10 @@ Routing math (see REPORT-router.md, section "Routing math"):
     sel_i    = s_i + b_i                           bias in SCORE space
     topk     = k largest sel_i (ties -> lower expert id first)
     w_i      = s_i / sum_{j in topk} s_j           renorm over the selected k, unbiased s
-    routed   = routed_scale * sum_i w_i * E_i(x)   (routed_scale applied by the MoE combine)
-    out      = shared(x) + routed                  shared expert weight 1, ungated
+    (selection/weights above verified against the reference: REPORT-crosscheck.md)
+    combine  (not exercised here): latent MoE, see src/core/router.hpp
+    r        = routed_scale * sum_i w_i * E_i(down_proj u)   scale BEFORE the latent RMSNorm
+    out      = shared(ffn input) + up_proj(rmsnorm(r))       shared expert weight 1, ungated
 
 Golden file format (whitespace-separated tokens, one record per case):
     case <name> mode=<logits|gate> n=<n_experts> k=<k> dim=<dim> tol=<abs tol> margin=<m>

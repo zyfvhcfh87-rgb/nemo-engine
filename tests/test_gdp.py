@@ -105,7 +105,9 @@ def m_conv(x, w, cs=None, iters=0, label=None):
     return f32(y).reshape(T, C), f32(csn).reshape(3, C)
 
 
-def m_gates(b, a, A_log, dt_bias, neg=False, iters=0):
+def m_gates(b, a, A_log, dt_bias, neg=False, iters=0, native=False):
+    """b in native w_beta (h n) order. Returns beta as [T,NH,H] (ref convention), or
+    with native=True as the kernel wrote it, [T,H,NH] (what the recurrence reads)."""
     T = b.shape[0]
     nb = b.shape[1]
     beta, g = run("gdp_gates", ((nb + H + 31) // 32, T, 1), (32, 1, 1),
@@ -113,11 +115,17 @@ def m_gates(b, a, A_log, dt_bias, neg=False, iters=0):
                    ("in", A_log.astype(np.float32)), ("in", dt_bias.astype(np.float32)),
                    ("out", T * nb * 4), ("out", T * H * 4)],
                   struct.pack("<4I", T, H, nb // H, int(neg)), iters, "gdp_gates", T)
-    return f32(beta).reshape(T, nb // H, H), f32(g).reshape(T, H)
+    beta = f32(beta).reshape(T, H, nb // H)
+    return (beta if native else ref.split_beta(beta.reshape(T, nb), H)), f32(g).reshape(T, H)
 
 
-def m_rec(q, k, v, beta, g, S=None, cps=2, sg=4, kind="f32", l2norm=True, iters=0):
-    T, nh = k.shape[0], k.shape[1]
+def m_rec(q, k, v, beta, g, S=None, cps=2, sg=4, kind="f32", l2norm=True, iters=0,
+          native=False):
+    """k [T,NH,H,DK], v [T,NH,H,DV], beta [T,NH,H] in the ref convention, converted to
+    the kernel's native head-major layout here; native=True: already [T,H,NH,.]."""
+    if not native:
+        k, v, beta = ref.to_native(k), ref.to_native(v), ref.to_native(beta)
+    T, nh = k.shape[0], k.shape[2]
     S = np.zeros((H, DK, DV), np.float32) if S is None else S
     if kind == "bf16":
         q, k, v = ref.bf16_bits(q), ref.bf16_bits(k), ref.bf16_bits(v)
@@ -273,19 +281,20 @@ def test_recurrence(rng):
     orf, Srf = ref.gdp_recurrence(ref.bf16_round(q), ref.bf16_round(k), ref.bf16_round(v), beta, g)
     cmp("recurrence T=64 bf16 q/k/v, fp32 state", [("o", o, orf), ("S_T", S, Srf)])
 
-    # 7. negative controls: the comparison must detect a different recurrence/layout
+    # 7. negative controls: the comparison must detect a different recurrence/layout.
+    # The superseded reading (pre-crosscheck A2) took the same flat channels as (n h d).
     q, k, v, beta, g = ref.synth_core_inputs(rng, 64)
     o, _ = m_rec(q, k, v, beta, g)
     o_post, _ = ref.gdp_recurrence(q, k, v, beta, g, decay_position="post")
     n1, _ = rel(o, o_post)
-    k_hnd = k.reshape(64, -1).reshape(64, H, NH, DK).transpose(0, 2, 1, 3)
-    v_hnd = v.reshape(64, -1).reshape(64, H, NH, DV).transpose(0, 2, 1, 3)
-    b_hn = beta.reshape(64, -1).reshape(64, H, NH).transpose(0, 2, 1)
-    o_hnd, _ = ref.gdp_recurrence(q, k_hnd, v_hnd, b_hn, g)
-    n2, _ = rel(o, o_hnd)
-    check("negative controls: decay-after-steps and (h n d) channel layout are detected",
+    k_nhd = ref.to_native(k).reshape(64, NH, H, DK)
+    v_nhd = ref.to_native(v).reshape(64, NH, H, DV)
+    b_nh = ref.to_native(beta).reshape(64, NH, H)
+    o_nhd, _ = ref.gdp_recurrence(q, k_nhd, v_nhd, b_nh, g)
+    n2, _ = rel(o, o_nhd)
+    check("negative controls: decay-after-steps and old (n h d) channel reading are detected",
           n1 > 100 * REL_TOL and n2 > 100 * REL_TOL,
-          f"vs decay-post {n1:.2e}, vs (h n d) layout {n2:.2e} (must exceed {100 * REL_TOL:.0e})")
+          f"vs decay-post {n1:.2e}, vs (n h d) reading {n2:.2e} (must exceed {100 * REL_TOL:.0e})")
 
 
 def test_out_gate(rng):
@@ -308,11 +317,12 @@ def metal_core(P, prm, cache=None):
     x = np.concatenate([P["qp"], P["kp"], P["vp"]], 1)
     w = np.concatenate([prm["q_conv"], prm["k_conv"], prm["v_conv"]], 0)
     y, cs = m_conv(x, w, cache.get("cs"))
+    # conv / gates outputs go to the recurrence as-is: native head-major (h n d) / (h n)
     q = y[:, :ref.C_Q].reshape(T, H, DK)
-    k = y[:, ref.C_Q:ref.C_Q + ref.C_K].reshape(T, NH, H, DK)
-    v = y[:, ref.C_Q + ref.C_K:].reshape(T, NH, H, DV)
-    beta, g = m_gates(P["bp"], P["ap"], prm["A_log"], prm["dt_bias"])
-    o, S = m_rec(q, k, v, beta, g, cache.get("S"))
+    k = y[:, ref.C_Q:ref.C_Q + ref.C_K].reshape(T, H, NH, DK)
+    v = y[:, ref.C_Q + ref.C_K:].reshape(T, H, NH, DV)
+    beta, g = m_gates(P["bp"], P["ap"], prm["A_log"], prm["dt_bias"], native=True)
+    o, S = m_rec(q, k, v, beta, g, cache.get("S"), native=True)
     return m_out(o.reshape(T, -1), P["zp"], prm["o_norm"]), {"cs": cs, "S": S}
 
 
@@ -323,6 +333,11 @@ def test_pipeline(rng):
     yr, _ = ref.gdp_core(**P, prm=prm)
     y, _ = metal_core(P, prm)
     cmp("full pipeline T=64 (conv->gates->recurrence->mamba2 gate) vs gdp_core", [("y", y, yr)])
+    y_old, _ = ref.gdp_core(**P, prm=prm, layout="nhd")
+    n_old, _ = rel(y, y_old)
+    check("pipeline negative control: old (n h d)/(n h) channel reading is detected",
+          n_old > 100 * REL_TOL, f"vs gdp_core(layout='nhd') {n_old:.2e} "
+          f"(must exceed {100 * REL_TOL:.0e})")
 
     # prefill 48, decode 4 x 1 token, prefill 12 (all state on device-side buffers)
     ys, cache = [], None
