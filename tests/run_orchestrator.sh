@@ -18,7 +18,7 @@ MODE="${1:-all}"
 SRC=(
   src/core/weights.cpp src/core/router.cpp src/core/arena.cpp src/core/kvcache.cpp
   src/core/sampler.cpp src/core/mtp.cpp src/core/cpu_ops.cpp src/core/schedule.cpp
-  src/core/model.cpp src/core/chat_template.cpp src/tokenizer/nemo_tokenizer.cpp
+  src/core/model.cpp src/core/backend_cpu.cpp src/core/chat_template.cpp src/tokenizer/nemo_tokenizer.cpp
   tests/test_orchestrator.cpp
 )
 SRC=("${SRC[@]/#/$ROOT/}")

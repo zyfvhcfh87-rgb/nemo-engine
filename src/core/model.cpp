@@ -1,6 +1,7 @@
 #include "core/model.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -91,6 +92,7 @@ ModelParams ModelParams::from_json_text(const std::string& text) {
         p.kv_scale_floor = float(num(*d, "fp8_kv_cache_scale_floor", 0.0));
         p.dsa_sharing = str(*d, "sharing", "");
     }
+    if (const Value* q = find(root, "quantization")) p.quant_fp8 = str(*q, "qformat_weight", "") == "fp8_e4m3";
     if (const Value* m = find(root, "mtp")) {
         p.has_mtp = true;
         p.mtp_depth = inum(*m, "depth", 0);
@@ -110,6 +112,23 @@ int TRef::cols() const {
     int64_t c = 1;
     for (size_t i = 1; i < shape.size(); ++i) c *= shape[i];
     return int(c);
+}
+
+ref::DenseW TRef::dense() const {
+    ref::DenseW w;
+    w.p = p;
+    w.dt = ref::wdtype_of(dt);
+    w.rows = rows();
+    w.cols = cols();
+    w.scale = scale;
+    w.s_rows = s_rows;
+    w.s_cols = s_cols;
+    return w;
+}
+
+const char* OpProfile::name(int k) {
+    static const char* n[kN] = {"GDP mixer", "DSA mixer", "MoE FFN", "dense FFN", "readout", "MTP head"};
+    return k >= 0 && k < kN ? n[k] : "?";
 }
 
 // =====================================================================================
@@ -161,6 +180,59 @@ TRef NemoModel::tref(const std::string& name, bool required) const {
     return TRef{ws_.data(*t), t->dt, t->shape};
 }
 
+TRef NemoModel::wref(const std::string& name, bool required) {
+    TRef t = tref(name, required);
+    if (!t) return t;
+    const std::string base = name.size() >= 6 && name.compare(name.size() - 6, 6, "weight") == 0
+                                 ? name.substr(0, name.size() - 6) : name + ".";
+    if (ws_.tensor(base + "qscale_act")) consumed_.push_back(base + "qscale_act");  // dynamic act scale: not emulated
+    std::string sname = base + "qscale_weight";
+    const TensorMeta* sc = ws_.tensor(sname);
+    if (!sc) { sname = base + "weight_scale"; sc = ws_.tensor(sname); }
+    if (!sc) {
+        if (t.dt == "F8_E4M3") throw std::runtime_error("model: FP8 weight without qscale_weight/weight_scale: " + name);
+        return t;
+    }
+    consumed_.push_back(sname);
+    // BF16 + scale without a quantization block: the fork serves the layer in BF16 and
+    // drops the scale (nvidia/model.py:981-1012 bf16_linears; configs/mistral.py:287-316).
+    if (t.dt != "F8_E4M3" && !(t.dt == "BF16" && p_.quant_fp8)) return t;
+    const size_t ns = sc->n / ref::dtype_size(sc->dt);
+    std::vector<float> sv(ns);
+    if (sc->dt == "U8") {        // E8M0 exponents (mxfp8_scale_exponents form)
+        const uint8_t* e = ws_.data(*sc);
+        for (size_t i = 0; i < ns; ++i) sv[i] = ref::e8m0_to_f32(e[i]);
+    } else {
+        sv = ref::to_f32(ws_.data(*sc), ns, sc->dt);
+    }
+    int sr = 1, scn = 1;
+    if (sc->shape.size() == 2) { sr = int(sc->shape[0]); scn = int(sc->shape[1]); }
+    else if (sc->shape.size() == 1 && sc->shape[0] > 1) sr = int(sc->shape[0]);   // per output row
+    if (size_t(sr) * size_t(scn) != ns || sr <= 0 || scn <= 0 || t.rows() % sr || t.cols() % scn)
+        throw std::runtime_error("model: FP8 scale shape of " + sname + " does not tile " + name);
+    own_f32_.push_back(std::move(sv));
+    t.scale = own_f32_.back().data();
+    t.s_rows = sr;
+    t.s_cols = scn;
+    if (t.dt == "BF16") {
+        // Load-time quantization, fork quantize_weight_to_mxfp8 (nvidia/model.py:152-181):
+        // code = e4m3_rne(clamp(w / scale, -448, 448)).
+        const int R = t.rows(), C = t.cols(), bm = R / sr, bn = C / scn;
+        std::vector<uint8_t> codes(size_t(R) * size_t(C));
+        for (int r = 0; r < R; ++r)
+            for (int c = 0; c < C; ++c) {
+                const size_t i = size_t(r) * size_t(C) + size_t(c);
+                const float w = ref::bf16_to_f32(uint16_t(t.p[2 * i] | (t.p[2 * i + 1] << 8)));
+                const float q = w / t.scale[size_t(r / bm) * size_t(scn) + size_t(c / bn)];
+                codes[i] = ref::fp8_e4m3_encode(std::min(std::max(q, -448.f), 448.f));
+            }
+        own_u8_.push_back(std::move(codes));
+        t.p = own_u8_.back().data();
+        t.dt = "F8_E4M3";
+    }
+    return t;
+}
+
 std::vector<float> NemoModel::vecf(const std::string& name, bool required) const {
     const TensorMeta* t = ws_.tensor(name);
     if (!t) {
@@ -193,16 +265,16 @@ void NemoModel::bind_weights() {
         return c;
     };
     auto bind_dsa = [&](const std::string& a, const ref::DsaDims& d, bool indexer, DsaW& w) {
-        w.wq = tref(a + "wq.weight"); expect_shape(w.wq, d.HQ * d.HD, D, a + "wq");
-        w.wk = tref(a + "wk.weight"); expect_shape(w.wk, d.HD, D, a + "wk");
-        w.wv = tref(a + "wv.weight"); expect_shape(w.wv, d.HD, D, a + "wv");
-        w.wo = tref(a + "wo.weight"); expect_shape(w.wo, D, d.HQ * d.HD, a + "wo");
+        w.wq = wref(a + "wq.weight"); expect_shape(w.wq, d.HQ * d.HD, D, a + "wq");
+        w.wk = wref(a + "wk.weight"); expect_shape(w.wk, d.HD, D, a + "wk");
+        w.wv = wref(a + "wv.weight"); expect_shape(w.wv, d.HD, D, a + "wv");
+        w.wo = wref(a + "wo.weight"); expect_shape(w.wo, D, d.HQ * d.HD, a + "wo");
         w.has_indexer = indexer;
         if (!indexer) return;
         const std::string ix = a + "indexer.";
-        w.iwq_b = tref(ix + "wq_b.weight"); expect_shape(w.iwq_b, d.HI * d.DI, D, ix + "wq_b");
-        w.iwk = tref(ix + "wk.weight"); expect_shape(w.iwk, d.DI, D, ix + "wk");
-        w.iwp = tref(ix + "weights_proj.weight"); expect_shape(w.iwp, d.HI, D, ix + "weights_proj");
+        w.iwq_b = wref(ix + "wq_b.weight"); expect_shape(w.iwq_b, d.HI * d.DI, D, ix + "wq_b");
+        w.iwk = wref(ix + "wk.weight"); expect_shape(w.iwk, d.DI, D, ix + "wk");
+        w.iwp = wref(ix + "weights_proj.weight"); expect_shape(w.iwp, d.HI, D, ix + "weights_proj");
         w.iq_norm_w = vecf(ix + "q_input_norm.weight");
         w.iq_norm_b = vecf(ix + "q_input_norm.bias");
         w.ik_norm_w = vecf(ix + "k_norm.weight");
@@ -214,11 +286,11 @@ void NemoModel::bind_weights() {
         w.gate = tref(l + "gate.weight"); expect_shape(w.gate, p_.n_experts, D, l + "gate");
         if (w.gate.dt != "BF16") throw std::runtime_error("model: router gate must be BF16 (router_logits contract)");
         w.bias = vecf(l + "router_biases"); expect_len(w.bias, size_t(p_.n_experts), l + "router_biases");
-        w.down = tref(l + "routed_expert_down_proj.weight"); expect_shape(w.down, p_.expert_latent, D, l + "down_proj");
+        w.down = wref(l + "routed_expert_down_proj.weight"); expect_shape(w.down, p_.expert_latent, D, l + "down_proj");
         w.lat_norm = vecf(l + "routed_expert_norm.weight"); expect_len(w.lat_norm, size_t(p_.expert_latent), l + "routed_expert_norm");
-        w.up = tref(l + "routed_expert_up_proj.weight"); expect_shape(w.up, D, p_.expert_latent, l + "up_proj");
-        w.sh_w1 = tref(l + "shared_experts.w1.weight"); expect_shape(w.sh_w1, p_.expert_hidden * p_.n_shared, D, l + "shared.w1");
-        w.sh_w2 = tref(l + "shared_experts.w2.weight"); expect_shape(w.sh_w2, D, p_.expert_hidden * p_.n_shared, l + "shared.w2");
+        w.up = wref(l + "routed_expert_up_proj.weight"); expect_shape(w.up, D, p_.expert_latent, l + "up_proj");
+        w.sh_w1 = wref(l + "shared_experts.w1.weight"); expect_shape(w.sh_w1, p_.expert_hidden * p_.n_shared, D, l + "shared.w1");
+        w.sh_w2 = wref(l + "shared_experts.w2.weight"); expect_shape(w.sh_w2, D, p_.expert_hidden * p_.n_shared, l + "shared.w2");
     };
 
     blocks_w_.resize(sched_.blocks.size());
@@ -234,13 +306,13 @@ void NemoModel::bind_weights() {
         if (b.mixer == MixerKind::Gdp) {
             const ref::GdpDims& g = p_.gdp;
             GdpW& G = w.gdp;
-            G.wq = tref(a + "wq.weight"); expect_shape(G.wq, g.cq(), D, a + "wq");
-            G.wk = tref(a + "wk.weight"); expect_shape(G.wk, g.ck(), D, a + "wk");
-            G.wv = tref(a + "wv.weight"); expect_shape(G.wv, g.cv(), D, a + "wv");
-            G.w_beta = tref(a + "w_beta.weight"); expect_shape(G.w_beta, g.H * g.NH, D, a + "w_beta");
-            G.w_decay = tref(a + "w_decay.weight"); expect_shape(G.w_decay, g.H, D, a + "w_decay");
-            G.wo_gate = tref(a + "wo_gate.weight"); expect_shape(G.wo_gate, g.H * g.DV, D, a + "wo_gate");
-            G.wo = tref(a + "wo.weight"); expect_shape(G.wo, D, g.H * g.DV, a + "wo");
+            G.wq = wref(a + "wq.weight"); expect_shape(G.wq, g.cq(), D, a + "wq");
+            G.wk = wref(a + "wk.weight"); expect_shape(G.wk, g.ck(), D, a + "wk");
+            G.wv = wref(a + "wv.weight"); expect_shape(G.wv, g.cv(), D, a + "wv");
+            G.w_beta = wref(a + "w_beta.weight"); expect_shape(G.w_beta, g.H * g.NH, D, a + "w_beta");
+            G.w_decay = wref(a + "w_decay.weight"); expect_shape(G.w_decay, g.H, D, a + "w_decay");
+            G.wo_gate = wref(a + "wo_gate.weight"); expect_shape(G.wo_gate, g.H * g.DV, D, a + "wo_gate");
+            G.wo = wref(a + "wo.weight"); expect_shape(G.wo, D, g.H * g.DV, a + "wo");
             G.gp.q_conv = vecf(a + "q_conv1d.weight"); expect_len(G.gp.q_conv, size_t(g.cq() * g.KCONV), a + "q_conv1d");
             G.gp.k_conv = vecf(a + "k_conv1d.weight"); expect_len(G.gp.k_conv, size_t(g.ck() * g.KCONV), a + "k_conv1d");
             G.gp.v_conv = vecf(a + "v_conv1d.weight"); expect_len(G.gp.v_conv, size_t(g.cv() * g.KCONV), a + "v_conv1d");
@@ -248,6 +320,8 @@ void NemoModel::bind_weights() {
             G.gp.dt_bias = vecf(a + "decay.dt_bias");
             G.gp.o_norm = vecf(a + "o_norm.weight"); expect_len(G.gp.o_norm, size_t(g.H * g.DV), a + "o_norm");
             G.gp.norm_eps = p_.norm_eps;
+            G.gp.has_lower_bound = p_.gdp_has_lower_bound;   // F14: applied by every backend
+            G.gp.lower_bound = p_.gdp_decay_lower_bound;
         } else {
             bind_dsa(a, p_.dsa, b.has_indexer, w.dsa);
         }
@@ -256,10 +330,10 @@ void NemoModel::bind_weights() {
         w.ffn_norm = vecf(f + "ffn_norm.weight");
         w.fc = conn(f + "ffn_connection");
         if (b.ffn == FfnKind::Dense) {
-            w.ffn_w1 = tref(f + "ffn.ffn.w1.weight", false);
-            if (!w.ffn_w1) w.ffn_w1 = tref(f + "feed_forward.w1.weight");
-            w.ffn_w2 = tref(f + "ffn.ffn.w2.weight", false);
-            if (!w.ffn_w2) w.ffn_w2 = tref(f + "feed_forward.w2.weight");
+            w.ffn_w1 = wref(f + "ffn.ffn.w1.weight", false);
+            if (!w.ffn_w1) w.ffn_w1 = wref(f + "feed_forward.w1.weight");
+            w.ffn_w2 = wref(f + "ffn.ffn.w2.weight", false);
+            if (!w.ffn_w2) w.ffn_w2 = wref(f + "feed_forward.w2.weight");
             expect_shape(w.ffn_w1, p_.hidden_dim, D, f + "ffn.w1");
             expect_shape(w.ffn_w2, D, p_.hidden_dim, f + "ffn.w2");
         } else {
@@ -271,7 +345,7 @@ void NemoModel::bind_weights() {
     }
     tok_emb_ = tref("tok_embeddings.weight");
     expect_shape(tok_emb_, p_.vocab_size, D, "tok_embeddings");
-    output_ = p_.tied_embeddings ? tok_emb_ : tref("output.weight");
+    output_ = p_.tied_embeddings ? tok_emb_ : wref("output.weight");
     expect_shape(output_, p_.vocab_size, D, "output");
     final_norm_ = vecf("norm.weight");
     readout_ = vecf("wide_residual_readout.read_logit");
@@ -279,7 +353,7 @@ void NemoModel::bind_weights() {
     if (p_.has_mtp && ws_.tensor("mtp_linear.weight")) {
         mtp_ = std::make_unique<MtpW>();
         MtpW& M = *mtp_;
-        M.linear = tref("mtp_linear.weight");
+        M.linear = wref("mtp_linear.weight");
         expect_shape(M.linear, D, 2 * D, "mtp_linear");
         if (p_.mtp_norm_strategy == "megatron") {
             M.norm_e = vecf("mtp_norm_e.weight");
@@ -295,8 +369,8 @@ void NemoModel::bind_weights() {
             bind_moe(l, 72, M.moe);  // converter: MTP experts are expert_ranges["72"]
             if (p_.mtp_shortcut_moe) M.sc_norm = vecf(l + "shortcut_moe_pre_norm.weight");
         } else {
-            M.ffn_w1 = tref(l + "ffn.ffn.w1.weight");
-            M.ffn_w2 = tref(l + "ffn.ffn.w2.weight");
+            M.ffn_w1 = wref(l + "ffn.ffn.w1.weight");
+            M.ffn_w2 = wref(l + "ffn.ffn.w2.weight");
         }
     }
 }
@@ -326,7 +400,6 @@ NemoModel::NemoModel(const WeightStore& ws, const std::string& weights_dir, Mode
     } else {
         sched_.notes.push_back("no hybrid_layer_pattern in params: schedule is manifest-only");
     }
-    if (p_.gdp_has_lower_bound) sched_.notes.push_back("gdp decay lower_bound set but not applied by the reference op");
     bind_weights();
 
     // ---- caches (layer counts come from the schedule, not from n_layers) -------------
@@ -377,6 +450,39 @@ NemoModel::NemoModel(const WeightStore& ws, const std::string& weights_dir, Mode
         arena_ = std::make_unique<ExpertArena>(ac, span_resolver(ws), reader_);
     }
     logits_.resize(static_cast<size_t>(p_.vocab_size));
+
+    // ---- compute backend ------------------------------------------------------------------
+    be_ = make_backend(cfg_.backend, cfg_.backend_opts);
+    if (sched_.n_gdp > 0 || sched_.n_dsa > 0) be_->check_dims(p_.gdp, p_.dsa);
+    if (mtp_) be_->check_dims(p_.gdp, p_.mtp_dsa);
+    register_regions();
+}
+
+void NemoModel::register_regions() {
+    // Everything an op reads or writes in place: dense weights (incl. load-time FP8 codes
+    // are model-owned heap -> staged), KV / indexer planes, GDP state, expert arena.
+    const auto dm = ws_.mapping("dense");
+    if (dm.first && dm.second) be_->register_region(dm.first, dm.second);
+    auto kv_regions = [&](const KVCache* kv) {
+        if (!kv) return;
+        for (int l = 0; l < kv->n_layers(); ++l) {
+            be_->register_region(kv->k_base(l), kv->layer_mapped_bytes());
+            be_->register_region(kv->v_base(l), kv->layer_mapped_bytes());
+        }
+    };
+    auto ix_regions = [&](const IndexerCache* ic) {
+        if (!ic) return;
+        for (int l = 0; l < ic->n_layers(); ++l) {
+            be_->register_region(ic->key_base(l), ic->key_mapped_bytes());
+            be_->register_region(ic->scale_base(l), ic->scale_mapped_bytes());
+        }
+    };
+    kv_regions(kv_.get());
+    kv_regions(mtp_kv_.get());
+    ix_regions(idx_.get());
+    ix_regions(mtp_idx_.get());
+    if (gdp_) be_->register_region(gdp_->base(), size_t(gdp_->reserved_bytes()));
+    if (arena_) be_->register_region(arena_->base(), size_t(arena_->capacity_bytes()));
 }
 
 NemoModel::~NemoModel() {
@@ -420,54 +526,57 @@ void wide_read_norm(const float* streams, const std::vector<float>& logit, int S
 void wide_write(float* streams, const ConnW& c, int S, int D, float max_forget, const float* u) {
     ref::wide_write(streams, c.write.data(), c.retention.data(), S, D, max_forget, u);
 }
-void mv(const TRef& W, const float* x, float* y) { ref::matvec(W.p, W.dt, W.rows(), W.cols(), x, y); }
+// Y[n, rows] = X[n, cols] W^T on the backend.
+void mm(Backend& be, const TRef& W, const float* X, int n, float* Y) { be.matmul(W.dense(), X, n, Y); }
+
+// RAII wall timer into OpProfile (no-op when profiling is off).
+struct ProfScope {
+    OpProfile* p;
+    int k, n;
+    std::chrono::steady_clock::time_point t0;
+    ProfScope(OpProfile* prof, int kind, int ntok) : p(prof), k(kind), n(ntok) {
+        if (p) t0 = std::chrono::steady_clock::now();
+    }
+    ~ProfScope() {
+        if (!p) return;
+        p->us[k] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        ++p->calls[k];
+        p->tokens[k] += uint64_t(n);
+    }
+};
 
 // One DSA mixer over n tokens at rows [p0, p0+n) of (kv layer, slot). Appends K/V (and
-// indexer keys if w.has_indexer, which also rewrites idx_buf); attends with idx_buf.
-void dsa_mixer(const DsaW& w, const ref::DsaDims& d, float ln_eps, float kv_floor, KVCache& kv, int kv_layer,
-               IndexerCache* ic, int ic_layer, int slot, int64_t p0, int n, const float* x_in, int D,
-               std::vector<std::vector<int32_t>>& idx_buf, float* out) {
-    const size_t rb = kv.row_bytes();
-    std::vector<float> q(size_t(n) * d.HQ * d.HD), k(static_cast<size_t>(d.HD)), v(static_cast<size_t>(d.HD));
+// indexer keys if w.has_indexer, which also rewrites idx_buf [n, topk]); attends with idx_buf.
+void dsa_mixer(Backend& be, const DsaW& w, const ref::DsaDims& d, float ln_eps, float kv_floor, KVCache& kv,
+               int kv_layer, IndexerCache* ic, int ic_layer, int slot, int64_t p0, int n, const float* x_in, int D,
+               std::vector<int32_t>& idx_buf, float* out) {
+    const size_t rb = kv.row_bytes(), N = size_t(n);
+    std::vector<float> q(N * size_t(d.HQ * d.HD)), k(N * size_t(d.HD)), v(N * size_t(d.HD));
+    mm(be, w.wq, x_in, n, q.data());
+    mm(be, w.wk, x_in, n, k.data());
+    mm(be, w.wv, x_in, n, v.data());
     KVSpan span = kv.reserve(kv_layer, slot, n);
-    for (int t = 0; t < n; ++t) {
-        const float* x = x_in + size_t(t) * D;
-        mv(w.wq, x, q.data() + size_t(t) * d.HQ * d.HD);
-        mv(w.wk, x, k.data());
-        mv(w.wv, x, v.data());
-        ref::kv_plane_encode(d, k.data(), span.k + size_t(t) * rb, 448.f * kv_floor);
-        ref::kv_plane_encode(d, v.data(), span.v + size_t(t) * rb, 448.f * kv_floor);
-    }
+    be.dsa_kv_append(d, n, k.data(), v.data(), span.k, span.v, rb, 448.f * kv_floor);
     if (w.has_indexer) {
         if (!ic) throw std::logic_error("dsa_mixer: indexer block without an indexer cache");
+        std::vector<float> kraw(N * size_t(d.DI)), qn(N * size_t(D)), qi(N * size_t(d.HI * d.DI)), wi(N * size_t(d.HI));
+        mm(be, w.iwk, x_in, n, kraw.data());
         IndexerSpan is = ic->reserve(ic_layer, slot, n);
-        std::vector<float> kraw(static_cast<size_t>(d.DI)), qn(static_cast<size_t>(D)), qi(size_t(d.HI) * d.DI), wi(static_cast<size_t>(d.HI));
-        std::vector<float> q8(size_t(d.HI) * d.DI), wp(static_cast<size_t>(d.HI));
-        for (int t = 0; t < n; ++t) {
-            mv(w.iwk, x_in + size_t(t) * D, kraw.data());
-            ref::indexer_k_encode(d, kraw.data(), w.ik_norm_w.data(), w.ik_norm_b.data(), ln_eps,
-                                  is.key + size_t(t) * is.key_row_bytes, is.scale + t);
-        }
+        be.dsa_indexer_k_append(d, n, kraw.data(), w.ik_norm_w.data(), w.ik_norm_b.data(), ln_eps, is.key, is.scale);
+        for (int t = 0; t < n; ++t)
+            ref::layer_norm(x_in + size_t(t) * size_t(D), w.iq_norm_w.data(), w.iq_norm_b.data(), D, ln_eps,
+                            qn.data() + size_t(t) * size_t(D));
+        mm(be, w.iwq_b, qn.data(), n, qi.data());
+        mm(be, w.iwp, x_in, n, wi.data());   // weights_proj reads the block input, not q_input_norm (S6)
         const IndexerView iv = ic->view(ic_layer, slot, {0, p0 + n});
-        idx_buf.assign(size_t(n), {});
-        std::vector<double> scores;
-        for (int t = 0; t < n; ++t) {
-            const float* x = x_in + size_t(t) * D;
-            ref::layer_norm(x, w.iq_norm_w.data(), w.iq_norm_b.data(), D, ln_eps, qn.data());
-            mv(w.iwq_b, qn.data(), qi.data());
-            mv(w.iwp, x, wi.data());   // weights_proj reads the block input, not q_input_norm (S6)
-            ref::indexer_q_quant(d, qi.data(), wi.data(), q8.data(), wp.data());
-            ref::indexer_scores(d, q8.data(), wp.data(), iv.key, iv.scale, p0 + t, scores);
-            ref::topk_select(scores, p0 + t + 1, d.topk, idx_buf[size_t(t)]);
-        }
+        idx_buf.assign(N * size_t(d.topk), -1);
+        be.dsa_indexer_topk(d, n, p0, qi.data(), wi.data(), iv.key, iv.scale, idx_buf.data());
     }
-    if (idx_buf.size() != size_t(n)) throw std::logic_error("dsa_mixer: no top-k indices for this chunk");
+    if (idx_buf.size() != N * size_t(d.topk)) throw std::logic_error("dsa_mixer: no top-k indices for this chunk");
     const KVView view = kv.view(kv_layer, slot, {0, p0 + n});
-    std::vector<float> att(size_t(d.HQ) * d.HD);
-    for (int t = 0; t < n; ++t) {
-        ref::sparse_mqa(d, q.data() + size_t(t) * d.HQ * d.HD, view.k, view.v, rb, idx_buf[size_t(t)], p0 + t, att.data());
-        mv(w.wo, att.data(), out + size_t(t) * D);
-    }
+    std::vector<float> att(N * size_t(d.HQ * d.HD));
+    be.dsa_sparse_mqa(d, n, p0, q.data(), view.k, view.v, rb, idx_buf.data(), att.data());
+    mm(be, w.wo, att.data(), n, out);
 }
 }  // namespace
 
@@ -477,11 +586,14 @@ void NemoModel::embed(int32_t tok, float* out) const {
     std::copy(row.begin(), row.end(), out);
 }
 
-void NemoModel::logits_of(const float* h, float* out) const { mv(output_, h, out); }
+void NemoModel::logits_of(const float* h, float* out) { mm(*be_, output_, h, 1, out); }
 
-void NemoModel::dense_ffn(const TRef& w1, const TRef& w2, const float* x, float* y) const {
-    if (w1.dt != w2.dt) throw std::runtime_error("model: FFN w1/w2 dtype mismatch");
-    ref::ffn_dense(w1.p, w2.p, w1.dt, w1.cols(), w1.rows(), w2.rows(), p_.clamp_scale, x, y);
+// y = w2 act(w1 x) for n tokens (ref::ffn_dense, batched: same per-token values).
+void NemoModel::dense_ffn(const TRef& w1, const TRef& w2, const float* x, int n, float* y) {
+    std::vector<float> h(size_t(n) * size_t(w1.rows()));
+    mm(*be_, w1, x, n, h.data());
+    for (float& v : h) v = ref::ffn_act(v, p_.clamp_scale);
+    mm(*be_, w2, h.data(), n, y);
 }
 
 // =====================================================================================
@@ -490,7 +602,7 @@ void NemoModel::dense_ffn(const TRef& w1, const TRef& w2, const float* x, float*
 void NemoModel::run_moe(const BlockW& bw, int moe_layer, int block_index, int n, const std::vector<float>& rin,
                         const std::vector<float>& xffn, std::vector<float>& out) {
     const MoeW& w = bw.moe;
-    const int D = p_.dim, E = p_.n_experts, L = p_.expert_latent, Hd = p_.expert_hidden;
+    const int D = p_.dim, E = p_.n_experts, L = p_.expert_latent;
     std::vector<router::Selection> sel(static_cast<size_t>(n));
     std::vector<float> lg(static_cast<size_t>(E));
     std::vector<float> lat(size_t(n) * L);
@@ -498,8 +610,8 @@ void NemoModel::run_moe(const BlockW& bw, int moe_layer, int block_index, int n,
         const float* u = rin.data() + size_t(t) * D;
         router::router_logits(w.gate.p, u, size_t(E), size_t(D), lg.data());
         sel[size_t(t)] = router::select_experts_f32(lg.data(), w.bias.data(), size_t(E), p_.top_k, p_.bias_space);
-        mv(w.down, u, lat.data() + size_t(t) * L);
     }
+    mm(*be_, w.down, rin.data(), n, lat.data());
     // ---- 1+2: predict + prefetch the next MoE layer before computing this one -------------
     if (cfg_.prefetch && block_index >= 0) {
         const BlockW* next = nullptr;
@@ -517,35 +629,60 @@ void NemoModel::run_moe(const BlockW& bw, int moe_layer, int block_index, int n,
             arena_->prefetch(next->moe.layer_id, ids);
         }
     }
-    // ---- 3: expert-major compute (one pinned expert at a time), ascending expert id -------
-    std::set<int> used;
+    // ---- 3: expert-major compute, ascending expert id, in pinned batches ------------------
+    // A batch of B experts (B = backend.expert_batch(): CPU 1 = one pinned slot at a time;
+    // Metal batches one command buffer) is fetched+pinned, computed for every chunk token
+    // that selected it, released. Per-token accumulation stays in ascending expert id.
+    std::set<int> used_set;
     for (const auto& s : sel)
-        for (const auto& [e, wt] : s) used.insert(e);
-    std::vector<float> r(size_t(n) * L, 0.f), y(static_cast<size_t>(L));
-    for (int e : used) {
-        if (cfg_.record_events) events_.push_back({ArenaEvent::Fetch, moe_layer, e, 1});
-        const uint8_t* sp = arena_->fetch(moe_layer, e, /*pin=*/true);
-        if (!sp) throw std::runtime_error("model: arena fetch failed for layer " + std::to_string(moe_layer) + " expert " + std::to_string(e));
-        for (int t = 0; t < n; ++t) {
-            for (const auto& [se, wt] : sel[size_t(t)]) {
-                if (se != e) continue;
-                ref::expert_mxfp4(sp + elay_.w1, sp + elay_.w1s, sp + elay_.w2, sp + elay_.w2s, Hd, L, p_.clamp_scale,
-                                  lat.data() + size_t(t) * L, y.data());
-                const float c = wt * p_.routed_scale;  // routed_scale folded into the weight (moe.py:188)
-                float* rt = r.data() + size_t(t) * L;
-                for (int i = 0; i < L; ++i) rt[i] += c * y[size_t(i)];
+        for (const auto& [e, wt] : s) used_set.insert(e);
+    const std::vector<int> used(used_set.begin(), used_set.end());
+    const size_t B = size_t(std::max(1, be_->expert_batch()));
+    const ExpertShape es{elay_.w1, elay_.w1s, elay_.w2, elay_.w2s, p_.expert_hidden, L, p_.clamp_scale};
+    std::vector<float> r(size_t(n) * L, 0.f), ys;
+    std::vector<ExpertCall> calls;
+    std::vector<std::pair<int, float>> who;     // (token, mixing weight) per call
+    for (size_t b0 = 0; b0 < used.size(); b0 += B) {
+        const size_t b1 = std::min(used.size(), b0 + B);
+        calls.clear();
+        who.clear();
+        for (size_t i = b0; i < b1; ++i) {
+            const int e = used[i];
+            if (cfg_.record_events) events_.push_back({ArenaEvent::Fetch, moe_layer, e, 1});
+            const uint8_t* sp = arena_->fetch(moe_layer, e, /*pin=*/true);
+            if (!sp) {
+                for (size_t j = b0; j < i; ++j) arena_->release(moe_layer, used[j]);
+                throw std::runtime_error("model: arena fetch failed for layer " + std::to_string(moe_layer) + " expert " + std::to_string(e));
             }
+            for (int t = 0; t < n; ++t)
+                for (const auto& [se, wt] : sel[size_t(t)])
+                    if (se == e) {
+                        calls.push_back({sp, lat.data() + size_t(t) * L, nullptr});
+                        who.emplace_back(t, wt);
+                    }
         }
-        arena_->release(moe_layer, e);
+        ys.assign(calls.size() * size_t(L), 0.f);
+        for (size_t c = 0; c < calls.size(); ++c) calls[c].y = ys.data() + c * size_t(L);
+        try {
+            be_->experts(es, calls.data(), int(calls.size()));
+        } catch (...) {
+            for (size_t i = b0; i < b1; ++i) arena_->release(moe_layer, used[i]);
+            throw;
+        }
+        for (size_t i = b0; i < b1; ++i) arena_->release(moe_layer, used[i]);
+        for (size_t c = 0; c < calls.size(); ++c) {        // ascending expert, then token
+            const float cw = who[c].second * p_.routed_scale;   // routed_scale folded into the weight (moe.py:188)
+            float* rt = r.data() + size_t(who[c].first) * L;
+            const float* y = calls[c].y;
+            for (int i = 0; i < L; ++i) rt[i] += cw * y[i];
+        }
     }
     out.assign(size_t(n) * D, 0.f);
-    std::vector<float> rn(static_cast<size_t>(L)), routed(static_cast<size_t>(D)), shared(static_cast<size_t>(D));
-    for (int t = 0; t < n; ++t) {
-        ref::rmsnorm(r.data() + size_t(t) * L, w.lat_norm.data(), L, p_.norm_eps, rn.data());
-        mv(w.up, rn.data(), routed.data());
-        dense_ffn(w.sh_w1, w.sh_w2, xffn.data() + size_t(t) * D, shared.data());
-        for (int d = 0; d < D; ++d) out[size_t(t) * D + d] = routed[size_t(d)] + shared[size_t(d)];
-    }
+    std::vector<float> rn(size_t(n) * L), routed(size_t(n) * D), shared(size_t(n) * D);
+    for (int t = 0; t < n; ++t) ref::rmsnorm(r.data() + size_t(t) * L, w.lat_norm.data(), L, p_.norm_eps, rn.data() + size_t(t) * L);
+    mm(*be_, w.up, rn.data(), n, routed.data());
+    dense_ffn(w.sh_w1, w.sh_w2, xffn.data(), n, shared.data());
+    for (size_t i = 0; i < size_t(n) * D; ++i) out[i] = routed[i] + shared[i];
 }
 
 // =====================================================================================
@@ -557,8 +694,10 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
     if (n <= 0) throw std::invalid_argument("model: empty forward");
     const int64_t p0 = pos_[size_t(slot)];
     if (p0 + n > cfg_.capacity) throw std::length_error("model: slot capacity exceeded");
+    OpProfile* prof = cfg_.profile ? &prof_ : nullptr;
     const int D = p_.dim, S = p_.n_residuals;
-    std::vector<float> streams(size_t(n) * S * D);
+    const size_t N = size_t(n);
+    std::vector<float> streams(N * S * D);
     {
         std::vector<float> e(static_cast<size_t>(D));
         for (int t = 0; t < n; ++t) {
@@ -566,11 +705,10 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
             for (int s = 0; s < S; ++s) std::copy(e.begin(), e.end(), streams.begin() + (size_t(t) * S + s) * D);
         }
     }
-    std::vector<float> x_in(size_t(n) * D), sc, mix(size_t(n) * D), xffn(size_t(n) * D), u;
-    std::vector<std::vector<int32_t>> idx_buf;  // the model-wide top-k buffer (fork model.py:711-718)
+    std::vector<float> x_in(N * D), sc, mix(N * D), xffn(N * D), u;
+    std::vector<int32_t> idx_buf;  // the model-wide top-k buffer [n, topk] (fork model.py:711-718)
     const ref::GdpDims& g = p_.gdp;
-    std::vector<float> qp(size_t(g.cq())), kp(size_t(g.ck())), vp(size_t(g.cv())), bp(size_t(g.H * g.NH)),
-        ap(static_cast<size_t>(g.H)), zp(size_t(g.H * g.DV)), gy(size_t(g.H * g.DV));
+    std::vector<float> qp, kp, vp, bp, ap, zp, gy;
 
     for (size_t bi = 0; bi < blocks_w_.size(); ++bi) {
         const BlockW& w = blocks_w_[bi];
@@ -578,48 +716,58 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
         for (int t = 0; t < n; ++t)
             wide_read_norm(streams.data() + size_t(t) * S * D, w.ac.read, S, D, w.attn_norm, p_.norm_eps, x_in.data() + size_t(t) * D);
         if (b.ffn == FfnKind::Moe) {
-            sc.resize(size_t(n) * D);
+            sc.resize(N * D);
             for (int t = 0; t < n; ++t)  // shortcut read: PRE-mixer streams (model.py:436-443)
                 wide_read_norm(streams.data() + size_t(t) * S * D, w.sc_read, S, D, w.sc_norm, p_.norm_eps, sc.data() + size_t(t) * D);
         }
         if (b.mixer == MixerKind::Gdp) {
-            for (int t = 0; t < n; ++t) {
-                const float* x = x_in.data() + size_t(t) * D;
-                mv(w.gdp.wq, x, qp.data()); mv(w.gdp.wk, x, kp.data()); mv(w.gdp.wv, x, vp.data());
-                mv(w.gdp.w_beta, x, bp.data()); mv(w.gdp.w_decay, x, ap.data()); mv(w.gdp.wo_gate, x, zp.data());
-                ref::GdpState st{gdp_->S(slot, b.gdp_slot), gdp_->conv_q(slot, b.gdp_slot), gdp_->conv_k(slot, b.gdp_slot),
-                                 gdp_->conv_v(slot, b.gdp_slot)};
-                ref::gdp_core_token(g, w.gdp.gp, qp.data(), kp.data(), vp.data(), bp.data(), ap.data(), zp.data(), st, gy.data());
-                mv(w.gdp.wo, gy.data(), mix.data() + size_t(t) * D);
-            }
+            ProfScope ps(prof, OpProfile::GdpMixer, n);
+            qp.resize(N * g.cq()); kp.resize(N * g.ck()); vp.resize(N * g.cv());
+            bp.resize(N * g.H * g.NH); ap.resize(N * g.H); zp.resize(N * g.H * g.DV); gy.resize(N * g.H * g.DV);
+            mm(*be_, w.gdp.wq, x_in.data(), n, qp.data());
+            mm(*be_, w.gdp.wk, x_in.data(), n, kp.data());
+            mm(*be_, w.gdp.wv, x_in.data(), n, vp.data());
+            mm(*be_, w.gdp.w_beta, x_in.data(), n, bp.data());
+            mm(*be_, w.gdp.w_decay, x_in.data(), n, ap.data());
+            mm(*be_, w.gdp.wo_gate, x_in.data(), n, zp.data());
+            const ref::GdpState st{gdp_->S(slot, b.gdp_slot), gdp_->conv_q(slot, b.gdp_slot), gdp_->conv_k(slot, b.gdp_slot),
+                                   gdp_->conv_v(slot, b.gdp_slot)};
+            be_->gdp_mixer(g, w.gdp.gp, n, GdpProj{qp.data(), kp.data(), vp.data(), bp.data(), ap.data(), zp.data()}, st,
+                           gy.data());
+            mm(*be_, w.gdp.wo, gy.data(), n, mix.data());
         } else {
-            dsa_mixer(w.dsa, p_.dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *kv_, b.dsa_slot, idx_.get(), b.indexer_slot, slot, p0, n,
-                      x_in.data(), D, idx_buf, mix.data());
+            ProfScope ps(prof, OpProfile::DsaMixer, n);
+            dsa_mixer(*be_, w.dsa, p_.dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *kv_, b.dsa_slot, idx_.get(), b.indexer_slot,
+                      slot, p0, n, x_in.data(), D, idx_buf, mix.data());
         }
         for (int t = 0; t < n; ++t) wide_write(streams.data() + size_t(t) * S * D, w.ac, S, D, p_.max_forget, mix.data() + size_t(t) * D);
         if (b.ffn == FfnKind::None) continue;
         for (int t = 0; t < n; ++t)
             wide_read_norm(streams.data() + size_t(t) * S * D, w.fc.read, S, D, w.ffn_norm, p_.norm_eps, xffn.data() + size_t(t) * D);
         if (b.ffn == FfnKind::Dense) {
-            u.resize(size_t(n) * D);
-            for (int t = 0; t < n; ++t) dense_ffn(w.ffn_w1, w.ffn_w2, xffn.data() + size_t(t) * D, u.data() + size_t(t) * D);
+            ProfScope ps(prof, OpProfile::DenseFfn, n);
+            u.resize(N * D);
+            dense_ffn(w.ffn_w1, w.ffn_w2, xffn.data(), n, u.data());
         } else {
+            ProfScope ps(prof, OpProfile::MoeFfn, n);
             run_moe(w, w.moe.layer_id, int(bi), n, sc, xffn, u);
         }
         for (int t = 0; t < n; ++t) wide_write(streams.data() + size_t(t) * S * D, w.fc, S, D, p_.max_forget, u.data() + size_t(t) * D);
     }
     // ---- readout ------------------------------------------------------------------------
-    std::vector<float> h(static_cast<size_t>(D));
-    if (logits_all) logits_all->assign(size_t(n) * p_.vocab_size, 0.f);
-    if (hidden_all) hidden_all->assign(size_t(n) * D, 0.f);
-    for (int t = 0; t < n; ++t) {
-        wide_read_norm(streams.data() + size_t(t) * S * D, readout_, S, D, final_norm_, p_.norm_eps, h.data());
-        if (hidden_all) std::copy(h.begin(), h.end(), hidden_all->begin() + size_t(t) * D);
-        if (logits_all) logits_of(h.data(), logits_all->data() + size_t(t) * p_.vocab_size);
-        else if (t == n - 1) logits_of(h.data(), logits_.data());
-        if (t == n - 1) last_h_[size_t(slot)] = h;
+    ProfScope ps(prof, OpProfile::Readout, n);
+    std::vector<float> hs(N * D);
+    for (int t = 0; t < n; ++t)
+        wide_read_norm(streams.data() + size_t(t) * S * D, readout_, S, D, final_norm_, p_.norm_eps, hs.data() + size_t(t) * D);
+    if (hidden_all) hidden_all->assign(hs.begin(), hs.end());
+    if (logits_all) {
+        logits_all->assign(N * size_t(p_.vocab_size), 0.f);
+        mm(*be_, output_, hs.data(), n, logits_all->data());
+        std::copy(logits_all->end() - p_.vocab_size, logits_all->end(), logits_.begin());
+    } else {
+        logits_of(hs.data() + (N - 1) * D, logits_.data());
     }
-    if (logits_all) std::copy(logits_all->end() - p_.vocab_size, logits_all->end(), logits_.begin());
+    last_h_[size_t(slot)].assign(hs.end() - D, hs.end());
     pos_[size_t(slot)] = p0 + n;
 }
 
@@ -673,6 +821,7 @@ void NemoModel::mtp_truncate(int slot, int64_t len) {
 
 void NemoModel::mtp_step(int slot, const float* h, int32_t token, float* logits, float* h_out, float* h_pre) {
     if (!mtp_) throw std::logic_error("model: no MTP head");
+    ProfScope ps(cfg_.profile ? &prof_ : nullptr, OpProfile::MtpHead, 1);
     const MtpW& M = *mtp_;
     const int D = p_.dim;
     std::vector<float> cat(size_t(2 * D)), x(static_cast<size_t>(D)), a(static_cast<size_t>(D)), att(static_cast<size_t>(D)), f(static_cast<size_t>(D)), uu(static_cast<size_t>(D));
@@ -682,10 +831,10 @@ void NemoModel::mtp_step(int slot, const float* h, int32_t token, float* logits,
         ref::rmsnorm(cat.data(), M.norm_e.data(), D, p_.norm_eps, cat.data());
         ref::rmsnorm(cat.data() + D, M.norm_h.data(), D, p_.norm_eps, cat.data() + D);
     }
-    mv(M.linear, cat.data(), x.data());
+    mm(*be_, M.linear, cat.data(), 1, x.data());
     ref::rmsnorm(x.data(), M.attn_norm.data(), D, p_.norm_eps, a.data());
-    std::vector<std::vector<int32_t>> idx;
-    dsa_mixer(M.dsa, p_.mtp_dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *mtp_kv_, 0, mtp_idx_.get(), 0, slot,
+    std::vector<int32_t> idx;
+    dsa_mixer(*be_, M.dsa, p_.mtp_dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *mtp_kv_, 0, mtp_idx_.get(), 0, slot,
               mtp_kv_->length(0, slot), 1, a.data(), D, idx, att.data());
     for (int d = 0; d < D; ++d) x[size_t(d)] += att[size_t(d)];   // single-stream residual (mistral.py:897)
     ref::rmsnorm(x.data(), M.ffn_norm.data(), D, p_.norm_eps, f.data());
@@ -697,7 +846,7 @@ void NemoModel::mtp_step(int slot, const float* h, int32_t token, float* logits,
         run_moe(tmp, 72, -1, 1, rin, xf, out);
         std::copy(out.begin(), out.end(), uu.begin());
     } else {
-        dense_ffn(M.ffn_w1, M.ffn_w2, f.data(), uu.data());
+        dense_ffn(M.ffn_w1, M.ffn_w2, f.data(), 1, uu.data());
     }
     for (int d = 0; d < D; ++d) uu[size_t(d)] += x[size_t(d)];
     if (h_pre) std::copy(uu.begin(), uu.end(), h_pre);

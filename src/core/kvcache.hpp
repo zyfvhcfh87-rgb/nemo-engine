@@ -328,6 +328,8 @@ public:
 
     uint8_t* key_base(int layer) const { return s_.base(0, layer); }
     float* scale_base(int layer) const { return reinterpret_cast<float*>(s_.base(1, layer)); }
+    size_t key_mapped_bytes() const { return s_.mapped_bytes(0); }
+    size_t scale_mapped_bytes() const { return s_.mapped_bytes(1); }
     size_t key_offset(int slot, int64_t pos) const { return s_.offset(0, slot, pos); }
     size_t scale_offset(int slot, int64_t pos) const { return s_.offset(1, slot, pos); }  // bytes
     uint64_t reserved_bytes() const { return s_.reserved_bytes(); }

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <sys/mman.h>
@@ -74,6 +75,10 @@ public:
     // Read-only byte view of a tensor (maps into the file; caller must not free store).
     const uint8_t* data(const TensorMeta& t) const;
     const uint8_t* data(const std::string& name) const;
+
+    // The read-only mapping of "dense" or "experts" (base, mapped length); {nullptr, 0} if
+    // absent. Page-aligned (mmap), so GPU backends can wrap it without a copy (F9).
+    std::pair<const uint8_t*, size_t> mapping(const std::string& file) const;
 
     uint64_t dense_bytes() const { return dense_size_; }
     uint64_t experts_bytes() const { return experts_size_; }

@@ -161,6 +161,9 @@ public:
     size_t slot_count() const { return slots_.size(); }
     uint64_t slot_bytes() const { return slot_bytes_; }
     uint64_t capacity_bytes() const { return slot_bytes_ * slots_.size(); }
+    // Start of the slot storage (slot_align-aligned, capacity_bytes() long). For GPU
+    // backends that bind the arena once and address experts by offset (metal-wiring).
+    const uint8_t* base() const { return base_; }
     size_t used_slots() const;
     ArenaStats stats() const;
     // LRU order, least-recently-used first, as (layer, expert).

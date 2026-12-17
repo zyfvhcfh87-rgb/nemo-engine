@@ -34,6 +34,25 @@ size_t dtype_size(const std::string& dtype);
 // y[r] = sum_c W[r, c] * x[c]; W row-major [rows, cols] in dtype (BF16 or F32), f32 accumulate.
 void matvec(const uint8_t* W, const std::string& dtype, int rows, int cols, const float* x, float* y);
 
+// ---- dense weight view (BF16 / F32 / FP8 e4m3 + block scale) ---------------------
+// FP8 projections (params quantization.qformat_weight = fp8_e4m3; the fork's MXFP8
+// trunk, configs/mistral.py:277-284 + nvidia/model.py:133-200): W[r, c] =
+// e4m3(code[r, c]) * scale[r / (rows/s_rows), c / (cols/s_cols)], scale f32 row-major
+// [s_rows, s_cols] (OCP MXFP8 = block (1, 32), power-of-two; [1, 1] = per tensor).
+// Decision (metal-wiring): IN-KERNEL decode, no load-time expansion -- the codes stay
+// 1 B/weight in memory on both backends. The product e4m3 * pow2-scale is exact in f32,
+// so for equal dequantized values the FP8 path is bitwise identical to the BF16 path.
+enum class WDType : uint8_t { BF16, F32, F8E4M3 };
+WDType wdtype_of(const std::string& dtype);   // "BF16" | "F32" | "F8_E4M3"
+struct DenseW {
+    const uint8_t* p = nullptr;
+    WDType dt = WDType::BF16;
+    int rows = 0, cols = 0;
+    const float* scale = nullptr;   // F8E4M3 only
+    int s_rows = 1, s_cols = 1;
+};
+void matvec(const DenseW& W, const float* x, float* y);
+
 void rmsnorm(const float* x, const float* w, int n, float eps, float* out);
 float sigmoid(float x);
 float silu(float x);
@@ -65,6 +84,10 @@ struct GdpParams {            // small per-layer params, converted to f32 at loa
     std::vector<float> o_norm;                   // [H*DV]
     float norm_eps = 1e-5f;                      // o_norm eps = params.norm_eps (crosscheck)
     float l2_eps = 1e-6f;
+    // gdp.decay.lower_bound (null in released configs = no clamp): g = max(g, lower_bound)
+    // on the LOG decay, fork gdp_log_decay.py:35 / gdp.py:296-298 (metal-wiring, F14).
+    bool has_lower_bound = false;
+    float lower_bound = 0.f;
 };
 struct GdpState {             // one (slot, layer) block of GdpStateStore
     float* S;                 // [H, DK, DV]
@@ -72,6 +95,9 @@ struct GdpState {             // one (slot, layer) block of GdpStateStore
     float* conv_k;            // [KCONV-1, ck] native (h n d)
     float* conv_v;            // [KCONV-1, cv]
 };
+// Log decay of one head: g = -exp(A_log) * softplus(a + dt_bias), clamped below by the
+// lower bound when set.
+float gdp_log_decay(const GdpParams& p, int h, float a);
 // Projected rows of one token (what wq/wk/wv/w_beta/w_decay/wo_gate produce):
 // qp [cq], kp [ck], vp [cv], bp [H*NH] (h n), ap [H], zp [H*DV]. Advances the state by
 // one token and writes y [H*DV] (pre-wo). Matches gdp_ref.gdp_core for T = 1.

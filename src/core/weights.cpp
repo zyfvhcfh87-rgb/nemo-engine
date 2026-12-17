@@ -101,4 +101,10 @@ const uint8_t* WeightStore::data(const std::string& name) const {
     return t ? data(*t) : nullptr;
 }
 
+std::pair<const uint8_t*, size_t> WeightStore::mapping(const std::string& file) const {
+    const FileMap& m = file == "dense" ? dense_ : experts_;
+    if (file != "dense" && file != "experts") return {nullptr, 0};
+    return {m.base, m.len};
+}
+
 }  // namespace nemo

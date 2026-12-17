@@ -57,11 +57,13 @@
 //   truncate(slot, len) on KV + indexer and a GDP snapshot/restore + re-forward.
 #pragma once
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "core/arena.hpp"
+#include "core/backend.hpp"
 #include "core/cpu_ops.hpp"
 #include "core/kvcache.hpp"
 #include "core/mtp.hpp"
@@ -87,8 +89,12 @@ struct ModelParams {
     std::string hybrid_layer_pattern;
     float clamp_scale = 0.f;             // squared_relu_tanh_clamp_scale
     ref::GdpDims gdp;                    // gdp.{n_qk_heads, qk_head_dim, v_head_dim, num_householder, conv_kernel_size}
-    float gdp_decay_lower_bound = 0.f;   // gdp.decay.lower_bound (0 = none)
+    float gdp_decay_lower_bound = 0.f;   // gdp.decay.lower_bound (applied: g = max(g, lb))
     bool gdp_has_lower_bound = false;
+    // quantization block: qformat_weight == "fp8_e4m3" -> BF16 weights that ship a
+    // qscale_weight are quantized to FP8 at load (fork prepare_ml5_weights); F8_E4M3
+    // weights + scale are always used as FP8. Without it, BF16 + qscale stays BF16.
+    bool quant_fp8 = false;
     int n_residuals = 1;                 // residual.wide_residual.num_residuals
     float max_forget = 0.f;              // residual.wide_residual.retention.max_forget
     int n_experts = 512, top_k = 10, expert_hidden = 4096, expert_latent = 768, n_shared = 1;
@@ -118,6 +124,19 @@ struct EngineConfig {
     bool prefetch = true;
     bool strict_pattern = true;          // throw if manifest schedule != hybrid_layer_pattern
     bool record_events = false;          // arena event log (tests)
+    BackendKind backend = BackendKind::Cpu;  // compute backend, chosen at construction
+    BackendOptions backend_opts;
+    bool profile = false;                // per-op-class wall time (NemoModel::profile())
+};
+
+// Wall-clock time per op class, accumulated over forwards when EngineConfig::profile.
+// One "call" = one layer/op over one forward chunk.
+struct OpProfile {
+    enum Kind { GdpMixer, DsaMixer, MoeFfn, DenseFfn, Readout, MtpHead, kN };
+    double us[kN] = {};
+    uint64_t calls[kN] = {};
+    uint64_t tokens[kN] = {};
+    static const char* name(int k);
 };
 
 // Accounting dims from a schedule + params (see NemoModel::cache_dims).
@@ -134,11 +153,14 @@ struct ArenaEvent {
 // Small typed view of a manifest tensor.
 struct TRef {
     const uint8_t* p = nullptr;
-    std::string dt;
+    std::string dt;                      // effective dtype ("F8_E4M3" after load-time quantization)
     std::vector<int64_t> shape;
+    const float* scale = nullptr;        // FP8 block scale [s_rows, s_cols] (model-owned f32)
+    int s_rows = 1, s_cols = 1;
     explicit operator bool() const { return p != nullptr; }
     int rows() const { return shape.empty() ? 0 : int(shape[0]); }
     int cols() const;                    // product of the remaining dims
+    ref::DenseW dense() const;           // view for Backend::matmul
 };
 
 // Byte layout of one routed expert span (w1, w1_scale, w2, w2_scale), relative to the
@@ -189,6 +211,9 @@ public:
     const IndexerCache& indexer() const { return *idx_; }
     const GdpStateStore& gdp_state() const { return *gdp_; }
     ExpertArena& arena() { return *arena_; }
+    Backend& backend() { return *be_; }
+    const OpProfile& profile() const { return prof_; }
+    void clear_profile() { prof_ = OpProfile{}; }
     const ExpertLayout& expert_layout() const { return elay_; }
     const std::vector<ArenaEvent>& events() const { return events_; }
     void clear_events() { events_.clear(); }
@@ -209,17 +234,24 @@ private:
     struct BlockW;
     struct MtpW;
     TRef tref(const std::string& name, bool required = true) const;
+    // A matmul weight: tref + FP8 handling (F8_E4M3 + scale, or BF16 + qscale_weight
+    // quantized at load when params.quant_fp8). Consumes the scale tensors.
+    TRef wref(const std::string& name, bool required = true);
     std::vector<float> vecf(const std::string& name, bool required = true) const;
     void bind_weights();
     void run_moe(const BlockW& w, int moe_layer_id, int next_block, int n, const std::vector<float>& sc,
                  const std::vector<float>& xffn, std::vector<float>& out);
-    void dense_ffn(const TRef& w1, const TRef& w2, const float* x, float* y) const;
+    void dense_ffn(const TRef& w1, const TRef& w2, const float* x, int n, float* y);
     void embed(int32_t tok, float* out) const;
-    void logits_of(const float* h, float* out) const;
+    void logits_of(const float* h, float* out);
+    void register_regions();
 
     const WeightStore& ws_;
     ModelParams p_;
     EngineConfig cfg_;
+    OpProfile prof_;
+    std::deque<std::vector<uint8_t>> own_u8_;      // load-time FP8 codes (stable addresses)
+    std::deque<std::vector<float>> own_f32_;       // FP8 block scales
     LayerSchedule sched_;
     std::vector<BlockW> blocks_w_;
     std::unique_ptr<MtpW> mtp_;
@@ -238,6 +270,9 @@ private:
     mutable std::vector<std::string> consumed_;
     TRef tok_emb_, output_;
     std::vector<float> final_norm_, readout_;
+    // Last member: destroyed FIRST, so GPU wrappers of the caches/arena/weights above are
+    // released while that memory is still mapped.
+    std::unique_ptr<Backend> be_;
 };
 
 // Which hidden the MTP head feeds to its NEXT depth step (draft-hidden-state chaining).

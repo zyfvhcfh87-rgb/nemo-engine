@@ -71,6 +71,37 @@ void matvec(const uint8_t* W, const std::string& dt, int rows, int cols, const f
     }
 }
 
+WDType wdtype_of(const std::string& dt) {
+    if (dt == "BF16") return WDType::BF16;
+    if (dt == "F32") return WDType::F32;
+    if (dt == "F8_E4M3") return WDType::F8E4M3;
+    throw std::invalid_argument("dense weight: unsupported dtype " + dt);
+}
+
+namespace {
+struct Fp8Lut {
+    float v[256];
+    Fp8Lut() { for (int i = 0; i < 256; ++i) v[i] = fp8_e4m3_decode(uint8_t(i)); }
+};
+const Fp8Lut& fp8_lut() { static const Fp8Lut l; return l; }
+}  // namespace
+
+void matvec(const DenseW& W, const float* x, float* y) {
+    if (W.dt == WDType::BF16) return matvec(W.p, "BF16", W.rows, W.cols, x, y);
+    if (W.dt == WDType::F32) return matvec(W.p, "F32", W.rows, W.cols, x, y);
+    if (!W.scale || W.s_rows <= 0 || W.s_cols <= 0 || W.rows % W.s_rows || W.cols % W.s_cols)
+        throw std::invalid_argument("matvec: FP8 weight needs a block scale dividing its shape");
+    const float* lut = fp8_lut().v;
+    const int bm = W.rows / W.s_rows, bn = W.cols / W.s_cols;
+    for (int r = 0; r < W.rows; ++r) {
+        const uint8_t* row = W.p + size_t(r) * size_t(W.cols);
+        const float* srow = W.scale + size_t(r / bm) * size_t(W.s_cols);
+        float acc = 0.f;
+        for (int c = 0; c < W.cols; ++c) acc += (lut[row[c]] * srow[c / bn]) * x[c];
+        y[r] = acc;
+    }
+}
+
 void rmsnorm(const float* x, const float* w, int n, float eps, float* out) {
     double ss = 0;
     for (int i = 0; i < n; ++i) ss += double(x[i]) * x[i];
@@ -179,6 +210,11 @@ void l2norm(float* v, int n, float eps) {
 }
 }  // namespace
 
+float gdp_log_decay(const GdpParams& p, int h, float a) {
+    const float g = -std::exp(p.A_log[size_t(h)]) * softplus(a + p.dt_bias[size_t(h)]);
+    return p.has_lower_bound ? std::max(g, p.lower_bound) : g;
+}
+
 void gdp_core_token(const GdpDims& d, const GdpParams& p, const float* qp, const float* kp,
                     const float* vp, const float* bp, const float* ap, const float* zp,
                     GdpState st, float* y) {
@@ -193,7 +229,7 @@ void gdp_core_token(const GdpDims& d, const GdpParams& p, const float* qp, const
         l2norm(qh, d.DK, p.l2_eps);
         for (int i = 0; i < d.DK; ++i) qh[i] *= qscale;
         // native (h n d): channel of (head h, step j, dim i) = (h*NH + j)*D + i
-        const float g = -std::exp(p.A_log[size_t(h)]) * softplus(ap[h] + p.dt_bias[size_t(h)]);
+        const float g = gdp_log_decay(p, h, ap[h]);
         const float alpha = std::exp(g);
         float* S = st.S + size_t(h) * d.DK * d.DV;
         for (int i = 0; i < d.DK * d.DV; ++i) S[i] *= alpha;          // decay once, before the steps
