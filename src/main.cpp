@@ -67,10 +67,12 @@ struct Opts {
     std::string log_file, summary_file, kernels_dir, tekken;
     std::string log_level = "info";
     std::string kernel_events = "auto";   // auto = on iff backend == metal
-    std::string mtp = "auto";             // auto = on iff the model has an MTP head
+    std::string mtp = "off";              // off by default: draft chaining gives ~2-6% acceptance on real
+                                          // weights (live run 2026-12-18) -> 3x SLOWER than plain decode.
+                                          // Pass --mtp on|auto explicitly when the chaining is fixed.
     int chunk = 64;
     int64_t ctx = 8192;
-    int64_t arena_mb = 16384;
+    int64_t arena_mb = 24576;             // 24 GB: measured 21.3 -> 23.3 tok/s decode vs 16 GB; RSS ~24 GB.
     int io_threads = 4;
     bool prefetch = true;
     float temp = 1.0f, top_p = 1.0f, min_p = 0.005f;
@@ -96,10 +98,10 @@ const char* kUsage =
     "  --summary-file F           also write the exit summary JSON here\n"
     "  --chunk N                  prefill chunk tokens (default 64)\n"
     "  --ctx N                    KV capacity per sequence, tokens (default 8192)\n"
-    "  --arena-mb N               expert arena budget, MiB (default 16384)\n"
+    "  --arena-mb N               expert arena budget, MiB (default 24576)\n"
     "  --io-threads N             expert read threads, 0 = synchronous (default 4)\n"
     "  --no-prefetch              disable next-layer expert prefetch\n"
-    "  --mtp auto|on|off          MTP self-speculative decode (auto: on if the model has an MTP head)\n"
+    "  --mtp auto|on|off          MTP self-speculative decode (default off; auto/on currently give ~2-6%\n"
     "  --temp T --top-p P --min-p M --seed S   sampling (defaults 1.0 / 1.0 / 0.005 / 1234)\n"
     "  --kernels-dir DIR          source root holding kernels/*/*.metal (metal)\n"
     "  --tekken PATH              tokenizer (default <weights-dir>/tekken.json)\n"
