@@ -772,6 +772,32 @@ bool read_line(std::string& line) {
     }
 }
 
+// The generated ids as an assistant history message: a leading [THINK] .. [/THINK] span
+// becomes a think chunk (unclosed if [/THINK] never came), the rest the text content.
+// Returns false (nothing appended) when the reply has no content at all -- the template
+// rejects an empty assistant message.
+bool append_reply(const Engine& E, const std::vector<int32_t>& reply, std::vector<chat::Message>& history) {
+    uint32_t th = UINT32_MAX, eth = UINT32_MAX;
+    E.tok->special_id("[THINK]", &th);
+    E.tok->special_id("[/THINK]", &eth);
+    std::vector<uint32_t> ids(reply.begin(), reply.end());
+    chat::Message m;
+    m.role = chat::Role::Assistant;
+    size_t body = 0;
+    if (!ids.empty() && ids[0] == th) {
+        size_t end = 1;
+        while (end < ids.size() && ids[end] != eth) ++end;
+        const std::string think = E.tok->decode(std::vector<uint32_t>(ids.begin() + 1, ids.begin() + std::ptrdiff_t(end)));
+        m.content.push_back(chat::Chunk::think(think, end < ids.size()));
+        body = std::min(ids.size(), end + 1);
+    }
+    const std::string text = E.tok->decode(std::vector<uint32_t>(ids.begin() + std::ptrdiff_t(body), ids.end()));
+    if (!text.empty()) m.content.push_back(chat::Chunk::text_(text));
+    if (m.content.empty()) return false;
+    history.push_back(std::move(m));
+    return true;
+}
+
 void run_chat(Engine& E) {
     const Opts& o = E.o;
     const bool tty = isatty(0);
@@ -837,8 +863,9 @@ void run_chat(Engine& E) {
         }
         std::printf("\n");
         std::fflush(stdout);
-        std::vector<uint32_t> rid(reply.begin(), reply.end());
-        history.push_back(chat::Message::assistant(E.tok->decode(rid)));
+        if (!append_reply(E, reply, history))
+            E.log.warn("empty assistant reply: not added to the history (the next user message merges with this one)",
+                       Json().i64("turn", E.st.turns).i64("tokens", int64_t(reply.size())));
         const double us = us_since(t0);
         E.log.emit(Level::Info, "phase",
                    Json().str("name", "turn").i64("turn", E.st.turns).i64("prompt_tokens", int64_t(ids.size()))
