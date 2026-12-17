@@ -12,6 +12,11 @@ build/test_weights: src/core/weights.cpp tests/test_weights.cpp src/core/weights
 TOK_SRC = src/tokenizer/nemo_tokenizer.cpp
 TOK_HDR = src/tokenizer/nemo_tokenizer.hpp src/tokenizer/unicode_tables.inc
 
+# --- GDP linear attention (Metal) ---
+test-gdp:
+	$(MAKE) -C kernels/gdp test PYTHON=$(abspath $(PYTHON))
+
+.PHONY: test-gdp
 .PHONY: all test test-core test-tokenizer venv unicode-tables clean
 all: build/tok_cli
 
