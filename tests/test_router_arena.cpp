@@ -689,45 +689,33 @@ struct GatedReader : ExpertReader {
 };
 
 static void test_arena_release_all_vs_waiter() {
-    // Targeted: a fetch() blocked on a Loading slot; the read completes and
-    // release_all() races the waiter's wake-up. The waiter's hold must survive
-    // (no negative count, slot not evictable until the waiter returns).
+    // Targeted regression: a fetch() blocked on a Loading slot; the read
+    // completes and release_all() races the waiter's wake-up. The internal
+    // waiter hold must be independent of caller pins: with one shared counter,
+    // release_all() zeroed it and the waiter's own decrement drove it to -1
+    // (pre-fix code: 400/400 iterations broken). Unpinned fetches, so the check
+    // is sound whichever thread wins the lock. (A pinned variant cannot be
+    // judged from outside: if fetch() returns first, release_all() may legally
+    // drop that pin.)
     const Synth& s = *g_s;
     auto gr = std::make_shared<GatedReader>(g_synth);
     ExpertArena a(cfg_slots(s, 4), resolver(s), gr);
-    int broken = 0, bad_bytes = 0, lost_pins = 0;
+    int broken = 0, bad_bytes = 0;
     for (int it = 0; it < 400; ++it) {
         int L = s.layers[it % 3], e = (it / 3) % s.experts;  // 72 keys through 4 slots: always a miss
-        const bool pin = it % 2 == 1;
         const uint8_t* p = nullptr;
-        std::thread t([&] { p = a.fetch(L, e, pin); });
+        std::thread t([&] { p = a.fetch(L, e); });
         while (gr->pending() == 0) std::this_thread::yield();
         gr->fire_all();
         a.release_all();  // usually lands before the waiter wakes up
         t.join();
-        if (!bytes_match(s, L, e, p)) ++bad_bytes;
-        if (!a.check_invariants().empty()) ++broken;  // pin=false: hold must not go negative
-        if (pin) {
-            // pin=true: the pin granted by this fetch must survive eviction pressure
-            for (int j = 1; j <= 4; ++j) {
-                int e2 = (e + 30 + j) % s.experts;
-                if (!a.resident(L, e2)) {
-                    std::thread f([&] { a.fetch(L, e2); });
-                    while (gr->pending() == 0 && !a.resident(L, e2)) std::this_thread::yield();
-                    gr->fire_all();
-                    f.join();
-                }
-            }
-            if (!a.resident(L, e) || !bytes_match(s, L, e, p)) ++lost_pins;
-            a.release(L, e);
-        }
+        if (!bytes_match(s, L, e, p)) ++bad_bytes;  // single client: nothing can evict it yet
+        if (!a.check_invariants().empty()) ++broken;
     }
     CHECK(broken == 0);
     CHECK(bad_bytes == 0);
-    CHECK(lost_pins == 0);
-    std::printf("       400 gated completions raced with release_all: invariant breaks %d, lost pins %d, "
-                "bad bytes %d\n",
-                broken, lost_pins, bad_bytes);
+    std::printf("       400 gated completions raced with release_all: invariant breaks %d, bad bytes %d\n", broken,
+                bad_bytes);
 }
 
 int main(int argc, char** argv) {
