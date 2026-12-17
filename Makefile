@@ -59,7 +59,7 @@ test-router-san: build/test_router_arena_tsan build/test_router_arena_asan
 # Test-only Python deps (regex = oracle's \p{..} support; tiktoken = upstream
 # cross-check + Unicode-table generator), installed into ./.venv.
 venv:
-	python3 -m venv .venv && PIP_NO_CACHE_DIR=1 .venv/bin/pip install -q regex tiktoken
+	python3 -m venv .venv && PIP_NO_CACHE_DIR=1 .venv/bin/pip install -q regex tiktoken numpy
 
 unicode-tables:
 	.venv/bin/python tools/gen_unicode_tables.py > src/tokenizer/unicode_tables.inc
