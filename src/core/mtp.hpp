@@ -34,10 +34,11 @@
 //   GDP state cannot be truncated. Snapshot before verify (GdpStateStore::copy to
 //   a scratch slot). If k < n, restore it and re-advance over the k+1 inputs
 //   seq[L-1], d_1..d_k. If k == n, keep the post-verify state.
-//   The MTP head's own state (its attention layer's KV) follows the same rule via
-//   DraftProvider::commit().
+//   The MTP head's own state (its attention layer's KV) follows the same rule in the
+//   same SpecSession::commit() (draft side after target side).
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "core/sampler.hpp"
@@ -85,29 +86,68 @@ struct MtpStats {
     }
 };
 
-// Draft side (the native MTP head). propose() fills up to max_n tokens with their
-// q distributions. The pointers must stay valid until the next propose().
-// seq = committed sequence; its last token is not forwarded yet.
+// =====================================================================================
+// ONE speculative-session interface (metal-wiring round, REPORT-orchestrator F7).
+// =====================================================================================
+// Before: DraftProvider::commit and TargetVerifier::commit had the same signature, so one
+// class (the MTP head lives in the same model as the target) could not implement both;
+// the orchestrator needed two inner adapter objects. Now MtpDecoder drives exactly one
+// object through three calls per step:
+//   propose(seq, max_n, out)   draft side: fill up to max_n tokens + their q distributions
+//                              (pointers valid until the next propose()). seq = committed
+//                              sequence; its last token is not forwarded yet.
+//   verify(seq, d, p_out)      target side: one forward over [seq.back(), d_1..d_n];
+//                              n+1 distribution pointers (valid until the next verify()).
+//   commit(seq_after, r)       called once after the decision with the updated sequence;
+//                              performs ALL rollback (target caches, then draft caches --
+//                              see the cache rollback contract above).
+class SpecSession {
+public:
+    virtual ~SpecSession() = default;
+    virtual void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) = 0;
+    virtual void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) = 0;
+    virtual void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) = 0;
+};
+
+// Optional role halves, for composing an independent drafter with an independent target
+// (oracle drafters, mock targets in tests). Their rollback hooks have DISTINCT names, so a
+// single class may implement both halves and SpecSession at once (NemoModel's MtpSession).
 class DraftProvider {
 public:
     virtual ~DraftProvider() = default;
     virtual void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) = 0;
-    // Called once per step after the decision (rollback hook). Default: nothing.
-    virtual void commit(const std::vector<int32_t>& /*seq_after*/, const VerifyResult& /*r*/) {}
+    // Draft-side rollback hook. Default: nothing.
+    virtual void commit_draft(const std::vector<int32_t>& /*seq_after*/, const VerifyResult& /*r*/) {}
 };
 
-// Target side: one forward over [seq.back(), d_1..d_n]. Writes n+1 distribution
-// pointers into p_out (valid until the next verify()).
 class TargetVerifier {
 public:
     virtual ~TargetVerifier() = default;
     virtual void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) = 0;
-    // Called after the decision with the updated sequence. Does cache rollback (see above).
-    virtual void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) = 0;
+    // Target-side rollback (see the cache rollback contract above).
+    virtual void commit_target(const std::vector<int32_t>& seq_after, const VerifyResult& r) = 0;
+};
+
+// SpecSession from two halves; commit = commit_target then commit_draft.
+class ComposedSession final : public SpecSession {
+public:
+    ComposedSession(DraftProvider& d, TargetVerifier& t) : d_(d), t_(t) {}
+    void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) override { d_.propose(seq, max_n, out); }
+    void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) override { t_.verify(seq, d, p_out); }
+    void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override {
+        t_.commit_target(seq_after, r);
+        d_.commit_draft(seq_after, r);
+    }
+
+private:
+    DraftProvider& d_;
+    TargetVerifier& t_;
 };
 
 class MtpDecoder {
 public:
+    MtpDecoder(SpecSession& session, int vocab, uint64_t seed, int depth = kMtpDepth);
+    // Convenience: drive two independent halves through an owned ComposedSession.
     MtpDecoder(DraftProvider& draft, TargetVerifier& target, int vocab, uint64_t seed,
                int depth = kMtpDepth);
     // One speculative step: appends 1..depth+1 tokens to seq and returns the count.
@@ -117,8 +157,8 @@ public:
     Rng& rng() { return rng_; }
 
 private:
-    DraftProvider& draft_;
-    TargetVerifier& target_;
+    std::unique_ptr<ComposedSession> owned_;
+    SpecSession& s_;
     int V_, depth_;
     Rng rng_;
     MtpStats stats_;

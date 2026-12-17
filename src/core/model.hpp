@@ -198,8 +198,9 @@ public:
     // ---- MTP head (single-stream DSA + FFN block, own KV) ------------------------------
     bool has_mtp() const { return mtp_ != nullptr; }
     // One MTP step at MTP row `row` (= target position - 1): input (h, token) -> logits [V]
-    // and h_out [dim]. Appends one row to the MTP KV/indexer cache of `slot`.
-    void mtp_step(int slot, const float* h, int32_t token, float* logits, float* h_out);
+    // and h_out [dim] (post mtp_norm); h_pre (optional) gets the pre-norm hidden.
+    // Appends one row to the MTP KV/indexer cache of `slot`.
+    void mtp_step(int slot, const float* h, int32_t token, float* logits, float* h_out, float* h_pre = nullptr);
     int64_t mtp_len(int slot) const;
     void mtp_truncate(int slot, int64_t len);
 
@@ -239,47 +240,61 @@ private:
     std::vector<float> final_norm_, readout_;
 };
 
-// MTP self-speculation over a NemoModel slot: implements both mtp.hpp interfaces.
+// Which hidden the MTP head feeds to its NEXT depth step (draft-hidden-state chaining).
+//   PostNorm (default, fork-inferred): h'_j = mtp_norm(x_j + ffn_j), the same vector the
+//            shared output head turns into logits. Evidence (fork @16916ca8):
+//            - transformers_utils/configs/mistral.py:887-894: MistralLarge5MTP is "a single
+//              shared sequential MTP module repeated num_speculative_tokens times"
+//              (n_predict = 1, mtp_depth = depth);
+//            - mistral_large5/nvidia/mtp.py:273-297: forward() returns self.norm(x, residual)
+//              -- the post-norm hidden -- and compute_logits (:399-400) applies no further
+//              norm, so the returned hidden is both the logit input and, on vLLM's single-
+//              module sequential MTP path (EagleProposer, method "mtp": next-step
+//              hidden_states = this step's returned hidden_states), the next step's input.
+//            UNCERTAINTY: the proposer itself (vllm/v1/spec_decode) is outside the sparse
+//            fork clone; the "returned hidden is chained" rule is upstream vLLM behaviour
+//            from memory, not a file:line read. A checkpoint trained with pre-norm chaining
+//            (DeepSeek-V3 MTP returns the pre-shared_head-norm hidden) would want PreNorm.
+//   PreNorm: h'_j = x_j + ffn_j (before mtp_norm). Kept selectable for A/B on real weights.
+// The FIRST draft step always uses the trunk's post-final-norm hidden of position L-2
+// (NemoModel::last_hidden), the vector the target's output head consumes (fork
+// model.py: compute_logits applies no norm), matching vLLM's target_hidden_states.
+enum class MtpChain : uint8_t { PostNorm, PreNorm };
+
+// MTP self-speculation over a NemoModel slot. ONE object implements the unified
+// SpecSession (what MtpDecoder drives) and also both role halves, so an oracle drafter
+// can be composed with this session's target side (tests).
 // Protocol (seq = committed tokens, last not forwarded; pos(slot) == seq.size()-1):
 //   propose: d_1 = MTP(h_{L-2}, seq[L-1]) at MTP row L-2 (valid forever: true inputs);
-//            d_j = MTP(h'_{j-1}, d_{j-1}) at rows L-1.. (speculative).
+//            d_j = MTP(h'_{j-1}, d_{j-1}) at rows L-1.. (speculative; h' per MtpChain).
 //   verify:  GDP snapshot, forward [seq[L-1], d_1..d_n] -> p_1..p_{n+1}.
-//   commit:  k accepted: truncate KV/indexer to L+k; if k < n restore GDP and re-forward
-//            seq[L-1], d_1..d_k (GDP cannot be truncated); keep h of position L-1+k.
-//            MTP KV: truncate to L-1 rows, then append rows for the newly committed
-//            positions using TRUE trunk hiddens (so every kept MTP row has real inputs).
-class MtpSession {
+//   commit:  commit_target then commit_draft:
+//     target: k accepted: truncate KV/indexer to L+k; if k < n restore GDP and re-forward
+//             seq[L-1], d_1..d_k (GDP cannot be truncated); keep h of position L-1+k.
+//     draft:  MTP KV: truncate to L-1 rows, then append rows for the newly committed
+//             positions using TRUE trunk hiddens (so every kept MTP row has real inputs).
+class MtpSession final : public SpecSession, public DraftProvider, public TargetVerifier {
 public:
-    MtpSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed);
+    MtpSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed, MtpChain chain = MtpChain::PostNorm);
     // Resets the slot, prefills the prompt (chunked), samples the first new token with
     // `first`, and builds the MTP rows for the prompt. Returns prompt + that token.
     std::vector<int32_t> start(const std::vector<int32_t>& prompt, Sampler& first);
-    // The two mtp.hpp roles. They are separate objects because DraftProvider::commit and
-    // TargetVerifier::commit have the same signature: one class deriving from both would
-    // get ONE override called twice per step (interface friction, see REPORT).
-    DraftProvider& draft() { return draft_; }
-    TargetVerifier& target() { return target_; }
+    // SpecSession (+ the same-signature DraftProvider::propose / TargetVerifier::verify).
+    void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) override;
+    void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) override;
+    void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override;
+    // Role-half rollback hooks (commit() == commit_target(); commit_draft()).
+    void commit_target(const std::vector<int32_t>& seq_after, const VerifyResult& r) override;
+    void commit_draft(const std::vector<int32_t>& seq_after, const VerifyResult& r) override;
     uint64_t reforwards() const { return reforwards_; }   // partial-accept GDP re-advances
+    MtpChain chain() const { return chain_; }
 
 private:
-    struct Draft : DraftProvider {
-        explicit Draft(MtpSession& s) : s_(s) {}
-        void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) override;
-        void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override;
-        MtpSession& s_;
-    };
-    struct Target : TargetVerifier {
-        explicit Target(MtpSession& s) : s_(s) {}
-        void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) override;
-        void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override;
-        MtpSession& s_;
-    };
     NemoModel& m_;
     int slot_;
     SamplerParams sp_;
     Rng rng_;
-    Draft draft_;
-    Target target_;
+    MtpChain chain_;
     int64_t L_ = 0;                                  // committed length at verify time
     int n_drafted_ = 0;
     uint64_t reforwards_ = 0;

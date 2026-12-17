@@ -54,23 +54,27 @@ void MtpStats::add(const VerifyResult& r) {
     ++accept_len_hist[r.n_accepted];
 }
 
+MtpDecoder::MtpDecoder(SpecSession& session, int vocab, uint64_t seed, int depth)
+    : s_(session), V_(vocab), depth_(depth), rng_(seed) {
+    if (vocab <= 0 || depth < 0 || depth > kMtpDepth) throw std::invalid_argument("MtpDecoder: bad config");
+}
+
 MtpDecoder::MtpDecoder(DraftProvider& draft, TargetVerifier& target, int vocab, uint64_t seed, int depth)
-    : draft_(draft), target_(target), V_(vocab), depth_(depth), rng_(seed) {
+    : owned_(std::make_unique<ComposedSession>(draft, target)), s_(*owned_), V_(vocab), depth_(depth), rng_(seed) {
     if (vocab <= 0 || depth < 0 || depth > kMtpDepth) throw std::invalid_argument("MtpDecoder: bad config");
 }
 
 int MtpDecoder::step(std::vector<int32_t>& seq) {
     if (seq.empty()) throw std::invalid_argument("MtpDecoder: empty sequence (need a last token)");
     DraftProposal d;
-    draft_.propose(seq, depth_, d);
+    s_.propose(seq, depth_, d);
     if (d.n < 0 || d.n > depth_) throw std::logic_error("MtpDecoder: provider returned too many drafts");
     const float* p[kMtpDepth + 1] = {};
-    target_.verify(seq, d, p);
+    s_.verify(seq, d, p);
     last_ = speculative_verify(d, p, V_, rng_, residual_);
     seq.insert(seq.end(), last_.tokens, last_.tokens + last_.n_tokens);
     stats_.add(last_);
-    target_.commit(seq, last_);
-    draft_.commit(seq, last_);
+    s_.commit(seq, last_);
     return last_.n_tokens;
 }
 

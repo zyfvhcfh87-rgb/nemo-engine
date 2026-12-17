@@ -671,7 +671,7 @@ void NemoModel::mtp_truncate(int slot, int64_t len) {
     mtp_idx_->truncate(slot, len);
 }
 
-void NemoModel::mtp_step(int slot, const float* h, int32_t token, float* logits, float* h_out) {
+void NemoModel::mtp_step(int slot, const float* h, int32_t token, float* logits, float* h_out, float* h_pre) {
     if (!mtp_) throw std::logic_error("model: no MTP head");
     const MtpW& M = *mtp_;
     const int D = p_.dim;
@@ -700,6 +700,7 @@ void NemoModel::mtp_step(int slot, const float* h, int32_t token, float* logits,
         dense_ffn(M.ffn_w1, M.ffn_w2, f.data(), uu.data());
     }
     for (int d = 0; d < D; ++d) uu[size_t(d)] += x[size_t(d)];
+    if (h_pre) std::copy(uu.begin(), uu.end(), h_pre);
     ref::rmsnorm(uu.data(), M.norm.data(), D, p_.norm_eps, h_out);
     logits_of(h_out, logits);
 }
@@ -707,8 +708,8 @@ void NemoModel::mtp_step(int slot, const float* h, int32_t token, float* logits,
 // =====================================================================================
 // MtpSession
 // =====================================================================================
-MtpSession::MtpSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed)
-    : m_(m), slot_(slot), sp_(sp), rng_(draft_seed), draft_(*this), target_(*this) {
+MtpSession::MtpSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed, MtpChain chain)
+    : m_(m), slot_(slot), sp_(sp), rng_(draft_seed), chain_(chain) {
     if (!m.has_mtp()) throw std::logic_error("MtpSession: model has no MTP head");
     if (m.params().mtp_depth < 1) throw std::logic_error("MtpSession: mtp depth must be >= 1");
 }
@@ -733,73 +734,77 @@ std::vector<int32_t> MtpSession::start(const std::vector<int32_t>& prompt, Sampl
     return seq;
 }
 
-void MtpSession::Draft::propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) {
-    MtpSession& s = s_;
-    const int D = s.m_.params().dim, V = s.m_.vocab();
+void MtpSession::propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) {
+    const int D = m_.params().dim, V = m_.vocab();
     const int64_t L = int64_t(seq.size());
-    if (s.m_.pos(s.slot_) != L - 1) throw std::logic_error("MtpSession: cache invariant broken (pos != L-1)");
-    if (s.m_.mtp_len(s.slot_) != L - 2) throw std::logic_error("MtpSession: MTP rows != L-2");
-    const int n = std::min(max_n, s.m_.params().mtp_depth);
+    if (m_.pos(slot_) != L - 1) throw std::logic_error("MtpSession: cache invariant broken (pos != L-1)");
+    if (m_.mtp_len(slot_) != L - 2) throw std::logic_error("MtpSession: MTP rows != L-2");
+    const int n = std::min(max_n, m_.params().mtp_depth);
     if (n < 1) throw std::logic_error("MtpSession: need at least one draft per step (MTP row L-1 is built by draft 1)");
-    s.q_.assign(size_t(n), std::vector<float>(size_t(V)));
-    std::vector<float> h = s.m_.last_hidden(s.slot_), hn(static_cast<size_t>(D)), lg(static_cast<size_t>(V));
+    q_.assign(size_t(n), std::vector<float>(size_t(V)));
+    // Draft-hidden-state chaining (see MtpChain): step 1 reads the trunk hidden h_{L-2};
+    // step j > 1 reads step j-1's MTP output hidden (post- or pre-mtp_norm).
+    std::vector<float> h = m_.last_hidden(slot_), hn(static_cast<size_t>(D)), hp(static_cast<size_t>(D)),
+                       lg(static_cast<size_t>(V));
     int32_t tok = seq.back();
     out.n = n;
     for (int i = 0; i < n; ++i) {
-        s.m_.mtp_step(s.slot_, h.data(), tok, lg.data(), hn.data());
-        sampler_probs(lg.data(), V, s.sp_, s.q_[size_t(i)].data());
-        tok = sample_from_probs(s.q_[size_t(i)].data(), V, s.rng_.uniform());
+        m_.mtp_step(slot_, h.data(), tok, lg.data(), hn.data(), hp.data());
+        sampler_probs(lg.data(), V, sp_, q_[size_t(i)].data());
+        tok = sample_from_probs(q_[size_t(i)].data(), V, rng_.uniform());
         out.tokens[i] = tok;
-        out.q[i] = s.q_[size_t(i)].data();
-        h = hn;
+        out.q[i] = q_[size_t(i)].data();
+        h = chain_ == MtpChain::PostNorm ? hn : hp;
     }
 }
 
-void MtpSession::Draft::commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) {
-    MtpSession& s = s_;
-    const int D = s.m_.params().dim, V = s.m_.vocab();
+void MtpSession::commit_draft(const std::vector<int32_t>& seq_after, const VerifyResult& r) {
+    const int D = m_.params().dim, V = m_.vocab();
     // Keep only the MTP row of position L-1 (true inputs); re-derive the k newly
     // committed positions L..L+k-1 from TRUE trunk hiddens h_{L-1}..h_{L+k-2}.
-    s.m_.mtp_truncate(s.slot_, s.L_ - 1);
+    m_.mtp_truncate(slot_, L_ - 1);
     std::vector<float> lg(static_cast<size_t>(V)), hn(static_cast<size_t>(D));
     for (int i = 0; i < r.n_accepted; ++i)
-        s.m_.mtp_step(s.slot_, s.verify_hidden_.data() + size_t(i) * D, seq_after[size_t(s.L_ + i)], lg.data(), hn.data());
+        m_.mtp_step(slot_, verify_hidden_.data() + size_t(i) * D, seq_after[size_t(L_ + i)], lg.data(), hn.data());
 }
 
-void MtpSession::Target::verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) {
-    MtpSession& s = s_;
-    const int V = s.m_.vocab();
-    s.L_ = int64_t(seq.size());
+void MtpSession::verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) {
+    const int V = m_.vocab();
+    L_ = int64_t(seq.size());
     std::vector<int32_t> in(size_t(d.n) + 1);
     in[0] = seq.back();
     for (int i = 0; i < d.n; ++i) in[size_t(i) + 1] = d.tokens[i];
-    s.m_.snapshot_gdp(s.slot_);
+    m_.snapshot_gdp(slot_);
     std::vector<float> lg;
-    s.m_.forward(in.data(), int(in.size()), s.slot_, &lg, &s.verify_hidden_);
-    s.p_.assign(in.size(), std::vector<float>(size_t(V)));
+    m_.forward(in.data(), int(in.size()), slot_, &lg, &verify_hidden_);
+    p_.assign(in.size(), std::vector<float>(size_t(V)));
     for (size_t i = 0; i < in.size(); ++i) {
-        sampler_probs(lg.data() + i * size_t(V), V, s.sp_, s.p_[i].data());
-        p_out[i] = s.p_[i].data();
+        sampler_probs(lg.data() + i * size_t(V), V, sp_, p_[i].data());
+        p_out[i] = p_[i].data();
     }
-    s.n_drafted_ = d.n;
-    s.drafts_.assign(in.begin(), in.end());
+    n_drafted_ = d.n;
+    drafts_.assign(in.begin(), in.end());
 }
 
-void MtpSession::Target::commit(const std::vector<int32_t>& /*seq_after*/, const VerifyResult& r) {
-    MtpSession& s = s_;
+void MtpSession::commit_target(const std::vector<int32_t>& /*seq_after*/, const VerifyResult& r) {
     const int k = r.n_accepted;
-    const int64_t keep = s.L_ + k;                        // rows L-1 .. L-1+k are valid
-    if (k < s.n_drafted_) {
+    const int64_t keep = L_ + k;                          // rows L-1 .. L-1+k are valid
+    if (k < n_drafted_) {
         // GDP cannot be truncated: restore the pre-verify snapshot and re-advance over
         // the k+1 valid inputs seq[L-1], d_1..d_k (kvsam rollback contract).
-        s.m_.truncate(s.slot_, s.L_ - 1);
-        s.m_.restore_gdp(s.slot_);
+        m_.truncate(slot_, L_ - 1);
+        m_.restore_gdp(slot_);
         std::vector<float> h;
-        s.m_.forward(s.drafts_.data(), k + 1, s.slot_, nullptr, &h);
-        ++s.reforwards_;
+        m_.forward(drafts_.data(), k + 1, slot_, nullptr, &h);
+        ++reforwards_;
     } else {
-        s.m_.truncate(s.slot_, keep);                     // no-op when all accepted
+        m_.truncate(slot_, keep);                         // no-op when all accepted
     }
+}
+
+void MtpSession::commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) {
+    commit_target(seq_after, r);
+    commit_draft(seq_after, r);
 }
 
 }  // namespace nemo

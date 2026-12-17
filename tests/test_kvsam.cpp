@@ -870,7 +870,7 @@ public:
             if (i < d.n) s.push_back(d.tokens[i]);
         }
     }
-    void commit(const std::vector<int32_t>&, const VerifyResult&) override {}
+    void commit_target(const std::vector<int32_t>&, const VerifyResult&) override {}
 
 private:
     const SynthModel& m_;
@@ -1038,6 +1038,54 @@ static void test_mtp_distribution() {
     CHECK(std::fabs(a - expect_acc) < 5 * sa);
 }
 
+// ---- unified SpecSession (metal-wiring, REPORT-orchestrator F7) ------------------------
+// ONE class implements SpecSession AND both role halves. Before the unification the two
+// halves' rollback hooks were both `commit`, so a class deriving from both had ONE
+// override that MtpDecoder called twice per step. Checks: (1) driving the class through
+// SpecSession& gives the same tokens + stats as driving its two halves separately;
+// (2) each rollback hook runs exactly once per step, target before draft.
+class UnifiedSynth final : public SpecSession, public DraftProvider, public TargetVerifier {
+public:
+    UnifiedSynth(const SynthModel& m, SamplerParams sp, uint64_t seed) : d_(m, sp, seed), t_(m, sp) {}
+    void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) override { d_.propose(seq, max_n, out); }
+    void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) override { t_.verify(seq, d, p_out); }
+    void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override {
+        commit_target(seq_after, r);
+        commit_draft(seq_after, r);
+    }
+    void commit_target(const std::vector<int32_t>&, const VerifyResult&) override { order_ok &= (++tc == dc + 1); }
+    void commit_draft(const std::vector<int32_t>&, const VerifyResult&) override { order_ok &= (++dc == tc); }
+    uint64_t tc = 0, dc = 0;
+    bool order_ok = true;
+
+private:
+    SynthDrafter d_;
+    SynthTarget t_;
+};
+
+static void test_unified_session() {
+    int same = 0;
+    for (int sidx = 0; sidx < 40; ++sidx) {
+        SynthModel m{2 + int(mix(uint64_t(sidx)) % 40), sidx % 3 == 0 ? 0.3 : 2.0, 0};
+        SamplerParams sp{sidx % 7 == 6 ? 0.f : 1.f, 1.f, 0.005f};
+        std::vector<int32_t> prompt{int32_t(sidx % m.V)};
+        const uint64_t ds = mix(uint64_t(sidx) + 77), vs = mix(uint64_t(sidx) + 88);
+        UnifiedSynth u(m, sp, ds);
+        MtpDecoder a(static_cast<SpecSession&>(u), m.V, vs);
+        SynthDrafter dr(m, sp, ds);
+        SynthTarget tg(m, sp);
+        MtpDecoder b(dr, tg, m.V, vs);
+        std::vector<int32_t> sa = prompt, sb = prompt;
+        while (sa.size() < 40) a.step(sa);
+        while (sb.size() < 40) b.step(sb);
+        const bool ok = sa == sb && a.stats().steps == b.stats().steps && a.stats().accepted == b.stats().accepted &&
+                        u.tc == a.stats().steps && u.dc == a.stats().steps && u.order_ok;
+        CHECK(ok);
+        same += ok;
+    }
+    std::printf("    40/40 runs: SpecSession& == (DraftProvider&, TargetVerifier&) halves: %d; each hook once/step, target first\n", same);
+}
+
 // ---- integration: decode loop with real caches + the rollback contract ------------------
 // A mock target that writes KV/indexer rows keyed by (position, input token) and advances
 // a GDP "state" (a hash chain) per input token, following mtp.hpp's rollback contract.
@@ -1091,7 +1139,7 @@ public:
             if (i < d.n) s.push_back(d.tokens[i]);
         }
     }
-    void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override {
+    void commit_target(const std::vector<int32_t>& seq_after, const VerifyResult& r) override {
         const int64_t L_old = int64_t(seq_after.size()) - r.n_tokens;
         const int64_t keep = L_old + r.n_accepted;  // rows L_old-1 .. L_old-1+k stay
         kv_.truncate(0, keep);
@@ -1188,6 +1236,7 @@ int main() {
     run("speculative_verify == brute force (200 synthetic steps)", test_mtp_verify_vs_bruteforce);
     run("MtpDecoder == brute-force loop (200 sequences) + stats", test_mtp_decoder_vs_bruteforce);
     run("MtpStats counters (hand-computed)", test_mtp_stats_counters);
+    run("unified SpecSession == composed halves; hooks once/step", test_unified_session);
     run("speculative output distribution == target (statistical)", test_mtp_distribution);
     run("decode loop + KV/indexer truncate + GDP snapshot rollback", test_mtp_cache_rollback);
     std::printf("%d/%d tests passed, %d checks, %d failed\n", g_tests - g_tests_failed, g_tests, g_checks, g_fail);

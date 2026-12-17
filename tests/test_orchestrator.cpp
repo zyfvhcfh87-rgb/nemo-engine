@@ -621,7 +621,7 @@ static void test_mtp() {
         MtpSession sess(m, 0, greedy, 7);
         Sampler first(greedy, 1);
         std::vector<int32_t> seq = sess.start(prompt, first);
-        MtpDecoder dec(sess.draft(), sess.target(), V, 99, 3);
+        MtpDecoder dec(sess, V, 99, 3);  // one SpecSession object
         while (seq.size() < g.seq.size()) dec.step(seq);
         seq.resize(g.seq.size());
         CHECK(seq == g.seq);
@@ -637,7 +637,7 @@ static void test_mtp() {
         Sampler first(greedy, 1);
         std::vector<int32_t> seq = sess.start(prompt, first);
         OracleDraft od(g.seq, V);
-        MtpDecoder dec(od, sess.target(), V, 5, 3);
+        MtpDecoder dec(od, static_cast<TargetVerifier&>(sess), V, 5, 3);  // oracle draft half + session target half
         while (seq.size() + 1 < g.seq.size()) dec.step(seq);   // oracle always has >= 1 draft
         const size_t ov = std::min(seq.size(), g.seq.size());   // the last bonus token may run past the golden
         CHECK(ov + 1 >= g.seq.size() && std::equal(seq.begin(), seq.begin() + long(ov), g.seq.begin()));
@@ -660,7 +660,7 @@ static void test_mtp() {
         MtpSession sess(m, 0, sp, draft_seed);
         Sampler first(sp, 3);
         std::vector<int32_t> seq = sess.start(prompt, first);
-        MtpDecoder dec(sess.draft(), sess.target(), V, verify_seed, 3);
+        MtpDecoder dec(sess, V, verify_seed, 3);
         while (seq.size() < prompt.size() + 24) dec.step(seq);
         if (out_st) *out_st = dec.stats();
         // rollback contract under sampling: caches == fresh prefill of the committed tokens
@@ -677,6 +677,50 @@ static void test_mtp() {
     CHECK(a != c);
     std::printf("    sampled MTP (T=1, min_p=0.005): seed (41,42) twice -> identical %zu tokens; seed (41,43) differs; acceptance %.3f\n",
                 a.size(), st1.acceptance_rate());
+    // (d) draft-hidden-state chaining (MtpChain): replay propose() by hand. Step 1 must read
+    //     the trunk hidden h_{L-2}; step j>1 the previous MTP step's post-norm (PostNorm) or
+    //     pre-norm (PreNorm) hidden. Bitwise q equality pins the chained vector exactly.
+    {
+        std::vector<std::vector<float>> q2(2);
+        for (int ci = 0; ci < 2; ++ci) {
+            const MtpChain ch = ci == 0 ? MtpChain::PostNorm : MtpChain::PreNorm;
+            const SamplerParams sp;
+            MtpSession sess(m, 0, sp, 1234, ch);
+            Sampler first(sp, 3);
+            const std::vector<int32_t> seq = sess.start(prompt, first);
+            const int64_t L = int64_t(seq.size());
+            DraftProposal d;
+            sess.propose(seq, 3, d);
+            CHECK(d.n == 3 && m.mtp_len(0) == L + 1);
+            std::vector<std::vector<float>> qs;
+            for (int i = 0; i < d.n; ++i) qs.emplace_back(d.q[i], d.q[i] + V);
+            m.mtp_truncate(0, L - 2);
+            std::vector<float> h = m.last_hidden(0), hn(static_cast<size_t>(m.params().dim)), hp(hn), lg(static_cast<size_t>(V)), q(static_cast<size_t>(V));
+            int32_t tok = seq.back();
+            bool same = true;
+            for (int i = 0; i < d.n; ++i) {
+                m.mtp_step(0, h.data(), tok, lg.data(), hn.data(), hp.data());
+                sampler_probs(lg.data(), V, sp, q.data());
+                same &= q == qs[size_t(i)];
+                tok = d.tokens[i];
+                h = ch == MtpChain::PostNorm ? hn : hp;
+            }
+            CHECK(same);
+            q2[size_t(ci)] = qs[1];
+            // the rollback contract holds under either chaining (sampled run)
+            MtpDecoder dec(sess, V, 77, 3);
+            std::vector<int32_t> s2 = seq;
+            m.mtp_truncate(0, L - 2);   // undo the hand replay: back to the propose() precondition
+            while (s2.size() < seq.size() + 16) dec.step(s2);
+            const int64_t P = m.pos(0);
+            m.reset(1);
+            m.prefill(std::vector<int32_t>(s2.begin(), s2.begin() + P), 1);
+            CHECK(caches_equal(m, 0, 1, P) && m.mtp_len(0) == P - 1);
+            std::printf("    chain %s: hand-replayed drafts bitwise == propose(): %s; rollback caches == fresh prefill: %s\n",
+                        ci == 0 ? "PostNorm" : "PreNorm ", same ? "yes" : "NO", caches_equal(m, 0, 1, P) ? "yes" : "NO");
+        }
+        CHECK(q2[0] != q2[1]);  // the choice is observable at depth 2 (test is sensitive to it)
+    }
 }
 
 // ---- chat template ---------------------------------------------------------------------
