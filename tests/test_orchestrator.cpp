@@ -1,0 +1,915 @@
+// Orchestrator integration tests (SYNTHETIC mini-model only; see tests/orch_synth.hpp).
+// Never opens real weights, manifest, params.json or tekken.json.
+//
+// usage: test_orchestrator <scratch dir>     (tests/run_orchestrator.sh passes build/orch)
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "core/chat_template.hpp"
+#include "core/cpu_ops.hpp"
+#include "core/kvcache.hpp"
+#include "core/model.hpp"
+#include "core/mtp.hpp"
+#include "core/router.hpp"
+#include "core/sampler.hpp"
+#include "core/schedule.hpp"
+#include "core/weights.hpp"
+#include "orch_synth.hpp"
+#include "tokenizer/nemo_tokenizer.hpp"
+
+using namespace nemo;
+
+static int g_checks = 0, g_failed = 0;
+#define CHECK(c)                                                                         \
+    do {                                                                                 \
+        ++g_checks;                                                                      \
+        if (!(c)) { ++g_failed; std::fprintf(stderr, "    CHECK FAILED %s:%d: %s\n", __FILE__, __LINE__, #c); } \
+    } while (0)
+#define CHECK_THROWS(expr)                                                               \
+    do {                                                                                 \
+        ++g_checks;                                                                      \
+        bool thrown_ = false;                                                            \
+        try { expr; } catch (const std::exception&) { thrown_ = true; }                  \
+        if (!thrown_) { ++g_failed; std::fprintf(stderr, "    CHECK FAILED %s:%d: expected throw: %s\n", __FILE__, __LINE__, #expr); } \
+    } while (0)
+
+static std::string g_dir;                   // scratch root
+static std::string model_dir() { return g_dir + "/model"; }
+static std::string shared_dir() { return g_dir + "/model_shared"; }
+static std::string tekken_path() { return g_dir + "/tekken.json"; }
+
+static std::vector<std::string> tensor_names(const WeightStore& ws) {
+    std::vector<std::string> v;
+    for (const auto& kv : ws.tensors()) v.push_back(kv.first);
+    return v;
+}
+static int argmax(const float* x, int n) {
+    int b = 0;
+    for (int i = 1; i < n; ++i) if (x[i] > x[b]) b = i;
+    return b;
+}
+static std::vector<int32_t> make_prompt(int n, uint64_t seed, int V) {
+    Rng r(seed);
+    std::vector<int32_t> p;
+    for (int i = 0; i < n; ++i) p.push_back(int32_t(1000 + r.next() % uint64_t(V - 1000)));
+    return p;
+}
+static bool same_bits(const float* a, const float* b, size_t n) { return std::memcmp(a, b, n * sizeof(float)) == 0; }
+
+// =====================================================================================
+// Reference: the per-op components called directly over a whole sequence. No KVCache,
+// no IndexerCache, no GdpStateStore, no arena, no chunking, no slots: local vectors,
+// expert bytes straight from the WeightStore mapping, tensor names re-derived here.
+// =====================================================================================
+struct RefModel {
+    const WeightStore& ws;
+    const ModelParams& p;
+    const LayerSchedule& s;
+
+    std::vector<float> F(const std::string& n) const {
+        const TensorMeta* t = ws.tensor(n);
+        if (!t) throw std::runtime_error("ref: missing " + n);
+        return ref::to_f32(ws.data(*t), t->n / ref::dtype_size(t->dt), t->dt);
+    }
+    struct M { const uint8_t* p; std::string dt; int rows, cols; };
+    M W(const std::string& n) const {
+        const TensorMeta* t = ws.tensor(n);
+        if (!t) throw std::runtime_error("ref: missing " + n);
+        int64_t c = 1;
+        for (size_t i = 1; i < t->shape.size(); ++i) c *= t->shape[i];
+        return M{ws.data(*t), t->dt, int(t->shape[0]), int(c)};
+    }
+    void mv(const M& m, const float* x, float* y) const { ref::matvec(m.p, m.dt, m.rows, m.cols, x, y); }
+
+    // logits [T*V]
+    std::vector<float> run(const std::vector<int32_t>& tok) const {
+        const int T = int(tok.size()), D = p.dim, S = p.n_residuals, V = p.vocab_size;
+        std::vector<float> st(size_t(T) * S * D);
+        const M emb = W("tok_embeddings.weight");
+        for (int t = 0; t < T; ++t) {
+            std::vector<float> e = ref::to_f32(emb.p + size_t(tok[size_t(t)]) * D * 2, size_t(D), emb.dt);
+            for (int s2 = 0; s2 < S; ++s2) std::copy(e.begin(), e.end(), st.begin() + (size_t(t) * S + s2) * D);
+        }
+        std::vector<std::vector<int32_t>> topk_buf(static_cast<size_t>(T));
+        std::vector<float> xin(size_t(T) * D), sc(size_t(T) * D), out(size_t(T) * D);
+        for (const Block& b : s.blocks) {
+            const std::string m = "layers." + std::to_string(b.mixer_id) + ".";
+            const std::vector<float> an = F(m + "attention_norm.weight"), ar = F(m + "attention_connection.reader.read_logit"),
+                                     aw = F(m + "attention_connection.writer.write_logit"),
+                                     ak = F(m + "attention_connection.writer.discount.retention_logit");
+            for (int t = 0; t < T; ++t) ref::wide_read_norm(&st[size_t(t) * S * D], ar.data(), S, D, an.data(), p.norm_eps, &xin[size_t(t) * D]);
+            if (b.ffn == FfnKind::Moe) {
+                const std::vector<float> sr = F(m + "shortcut_moe_reader.read_logit"), sn = F(m + "shortcut_moe_pre_norm.weight");
+                for (int t = 0; t < T; ++t) ref::wide_read_norm(&st[size_t(t) * S * D], sr.data(), S, D, sn.data(), p.norm_eps, &sc[size_t(t) * D]);
+            }
+            const std::string a = m + "attention.";
+            if (b.mixer == MixerKind::Gdp) {
+                const ref::GdpDims& g = p.gdp;
+                ref::GdpParams gp;
+                gp.q_conv = F(a + "q_conv1d.weight"); gp.k_conv = F(a + "k_conv1d.weight"); gp.v_conv = F(a + "v_conv1d.weight");
+                gp.A_log = F(a + "decay.A_log"); gp.dt_bias = F(a + "decay.dt_bias"); gp.o_norm = F(a + "o_norm.weight");
+                gp.norm_eps = p.norm_eps;
+                std::vector<float> Sx(size_t(g.H) * g.DK * g.DV, 0.f), cq(size_t(g.KCONV - 1) * g.cq(), 0.f),
+                    ck(size_t(g.KCONV - 1) * g.ck(), 0.f), cv(size_t(g.KCONV - 1) * g.cv(), 0.f);
+                std::vector<float> qp(size_t(g.cq())), kp(size_t(g.ck())), vp(size_t(g.cv())), bp(size_t(g.H * g.NH)), ap(size_t(g.H)),
+                    zp(size_t(g.H * g.DV)), y(size_t(g.H * g.DV));
+                const M wq = W(a + "wq.weight"), wk = W(a + "wk.weight"), wv = W(a + "wv.weight"), wb = W(a + "w_beta.weight"),
+                        wd = W(a + "w_decay.weight"), wg = W(a + "wo_gate.weight"), wo = W(a + "wo.weight");
+                for (int t = 0; t < T; ++t) {
+                    const float* x = &xin[size_t(t) * D];
+                    mv(wq, x, qp.data()); mv(wk, x, kp.data()); mv(wv, x, vp.data()); mv(wb, x, bp.data()); mv(wd, x, ap.data()); mv(wg, x, zp.data());
+                    ref::gdp_core_token(g, gp, qp.data(), kp.data(), vp.data(), bp.data(), ap.data(), zp.data(),
+                                        ref::GdpState{Sx.data(), cq.data(), ck.data(), cv.data()}, y.data());
+                    mv(wo, y.data(), &out[size_t(t) * D]);
+                }
+            } else {
+                const ref::DsaDims& d = p.dsa;
+                const size_t rb = size_t(d.kv_plane_row_bytes());
+                std::vector<uint8_t> krows(size_t(T) * rb), vrows(size_t(T) * rb);
+                std::vector<float> q(size_t(T) * d.HQ * d.HD), k(size_t(d.HD)), v(size_t(d.HD)), att(size_t(d.HQ) * d.HD);
+                const M wq = W(a + "wq.weight"), wk = W(a + "wk.weight"), wv = W(a + "wv.weight"), wo = W(a + "wo.weight");
+                for (int t = 0; t < T; ++t) {
+                    mv(wq, &xin[size_t(t) * D], &q[size_t(t) * d.HQ * d.HD]);
+                    mv(wk, &xin[size_t(t) * D], k.data());
+                    mv(wv, &xin[size_t(t) * D], v.data());
+                    ref::kv_plane_encode(d, k.data(), &krows[size_t(t) * rb], 448.f * p.kv_scale_floor);
+                    ref::kv_plane_encode(d, v.data(), &vrows[size_t(t) * rb], 448.f * p.kv_scale_floor);
+                }
+                if (b.sharing == "full") {  // own indexer; others reuse the last indexer's top-k
+                    const std::string ix = a + "indexer.";
+                    const std::vector<float> knw = F(ix + "k_norm.weight"), knb = F(ix + "k_norm.bias"), qnw = F(ix + "q_input_norm.weight"),
+                                             qnb = F(ix + "q_input_norm.bias");
+                    const M iwk = W(ix + "wk.weight"), iwq = W(ix + "wq_b.weight"), iwp = W(ix + "weights_proj.weight");
+                    std::vector<uint8_t> kc(size_t(T) * d.DI);
+                    std::vector<float> ks(static_cast<size_t>(T)), kraw(size_t(d.DI)), qn(static_cast<size_t>(D)), qi(size_t(d.HI) * d.DI), wi(size_t(d.HI)),
+                        q8(size_t(d.HI) * d.DI), wp(size_t(d.HI));
+                    for (int t = 0; t < T; ++t) {
+                        mv(iwk, &xin[size_t(t) * D], kraw.data());
+                        ref::indexer_k_encode(d, kraw.data(), knw.data(), knb.data(), p.dsa_norm_eps, &kc[size_t(t) * d.DI], &ks[size_t(t)]);
+                    }
+                    std::vector<double> sco;
+                    for (int t = 0; t < T; ++t) {
+                        ref::layer_norm(&xin[size_t(t) * D], qnw.data(), qnb.data(), D, p.dsa_norm_eps, qn.data());
+                        mv(iwq, qn.data(), qi.data());
+                        mv(iwp, &xin[size_t(t) * D], wi.data());
+                        ref::indexer_q_quant(d, qi.data(), wi.data(), q8.data(), wp.data());
+                        ref::indexer_scores(d, q8.data(), wp.data(), kc.data(), ks.data(), t, sco);
+                        ref::topk_select(sco, t + 1, d.topk, topk_buf[size_t(t)]);
+                    }
+                }
+                for (int t = 0; t < T; ++t) {
+                    ref::sparse_mqa(d, &q[size_t(t) * d.HQ * d.HD], krows.data(), vrows.data(), rb, topk_buf[size_t(t)], t, att.data());
+                    mv(wo, att.data(), &out[size_t(t) * D]);
+                }
+            }
+            for (int t = 0; t < T; ++t) ref::wide_write(&st[size_t(t) * S * D], aw.data(), ak.data(), S, D, p.max_forget, &out[size_t(t) * D]);
+            if (b.ffn == FfnKind::None) continue;
+            const std::string f = "layers." + std::to_string(b.ffn_tensor_id) + ".";
+            const std::vector<float> fn = F(f + "ffn_norm.weight"), fr = F(f + "ffn_connection.reader.read_logit"),
+                                     fw = F(f + "ffn_connection.writer.write_logit"),
+                                     fk = F(f + "ffn_connection.writer.discount.retention_logit");
+            std::vector<float> xf(static_cast<size_t>(D)), u(size_t(T) * D);
+            for (int t = 0; t < T; ++t) {
+                ref::wide_read_norm(&st[size_t(t) * S * D], fr.data(), S, D, fn.data(), p.norm_eps, xf.data());
+                if (b.ffn == FfnKind::Dense) {
+                    const M w1 = W(f + "ffn.ffn.w1.weight"), w2 = W(f + "ffn.ffn.w2.weight");
+                    ref::ffn_dense(w1.p, w2.p, w1.dt, D, w1.rows, D, p.clamp_scale, xf.data(), &u[size_t(t) * D]);
+                    continue;
+                }
+                const int E = p.n_experts, L = p.expert_latent, Hd = p.expert_hidden;
+                std::vector<float> lg(static_cast<size_t>(E)), lat(static_cast<size_t>(L)), r(size_t(L), 0.f), y(static_cast<size_t>(L)), rn(static_cast<size_t>(L)), routed(static_cast<size_t>(D)), shared(static_cast<size_t>(D));
+                const M gate = W(f + "gate.weight");
+                const std::vector<float> bias = F(f + "router_biases"), ln = F(f + "routed_expert_norm.weight");
+                router::router_logits(gate.p, &sc[size_t(t) * D], size_t(E), size_t(D), lg.data());
+                router::Selection sel = router::select_experts_f32(lg.data(), bias.data(), size_t(E), p.top_k, p.bias_space);
+                std::sort(sel.begin(), sel.end());  // combine order contract: ascending expert id
+                mv(W(f + "routed_expert_down_proj.weight"), &sc[size_t(t) * D], lat.data());
+                for (const auto& [e, wt] : sel) {
+                    const std::string ep = f + "experts." + std::to_string(e) + ".";
+                    ref::expert_mxfp4(ws.data(ep + "w1.weight"), ws.data(ep + "w1.weight_scale"), ws.data(ep + "w2.weight"),
+                                      ws.data(ep + "w2.weight_scale"), Hd, L, p.clamp_scale, lat.data(), y.data());
+                    const float c = wt * p.routed_scale;
+                    for (int i = 0; i < L; ++i) r[size_t(i)] += c * y[size_t(i)];
+                }
+                ref::rmsnorm(r.data(), ln.data(), L, p.norm_eps, rn.data());
+                mv(W(f + "routed_expert_up_proj.weight"), rn.data(), routed.data());
+                const M s1 = W(f + "shared_experts.w1.weight"), s2 = W(f + "shared_experts.w2.weight");
+                ref::ffn_dense(s1.p, s2.p, s1.dt, D, s1.rows, D, p.clamp_scale, xf.data(), shared.data());
+                for (int dd = 0; dd < D; ++dd) u[size_t(t) * D + dd] = routed[size_t(dd)] + shared[size_t(dd)];
+            }
+            for (int t = 0; t < T; ++t) ref::wide_write(&st[size_t(t) * S * D], fw.data(), fk.data(), S, D, p.max_forget, &u[size_t(t) * D]);
+        }
+        const std::vector<float> ro = F("wide_residual_readout.read_logit"), nw = F("norm.weight");
+        const M outw = W("output.weight");
+        std::vector<float> logits(size_t(T) * V), h(static_cast<size_t>(D));
+        for (int t = 0; t < T; ++t) {
+            ref::wide_read_norm(&st[size_t(t) * S * D], ro.data(), S, D, nw.data(), p.norm_eps, h.data());
+            mv(outw, h.data(), &logits[size_t(t) * V]);
+        }
+        return logits;
+    }
+};
+
+// Greedy transcript from the reference: full recompute at every step.
+struct Golden {
+    std::vector<int32_t> seq;                 // prompt + generated
+    std::vector<std::vector<float>> logits;   // logits that produced each generated token
+};
+static Golden golden_greedy(const RefModel& r, const std::vector<int32_t>& prompt, int n_new) {
+    Golden g;
+    g.seq = prompt;
+    const int V = r.p.vocab_size;
+    for (int i = 0; i < n_new; ++i) {
+        const std::vector<float> lg = r.run(g.seq);
+        g.logits.emplace_back(lg.end() - V, lg.end());
+        g.seq.push_back(argmax(g.logits.back().data(), V));
+    }
+    return g;
+}
+
+static EngineConfig small_cfg() {
+    EngineConfig c;
+    c.n_slots = 2;
+    c.capacity = 256;
+    c.prefill_chunk = 8;
+    c.arena_budget = 40ull * 16384;   // 40 slots for 464 synthetic experts: forces eviction
+    return c;
+}
+
+// =====================================================================================
+// tests
+// =====================================================================================
+static void test_pattern_parse() {
+    const std::string pat = synth::kNanoPattern;
+    CHECK(pat.size() == 72);
+    const std::vector<PatternBlock> pb = parse_hybrid_layer_pattern(pat, "");
+    CHECK(pb.size() == 40);
+    int moe = 0, dense = 0, none = 0, gdp = 0;
+    std::vector<int> dsa_ids, none_ids, dense_ids;
+    for (const PatternBlock& b : pb) {
+        if (b.mixer == MixerKind::Gdp) ++gdp; else dsa_ids.push_back(b.mixer_sublayer);
+        if (b.ffn == 'E') ++moe;
+        else if (b.ffn == '-') { ++dense; dense_ids.push_back(b.ffn_sublayer); }
+        else { ++none; none_ids.push_back(b.mixer_sublayer); }
+    }
+    CHECK(gdp == 32 && moe == 28 && dense == 4 && none == 8);
+    CHECK((dsa_ids == std::vector<int>{5, 12, 21, 30, 39, 48, 57, 64}));
+    CHECK((dense_ids == std::vector<int>{1, 3, 69, 71}));
+    CHECK((none_ids == std::vector<int>{4, 11, 20, 29, 38, 47, 56, 63}));
+    std::printf("    pattern: 72 sublayers -> 40 blocks (32 GDP + 8 DSA); FFN: 28 MoE, 4 dense, 8 none\n");
+    // fork layer_pattern.py:19-41 error cases
+    CHECK_THROWS(parse_hybrid_layer_pattern("EM", ""));
+    CHECK_THROWS(parse_hybrid_layer_pattern("M-E", ""));
+    CHECK_THROWS(parse_hybrid_layer_pattern("MX", ""));
+    CHECK_THROWS(parse_hybrid_layer_pattern(pat, "full,off,off,off,off"));   // 72 % 5 != 0
+    CHECK_THROWS(parse_hybrid_layer_pattern(pat, "bogus"));
+}
+
+static void test_schedule_manifest() {
+    WeightStore ws(model_dir());
+    const std::vector<std::string> names = tensor_names(ws);
+    const ManifestCensus c = ManifestCensus::from_names(names, 72);
+    int with = 0, conv = 0, empty = 0, gate = 0;
+    std::vector<int> dsa, other;
+    for (const LayerCensus& L : c.layers) {
+        if (L.n_tensors) ++with; else ++empty;
+        if (L.conv) ++conv;
+        if (L.gate) ++gate;
+        if (L.wk && !L.conv) dsa.push_back(L.id);
+        if (L.n_tensors && !L.conv && !L.wk) other.push_back(L.id);
+    }
+    // the census facts of docs/design-notes.md section 1, reproduced on the synthetic manifest
+    CHECK(c.n_ids == 72 && with == 44 && empty == 28 && conv == 32 && gate == 28);
+    CHECK((dsa == std::vector<int>{5, 12, 21, 30, 39, 48, 57, 64}));
+    CHECK((other == std::vector<int>{1, 3, 69, 71}));
+    CHECK(c.has_mtp && c.mtp_expert_layer == 72);
+
+    const LayerSchedule s = schedule_from_manifest(c);
+    CHECK(s.blocks.size() == 40);
+    CHECK(s.n_gdp == 32 && s.n_dsa == 8 && s.n_moe == 28 && s.n_dense_ffn == 4 && s.n_indexer == 8);
+    CHECK(s.n_with_tensors == 44 && s.n_empty == 0);   // every empty id is an 'E' sublayer
+    CHECK(s.pattern == synth::kNanoPattern);           // manifest roles == hybrid_layer_pattern, char by char
+    const std::vector<std::string> mm = reconcile(s, synth::kNanoPattern);
+    CHECK(mm.empty());
+    for (const auto& x : mm) std::printf("    mismatch: %s\n", x.c_str());
+    CHECK(s.moe_tensor_ids.size() == 28 && s.moe_tensor_ids.front() == 5 && s.moe_tensor_ids.back() == 66);
+    for (const Block& b : s.blocks) {
+        if (b.ffn == FfnKind::Moe) CHECK(b.ffn_tensor_id == b.mixer_id && b.ffn_sublayer == b.mixer_id + 1);
+        if (b.ffn == FfnKind::Dense) CHECK(b.ffn_tensor_id == b.ffn_sublayer && b.ffn_sublayer == b.mixer_id + 1);
+        if (b.mixer == MixerKind::Dsa) CHECK(b.has_indexer && b.index_source == b.index && b.dsa_slot >= 0 && b.dsa_slot < 8);
+    }
+    std::printf("    manifest: 44/72 ids with tensors (32 GDP, 8 DSA @5,12,..,64, 4 dense-FFN @1,3,69,71), 28 empty 'E' ids\n");
+    std::printf("    schedule roles: %s\n", s.pattern.c_str());
+
+    // negative controls: the reconciler and the presence rules discriminate
+    std::string bad = synth::kNanoPattern;
+    bad[69] = 'E';
+    const std::vector<std::string> mm2 = reconcile(s, bad);
+    CHECK(!mm2.empty());
+    if (!mm2.empty()) std::printf("    mutated pattern (69 '-' -> 'E') detected: %s\n", mm2[0].c_str());
+    std::string swapped = synth::kNanoPattern;
+    std::swap(swapped[4], swapped[5]);
+    CHECK(!reconcile(s, swapped).empty());
+    std::vector<std::string> extra = names;
+    extra.push_back("layers.6.ffn.ffn.w1.weight");   // a second FFN for the DSA@5 block
+    CHECK_THROWS(schedule_from_manifest(ManifestCensus::from_names(extra, 72)));
+    std::vector<std::string> unk = names;
+    unk.push_back("layers.10.mystery.weight");
+    CHECK_THROWS(schedule_from_manifest(ManifestCensus::from_names(unk, 72)));
+    const LayerSchedule su = schedule_from_manifest(ManifestCensus::from_names(unk, 72), "", /*allow_unknown=*/true);
+    CHECK(su.roles[10] == SublayerRole::Unknown && !su.notes.empty());
+}
+
+static std::string sharing_string() {
+    // per sublayer: own indexer on DSA @5,21,39,57; reuse ("shared") on @12,30,48,64
+    std::string s;
+    const std::string pat = synth::kNanoPattern;
+    for (size_t i = 0; i < pat.size(); ++i) {
+        std::string m = "off";
+        if (pat[i] == '*') m = (i == 12 || i == 30 || i == 48 || i == 64) ? "shared" : "full";
+        s += (i ? "," : "") + m;
+    }
+    return s;
+}
+
+static void test_schedule_sharing() {
+    WeightStore ws(model_dir());
+    const ManifestCensus c = ManifestCensus::from_names(tensor_names(ws), 72);
+    const LayerSchedule s = schedule_from_manifest(c, sharing_string());
+    CHECK(s.n_dsa == 8 && s.n_indexer == 4);
+    std::map<int, const Block*> by_mixer;
+    for (const Block& b : s.blocks) by_mixer[b.mixer_id] = &b;
+    CHECK(by_mixer[5]->has_indexer && by_mixer[5]->indexer_slot == 0);
+    CHECK(!by_mixer[12]->has_indexer && by_mixer[12]->index_source == by_mixer[5]->index);
+    CHECK(!by_mixer[64]->has_indexer && by_mixer[64]->index_source == by_mixer[57]->index);
+    CHECK(reconcile(s, synth::kNanoPattern, sharing_string()).empty());
+    // "off" on a '*' also reuses (fork de-facto behaviour, REPORT-dsa section 2)
+    std::string off = sharing_string();
+    const size_t p12 = [&] { size_t pos = 0; for (int i = 0; i < 12; ++i) pos = off.find(',', pos) + 1; return pos; }();
+    off.replace(p12, 6, "off");
+    const LayerSchedule so = schedule_from_manifest(c, off);
+    CHECK(!so.blocks[size_t(so.block_of[12])].has_indexer && so.blocks[size_t(so.block_of[12])].index_source >= 0);
+    // the first DSA block cannot reuse anything
+    std::string first = sharing_string();
+    const size_t p5 = [&] { size_t pos = 0; for (int i = 0; i < 5; ++i) pos = first.find(',', pos) + 1; return pos; }();
+    first.replace(p5, 4, "shared");
+    CHECK_THROWS(schedule_from_manifest(c, first));
+    std::printf("    sharing: 4 indexer blocks (@5,21,39,57), 4 reuse blocks read the preceding indexer's top-k\n");
+}
+
+static void test_kv_accounting() {
+    WeightStore ws(model_dir());
+    const LayerSchedule s = schedule_from_manifest(ManifestCensus::from_names(tensor_names(ws), 72));
+    // Real model dims (README / params as the fork reads them); only the layer census comes
+    // from the (synthetic, same-pattern) manifest.
+    ModelParams real;
+    real.dsa = ref::DsaDims{};            // HQ 16 x 256, indexer 4 x 128, group 128
+    real.gdp = ref::GdpDims{};            // 24 x 128 / 64, NH 3, conv 4
+    real.max_seq_len = int64_t(1) << 20;  // declared context
+    const CacheDims dn = make_cache_dims(s, real, false);
+    const CacheDims dx = make_cache_dims(s, real, true);
+    CHECK(dn.dsa_layers == 8);
+    CHECK(dn.kv_bytes_per_token() == 4096);                 // 8 DSA layers x 512 B
+    CHECK(dx.kv_bytes_per_token() == 8 * 528);              // fork row: K|V codes + 4 fp32 scales
+    CHECK(dx.indexer_bytes_per_token() == 8 * 132);         // 128 fp8 + fp32 scale
+    // docs/design-notes.md section 1 ladder (revised for 8 DSA layers)
+    struct Rung { const char* label; int64_t ctx; double kv_gb; };
+    const Rung ladder[] = {{"32K", 1 << 15, 0.13}, {"128K", 1 << 17, 0.52}, {"512K", 1 << 19, 2.1}, {"1M", 1 << 20, 4.3}};
+    std::printf("    %-5s %10s %9s %7s | %12s %11s %9s %9s\n", "ctx", "KV GB", "notes GB", "delta", "KV+scales GB", "indexer GB", "GDP MB", "total GB");
+    for (const Rung& r : ladder) {
+        const CacheBudget b = cache_budget(dn, r.ctx, 1), bx = cache_budget(dx, r.ctx, 1);
+        const double gb = double(b.kv) / 1e9, delta = (gb - r.kv_gb) / r.kv_gb;
+        CHECK(std::fabs(delta) < 0.035);   // the table is rounded; 128K reads 4,000 B/token (see report)
+        std::printf("    %-5s %10.3f %9.2f %+6.1f%% | %12.3f %11.3f %9.1f %9.3f\n", r.label, gb, r.kv_gb, 100 * delta,
+                    double(bx.kv) / 1e9, double(bx.indexer) / 1e9, double(bx.gdp) / 1e6, double(bx.total()) / 1e9);
+    }
+    CHECK(cache_budget(dn, real.max_seq_len, 1).kv == uint64_t(4096) << 20);  // declared ctx = top rung, 4.295 GB
+    std::printf("    declared max_seq_len %lld: KV %.3f GB (8 DSA layers); 40-layer reading would be %.2f GB\n",
+                (long long)real.max_seq_len, double(cache_budget(dn, real.max_seq_len, 1).kv) / 1e9,
+                double(uint64_t(40) * 512 << 20) / 1e9);
+    std::printf("    note: kvcache.hpp kContextLadder still holds the superseded 40-layer table (1M KV %.1f GB)\n", kContextLadder[3].kv_gb);
+
+    // The model's own caches (mini dims) reserve what the accounting says (+ page rounding).
+    const ModelParams mp = ModelParams::load(model_dir() + "/params.json");
+    EngineConfig cfg = small_cfg();
+    NemoModel m(ws, model_dir(), mp, cfg);
+    const CacheDims md = m.cache_dims(true);
+    CHECK(m.kv().n_layers() == 8 && m.indexer().n_layers() == 8 && m.gdp_state().n_layers() == 32);
+    const CacheBudget mb = cache_budget(md, cfg.capacity, cfg.n_slots);
+    const uint64_t slack = 2ull * 8 * 16384;
+    CHECK(m.kv().reserved_bytes() >= mb.kv && m.kv().reserved_bytes() - mb.kv < slack);
+    CHECK(m.indexer().reserved_bytes() >= mb.indexer && m.indexer().reserved_bytes() - mb.indexer < slack);
+    CHECK(m.gdp_state().reserved_bytes() == 2 * mb.gdp);   // live slots + rollback snapshot slots
+    std::printf("    mini caches: KV %llu B reserved vs %llu exact; indexer %llu vs %llu; GDP %llu (2 x %d slots)\n",
+                (unsigned long long)m.kv().reserved_bytes(), (unsigned long long)mb.kv,
+                (unsigned long long)m.indexer().reserved_bytes(), (unsigned long long)mb.indexer,
+                (unsigned long long)m.gdp_state().reserved_bytes(), cfg.n_slots);
+}
+
+static void test_end_to_end() {
+    WeightStore ws(model_dir());
+    const ModelParams p = ModelParams::load(model_dir() + "/params.json");
+    NemoModel m(ws, model_dir(), p, small_cfg());
+    const int V = m.vocab();
+    const std::vector<int32_t> prompt = make_prompt(21, 11, V);
+    const std::vector<float> lg = m.prefill(prompt, 0);
+    CHECK(std::all_of(lg.begin(), lg.end(), [](float x) { return std::isfinite(x); }));
+    CHECK(m.pos(0) == 21 && m.pos(1) == 0);
+    for (int l = 0; l < 8; ++l) CHECK(m.kv().length(l, 0) == 21 && m.indexer().length(l, 0) == 21 && m.kv().length(l, 1) == 0);
+    int32_t tok = argmax(lg.data(), V);
+    std::vector<int32_t> gen;
+    for (int i = 0; i < 10; ++i) {
+        const std::vector<float>& l2 = m.decode_step(0, tok);
+        CHECK(std::all_of(l2.begin(), l2.end(), [](float x) { return std::isfinite(x); }));
+        gen.push_back(tok);
+        tok = argmax(l2.data(), V);
+    }
+    CHECK(m.pos(0) == 31 && m.kv().seq_len(0) == 31);
+    double s0 = 0, s1 = 0;
+    for (int l = 0; l < 32; ++l)
+        for (size_t i = 0; i < size_t(p.gdp.H) * p.gdp.DK * p.gdp.DV; ++i) {
+            s0 += std::fabs(m.gdp_state().S(0, l)[i]);
+            s1 += std::fabs(m.gdp_state().S(1, l)[i]);
+        }
+    CHECK(s0 > 0 && s1 == 0);   // slot isolation
+    const ArenaStats st = m.arena().stats();
+    std::printf("    prompt 21 tok (chunks of 8) + 10 greedy decode steps; generated:");
+    for (int32_t t : gen) std::printf(" %d", t);
+    std::printf("\n    arena: %zu slots, hits %llu misses %llu, prefetch issued %llu / hit %llu, evictions %llu\n",
+                m.arena().slot_count(), (unsigned long long)st.hits, (unsigned long long)st.misses,
+                (unsigned long long)st.prefetch_issued, (unsigned long long)st.prefetch_hits, (unsigned long long)st.evictions);
+    CHECK(m.unconsumed_tensors().empty());   // every synthetic dense tensor has a consumer
+}
+
+static void check_golden(const std::string& dir, const char* tag) {
+    WeightStore ws(dir);
+    const ModelParams p = ModelParams::load(dir + "/params.json");
+    const LayerSchedule s = schedule_from_manifest(ManifestCensus::from_names(tensor_names(ws), 72), p.dsa_sharing);
+    const RefModel r{ws, p, s};
+    const int V = p.vocab_size, N = 12;
+    const std::vector<int32_t> prompt = make_prompt(19, 23, V);
+    const Golden g = golden_greedy(r, prompt, N);
+
+    for (int chunk : {1, 5, 8, 64}) {
+        EngineConfig cfg = small_cfg();
+        cfg.prefill_chunk = chunk;
+        NemoModel m(ws, dir, p, cfg);
+        const std::vector<float>& l0 = m.prefill(prompt, 1);
+        CHECK(same_bits(l0.data(), g.logits[0].data(), size_t(V)));
+        int matched = same_bits(l0.data(), g.logits[0].data(), size_t(V)) ? 1 : 0;
+        std::vector<int32_t> seq = prompt;
+        seq.push_back(argmax(l0.data(), V));
+        for (int i = 1; i < N; ++i) {
+            const std::vector<float>& li = m.decode_step(1, seq.back());
+            matched += same_bits(li.data(), g.logits[size_t(i)].data(), size_t(V)) ? 1 : 0;
+            seq.push_back(argmax(li.data(), V));
+        }
+        CHECK(matched == N);
+        CHECK(seq == g.seq);
+        std::printf("    [%s] prefill chunk %2d: %d/%d steps bitwise == reference, transcript %s\n", tag, chunk, matched, N,
+                    seq == g.seq ? "identical" : "DIFFERS");
+    }
+    std::printf("    [%s] golden:", tag);
+    for (size_t i = prompt.size(); i < g.seq.size(); ++i) std::printf(" %d", g.seq[i]);
+    std::printf("\n");
+}
+
+static void test_golden() { check_golden(model_dir(), "all-indexer"); }
+static void test_golden_shared() { check_golden(shared_dir(), "dsa.sharing"); }
+
+static void test_arena_pipelining() {
+    WeightStore ws(model_dir());
+    const ModelParams p = ModelParams::load(model_dir() + "/params.json");
+    const int V = p.vocab_size;
+    const std::vector<int32_t> prompt = make_prompt(17, 5, V);
+    auto run = [&](EngineConfig cfg, std::vector<std::vector<float>>& logits, bool check_order) {
+        cfg.record_events = true;
+        NemoModel m(ws, model_dir(), p, cfg);
+        const std::vector<int>& ids = m.schedule().moe_tensor_ids;
+        int ordered = 0, windows = 0;
+        auto check_window = [&] {
+            const std::vector<ArenaEvent>& ev = m.events();
+            ++windows;
+            bool ok = true;
+            for (size_t k = 0; k < ids.size(); ++k) {
+                long first_pf = -1, first_f = -1;
+                for (size_t e = 0; e < ev.size(); ++e) {
+                    if (ev[e].layer != ids[k]) continue;
+                    if (ev[e].kind == ArenaEvent::Prefetch && first_pf < 0) first_pf = long(e);
+                    if (ev[e].kind == ArenaEvent::Fetch && first_f < 0) first_f = long(e);
+                }
+                if (k == 0) ok = ok && first_pf < 0 && first_f >= 0;          // nothing precedes the first MoE layer
+                else ok = ok && first_pf >= 0 && first_f > first_pf;           // prefetch(N+1) strictly before fetch(N+1)
+            }
+            ordered += ok;
+            m.clear_events();
+        };
+        std::vector<float> lg = m.prefill(prompt, 0);
+        if (check_order) check_window();   // one window per prefill (chunk 64 > 17 tokens: one forward)
+        logits.push_back(lg);
+        int32_t tok = argmax(lg.data(), V);
+        for (int i = 0; i < 8; ++i) {
+            lg = m.decode_step(0, tok);
+            if (check_order) check_window();
+            logits.push_back(lg);
+            tok = argmax(lg.data(), V);
+        }
+        m.arena().wait_idle();
+        const ArenaStats st = m.arena().stats();
+        return std::make_tuple(st, ordered, windows, m.arena().check_invariants(), m.arena().slot_count());
+    };
+    EngineConfig base = small_cfg();
+    base.prefill_chunk = 64;
+    std::vector<std::vector<float>> l_sync, l_async, l_nopf;
+    auto [st, ordered, windows, inv, slots] = run(base, l_sync, true);
+    CHECK(windows == 9 && ordered == windows);
+    CHECK(st.prefetch_issued > 0 && st.prefetch_hits > 0 && st.evictions > 0 && st.exhausted == 0 && st.io_errors == 0);
+    CHECK(inv.empty());
+    std::printf("    sync reader, %zu slots: %d/%d forwards had prefetch(N+1) before fetch(N+1) for all 27 successor MoE layers\n",
+                slots, ordered, windows);
+    std::printf("      hits %llu misses %llu | prefetch issued %llu, later hit %llu (%.0f%% of issued), resident %llu, skipped %llu | evictions %llu\n",
+                (unsigned long long)st.hits, (unsigned long long)st.misses, (unsigned long long)st.prefetch_issued,
+                (unsigned long long)st.prefetch_hits, 100.0 * double(st.prefetch_hits) / double(std::max<uint64_t>(1, st.prefetch_issued)),
+                (unsigned long long)st.prefetch_resident, (unsigned long long)st.prefetch_skipped, (unsigned long long)st.evictions);
+
+    EngineConfig async = base;
+    async.io_threads = 3;
+    auto [st2, o2, w2, inv2, s2] = run(async, l_async, true);
+    CHECK(o2 == w2 && inv2.empty() && st2.prefetch_hits > 0 && st2.exhausted == 0);
+    bool same = l_sync.size() == l_async.size();
+    for (size_t i = 0; same && i < l_sync.size(); ++i) same = same_bits(l_sync[i].data(), l_async[i].data(), size_t(V));
+    CHECK(same);
+    std::printf("    async reader (3 IO threads): logits bitwise == sync over 9 forwards; prefetch issued %llu, hit %llu\n",
+                (unsigned long long)st2.prefetch_issued, (unsigned long long)st2.prefetch_hits);
+
+    EngineConfig nopf = base;
+    nopf.prefetch = false;
+    auto [st3, o3, w3, inv3, s3] = run(nopf, l_nopf, false);
+    same = l_sync.size() == l_nopf.size();
+    for (size_t i = 0; same && i < l_sync.size(); ++i) same = same_bits(l_sync[i].data(), l_nopf[i].data(), size_t(V));
+    CHECK(same && st3.prefetch_issued == 0 && inv3.empty());
+    std::printf("    prefetch off: logits identical (prefetch is pure IO scheduling); misses %llu vs %llu with prefetch\n",
+                (unsigned long long)st3.misses, (unsigned long long)st.misses);
+    (void)o3; (void)w3; (void)s2; (void)s3;
+}
+
+// Oracle drafter: proposes the golden continuation (one-hot q), corrupting draft 2 on
+// every third step, so both the all-accept and the partial-accept rollback paths run.
+struct OracleDraft : DraftProvider {
+    const std::vector<int32_t>& gold;
+    int V;
+    int steps = 0;
+    std::vector<std::vector<float>> q;
+    OracleDraft(const std::vector<int32_t>& g, int v) : gold(g), V(v) {}
+    void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) override {
+        q.assign(size_t(max_n), std::vector<float>(size_t(V), 0.f));
+        out.n = 0;
+        for (int i = 0; i < max_n && seq.size() + size_t(i) < gold.size(); ++i) {
+            int32_t t = gold[seq.size() + size_t(i)];
+            if (steps % 3 == 2 && i == 1) t = (t + 1) % V;
+            q[size_t(i)][size_t(t)] = 1.f;
+            out.tokens[i] = t;
+            out.q[i] = q[size_t(i)].data();
+            out.n = i + 1;
+        }
+        ++steps;
+    }
+};
+
+static bool caches_equal(const NemoModel& m, int a, int b, int64_t len) {
+    const KVCache& kv = m.kv();
+    for (int l = 0; l < kv.n_layers(); ++l) {
+        const KVView x = kv.view(l, a, {0, len}), y = kv.view(l, b, {0, len});
+        if (std::memcmp(x.k, y.k, size_t(len) * x.row_bytes) || std::memcmp(x.v, y.v, size_t(len) * x.row_bytes)) return false;
+    }
+    const IndexerCache& ic = m.indexer();
+    for (int l = 0; l < ic.n_layers(); ++l) {
+        const IndexerView x = ic.view(l, a, {0, len}), y = ic.view(l, b, {0, len});
+        if (std::memcmp(x.key, y.key, size_t(len) * x.key_row_bytes) || std::memcmp(x.scale, y.scale, size_t(len) * 4)) return false;
+    }
+    const GdpStateStore& g = m.gdp_state();
+    for (int l = 0; l < g.n_layers(); ++l)
+        if (std::memcmp(g.block(a, l), g.block(b, l), g.shape().layer_bytes())) return false;
+    return true;
+}
+
+static void test_mtp() {
+    WeightStore ws(model_dir());
+    const ModelParams p = ModelParams::load(model_dir() + "/params.json");
+    const int V = p.vocab_size;
+    const LayerSchedule s = schedule_from_manifest(ManifestCensus::from_names(tensor_names(ws), 72));
+    const RefModel r{ws, p, s};
+    const std::vector<int32_t> prompt = make_prompt(15, 31, V);
+    const int N = 14;
+    const Golden g = golden_greedy(r, prompt, N);
+    NemoModel m(ws, model_dir(), p, small_cfg());
+    CHECK(m.has_mtp());
+
+    // (a) greedy MTP self-speculation == greedy target decode (== reference golden)
+    {
+        const SamplerParams greedy{0.f, 1.f, 0.f};
+        MtpSession sess(m, 0, greedy, 7);
+        Sampler first(greedy, 1);
+        std::vector<int32_t> seq = sess.start(prompt, first);
+        MtpDecoder dec(sess.draft(), sess.target(), V, 99, 3);
+        while (seq.size() < g.seq.size()) dec.step(seq);
+        seq.resize(g.seq.size());
+        CHECK(seq == g.seq);
+        const MtpStats& st = dec.stats();
+        std::printf("    greedy MTP: transcript %s golden; %llu steps, acceptance %.3f, %.2f tok/step, %llu GDP re-forwards\n",
+                    seq == g.seq ? "==" : "!=", (unsigned long long)st.steps, st.acceptance_rate(), st.tokens_per_step(),
+                    (unsigned long long)sess.reforwards());
+    }
+    // (b) oracle drafts: all-accept and partial-accept rollback both reproduce the golden
+    {
+        const SamplerParams greedy{0.f, 1.f, 0.f};
+        MtpSession sess(m, 0, greedy, 7);
+        Sampler first(greedy, 1);
+        std::vector<int32_t> seq = sess.start(prompt, first);
+        OracleDraft od(g.seq, V);
+        MtpDecoder dec(od, sess.target(), V, 5, 3);
+        while (seq.size() + 1 < g.seq.size()) dec.step(seq);   // oracle always has >= 1 draft
+        const size_t ov = std::min(seq.size(), g.seq.size());   // the last bonus token may run past the golden
+        CHECK(ov + 1 >= g.seq.size() && std::equal(seq.begin(), seq.begin() + long(ov), g.seq.begin()));
+        const MtpStats& st = dec.stats();
+        CHECK(st.all_accept_steps > 0 && st.accept_len_hist[1] > 0 && sess.reforwards() > 0);
+        // caches after speculative decode == a fresh prefill of the committed sequence
+        const int64_t L = m.pos(0);
+        CHECK(L == int64_t(seq.size()) - 1);
+        m.reset(1);
+        m.prefill(std::vector<int32_t>(seq.begin(), seq.begin() + L), 1);
+        CHECK(m.pos(1) == L && caches_equal(m, 0, 1, L));
+        std::printf("    oracle drafts: %llu steps, k-hist [%llu %llu %llu %llu], %llu re-forwards; caches == fresh prefill of %lld tokens: %s\n",
+                    (unsigned long long)st.steps, (unsigned long long)st.accept_len_hist[0], (unsigned long long)st.accept_len_hist[1],
+                    (unsigned long long)st.accept_len_hist[2], (unsigned long long)st.accept_len_hist[3],
+                    (unsigned long long)sess.reforwards(), (long long)L, caches_equal(m, 0, 1, L) ? "yes" : "NO");
+    }
+    // (c) sampling (model-card defaults T=1, top_p=1, min_p=0.005): deterministic per seed
+    auto sample_run = [&](uint64_t draft_seed, uint64_t verify_seed, MtpStats* out_st) {
+        const SamplerParams sp;
+        MtpSession sess(m, 0, sp, draft_seed);
+        Sampler first(sp, 3);
+        std::vector<int32_t> seq = sess.start(prompt, first);
+        MtpDecoder dec(sess.draft(), sess.target(), V, verify_seed, 3);
+        while (seq.size() < prompt.size() + 24) dec.step(seq);
+        if (out_st) *out_st = dec.stats();
+        // rollback contract under sampling: caches == fresh prefill of the committed tokens
+        const int64_t L = m.pos(0);
+        m.reset(1);
+        m.prefill(std::vector<int32_t>(seq.begin(), seq.begin() + L), 1);
+        CHECK(caches_equal(m, 0, 1, L));
+        return seq;
+    };
+    MtpStats st1, st2;
+    const std::vector<int32_t> a = sample_run(41, 42, &st1), b = sample_run(41, 42, &st2), c = sample_run(41, 43, nullptr);
+    CHECK(a == b);
+    CHECK(st1.steps == st2.steps && st1.accepted == st2.accepted && st1.emitted == st2.emitted);
+    CHECK(a != c);
+    std::printf("    sampled MTP (T=1, min_p=0.005): seed (41,42) twice -> identical %zu tokens; seed (41,43) differs; acceptance %.3f\n",
+                a.size(), st1.acceptance_rate());
+}
+
+// ---- chat template ---------------------------------------------------------------------
+static void test_chat_template() {
+    NemoTokenizer tok(tekken_path());
+    CHECK(tok.vocab_size() == 2048);
+    uint32_t id = 0;
+    CHECK(tok.bos_id() == 1 && tok.eos_id() == 2);
+    CHECK(tok.special_id("[INST]", &id) && id == 3);
+    CHECK(tok.special_id("[THINK]", &id) && id == 34);
+    chat::TemplateConfig cfg;
+    cfg.default_reasoning_effort = "high";
+    cfg.allowed_reasoning_efforts = {"low", "high", "max"};
+    chat::ChatTemplate ct(tok, cfg);
+    using chat::Message;
+    const std::string S = "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]";
+    auto R = [&](const chat::Request& rq, bool gen = true) { return ct.render(ct.encode(rq, gen).ids); };
+
+    // 1. system + multi-turn (MC test_v15.py:327-329), training form
+    chat::Request r1;
+    r1.messages = {Message::system("SYSTEM"), Message::user("a"), Message::assistant("b"), Message::user("c"), Message::assistant("d")};
+    CHECK(R(r1, false) == "<s>[SYSTEM_PROMPT]SYSTEM[/SYSTEM_PROMPT]" + S + "[INST]a[/INST]b</s>[INST]c[/INST]d</s>");
+    CHECK_THROWS(ct.encode(r1, true));   // generation: last must be user/tool or a prefix
+    // 1b. prefix continuation (MC _SHARED_SYSTEM_MESSAGE_PREFIXED_FINAL_TEXT), trailing spaces stripped
+    r1.messages.back() = Message::assistant("d  ");
+    r1.messages.back().prefix = true;
+    CHECK(R(r1) == "<s>[SYSTEM_PROMPT]SYSTEM[/SYSTEM_PROMPT]" + S + "[INST]a[/INST]b</s>[INST]c[/INST]d");
+
+    // 2. image (MC test_v15.py:430): text then a 4x4 image, patch 2, merge 1 -> image first
+    {
+        chat::TemplateConfig ic = cfg;
+        ic.image = chat::ImageConfig{2, 1024, 1};
+        chat::ChatTemplate ct2(tok, ic);
+        chat::Request r2;
+        Message u;
+        u.content = {chat::Chunk::text_("a"), chat::Chunk::image(4, 4)};
+        r2.messages = {u};
+        const chat::Encoded e = ct2.encode(r2);
+        CHECK(ct2.render(e.ids) == "<s>" + S + "[INST][IMG][IMG][IMG_BREAK][IMG][IMG][IMG_END]a[/INST]");
+        CHECK(e.images.size() == 1 && e.images[0].width_tokens == 2 && e.images[0].height_tokens == 2 &&
+              e.ids[e.images[0].offset] == 10 && e.ids[e.images[0].offset + 2] == 12 && e.ids[e.images[0].offset + 5] == 13);
+    }
+    // 2b. real image config (patch 14, max 1540, merge 2) grid arithmetic
+    int wt, ht, rw, rh;
+    chat::ChatTemplate::image_grid(chat::ImageConfig{}, 1024, 768, &wt, &ht, &rw, &rh);
+    CHECK(wt == 37 && ht == 28 && rw == 1036 && rh == 784);            // 28 x 38 = 1064 tokens
+    chat::ChatTemplate::image_grid(chat::ImageConfig{}, 3000, 1000, &wt, &ht, &rw, &rh);
+    CHECK(wt == 55 && ht == 19);                                       // downscaled to 1540 x 513
+    chat::ChatTemplate::image_grid(chat::ImageConfig{}, 3080, 57, &wt, &ht, nullptr, nullptr);
+    CHECK(wt == 55 && ht == 1);                                        // 57/2 = 28.5 -> 28 (half-even), not 29
+    // multi-image, text between: order kept, no image-first move
+    {
+        chat::Request r;
+        Message u;
+        u.content = {chat::Chunk::image(28, 28), chat::Chunk::text_("x"), chat::Chunk::image(56, 28)};
+        r.messages = {u};
+        const chat::Encoded e = ct.encode(r);
+        CHECK(e.images.size() == 2 && ct.render(e.ids) == "<s>" + S + "[INST][IMG][IMG_END]x[IMG][IMG][IMG_END][/INST]");
+    }
+
+    // 3. tools + reasoning effort + generation prompt (MC test_v15.py:1209-1248); tool results
+    //    given out of order are re-sorted to the call order (normalize.py:593-602)
+    {
+        chat::Request r;
+        r.tools_json = "[{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"\", \"parameters\": {}}}]";
+        Message a1 = Message::assistant("A1");
+        a1.tool_calls = {{"c1", "F1", ""}, {"c2", "F2", ""}};
+        r.messages = {Message::system("S"), Message::user("U1"), a1, Message::tool("c2", "R2"), Message::tool("c1", "R1"),
+                      Message::assistant("A2"), Message::user("U2")};
+        CHECK(R(r) == "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][AVAILABLE_TOOLS]" + r.tools_json + "[/AVAILABLE_TOOLS]" + S +
+                           "[INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>[TOOL_RESULTS]R1[/TOOL_RESULTS]"
+                           "[TOOL_RESULTS]R2[/TOOL_RESULTS]A2</s>[INST]U2[/INST]");
+    }
+    // 4. settings key order with a json_schema (MC test_v15.py:1328-1332)
+    {
+        chat::Request r;
+        r.json_schema = "{\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}";
+        r.messages = {Message::user("hi")};
+        CHECK(R(r) == "<s>[MODEL_SETTINGS]{\"json_schema\": {\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}, "
+                      "\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]hi[/INST]");
+        r.reasoning_effort = "max";
+        CHECK(ct.settings_json(r).find("\"reasoning_effort\": \"max\"}") != std::string::npos);
+        r.reasoning_effort = "medium";                       // not in the model's allowed set
+        CHECK_THROWS(ct.encode(r));
+    }
+    // 5. thinking kept in history; unclosed think has no [/THINK] (MC test_v13.py:193 + V15 settings)
+    {
+        chat::Request r;
+        Message a;
+        a.role = chat::Role::Assistant;
+        a.content = {chat::Chunk::think("T1"), chat::Chunk::text_("A1")};
+        r.messages = {Message::user("a"), a, Message::user("b")};
+        CHECK(R(r) == "<s>" + S + "[INST]a[/INST][THINK]T1[/THINK]A1</s>[INST]b[/INST]");
+        a.content = {chat::Chunk::think("T2", false)};
+        a.prefix = true;
+        r.messages = {Message::user("a"), a};
+        CHECK(R(r) == "<s>" + S + "[INST]a[/INST][THINK]T2");
+    }
+    // 6. normalization: user messages merge with "\n\n"; system messages never merge
+    {
+        chat::Request r;
+        r.messages = {Message::system("s1"), Message::system("s2"), Message::user("hello"), Message::user("world")};
+        CHECK(R(r) == "<s>[SYSTEM_PROMPT]s1[/SYSTEM_PROMPT][SYSTEM_PROMPT]s2[/SYSTEM_PROMPT]" + S + "[INST]hello\n\nworld[/INST]");
+    }
+    // 7. no default effort and none requested -> no settings block; mid-conversation system kept in place
+    {
+        chat::ChatTemplate ct3(tok, chat::TemplateConfig{});
+        chat::Request r;
+        r.messages = {Message::user("a"), Message::assistant("b"), Message::system("mid"), Message::user("c")};
+        CHECK(ct3.render(ct3.encode(r).ids) == "<s>[INST]a[/INST]b</s>[SYSTEM_PROMPT]mid[/SYSTEM_PROMPT][INST]c[/INST]");
+    }
+    // 8. ids: specials by id, text is plain BPE (a literal "[INST]" in user text is not id 3)
+    {
+        chat::Request r;
+        r.messages = {Message::user("[INST]")};
+        const chat::Encoded e = ct.encode(r);
+        CHECK(e.ids.front() == 1 && e.ids.back() == 4);
+        CHECK(std::count(e.ids.begin(), e.ids.end(), 3u) == 1);
+        const std::vector<uint32_t> body = tok.encode("[INST]");
+        CHECK(std::search(e.ids.begin(), e.ids.end(), body.begin(), body.end()) != e.ids.end());
+        const std::vector<uint32_t> sj = tok.encode("{\"reasoning_effort\": \"high\"}");
+        CHECK(std::search(e.ids.begin(), e.ids.end(), sj.begin(), sj.end()) != e.ids.end());   // settings JSON = one text segment
+    }
+    std::printf("    8 template groups: MC v15 golden strings (system/multiturn/prefix, image grid, tools+results reorder,\n"
+                "    settings key order, think history, merging, no-settings, plain-text specials)\n");
+}
+
+static void test_chat_to_decode() {
+    NemoTokenizer tok(tekken_path());
+    chat::TemplateConfig cfg;
+    cfg.default_reasoning_effort = "high";
+    chat::ChatTemplate ct(tok, cfg);
+    chat::Request r;
+    r.messages = {chat::Message::system("SYSTEM"), chat::Message::user("hello world")};
+    const chat::Encoded e = ct.encode(r);
+    std::vector<int32_t> ids(e.ids.begin(), e.ids.end());
+    WeightStore ws(model_dir());
+    const ModelParams p = ModelParams::load(model_dir() + "/params.json");
+    CHECK(int(tok.vocab_size()) == p.vocab_size);
+    NemoModel m(ws, model_dir(), p, small_cfg());
+    Sampler smp(SamplerParams{}, 2026);
+    std::vector<uint32_t> out;
+    int32_t t = smp.sample(m.prefill(ids, 0).data(), m.vocab());
+    for (int i = 0; i < 8 && uint32_t(t) != tok.eos_id(); ++i) {
+        out.push_back(uint32_t(t));
+        t = smp.sample(m.decode_step(0, t).data(), m.vocab());
+    }
+    const std::string text = tok.decode(out, true);
+    CHECK(!out.empty());
+    std::printf("    prompt \"%s\" (%zu ids) -> sampled %zu ids -> %zu bytes of (synthetic-model) text\n",
+                ct.render(e.ids).c_str(), ids.size(), out.size(), text.size());
+}
+
+static void test_contracts() {
+    WeightStore ws(model_dir());
+    const std::string text = synth::params_json(synth::MiniDims{});
+    // pattern that disagrees with the manifest: strict -> throw, lenient -> note
+    std::string bad = text;
+    const size_t at = bad.find("M-M-M*E");
+    bad[at + 4] = '*';                              // sublayer 4: 'M' -> '*'
+    const ModelParams pb = ModelParams::from_json_text(bad);
+    CHECK_THROWS(NemoModel(ws, model_dir(), pb, small_cfg()));
+    EngineConfig lenient = small_cfg();
+    lenient.strict_pattern = false;
+    NemoModel ml(ws, model_dir(), pb, lenient);
+    CHECK(!ml.schedule().notes.empty() && ml.schedule().n_dsa == 8);   // manifest still decides
+    // n_layers must equal len(pattern) (fork configs/mistral.py:538-542)
+    std::string nl = text;
+    nl.replace(nl.find("\"n_layers\": 72"), 14, "\"n_layers\": 40");
+    CHECK_THROWS(NemoModel(ws, model_dir(), ModelParams::from_json_text(nl), small_cfg()));
+    // MoE dims must match the manifest's expert shapes
+    std::string md = text;
+    md.replace(md.find("\"expert_latent_dim\": 32"), 23, "\"expert_latent_dim\": 64");
+    CHECK_THROWS(NemoModel(ws, model_dir(), ModelParams::from_json_text(md), small_cfg()));
+    // MQA only
+    std::string kvh = text;
+    kvh.replace(kvh.find("\"n_kv_heads\": 1"), 15, "\"n_kv_heads\": 2");
+    CHECK_THROWS(ModelParams::from_json_text(kvh));
+    // capacity / token range
+    NemoModel m(ws, model_dir(), ModelParams::from_json_text(text), small_cfg());
+    CHECK_THROWS(m.prefill(std::vector<int32_t>(300, 1500), 0));      // > capacity 256
+    CHECK_THROWS(m.decode_step(0, 5000));                             // token id >= vocab
+    CHECK_THROWS(m.decode_step(7, 1500));                             // bad slot
+    std::printf("    strict pattern mismatch throws; lenient keeps the manifest schedule + note:\n      %s\n",
+                ml.schedule().notes.empty() ? "" : ml.schedule().notes[0].substr(0, 140).c_str());
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) { std::fprintf(stderr, "usage: test_orchestrator <scratch dir>\n"); return 2; }
+    g_dir = argv[1];
+    for (const std::string& d : {g_dir, model_dir(), shared_dir()}) mkdir(d.c_str(), 0755);
+    synth::MiniDims dims;
+    const size_t nt = synth::write_synth_model(model_dir(), dims, 1234);
+    synth::MiniDims shd = dims;
+    shd.sharing = sharing_string();
+    synth::write_synth_model(shared_dir(), shd, 1234);
+    synth::write_synth_tekken(tekken_path());
+    struct stat sb {}, se {};
+    stat((model_dir() + "/dense.bin").c_str(), &sb);
+    stat((model_dir() + "/experts.bin").c_str(), &se);
+    std::printf("synthetic mini-model: %zu tensors, dense.bin %lld B, experts.bin %lld B (dim 64, vocab 2048, 72 sublayers)\n",
+                nt, (long long)sb.st_size, (long long)se.st_size);
+
+    const std::vector<std::pair<const char*, std::function<void()>>> tests = {
+        {"schedule: fork pattern parse (72 sublayers -> 40 blocks)", test_pattern_parse},
+        {"schedule: manifest presence == hybrid_layer_pattern", test_schedule_manifest},
+        {"schedule: dsa.sharing indexer reuse", test_schedule_sharing},
+        {"KV accounting: 8 DSA layers vs design-notes ladder", test_kv_accounting},
+        {"end-to-end prefill + decode (synthetic mini-model)", test_end_to_end},
+        {"greedy decode == golden from reference components", test_golden},
+        {"golden with dsa.sharing reuse", test_golden_shared},
+        {"arena: prefetch(N+1) before fetch(N+1), async IO", test_arena_pipelining},
+        {"sampler + MTP: determinism, greedy == golden, rollback", test_mtp},
+        {"chat template (Mistral v5 / tekken v15)", test_chat_template},
+        {"chat -> tokens -> prefill -> sampled decode", test_chat_to_decode},
+        {"params/manifest contract errors", test_contracts},
+    };
+    int passed = 0;
+    for (const auto& [name, fn] : tests) {
+        const int before = g_failed;
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            fn();
+        } catch (const std::exception& e) {
+            ++g_failed;
+            std::fprintf(stderr, "    EXCEPTION: %s\n", e.what());
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const bool ok = g_failed == before;
+        passed += ok;
+        std::printf("[%s] %-58s %9.1f ms\n", ok ? "PASS" : "FAIL", name, ms);
+        std::fflush(stdout);
+    }
+    std::printf("%d/%zu tests passed, %d checks, %d failed\n", passed, tests.size(), g_checks, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}

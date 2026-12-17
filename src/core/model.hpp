@@ -1,0 +1,292 @@
+// NemoModel: the decode orchestrator. Wires WeightStore + LayerSchedule + router/arena +
+// KV/indexer/GDP caches + the per-op reference math into one prefill / decode / verify
+// loop, plus the MTP self-speculative session.
+//
+// =====================================================================================
+// Wiring (one forward over a chunk of n tokens at positions [p0, p0+n) of one slot)
+// =====================================================================================
+//   tokens -> tok_embeddings -> S residual streams (fp32 copies)          model.py:796-798
+//   for each block b of the schedule (mixer id m, FFN tensor id f):
+//     x_in  = attention_norm(bf16(read(attention_connection.reader)))   model.py:415-445
+//     sc    = shortcut_moe_pre_norm(bf16(read(shortcut_moe_reader)))     (MoE blocks; pre-mixer)
+//     mixer:  GDP  -> GdpStateStore(slot, gdp_slot)                      gdp_ref.gdp_core
+//             DSA  -> KVCache/IndexerCache(slot, dsa_slot/indexer_slot), top-k shared
+//                     from the block's index_source within this forward  dsa_ref.dsa_core
+//     streams = write(attention_connection.writer, mixer_out)            wide_residual.py:473-484
+//     FFN:    x_ffn = ffn_norm(bf16(read(ffn_connection.reader)))         model.py:549-588
+//             dense: w2(act(w1 x_ffn))
+//             MoE:   router(gate . sc) -> top-k (router.hpp), latent experts via the ARENA,
+//                    routed_expert_up_proj(routed_expert_norm(sum c_i E_i(down_proj sc)))
+//                    + shared_experts(x_ffn)                              moe.py:431-453
+//     streams = write(ffn_connection.writer, u)
+//   h = norm(bf16(read(wide_residual_readout))); logits = output . h      model.py:762-768
+//
+// =====================================================================================
+// Expert pipelining (compute layer N while prefetching N+1's experts)
+// =====================================================================================
+//   At MoE block N, as soon as the router of N has run on the chunk's shortcut inputs:
+//     1. PREDICT: apply the NEXT MoE block's router (its gate.weight + router_biases) to
+//        the current shortcut input sc (MacSeek lookahead; sc is the best available
+//        proxy for N+1's shortcut input, which does not exist yet).
+//     2. PREFETCH: arena.prefetch(next_moe_layer, union of predicted ids). With an async
+//        reader (ThreadedPreadReader) this returns immediately; the reads run on IO
+//        threads while step 3 computes.
+//     3. COMPUTE N: experts in ascending id order; each is fetch(pin) -> apply to every
+//        chunk token that selected it -> release. Only one expert is pinned at a time,
+//        so the arena never needs more than 1 slot + the prefetch set, and a prefetch can
+//        never evict an expert that is being computed (pinned).
+//   So for every MoE layer except the first, the arena sees prefetch(N+1) strictly
+//   before fetch(N+1); predicted experts that were right become prefetch hits.
+//   Accumulation order per token is fixed (ascending expert id), so a token's output
+//   never depends on which other tokens share its chunk.
+//
+// =====================================================================================
+// Chunked prefill
+// =====================================================================================
+//   prefill() splits the prompt with chunk_ranges(chunk = EngineConfig::prefill_chunk)
+//   and runs whole-model forwards chunk by chunk (layer-major within a chunk). GDP state
+//   carries across chunks (proven bit-exact by kernels/gdp tests), DSA appends the
+//   chunk's K/V + indexer rows then attends causally over the cached prefix. Every
+//   per-token op is position-local, so chunk size changes no bit of any logit (tested).
+//
+// =====================================================================================
+// Cache invariant (shared with mtp.hpp)
+// =====================================================================================
+//   pos(slot) = number of forwarded tokens = KV/indexer length. decode_step(slot, tok)
+//   forwards one token at pos(slot). verify forwards [tok, d_1..d_n]; rollback is
+//   truncate(slot, len) on KV + indexer and a GDP snapshot/restore + re-forward.
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/arena.hpp"
+#include "core/cpu_ops.hpp"
+#include "core/kvcache.hpp"
+#include "core/mtp.hpp"
+#include "core/router.hpp"
+#include "core/sampler.hpp"
+#include "core/schedule.hpp"
+#include "core/weights.hpp"
+
+namespace nemo {
+
+// params.json fields the engine consumes (key names as the fork reads them:
+// vllm/transformers_utils/configs/mistral.py _remap_general_mistral_args :224-250 and the
+// ML5 remap :505-640). NOT part of manifest.json: the converter does not copy params.json,
+// so it is read from <weights_dir>/params.json (see REPORT-orchestrator.md frictions).
+struct ModelParams {
+    int dim = 3072;
+    int n_layers = 72;                   // SUBlayers (len(hybrid_layer_pattern))
+    int vocab_size = 262144;
+    int hidden_dim = 0;                  // dense ('-') FFN width
+    float norm_eps = 1e-5f;
+    int64_t max_seq_len = 1 << 20;
+    bool tied_embeddings = false;
+    std::string hybrid_layer_pattern;
+    float clamp_scale = 0.f;             // squared_relu_tanh_clamp_scale
+    ref::GdpDims gdp;                    // gdp.{n_qk_heads, qk_head_dim, v_head_dim, num_householder, conv_kernel_size}
+    float gdp_decay_lower_bound = 0.f;   // gdp.decay.lower_bound (0 = none)
+    bool gdp_has_lower_bound = false;
+    int n_residuals = 1;                 // residual.wide_residual.num_residuals
+    float max_forget = 0.f;              // residual.wide_residual.retention.max_forget
+    int n_experts = 512, top_k = 10, expert_hidden = 4096, expert_latent = 768, n_shared = 1;
+    float routed_scale = 1.f;
+    router::BiasSpace bias_space = router::BiasSpace::Score;
+    ref::DsaDims dsa;                    // n_heads/head_dim (top level), dsa.{topk, n_heads, head_dim}
+    float dsa_norm_eps = 1e-6f;
+    float kv_scale_floor = 0.f;          // dsa.fp8_kv_cache_scale_floor (amax floor = 448 * this)
+    std::string dsa_sharing;             // dsa.sharing ("" = none)
+    // mtp
+    bool has_mtp = false;
+    int mtp_depth = 0;
+    bool mtp_is_moe = false, mtp_shortcut_moe = false;
+    std::string mtp_norm_strategy = "eagle";
+    ref::DsaDims mtp_dsa;
+
+    static ModelParams from_json_text(const std::string& text);
+    static ModelParams load(const std::string& path);
+};
+
+struct EngineConfig {
+    int n_slots = 1;                     // sequences (each also gets a GDP snapshot slot)
+    int64_t capacity = 4096;             // tokens per slot (KV / indexer reservation)
+    int prefill_chunk = 64;
+    uint64_t arena_budget = 64ull << 20;
+    int io_threads = 0;                  // 0: synchronous PreadReader; >0: ThreadedPreadReader
+    bool prefetch = true;
+    bool strict_pattern = true;          // throw if manifest schedule != hybrid_layer_pattern
+    bool record_events = false;          // arena event log (tests)
+};
+
+// Accounting dims from a schedule + params (see NemoModel::cache_dims).
+CacheDims make_cache_dims(const LayerSchedule& s, const ModelParams& p, bool with_scales);
+
+// Arena access log, in call order (tests assert prefetch-before-fetch).
+struct ArenaEvent {
+    enum Kind : uint8_t { Prefetch, Fetch } kind;
+    int layer;
+    int expert;                          // -1 for a prefetch call (n = number of ids)
+    int n;
+};
+
+// Small typed view of a manifest tensor.
+struct TRef {
+    const uint8_t* p = nullptr;
+    std::string dt;
+    std::vector<int64_t> shape;
+    explicit operator bool() const { return p != nullptr; }
+    int rows() const { return shape.empty() ? 0 : int(shape[0]); }
+    int cols() const;                    // product of the remaining dims
+};
+
+// Byte layout of one routed expert span (w1, w1_scale, w2, w2_scale), relative to the
+// span start. All experts share it; derived once from the manifest (the arena only
+// hands out raw spans).
+struct ExpertLayout {
+    uint64_t w1 = 0, w1s = 0, w2 = 0, w2s = 0, span = 0;
+    int hidden = 0, latent = 0;
+};
+
+class NemoModel {
+public:
+    NemoModel(const WeightStore& ws, const std::string& weights_dir, ModelParams p, EngineConfig cfg);
+    ~NemoModel();
+    NemoModel(const NemoModel&) = delete;
+    NemoModel& operator=(const NemoModel&) = delete;
+
+    const LayerSchedule& schedule() const { return sched_; }
+    const ModelParams& params() const { return p_; }
+    const EngineConfig& config() const { return cfg_; }
+    int vocab() const { return p_.vocab_size; }
+    // Accounting dims for kvcache's cache_budget(). with_scales=false is the design-notes
+    // reading (512 B/token/DSA layer); true is the real fork row (K|V codes + fp32 group
+    // scales, 528 B) plus the indexer (132 B) on indexer layers.
+    CacheDims cache_dims(bool with_scales) const;
+
+    // Forward `tokens` into `slot` at its current position, chunked. Returns the logits of
+    // the last token. Batch form: one prompt per slot.
+    const std::vector<float>& prefill(const std::vector<int32_t>& tokens, int slot);
+    void prefill(const std::vector<std::vector<int32_t>>& prompts, const std::vector<int>& slots);
+    // Forward one token at pos(slot); returns its logits.
+    const std::vector<float>& decode_step(int slot, int32_t token);
+    // One forward over n tokens (no chunk split); logits_all gets n*V floats, hidden_all
+    // n*dim final post-norm hiddens (either may be null).
+    void forward(const int32_t* tokens, int n, int slot, std::vector<float>* logits_all,
+                 std::vector<float>* hidden_all);
+
+    int64_t pos(int slot) const;
+    void reset(int slot);
+    // Rollback primitives for speculative decoding.
+    void truncate(int slot, int64_t len);         // KV + indexer + pos (GDP untouched)
+    void snapshot_gdp(int slot);                  // -> scratch slot
+    void restore_gdp(int slot);                   // <- scratch slot
+    const std::vector<float>& last_hidden(int slot) const;  // post-norm h of the last forwarded token
+
+    // Introspection
+    const KVCache& kv() const { return *kv_; }
+    const IndexerCache& indexer() const { return *idx_; }
+    const GdpStateStore& gdp_state() const { return *gdp_; }
+    ExpertArena& arena() { return *arena_; }
+    const ExpertLayout& expert_layout() const { return elay_; }
+    const std::vector<ArenaEvent>& events() const { return events_; }
+    void clear_events() { events_.clear(); }
+    // Manifest tensors no op reads (e.g. quantization side tensors); for the report.
+    std::vector<std::string> unconsumed_tensors() const;
+
+    // ---- MTP head (single-stream DSA + FFN block, own KV) ------------------------------
+    bool has_mtp() const { return mtp_ != nullptr; }
+    // One MTP step at MTP row `row` (= target position - 1): input (h, token) -> logits [V]
+    // and h_out [dim]. Appends one row to the MTP KV/indexer cache of `slot`.
+    void mtp_step(int slot, const float* h, int32_t token, float* logits, float* h_out);
+    int64_t mtp_len(int slot) const;
+    void mtp_truncate(int slot, int64_t len);
+
+private:
+    struct Impl;
+    struct BlockW;
+    struct MtpW;
+    TRef tref(const std::string& name, bool required = true) const;
+    std::vector<float> vecf(const std::string& name, bool required = true) const;
+    void bind_weights();
+    void run_moe(const BlockW& w, int moe_layer_id, int next_block, int n, const std::vector<float>& sc,
+                 const std::vector<float>& xffn, std::vector<float>& out);
+    void dense_ffn(const TRef& w1, const TRef& w2, const float* x, float* y) const;
+    void embed(int32_t tok, float* out) const;
+    void logits_of(const float* h, float* out) const;
+
+    const WeightStore& ws_;
+    ModelParams p_;
+    EngineConfig cfg_;
+    LayerSchedule sched_;
+    std::vector<BlockW> blocks_w_;
+    std::unique_ptr<MtpW> mtp_;
+    ExpertLayout elay_;
+    std::unique_ptr<KVCache> kv_;
+    std::unique_ptr<IndexerCache> idx_;
+    std::unique_ptr<GdpStateStore> gdp_;
+    std::unique_ptr<KVCache> mtp_kv_;
+    std::unique_ptr<IndexerCache> mtp_idx_;
+    std::shared_ptr<ExpertReader> reader_;
+    std::unique_ptr<ExpertArena> arena_;
+    std::vector<int64_t> pos_;
+    std::vector<std::vector<float>> last_h_;
+    std::vector<float> logits_;
+    std::vector<ArenaEvent> events_;
+    mutable std::vector<std::string> consumed_;
+    TRef tok_emb_, output_;
+    std::vector<float> final_norm_, readout_;
+};
+
+// MTP self-speculation over a NemoModel slot: implements both mtp.hpp interfaces.
+// Protocol (seq = committed tokens, last not forwarded; pos(slot) == seq.size()-1):
+//   propose: d_1 = MTP(h_{L-2}, seq[L-1]) at MTP row L-2 (valid forever: true inputs);
+//            d_j = MTP(h'_{j-1}, d_{j-1}) at rows L-1.. (speculative).
+//   verify:  GDP snapshot, forward [seq[L-1], d_1..d_n] -> p_1..p_{n+1}.
+//   commit:  k accepted: truncate KV/indexer to L+k; if k < n restore GDP and re-forward
+//            seq[L-1], d_1..d_k (GDP cannot be truncated); keep h of position L-1+k.
+//            MTP KV: truncate to L-1 rows, then append rows for the newly committed
+//            positions using TRUE trunk hiddens (so every kept MTP row has real inputs).
+class MtpSession {
+public:
+    MtpSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed);
+    // Resets the slot, prefills the prompt (chunked), samples the first new token with
+    // `first`, and builds the MTP rows for the prompt. Returns prompt + that token.
+    std::vector<int32_t> start(const std::vector<int32_t>& prompt, Sampler& first);
+    // The two mtp.hpp roles. They are separate objects because DraftProvider::commit and
+    // TargetVerifier::commit have the same signature: one class deriving from both would
+    // get ONE override called twice per step (interface friction, see REPORT).
+    DraftProvider& draft() { return draft_; }
+    TargetVerifier& target() { return target_; }
+    uint64_t reforwards() const { return reforwards_; }   // partial-accept GDP re-advances
+
+private:
+    struct Draft : DraftProvider {
+        explicit Draft(MtpSession& s) : s_(s) {}
+        void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) override;
+        void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override;
+        MtpSession& s_;
+    };
+    struct Target : TargetVerifier {
+        explicit Target(MtpSession& s) : s_(s) {}
+        void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) override;
+        void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override;
+        MtpSession& s_;
+    };
+    NemoModel& m_;
+    int slot_;
+    SamplerParams sp_;
+    Rng rng_;
+    Draft draft_;
+    Target target_;
+    int64_t L_ = 0;                                  // committed length at verify time
+    int n_drafted_ = 0;
+    uint64_t reforwards_ = 0;
+    std::vector<int32_t> drafts_;                    // [seq[L-1], d_1..d_n]
+    std::vector<std::vector<float>> q_;              // draft distributions
+    std::vector<std::vector<float>> p_;              // target distributions
+    std::vector<float> verify_hidden_;               // (n+1) * dim
+};
+
+}  // namespace nemo
