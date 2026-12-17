@@ -345,6 +345,7 @@ def test_topk(rng):
     big[1] = np.round(big[1] * 4) / 4
     big[2, :] = rng.integers(-3, 4, n_big).astype(np.float32)
     cases.append(("n = 65534..65536 (random, 0.25-ties, 7-level ties)", 3, n_big - 3, n_big, K, big))
+    negs = []
     for label, C, pos0, ld, K, sc in cases:
         P = Plan()
         bs, bi = P.inp(sc), P.out(C * K * 4)
@@ -360,6 +361,12 @@ def test_topk(rng):
             ind[c, :len(sel)] = sel
         check(f"top-k exact vs numpy argsort: {label}", np.array_equal(got, exp) and np.array_equal(got, ind),
               f"C={C}, K={K}, n={pos0 + 1}..{pos0 + C}; rows differing {int(np.any(got != ind, 1).sum())}")
+        if "ties" in label or "equal" in label:
+            hi_ = ref.topk_rows(sc, pos0, K, "high")
+            nd = int(np.any(hi_ != got, 1).sum())
+            negs.append(nd)
+    check("top-k negative control: tie -> HIGHER index reading is detected on every tie case",
+          len(negs) == 4 and min(negs) > 0, f"rows differing from tie='high' per tie case: {negs}")
 
 
 def test_scores(rng):
@@ -457,6 +464,11 @@ def test_pipeline(rng):
     exp = ref.sparse_mqa(Pn["q"], kd, vd, idx, 0)
     check("pipeline T=320 K=64 (append -> indexer -> top-k -> sparse MQA) vs reference",
           rel(out, exp) < REL_TOL, f"max|d|/max|ref| {rel(out, exp):.2e} (attention on Metal's selection)")
+
+    od_neg, _ = m_attention(Pn["q"], cache["rows"], None, 0, dense=True, K=1)
+    check("pipeline negative control: selection matters (sparse K=64 vs dense causal differ)",
+          rel(od_neg[K:], out[K:]) > 100 * REL_TOL and np.array_equal(od_neg[:K].view(np.uint32), out[:K].view(np.uint32)),
+          f"rows t >= K differ by {rel(od_neg[K:], out[K:]):.2e}; rows t < K (all keys selected) bitwise equal")
 
     # chunked prefill + decode == one-shot, bit-for-bit (state lives in the device caches)
     outs, c = [], None
