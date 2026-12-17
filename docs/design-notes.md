@@ -20,10 +20,10 @@ Context ladder (KV fp8, DSA layers only):
 
 | Context | KV | dense + KV + OS | Arena left |
 |---|---|---|---|
-| 32K | 0.13 GB | ~19 GB | ~35 GB |
-| 128K | 0.52 GB | ~19 GB | ~35 GB |
-| 512K | 2.1 GB | ~21 GB | ~33 GB |
-| 1M | 4.3 GB | ~23 GB | ~31 GB |
+| 32K | 0.13 GB | ~19 GB | ~40 GB |
+| 128K | 0.54 GB | ~19 GB | ~40 GB |
+| 512K | 2.15 GB | ~21 GB | ~38 GB |
+| 1M | 4.30 GB | ~23 GB | ~35 GB |
 
 So full 1M context fits 64 GB with room to spare once the indexer cache (+~26% of KV)
 is counted; the arena can grow past the default 20 GB at long contexts.

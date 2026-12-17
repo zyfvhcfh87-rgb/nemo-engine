@@ -27,6 +27,7 @@ import argparse
 import json
 import os
 import random
+import shutil
 import struct
 import sys
 from pathlib import Path
@@ -179,6 +180,10 @@ def convert(src: Path, out: Path, shard_limit: int | None = None):
     }
     with open(out / "manifest.json", "w") as fh:
         json.dump(manifest, fh)
+    # carry the model config + tokenizer next to the weights so the engine dir is self-contained
+    for extra in ("params.json", "tekken.json"):
+        if (src / extra).exists():
+            shutil.copyfile(src / extra, out / extra)
     print(f"wrote dense.bin {cursor['dense']/1e9:.2f} GB, experts.bin {cursor['experts']/1e9:.2f} GB, "
           f"{len(manifest['tensors'])} tensors")
 

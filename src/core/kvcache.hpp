@@ -93,9 +93,10 @@
 namespace nemo {
 
 // Model cache dimensions, defaulting to docs/design-notes.md + README.
-// NOTE: REPORT-gdp.md section 7 (manifest census) finds 8 DSA layers, not 40. The
-// ladder below follows the design notes (40). The layer count is a config value
-// everywhere, so the scheduler can pass the real one once it is settled.
+// NOTE: manifest audit + fork cross-check settle 8 DSA layers (ids 5,12,21,30,39,48,
+// 57,64); the earlier 40 figure double-counted the 32 GDP layers, whose wk tensors are
+// 3x-wide householder projections. dsa_layers is a config value; the scheduler passes
+// the manifest-derived count.
 struct GdpShape {
     int H = 24, DK = 128, DV = 64, NH = 3, KCONV = 4;
 
@@ -112,7 +113,7 @@ struct GdpShape {
 };
 
 struct CacheDims {
-    int dsa_layers = 40;        // design-notes; see NOTE above
+    int dsa_layers = 8;         // settled: manifest audit + fork cross-check
     int kv_heads = 1;           // main KV: 1 head x 256, fp8, K and V
     int kv_head_dim = 256;
     int indexer_k_heads = 1;    // indexer key: fp8 [k_heads x 128] + fp32 scale per head
@@ -142,11 +143,9 @@ struct CacheBudget {
 // on dims, excluding per-buffer page rounding (< 16 KiB per (plane, layer)).
 CacheBudget cache_budget(const CacheDims& dims, int64_t ctx_tokens, int batch);
 
-// docs/design-notes.md section 1 context ladder, verbatim. kv_gb is the KV column in
-// decimal GB. Those figures reproduce as ctx * 20,000 B (the "20 KB/token" 40-layer
-// total read as decimal), while the exact size is 20,480 B/token. So the table
-// understates KV by 2.4% (2.3-3.2% after its rounding), and it leaves out the
-// indexer cache. The table-driven test pins both facts.
+// docs/design-notes.md section 1 context ladder, verbatim (8-DSA-layer revision:
+// kv = ctx * 4,096 B/token, indexer adds ~26% of that, arena_left is the remainder
+// after dense 13.66 GB + OS ~5 GB + headroom ~5 GB).
 struct LadderRung {
     const char* label;
     int64_t ctx_tokens;
@@ -154,10 +153,10 @@ struct LadderRung {
     double arena_left_gb;  // design-notes "Arena left" column
 };
 inline constexpr LadderRung kContextLadder[] = {
-    {"32K", int64_t(1) << 15, 0.65, 40.0},
-    {"128K", int64_t(1) << 17, 2.6, 38.0},
-    {"512K", int64_t(1) << 19, 10.5, 30.0},
-    {"1M", int64_t(1) << 20, 21.0, 20.0},
+    {"32K", int64_t(1) << 15, 0.13, 40.0},
+    {"128K", int64_t(1) << 17, 0.54, 40.0},
+    {"512K", int64_t(1) << 19, 2.15, 38.0},
+    {"1M", int64_t(1) << 20, 4.30, 35.0},
 };
 
 struct TokenRange {

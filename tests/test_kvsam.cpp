@@ -380,9 +380,9 @@ static void test_gdp_state() {
 // =============================== capacity ladder =========================================
 
 static void test_capacity_ladder() {
-    CacheDims dims;  // design-notes: 40 DSA, 1x256 fp8 K+V, indexer 1x128 fp8 + fp32 scale, 32 GDP
-    CHECK(dims.kv_bytes_per_token() == 20480);
-    CHECK(dims.indexer_bytes_per_token() == 40 * 132);
+    CacheDims dims;  // design-notes: 8 DSA, 1x256 fp8 K+V, indexer 1x128 fp8 + fp32 scale, 32 GDP
+    CHECK(dims.kv_bytes_per_token() == 8 * 2 * 256);
+    CHECK(dims.indexer_bytes_per_token() == 8 * 132);
     const double GB = 1e9;
     // Design-notes budget lines: OS 5 GB, dense 13.66 GB, headroom 5 GB, total 64 GB.
     const double fixed_gb = 5.0 + 13.66 + 5.0, total_gb = 64.0;
@@ -391,23 +391,18 @@ static void test_capacity_ladder() {
     for (const LadderRung& r : kContextLadder) {
         CacheBudget b = cache_budget(dims, r.ctx_tokens, 1);
         // 1. exact arithmetic
-        CHECK(b.kv == uint64_t(r.ctx_tokens) * 40 * 2 * 256);
-        CHECK(b.indexer == uint64_t(r.ctx_tokens) * 40 * (128 + 4));
+        CHECK(b.kv == uint64_t(r.ctx_tokens) * dims.dsa_layers * 2 * 256);
+        CHECK(b.indexer == uint64_t(r.ctx_tokens) * dims.dsa_layers * (128 + 4));
         CHECK(b.gdp == 31653888ull);
         CHECK(b.total() == b.kv + b.indexer + b.gdp);
-        // 2. the ladder's KV column is reproduced by ctx * 20,000 B ("20 KB/token" read as decimal) to its
-        //    printed precision ...
-        const double notes_model = double(r.ctx_tokens) * 20000 / GB;
-        CHECK(std::fabs(notes_model - r.kv_gb) / r.kv_gb < 0.01);
-        // ... so the exact KV is 2.4% above the ladder (20480 / 20000), and within 3.5%.
-        const double delta = (double(b.kv) / GB - r.kv_gb) / r.kv_gb;
-        CHECK(delta > 0.0 && delta < 0.035);
-        // 3. "Arena left" column = 64 - (OS + dense + headroom) - KV, to within its rounding.
-        const double arena_notes = total_gb - fixed_gb - r.kv_gb;
-        CHECK(std::fabs(arena_notes - r.arena_left_gb) <= 0.7);
+        // 2. the ladder's KV column is the exact KV rounded to its printed precision.
+        CHECK(std::fabs(double(b.kv) / GB - r.kv_gb) <= 0.05);
+        // 3. "Arena left" column = 64 - (OS + dense + headroom) - KV - indexer, to within rounding.
         const double arena_exact = total_gb - fixed_gb - double(b.total()) / GB;
+        CHECK(std::fabs(arena_exact - r.arena_left_gb) <= 0.7);
         std::printf("    %-5s %9.3f %10.2f %6.1f%% %10.3f %9.1f %10.3f %12.1f %12.1f\n", r.label,
-                    double(b.kv) / GB, r.kv_gb, delta * 100, double(b.indexer) / GB, double(b.gdp) / 1e6,
+                    double(b.kv) / GB, r.kv_gb, double(b.kv) / GB / r.kv_gb * 100 - 100,
+                    double(b.indexer) / GB, double(b.gdp) / 1e6,
                     double(b.total()) / GB, r.arena_left_gb, arena_exact);
     }
     // batch scales linearly in every bucket
