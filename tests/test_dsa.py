@@ -2,7 +2,8 @@
 
 SYNTHETIC DATA ONLY: every tensor is generated with numpy. No checkpoint, weights,
 manifest or params file is opened. Largest buffers (T = 65536 timing): main fp8 KV cache
-65536 x 528 B = 34.6 MB, indexer scores scratch 64 x 65536 x 4 B = 16.8 MB.
+2 planes (K, V) x 65536 x 264 B = 34.6 MB, indexer scores scratch 64 x 65536 x 4 B = 16.8 MB.
+KV layout: the "DSA main KV contract" of src/core/kvcache.hpp (codec: dsa_ref.kv_plane_*).
 
 Run:  make -C kernels/dsa test      (or: .venv/bin/python tests/test_dsa.py [--fast])
 """
@@ -28,7 +29,7 @@ HARNESS = os.path.join(BUILD, "dsa_harness")
 SRC = os.path.join(DSA, "dsa_kernels.metal")
 METALLIB = os.path.join(BUILD, "dsa_kernels.metallib")
 REL_TOL = 1e-5
-HQ, D, HI, DI, ROW = ref.HQ, ref.D, ref.HI, ref.DI, ref.ROW_BYTES
+HQ, D, HI, DI, PROW = ref.HQ, ref.D, ref.HI, ref.DI, ref.PLANE_ROW
 LOG2E = 1.4426950408889634
 SM_LOG2 = np.float32(ref.SM_SCALE * LOG2E)
 MQA_THREADS = {"dsa_sparse_mqa": 512, "dsa_sparse_mqa_mma": 128}
@@ -67,6 +68,7 @@ class Plan:
         self.bufs, self.outs, self.steps, self.files = [], [], [], []
 
     def _path(self, s):
+        os.makedirs(IO, exist_ok=True)
         p = os.path.join(IO, f"{self.tag}.{s}")
         self.files.append(p)
         return p
@@ -118,8 +120,8 @@ class Plan:
         return data
 
     # ---- kernel steps
-    def kv_append(self, bk, bv, bcache, T, pos0, amax_floor=0.0):
-        self.step("dsa_kv_append", (T, 1, 1), (128, 1, 1), [bk, bv, bcache],
+    def kv_append(self, bk, bv, bkp, bvp, T, pos0, amax_floor=0.0):
+        self.step("dsa_kv_append", (T, 1, 1), (128, 1, 1), [bk, bv, bkp, bvp],
                   struct.pack("<2If", T, pos0, amax_floor))
 
     def ik_append(self, bk, bw, bb, bkc, bks, T, pos0, bf16=True, norm=True, amax_floor=0.0):
@@ -136,9 +138,9 @@ class Plan:
     def topk(self, bsc, bidx, C, pos0, ld, K):
         self.step("dsa_topk", (C, 1, 1), (1024, 1, 1), [bsc, bidx], struct.pack("<4I", C, pos0, ld, K))
 
-    def mqa(self, bq, bcache, bidx, bo, blse, T, pos0, K, nsplit=1, dense=False, kernel=None):
+    def mqa(self, bq, bkp, bvp, bidx, bo, blse, T, pos0, K, nsplit=1, dense=False, kernel=None):
         kernel = kernel or MQA_DEFAULT
-        self.step(kernel, (nsplit, T, 1), (MQA_THREADS[kernel], 1, 1), [bq, bcache, bidx, bo, blse],
+        self.step(kernel, (nsplit, T, 1), (MQA_THREADS[kernel], 1, 1), [bq, bkp, bvp, bidx, bo, blse],
                   struct.pack("<5If", T, pos0, K, nsplit, int(dense), SM_LOG2))
 
     def merge(self, bo, blse, bout, T, nsplit):
@@ -164,20 +166,21 @@ def rel(a, b):
 
 
 # --------------------------------------------------------------------------- metal wrappers
-def m_attention(q, rows, idx, pos0, nsplit=1, dense=False, K=None, kernel=None):
+def m_attention(q, planes, idx, pos0, nsplit=1, dense=False, K=None, kernel=None):
     T = q.shape[0]
     K = K or (idx.shape[1] if idx is not None else 1)
     idx = np.zeros((T, K), np.int32) if idx is None else idx.astype(np.int32)
     P = Plan()
-    bq, bc, bi = P.inp(q.astype(np.float32)), P.inp(rows), P.inp(idx)
+    bq, bi = P.inp(q.astype(np.float32)), P.inp(idx)
+    bkp, bvp = P.inp(planes[0]), P.inp(planes[1])
     if nsplit == 1:
         bo, bl = P.out(T * HQ * D * 4), P.out(T * HQ * 4)
-        P.mqa(bq, bc, bi, bo, bl, T, pos0, K, 1, dense, kernel)
+        P.mqa(bq, bkp, bvp, bi, bo, bl, T, pos0, K, 1, dense, kernel)
         r = P.run()
         return f32(r[bo]).reshape(T, HQ, D), f32(r[bl]).reshape(T, HQ)
     bo, bl = P.scratch(T * nsplit * HQ * D * 4), P.scratch(T * nsplit * HQ * 4)
     bout = P.out(T * HQ * D * 4)
-    P.mqa(bq, bc, bi, bo, bl, T, pos0, K, nsplit, dense, kernel)
+    P.mqa(bq, bkp, bvp, bi, bo, bl, T, pos0, K, nsplit, dense, kernel)
     P.merge(bo, bl, bout, T, nsplit)
     return f32(P.run()[bout]).reshape(T, HQ, D), None
 
@@ -185,33 +188,36 @@ def m_attention(q, rows, idx, pos0, nsplit=1, dense=False, K=None, kernel=None):
 def m_dsa(Pin, ln, K, cap, cache=None, pos0=0, nsplit=1, bf16=True, want_scores=False):
     """Full post-projection DSA layer on Metal for a chunk of C tokens at pos0:
     kv_append -> indexer_k_append -> scores -> topk -> sparse MQA (-> merge), one command
-    buffer. cache: dict(rows [cap,528], kc [cap,128], ks [cap]) carried between calls."""
+    buffer. cache: dict(kp, vp K/V planes [cap,264], kc [cap,128], ks [cap]) carried between
+    calls."""
     C = Pin["q"].shape[0]
     if cache is None:
-        cache = {"rows": np.zeros((cap, ROW), np.uint8), "kc": np.zeros((cap, DI), np.uint8),
-                 "ks": np.zeros(cap, np.float32)}
+        cache = {"kp": np.zeros((cap, PROW), np.uint8), "vp": np.zeros((cap, PROW), np.uint8),
+                 "kc": np.zeros((cap, DI), np.uint8), "ks": np.zeros(cap, np.float32)}
     P = Plan()
     bq = P.inp(Pin["q"])
     bk, bv = P.inp(Pin["kv_k"]), P.inp(Pin["kv_v"])
     bqi, bwi, bki = P.inp(Pin["qI"]), P.inp(Pin["wI"]), P.inp(Pin["kI"])
     blw, blb = P.inp(ln[0]), P.inp(ln[1])
-    brows, bkc, bks = P.inp(cache["rows"], True), P.inp(cache["kc"], True), P.inp(cache["ks"], True)
+    bkp, bvp = P.inp(cache["kp"], True), P.inp(cache["vp"], True)
+    bkc, bks = P.inp(cache["kc"], True), P.inp(cache["ks"], True)
     bsc = P.out(C * cap * 4) if want_scores else P.scratch(C * cap * 4)
     bidx = P.out(C * K * 4)
-    P.kv_append(bk, bv, brows, C, pos0)
+    P.kv_append(bk, bv, bkp, bvp, C, pos0)
     P.ik_append(bki, blw, blb, bkc, bks, C, pos0, bf16=bf16)
     P.scores(bqi, bwi, bkc, bks, bsc, C, pos0, cap)
     P.topk(bsc, bidx, C, pos0, cap, K)
     if nsplit == 1:
         bo, bl = P.out(C * HQ * D * 4), P.scratch(C * HQ * 4)
-        P.mqa(bq, brows, bidx, bo, bl, C, pos0, K)
+        P.mqa(bq, bkp, bvp, bidx, bo, bl, C, pos0, K)
     else:
         bo1, bl = P.scratch(C * nsplit * HQ * D * 4), P.scratch(C * nsplit * HQ * 4)
         bo = P.out(C * HQ * D * 4)
-        P.mqa(bq, brows, bidx, bo1, bl, C, pos0, K, nsplit)
+        P.mqa(bq, bkp, bvp, bidx, bo1, bl, C, pos0, K, nsplit)
         P.merge(bo1, bl, bo, C, nsplit)
     r = P.run()
-    new = {"rows": r[brows].reshape(cap, ROW), "kc": r[bkc].reshape(cap, DI), "ks": f32(r[bks])}
+    new = {"kp": r[bkp].reshape(cap, PROW), "vp": r[bvp].reshape(cap, PROW),
+           "kc": r[bkc].reshape(cap, DI), "ks": f32(r[bks])}
     out = f32(r[bo]).reshape(C, HQ, D)
     sc = f32(r[bsc]).reshape(C, cap) if want_scores else None
     return out, i32(r[bidx]).reshape(C, K), new, sc
@@ -264,25 +270,29 @@ def test_kv_append(rng):
     v[1, :128] = 0
     k[2, 5] = 448.0 * 4            # amax exactly 448*2^n
     k[3, :128] = np.float32(1e-3)
-    rows0 = rng.integers(0, 256, (cap, ROW), dtype=np.uint8)
-    metal_rows = {}
+    kp0 = rng.integers(0, 256, (cap, PROW), dtype=np.uint8)
+    vp0 = rng.integers(0, 256, (cap, PROW), dtype=np.uint8)
+    metal_planes = {}
     for floor in (0.0, 0.5):
         P = Plan()
-        bk, bv, bc = P.inp(k), P.inp(v), P.inp(rows0, out=True)
-        P.kv_append(bk, bv, bc, T, pos0, amax_floor=448.0 * floor)
-        rows = P.run()[bc].reshape(cap, ROW)
-        metal_rows[floor] = rows[pos0:pos0 + T]
-        exp = ref.kv_rows_encode(k, v, scale_floor=floor)
-        untouched = np.array_equal(rows[:pos0], rows0[:pos0]) and np.array_equal(rows[pos0 + T:], rows0[pos0 + T:])
-        check(f"KV append -> 528-B fp8 rows bit-exact vs reference (scale floor {floor})",
-              np.array_equal(rows[pos0:pos0 + T], exp) and untouched,
+        bk, bv = P.inp(k), P.inp(v)
+        bkp, bvp = P.inp(kp0, out=True), P.inp(vp0, out=True)
+        P.kv_append(bk, bv, bkp, bvp, T, pos0, amax_floor=448.0 * floor)
+        r = P.run()
+        kp, vp = r[bkp].reshape(cap, PROW), r[bvp].reshape(cap, PROW)
+        metal_planes[floor] = (kp[pos0:pos0 + T], vp[pos0:pos0 + T])
+        ekp, evp = ref.kv_planes_encode(k, v, scale_floor=floor)
+        untouched = all(np.array_equal(a[:pos0], a0[:pos0]) and np.array_equal(a[pos0 + T:], a0[pos0 + T:])
+                        for a, a0 in ((kp, kp0), (vp, vp0)))
+        smax = max(ref.kv_plane_scales(ekp).max(), ref.kv_plane_scales(evp).max())
+        check(f"KV append -> K/V planes of 264-B fp8 rows bit-exact vs reference (scale floor {floor})",
+              np.array_equal(kp[pos0:pos0 + T], ekp) and np.array_equal(vp[pos0:pos0 + T], evp) and untouched,
               f"T={T} at pos {pos0}; zero/partial-zero groups, amax=448*2^n, scales "
-              f"2^{int(np.log2(f32(np.ascontiguousarray(exp[:, 512:])).max()))}..; rows outside untouched")
-    rows_f0 = metal_rows[0.0]                            # Metal-written rows, no floor
-    kd, vd = ref.kv_rows_decode(rows_f0)
-    sc = np.ascontiguousarray(rows_f0[:, 512:]).view(np.float32)
+              f"2^{int(np.log2(smax))}..; rows outside untouched in both planes")
+    kp_f0, vp_f0 = metal_planes[0.0]                     # Metal-written planes, no floor
+    kd, vd = ref.kv_planes_decode(kp_f0, vp_f0)
     ok, worst = True, 0.0
-    for x, xd, s in ((k, kd, sc[:, :2]), (v, vd, sc[:, 2:])):
+    for x, xd, s in ((k, kd, ref.kv_plane_scales(kp_f0)), (v, vd, ref.kv_plane_scales(vp_f0))):
         bound = np.maximum(2.0 ** -4 * np.abs(x), 2.0 ** -10 * np.repeat(s, 128, 1))
         err = np.abs(xd.astype(np.float64) - x)
         ok &= bool(np.all(err <= bound))
@@ -401,8 +411,8 @@ def test_attention(rng):
     pos0 = N - C
     k = rng.standard_normal((N, D)).astype(np.float32)
     v = rng.standard_normal((N, D)).astype(np.float32)
-    rows = ref.kv_rows_encode(k, v)
-    kd, vd = ref.kv_rows_decode(rows)
+    planes = ref.kv_planes_encode(k, v)
+    kd, vd = ref.kv_planes_decode(*planes)
     q = (rng.standard_normal((C, HQ, D)) * 2).astype(np.float32)
     idx = np.full((C, K), -1, np.int32)
     for c in range(C):
@@ -422,17 +432,17 @@ def test_attention(rng):
     for kern in ("dsa_sparse_mqa", "dsa_sparse_mqa_mma"):
         tag = "scalar" if kern == "dsa_sparse_mqa" else "MMA"
         for ns in (1, 4, 16):
-            o, _ = m_attention(q, rows, idx, pos0, nsplit=ns, kernel=kern)
+            o, _ = m_attention(q, planes, idx, pos0, nsplit=ns, kernel=kern)
             outs[(kern, ns)] = o
             check(f"[{tag}] sparse MQA (fp8 K/V gathered + decoded) == dense attention masked to "
                   f"the selected set, nsplit={ns}", rel(o, exp) < REL_TOL and np.all(o[0] == 0),
                   f"C={C}, N={N}, |sel| 1..{K}, one empty row; max|d|/max|ref| {rel(o, exp):.2e}")
-        o2, _ = m_attention(q, rows, idx2, pos0, kernel=kern)
+        o2, _ = m_attention(q, planes, idx2, pos0, kernel=kern)
         check(f"[{tag}] sparse MQA skips -1 holes and out-of-range (> t) indices",
               rel(o2, exp2) < REL_TOL, f"max|d|/max|ref| {rel(o2, exp2):.2e}")
         for ns in (1, 16):                                   # bit-exact: all visible == dense mode
-            o_sp, _ = m_attention(q, rows, full, pos0, nsplit=ns, kernel=kern)
-            o_dn, _ = m_attention(q, rows, None, pos0, nsplit=ns, dense=True, K=1, kernel=kern)
+            o_sp, _ = m_attention(q, planes, full, pos0, nsplit=ns, kernel=kern)
+            o_dn, _ = m_attention(q, planes, None, pos0, nsplit=ns, dense=True, K=1, kernel=kern)
             check(f"[{tag}] selection = all visible keys: sparse path == dense causal path "
                   f"bit-for-bit (nsplit={ns})", np.array_equal(o_sp.view(np.uint32), o_dn.view(np.uint32)),
                   f"and vs fp64 causal reference {rel(o_dn, ref.masked_dense_mqa(q, kd, vd, full >= 0)):.2e}")
@@ -450,7 +460,7 @@ def test_pipeline(rng):
     check("pipeline top-k == numpy top-k of the Metal scores (exact)",
           np.array_equal(idx, ref.topk_rows(sc, 0, K)), f"T={T}, K={K}")
     out_r, cache_r, idx_r, sc_r = ref.dsa_core(**Pn, ln_w=ln[0], ln_b=ln[1], k=K)
-    rows_ok = np.array_equal(cache["rows"], cache_r["rows"])
+    rows_ok = np.array_equal(cache["kp"], cache_r["kp"]) and np.array_equal(cache["vp"], cache_r["vp"])
     diff_rows = np.any(idx != idx_r, 1)
     near = True
     for c in np.nonzero(diff_rows)[0]:           # every disagreement must be a near-tie at the k-th
@@ -458,14 +468,14 @@ def test_pipeline(rng):
         kth = np.sort(sc_r[c, :c + 1])[::-1][K - 1]
         near &= all(abs(sc_r[c, j] - kth) <= 1e-5 * np.abs(sc_r[c, :c + 1]).max() for j in a | b)
     check("pipeline selection vs fp64-score reference: identical except near-ties",
-          rows_ok and near, f"KV rows bit-exact; rows with a differing set {int(diff_rows.sum())}/{T}, "
+          rows_ok and near, f"K/V plane rows bit-exact; rows with a differing set {int(diff_rows.sum())}/{T}, "
           "all swaps within 1e-5 of the k-th score")
-    kd, vd = ref.kv_rows_decode(cache["rows"])
+    kd, vd = ref.kv_planes_decode(cache["kp"], cache["vp"])
     exp = ref.sparse_mqa(Pn["q"], kd, vd, idx, 0)
     check("pipeline T=320 K=64 (append -> indexer -> top-k -> sparse MQA) vs reference",
           rel(out, exp) < REL_TOL, f"max|d|/max|ref| {rel(out, exp):.2e} (attention on Metal's selection)")
 
-    od_neg, _ = m_attention(Pn["q"], cache["rows"], None, 0, dense=True, K=1)
+    od_neg, _ = m_attention(Pn["q"], (cache["kp"], cache["vp"]), None, 0, dense=True, K=1)
     check("pipeline negative control: selection matters (sparse K=64 vs dense causal differ)",
           rel(od_neg[K:], out[K:]) > 100 * REL_TOL and np.array_equal(od_neg[:K].view(np.uint32), out[:K].view(np.uint32)),
           f"rows t >= K differ by {rel(od_neg[K:], out[K:]):.2e}; rows t < K (all keys selected) bitwise equal")
@@ -493,7 +503,7 @@ def test_pipeline(rng):
 
     # topk >= T: DSA == dense causal attention, bitwise vs the dense kernel
     o3, idx3, c3, _ = m_dsa(Pn, ln, 2048, T)
-    od, _ = m_attention(Pn["q"], c3["rows"], None, 0, dense=True, K=1)
+    od, _ = m_attention(Pn["q"], (c3["kp"], c3["vp"]), None, 0, dense=True, K=1)
     causal = np.tril(np.ones((T, T), bool))
     check("topk=2048 >= T=320: DSA layer == dense causal MQA (bitwise), idx == [0..t]",
           np.array_equal(o3.view(np.uint32), od.view(np.uint32)) and
@@ -519,18 +529,22 @@ def test_pipeline(rng):
 
 # --------------------------------------------------------------------------- timing
 def synth_cache(rng, N):
-    """Random valid fp8 codes (no NaN codes) + pow2 scales; avoids materializing fp32 K/V."""
-    rows = rng.integers(0, 0x7F, (N, ROW), dtype=np.uint8) | (rng.integers(0, 2, (N, ROW), dtype=np.uint8) << 7)
-    rows[:, 2 * D:] = (2.0 ** rng.integers(-10, -6, (N, 4))).astype(np.float32).view(np.uint8)
+    """Random valid fp8 codes (no NaN codes) + pow2 scales; avoids materializing fp32 K/V.
+    Returns ((kplane, vplane) [N,264] each, indexer codes, indexer scales)."""
+    planes = []
+    for _ in range(2):
+        pl = rng.integers(0, 0x7F, (N, PROW), dtype=np.uint8) | (rng.integers(0, 2, (N, PROW), dtype=np.uint8) << 7)
+        pl[:, D:] = (2.0 ** rng.integers(-10, -6, (N, 2))).astype(np.float32).view(np.uint8)
+        planes.append(pl)
     kc = rng.integers(0, 0x7F, (N, DI), dtype=np.uint8) | (rng.integers(0, 2, (N, DI), dtype=np.uint8) << 7)
     ks = (2.0 ** rng.integers(-10, -6, N)).astype(np.float32)
-    return rows, kc, ks
+    return tuple(planes), kc, ks
 
 
 def bench(rng, Ts):
     ln = ref.synth_ln(rng)
     for N in Ts:
-        rows, kc, ks = synth_cache(rng, N)
+        (kpl, vpl), kc, ks = synth_cache(rng, N)
         for C, label in ((1, "decode"), (64, "prefill64")):
             pos0 = N - C
             Pn = ref.synth_inputs(rng, C)
@@ -539,19 +553,19 @@ def bench(rng, Ts):
             bq = P.inp(Pn["q"])
             bk, bv, bqi, bwi, bki = (P.inp(Pn[x]) for x in ("kv_k", "kv_v", "qI", "wI", "kI"))
             blw, blb = P.inp(ln[0]), P.inp(ln[1])
-            brows, bkc, bks = P.inp(rows), P.inp(kc), P.inp(ks)
+            bkp, bvp, bkc, bks = P.inp(kpl), P.inp(vpl), P.inp(kc), P.inp(ks)
             bsc, bidx = P.scratch(C * N * 4), P.scratch(C * ref.TOPK * 4)
-            P.kv_append(bk, bv, brows, C, pos0)
+            P.kv_append(bk, bv, bkp, bvp, C, pos0)
             P.ik_append(bki, blw, blb, bkc, bks, C, pos0)
             P.scores(bqi, bwi, bkc, bks, bsc, C, pos0, N)
             P.topk(bsc, bidx, C, pos0, N, ref.TOPK)
             if nsplit == 1:
                 bo, bl = P.out(C * HQ * D * 4), P.scratch(C * HQ * 4)
-                P.mqa(bq, brows, bidx, bo, bl, C, pos0, ref.TOPK)
+                P.mqa(bq, bkp, bvp, bidx, bo, bl, C, pos0, ref.TOPK)
             else:
                 bo1, bl = P.scratch(C * nsplit * HQ * D * 4), P.scratch(C * nsplit * HQ * 4)
                 bo = P.out(C * HQ * D * 4)
-                P.mqa(bq, brows, bidx, bo1, bl, C, pos0, ref.TOPK, nsplit)
+                P.mqa(bq, bkp, bvp, bidx, bo1, bl, C, pos0, ref.TOPK, nsplit)
                 P.merge(bo1, bl, bo, C, nsplit)
             r = P.run(iters=30 if N > 8192 else 50,
                       label=f"DSA layer {label} T={N} (C={C} at pos {pos0}, nsplit={nsplit})")
@@ -564,24 +578,24 @@ def bench(rng, Ts):
                             for c in range(C)]).astype(np.int32)
             for kern in ("dsa_sparse_mqa", "dsa_sparse_mqa_mma"):
                 P = Plan()
-                bq, brows, bi = P.inp(q), P.inp(rows), P.inp(idx)
+                bq, bkp, bvp, bi = P.inp(q), P.inp(kpl), P.inp(vpl), P.inp(idx)
                 bo1, bl = P.scratch(C * ns * HQ * D * 4), P.scratch(C * ns * HQ * 4)
                 bo = P.out(C * HQ * D * 4)
-                P.mqa(bq, brows, bi, bo1, bl, C, N - C, ref.TOPK, ns, kernel=kern)
+                P.mqa(bq, bkp, bvp, bi, bo1, bl, C, N - C, ref.TOPK, ns, kernel=kern)
                 P.merge(bo1, bl, bo, C, ns)
                 P.run(iters=30, label=f"attention only {kern} C={C} T={N} nsplit={ns}")
         # dense causal decode over all N keys (reference cost of attending without selection)
         Pn = ref.synth_inputs(rng, 1)
         for ns in (32, 128):
             P = Plan()
-            bq, brows = P.inp(Pn["q"]), P.inp(rows)
+            bq, bkp, bvp = P.inp(Pn["q"]), P.inp(kpl), P.inp(vpl)
             bi = P.inp(np.zeros(1, np.int32))
             bo1, bl = P.scratch(ns * HQ * D * 4), P.scratch(ns * HQ * 4)
             bo = P.out(HQ * D * 4)
-            P.mqa(bq, brows, bi, bo1, bl, 1, N - 1, 1, ns, dense=True)
+            P.mqa(bq, bkp, bvp, bi, bo1, bl, 1, N - 1, 1, ns, dense=True)
             P.merge(bo1, bl, bo, 1, ns)
             P.run(iters=30, label=f"dense MQA decode over all T={N} keys, nsplit={ns}")
-        del rows, kc, ks
+        del kpl, vpl, kc, ks
 
 
 def main():

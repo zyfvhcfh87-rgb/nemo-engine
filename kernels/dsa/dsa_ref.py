@@ -5,9 +5,13 @@ SYNTHETIC DATA ONLY. Nothing here opens a checkpoint, manifest or params file.
 Semantics (fork = github.com/mistral/Mistral5-NemoChonk-Preview @ 16916ca8; file:line in
 REPORT-dsa.md). Post-projection view of one DSA block, for query positions t:
 
-  main KV append      k_t, v_t in R^256 -> one 528-byte row [K e4m3 x256 | V e4m3 x256 |
-                      4 x fp32 scales (K g0, K g1, V g0, V g1)], one power-of-two scale per
-                      128 values: s = 2^ceil(log2(max(amax, floor) / 448)), e4m3 = RNE(clamp(x/s)).
+  main KV append      k_t, v_t in R^256 -> one row in each of two planes (K plane, V plane),
+                      layout owned by src/core/kvcache.hpp ("DSA main KV contract") with the
+                      row codec of src/core/cpu_ops.cpp kv_plane_encode: a 264-byte plane row
+                      = [256 e4m3 codes | fp32 scale group 0 | fp32 scale group 1] (LE, scales
+                      at bytes 256, 260); token p's row at byte p * 264 of its plane. One
+                      power-of-two scale per 128 values: s = 2^ceil(log2(max(amax, floor) /
+                      448)), e4m3 = RNE(clamp(x/s)).
   indexer K append    kI_t in R^128 -> LayerNorm(kI)*w + b (eps 1e-6) -> bf16 -> e4m3 with one
                       power-of-two scale per token (132 bytes/token).
   indexer Q           qI_t in R^{4 x 128}: per (t, head) power-of-two scale, e4m3 values;
@@ -27,6 +31,7 @@ The fp8 format is OCP e4m3fn (bias 7, max 448, no inf, 0x7F/0xFF NaN, subnormals
 from __future__ import annotations
 
 import math
+import struct
 
 import numpy as np
 
@@ -35,7 +40,7 @@ HQ, D = 16, 256            # main attention: query heads, head dim (q dim 4096)
 HI, DI = 4, 128            # indexer heads, indexer head dim
 TOPK = 2048
 GROUP = 128                # fp8 scale group (main KV and indexer)
-ROW_BYTES = 2 * D + 4 * (2 * D // GROUP)   # 528: fork sparse_mqa_fp8_cache.FP8_ROW_BYTES
+PLANE_ROW = D + 4 * (D // GROUP)  # 264 = DsaDims::kv_plane_row_bytes() (src/core/cpu_ops.hpp)
 FP8_MAX = 448.0
 INDEXER_EPS = 1e-6
 SM_SCALE = D ** -0.5
@@ -138,23 +143,35 @@ def bf16_round(x: np.ndarray) -> np.ndarray:
 
 
 # ------------------------------------------------------------------ caches
-def kv_rows_encode(k: np.ndarray, v: np.ndarray, scale_floor: float = 0.0) -> np.ndarray:
-    """k, v [T, 256] -> [T, 528] uint8 rows, fork layout (sparse_mqa_fp8_cache.py).
-    The fork passes amax_floor = 448 * dsa.fp8_kv_cache_scale_floor."""
-    T = k.shape[0]
-    kc, ks = quantize_groups(k, floor=FP8_MAX * scale_floor)
-    vc, vs = quantize_groups(v, floor=FP8_MAX * scale_floor)
-    rows = np.empty((T, ROW_BYTES), np.uint8)
-    rows[:, :D], rows[:, D:2 * D] = kc, vc
-    rows[:, 2 * D:] = np.concatenate([ks, vs], 1).astype(np.float32).view(np.uint8)
+def kv_plane_encode(x: np.ndarray, scale_floor: float = 0.0) -> np.ndarray:
+    """x [T, 256] -> [T, 264] uint8 plane rows [codes(256) | fp32 LE scale g0 | g1]
+    (cpu_ops.cpp kv_plane_encode). The fork passes amax_floor = 448 *
+    dsa.fp8_kv_cache_scale_floor; `scale_floor` is that config value."""
+    codes, s = quantize_groups(x, floor=FP8_MAX * scale_floor)
+    rows = np.empty((x.shape[0], PLANE_ROW), np.uint8)
+    rows[:, :D] = codes
+    rows[:, D:] = s.astype("<f4").view(np.uint8)
     return rows
 
 
-def kv_rows_decode(rows: np.ndarray):
-    """[T, 528] -> (k, v) float32 [T, 256] (exact dequantization)."""
-    sc = np.ascontiguousarray(rows[:, 2 * D:]).view(np.float32)      # [T, 4]
-    return (dequantize_groups(rows[:, :D], sc[:, :2]),
-            dequantize_groups(rows[:, D:2 * D], sc[:, 2:]))
+def kv_plane_decode(rows: np.ndarray) -> np.ndarray:
+    """[T, 264] plane rows -> float32 [T, 256] (exact dequantization)."""
+    return dequantize_groups(rows[:, :D], kv_plane_scales(rows))
+
+
+def kv_plane_scales(rows: np.ndarray) -> np.ndarray:
+    """[T, 264] plane rows -> fp32 scales [T, 2]."""
+    return np.ascontiguousarray(rows[:, D:]).view("<f4").astype(np.float32)
+
+
+def kv_planes_encode(k: np.ndarray, v: np.ndarray, scale_floor: float = 0.0):
+    """k, v [T, 256] -> (kplane, vplane), each [T, 264] uint8."""
+    return kv_plane_encode(k, scale_floor), kv_plane_encode(v, scale_floor)
+
+
+def kv_planes_decode(kplane: np.ndarray, vplane: np.ndarray):
+    """(kplane, vplane) [T, 264] -> (k, v) float32 [T, 256]."""
+    return kv_plane_decode(kplane), kv_plane_decode(vplane)
 
 
 def layer_norm(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float = INDEXER_EPS):
@@ -321,21 +338,23 @@ def layer_plan(pattern: str, sharing: str | None):
 def dsa_core(q, kv_k, kv_v, qI, wI, kI, ln_w, ln_b, k: int = TOPK, tie: str = "low",
              bf16_index_k: bool = True, prefix=None):
     """Post-projection DSA block over a chunk of C tokens appended after `prefix`
-    (dict with rows [P,528], kI codes [P,128], kI scales [P]) -> (out [C,16,256] fp64,
+    (dict with kp/vp K/V plane rows [P,264], kc indexer codes [P,128], ks indexer scales
+    [P]) -> (out [C,16,256] fp64,
     new cache dict, idx [C,k], scores). All quantization as the fork; attention fp64."""
-    P = 0 if prefix is None else prefix["rows"].shape[0]
-    rows = kv_rows_encode(kv_k, kv_v)
+    P = 0 if prefix is None else prefix["kp"].shape[0]
+    kp, vp = kv_planes_encode(kv_k, kv_v)
     kc, ks = indexer_k_encode(kI, ln_w, ln_b, bf16=bf16_index_k)
     if prefix is not None:
-        rows = np.concatenate([prefix["rows"], rows])
+        kp = np.concatenate([prefix["kp"], kp])
+        vp = np.concatenate([prefix["vp"], vp])
         kc = np.concatenate([prefix["kc"], kc])
         ks = np.concatenate([prefix["ks"], ks])
     q8, wp = indexer_q_quant(qI, wI)
     scores = indexer_scores(q8, wp, kc, ks, P)
     idx = topk_rows(scores, P, k, tie)
-    kd, vd = kv_rows_decode(rows)
+    kd, vd = kv_planes_decode(kp, vp)
     out = sparse_mqa(q, kd, vd, idx, P)
-    return out, {"rows": rows, "kc": kc, "ks": ks}, idx, scores
+    return out, {"kp": kp, "vp": vp, "kc": kc, "ks": ks}, idx, scores
 
 
 def synth_inputs(rng, C, scale_kv=1.0):
@@ -407,13 +426,21 @@ def selftest(verbose=True):
         f"max err/bound {np.max(err / np.where(bound > 0, bound, 1)):.3f}; amax/scale in "
         f"({amax_ratio.min():.1f}, {amax_ratio.max():.1f}] subset of (224, 448]; zero group -> 0")
 
-    # 4. KV row round trip: layout + exact dequantization of the codes
+    # 4. KV plane round trip: layout (codes, then LE fp32 scales at bytes 256/260) + exact
+    #    dequantization of the codes
     k, v = x[:8], x[8:16]
-    rows = kv_rows_encode(k, v)
-    kd, vd = kv_rows_decode(rows)
-    rep("KV row [K|V|4 scales] = 528 B, decode == dequantize_groups",
-        rows.shape == (8, 528) and np.array_equal(kd, dequantize_groups(*quantize_groups(k))) and
-        np.array_equal(vd, dequantize_groups(*quantize_groups(v))), "exact")
+    kp, vp = kv_planes_encode(k, v)
+    kd, vd = kv_planes_decode(kp, vp)
+    kq, ksq = quantize_groups(k)
+    vq, vsq = quantize_groups(v)
+    lay = (np.array_equal(kp[:, :256], kq) and np.array_equal(vp[:, :256], vq) and
+           all(struct.unpack_from("<f", kp[i].tobytes(), 256 + 4 * g)[0] == ksq[i, g] and
+               struct.unpack_from("<f", vp[i].tobytes(), 256 + 4 * g)[0] == vsq[i, g]
+               for i in range(8) for g in range(2)))
+    rep("KV planes: K row, V row = [256 codes | 2 x fp32 scales] = 264 B each, decode == dequantize_groups",
+        kp.shape == (8, 264) and vp.shape == (8, 264) and PLANE_ROW == 264 and lay and
+        np.array_equal(kd, dequantize_groups(kq, ksq)) and
+        np.array_equal(vd, dequantize_groups(vq, vsq)), "exact; scales LE at bytes 256, 260")
 
     # 5. top-k vs argsort: random, heavy ties, k > n, signed zeros
     ok, ntest = True, 0
@@ -455,7 +482,7 @@ def selftest(verbose=True):
     P = synth_inputs(rng, T)
     lw, lb = synth_ln(rng)
     out, cache, idx, _ = dsa_core(**P, ln_w=lw, ln_b=lb, k=T)
-    kd, vd = kv_rows_decode(cache["rows"])
+    kd, vd = kv_planes_decode(cache["kp"], cache["vp"])
     causal = np.tril(np.ones((T, T), bool))
     dense = masked_dense_mqa(P["q"], kd, vd, causal)
     rep("topk >= T: DSA == full causal attention", np.abs(out - dense).max() < 1e-12 and

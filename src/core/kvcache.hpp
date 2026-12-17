@@ -36,12 +36,29 @@
 // identical to one append of all T rows. Tests check this at T = 1, 1024, 8192.
 //
 // =================================================================================
-// DSA main KV contract (consumed by the DSA sparse-attention child)
+// DSA main KV contract -- THE single definition. Producers and consumers:
+//   CPU reference  src/core/cpu_ops.cpp  ref::kv_plane_encode / kv_plane_decode
+//   Metal kernels  kernels/dsa/dsa_kernels.metal  dsa_kv_append, dsa_sparse_mqa{,_mma}
+//   numpy oracle   kernels/dsa/dsa_ref.py  kv_plane_encode / kv_planes_decode
+// (metal-wiring round: the kernels' former interleaved 528 B [K|V|4 scales] row was
+//  removed; they now read/write these planes directly. REPORT-metal-wiring.md section 1.)
 // =================================================================================
-//   Per DSA layer, per token: K row = kv_heads * head_dim fp8_e4m3 bytes (1 x 256),
-//   V row = same. That is 512 B/token/layer, matching docs/design-notes.md section 1.
-//   No per-token scales are stored. If the checkpoint turns out to need them, add a
-//   plane (the store supports N planes) and update CacheDims::kv_bytes_per_token.
+//   Two planes per DSA layer, K and V, each [slot][token][row_bytes] as above.
+//   One plane row (row_bytes = DsaDims::kv_plane_row_bytes() = HD + 4*HD/128):
+//       bytes [0, HD)                 fp8 e4m3fn codes, dim order
+//       bytes [HD + 4g, HD + 4g + 4)  fp32 little-endian power-of-two scale of
+//                                     group g = dims [128g, 128g+128)
+//   Real dims (HD = 256): 256 + 2*4 = 264 B per plane row, 528 B/token/layer for K+V
+//   (512 B of codes, the design-notes reading, + 16 B of scales).
+//   dequant: x[d] = fp8_e4m3_to_f32(row[d]) * scale[d / 128]
+//   encode : scale = pow2 round-up of max(amax, floor)/448, codes = RNE(x/scale)
+//            saturated to +-448 (fork sparse_mqa_fp8_cache.py; kernels bit-exact).
+//   KVCache::Config::head_dim is therefore the plane ROW BYTES, not HD: the store is
+//   byte-level and never interprets the row. Row (slot, pos) of plane P of layer l is
+//   at P_base(l) + offset(slot, pos); GPU code binds the plane buffer at the slot's
+//   byte offset (offset(slot, 0)) and indexes rows from 0 with stride row_bytes.
+//   Alignment: 264 is a multiple of 8, so the scale pair is float2-aligned and code
+//   words are uint-aligned; buffers themselves are page-aligned.
 //   Attention for queries at positions [p0, p0+n) of one forward chunk:
 //     1. append the chunk's K/V rows (and indexer keys) for this layer,
 //     2. view(layer, slot, {0, p0+n}) and attend causally (query p sees keys <= p).
@@ -53,6 +70,8 @@
 //     key   : k_heads * head_dim fp8_e4m3 bytes, head-major [k_heads][head_dim]
 //     scale : k_heads fp32, the dequant scale of each key head (one per 128 block)
 //     dequant: key_f32[h][d] = fp8_e4m3_to_f32(key[h*head_dim + d]) * scale[h]
+//   The Metal kernels (dsa_indexer_k_append / dsa_indexer_scores) take exactly these
+//   two planes as two buffers (codes [N, 128], scales [N]) -- same contract, k_heads=1.
 //   Default k_heads = 1, head_dim = 128: one shared indexer key per token. In the
 //   DeepSeek-V3.2 DSA reading, "4 indexer heads x 128" (README) means 4 *query*
 //   heads. If the checkpoint's indexer wk emits 4 key heads, set k_heads = 4.
@@ -229,7 +248,7 @@ struct KVSpan {                  // writable rows from reserve(); kernels fill i
 class KVCache {
 public:
     struct Config {
-        int n_layers = 40;       // DSA layers
+        int n_layers = 8;        // DSA layers (settled: 8, see CacheDims)
         int n_slots = 1;         // sequences (batch, plus any spare slots)
         int64_t capacity = 0;    // tokens per slot
         int kv_heads = 1;
@@ -283,7 +302,7 @@ struct IndexerSpan {
 class IndexerCache {
 public:
     struct Config {
-        int n_layers = 40;
+        int n_layers = 8;        // indexer layers (<= DSA layers; dsa.sharing)
         int n_slots = 1;
         int64_t capacity = 0;
         int k_heads = 1;

@@ -2,16 +2,19 @@
 // semantics and fork citations in REPORT-dsa.md, numpy oracle in dsa_ref.py.
 //
 // Layouts (all row-major, little-endian):
-//   main KV cache   [N, 528] bytes per token: K e4m3 x256 | V e4m3 x256 | fp32 scales
-//                   (K g0, K g1, V g0, V g1), one power-of-two scale per 128 values
-//                   (exactly the fork's fp8_ds_mla row, sparse_mqa_fp8_cache.py).
+//   main KV cache   the "DSA main KV contract" of src/core/kvcache.hpp (two planes, K and V,
+//                   one buffer each, row of token p at byte p * PLANE_ROW; row codec =
+//                   src/core/cpu_ops.cpp kv_plane_encode / kv_plane_decode, row size =
+//                   DsaDims::kv_plane_row_bytes()). Kernels index rows from 0: the engine binds
+//                   each plane at the sequence slot's byte offset. Not redefined here.
+//                   Quantization: one power-of-two scale per GROUP values, e4m3 RNE, saturating.
 //   indexer K cache codes [N, 128] e4m3 + scales [N] fp32 (the fork packs the same 132
 //                   bytes/token per 64-token page; flat arrays here).
 //   q (main)        [T, 16, 256] fp32        indexer q [T, 4, 128] fp32, weights [T, 4]
 //   scores scratch  [C, ld] fp32 for a query chunk; idx [C, K] int32 ascending, -1 padded.
 //
 // Kernels (threadgroup mapping):
-//   dsa_kv_append            grid T, 128 thr: simdgroup g = (K|V, group 0|1), lane = 4 values.
+//   dsa_kv_append            grid T, 128 thr: simdgroup g = (K|V plane, group 0|1), lane = 4 values.
 //   dsa_indexer_k_append     grid T, 32 thr: one simdgroup per token (LayerNorm + bf16 + fp8).
 //   dsa_indexer_scores_q{1,8} grid (ceil(nkeys/256), ceil(C/QB)), 256 thr: thread = one key,
 //                            QB queries' fp8 q (quantized in-kernel) in threadgroup memory.
@@ -26,7 +29,11 @@
 #include <metal_stdlib>
 using namespace metal;
 
-constant constexpr uint HQ = 16, D = 256, HI = 4, DI = 128, GROUP = 128, ROW = 528;
+constant constexpr uint HQ = 16, D = 256, HI = 4, DI = 128, GROUP = 128;
+// Bytes per token in one KV plane (K or V): D e4m3 codes, then D/GROUP fp32 scales (group g at
+// byte D + 4g). == DsaDims::kv_plane_row_bytes() (src/core/cpu_ops.hpp) = 264. Multiple of 8, so
+// float2 scale loads and uint code loads at row base are aligned.
+constant constexpr uint PLANE_ROW = D + 4 * (D / GROUP);
 
 // ------------------------------------------------------------------ fp8 e4m3fn helpers
 // decode: exact, branch-free on the exponent field; e == 0 is the subnormal m * 2^-9.
@@ -81,8 +88,9 @@ struct KVAppendParams { uint T; uint pos0; float amax_floor; };
 
 kernel void dsa_kv_append(device const float* k [[buffer(0)]],
                           device const float* v [[buffer(1)]],
-                          device uchar* cache [[buffer(2)]],
-                          constant KVAppendParams& p [[buffer(3)]],
+                          device uchar* kcache [[buffer(2)]],
+                          device uchar* vcache [[buffer(3)]],
+                          constant KVAppendParams& p [[buffer(4)]],
                           uint t [[threadgroup_position_in_grid]],
                           uint sg [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
@@ -91,9 +99,9 @@ kernel void dsa_kv_append(device const float* k [[buffer(0)]],
     const float4 x = *(device const float4*)((part ? v : k) + t * D + g * GROUP + lane * 4);
     const float s = pow2_scale(simd_max(max4abs(x)), p.amax_floor);
     const float qs = pow2_inv(s);
-    device uchar* row = cache + ulong(p.pos0 + t) * ROW;
-    *(device uint*)(row + part * D + g * GROUP + lane * 4) = fp8_pack4(clamp(x * qs, -448.0f, 448.0f));
-    if (lane == 0) *(device float*)(row + 2 * D + 4 * (part * 2 + g)) = s;
+    device uchar* row = (part ? vcache : kcache) + ulong(p.pos0 + t) * PLANE_ROW;
+    *(device uint*)(row + g * GROUP + lane * 4) = fp8_pack4(clamp(x * qs, -448.0f, 448.0f));
+    if (lane == 0) *(device float*)(row + D + 4 * g) = s;
 }
 
 struct IKAppendParams { uint T; uint pos0; float eps; float amax_floor; uint bf16; uint norm; };
@@ -322,11 +330,12 @@ inline int slot_pos(uint j, uint j1, uint tabs, bool dense, device const int* ir
 }
 
 kernel void dsa_sparse_mqa(device const float* q [[buffer(0)]],
-                           device const uchar* cache [[buffer(1)]],
-                           device const int* idx [[buffer(2)]],
-                           device float* o_part [[buffer(3)]],
-                           device float* lse_part [[buffer(4)]],
-                           constant MQAParams& p [[buffer(5)]],
+                           device const uchar* kcache [[buffer(1)]],
+                           device const uchar* vcache [[buffer(2)]],
+                           device const int* idx [[buffer(3)]],
+                           device float* o_part [[buffer(4)]],
+                           device float* lse_part [[buffer(5)]],
+                           constant MQAParams& p [[buffer(6)]],
                            uint2 tg [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]],
                            uint h [[simdgroup_index_in_threadgroup]],
@@ -357,12 +366,12 @@ kernel void dsa_sparse_mqa(device const float* q [[buffer(0)]],
         for (uint u = tid; u < TK * (D / 4); u += 512) {
             const uint j = u & (TK - 1), w = u >> 4;                  // K: key-fastest
             const int ps = slot_pos(jt + j, j1, tabs, dense, irow);
-            const uint kw = ps >= 0 ? *(device const uint*)(cache + ulong(ps) * ROW + 4 * w) : 0u;
+            const uint kw = ps >= 0 ? *(device const uint*)(kcache + ulong(ps) * PLANE_ROW + 4 * w) : 0u;
             threadgroup half* kd = Kt + (4 * w) * TK + j + (w >= 32 ? TK : 0);
             for (uint b = 0; b < 4; ++b) kd[b * TK] = fp8_to_half_div256((kw >> (8 * b)) & 0xFFu);
             const uint jv = u >> 6, wv = u & 63u;                     // V: dim-fastest
             const int pv = slot_pos(jt + jv, j1, tabs, dense, irow);
-            const uint vw = pv >= 0 ? *(device const uint*)(cache + ulong(pv) * ROW + D + 4 * wv) : 0u;
+            const uint vw = pv >= 0 ? *(device const uint*)(vcache + ulong(pv) * PLANE_ROW + 4 * wv) : 0u;
             threadgroup half* vd = Vs + jv * D + 4 * wv;
             for (uint b = 0; b < 4; ++b) vd[b] = fp8_to_half_div256((vw >> (8 * b)) & 0xFFu);
         }
@@ -377,9 +386,8 @@ kernel void dsa_sparse_mqa(device const float* q [[buffer(0)]],
                 part = fma(simd_shuffle(qv[i], ushort(hi | dd)), float(kcol[(8 * dd + i) * TK]), part);
         float ksc = 0.0f, vsc = 0.0f;
         if (ps >= 0) {
-            device const float* sc = (device const float*)(cache + ulong(ps) * ROW + 2 * D);
-            ksc = sc[g] * 256.0f;
-            vsc = sc[2 + g] * 256.0f;
+            ksc = ((device const float*)(kcache + ulong(ps) * PLANE_ROW + D))[g] * 256.0f;
+            vsc = ((device const float*)(vcache + ulong(ps) * PLANE_ROW + D))[g] * 256.0f;
         }
         float s = part * ksc;
         s += simd_shuffle_xor(s, ushort(16));
@@ -425,11 +433,12 @@ constant constexpr uint TM = 16;            // keys per tile
 constant constexpr uint KSTR = D + 8;       // padded tile row stride (halfs)
 
 kernel void dsa_sparse_mqa_mma(device const float* q [[buffer(0)]],
-                               device const uchar* cache [[buffer(1)]],
-                               device const int* idx [[buffer(2)]],
-                               device float* o_part [[buffer(3)]],
-                               device float* lse_part [[buffer(4)]],
-                               constant MQAParams& p [[buffer(5)]],
+                               device const uchar* kcache [[buffer(1)]],
+                               device const uchar* vcache [[buffer(2)]],
+                               device const int* idx [[buffer(3)]],
+                               device float* o_part [[buffer(4)]],
+                               device float* lse_part [[buffer(5)]],
+                               constant MQAParams& p [[buffer(6)]],
                                uint2 tg [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]],
                                uint sg [[simdgroup_index_in_threadgroup]],
@@ -468,9 +477,10 @@ kernel void dsa_sparse_mqa_mma(device const float* q [[buffer(0)]],
         if (tid < TM) {
             const int ps = slot_pos(jt + tid, j1, tabs, dense, irow);
             tpos[tid] = ps;
-            const float4 sc = ps >= 0 ? *(device const float4*)(cache + ulong(ps) * ROW + 2 * D) : float4(0);
-            ksc[tid][0] = sc.x * 256.0f; ksc[tid][1] = sc.y * 256.0f;
-            vsc[tid][0] = sc.z * 256.0f; vsc[tid][1] = sc.w * 256.0f;
+            const float2 ks2 = ps >= 0 ? *(device const float2*)(kcache + ulong(ps) * PLANE_ROW + D) : float2(0);
+            const float2 vs2 = ps >= 0 ? *(device const float2*)(vcache + ulong(ps) * PLANE_ROW + D) : float2(0);
+            ksc[tid][0] = ks2.x * 256.0f; ksc[tid][1] = ks2.y * 256.0f;
+            vsc[tid][0] = vs2.x * 256.0f; vsc[tid][1] = vs2.y * 256.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint u = tid; u < TM * (D / 4); u += 128) {
@@ -478,9 +488,8 @@ kernel void dsa_sparse_mqa_mma(device const float* q [[buffer(0)]],
             const int ps = tpos[j];
             uint kw = 0u, vw = 0u;
             if (ps >= 0) {
-                device const uchar* rw = cache + ulong(ps) * ROW;
-                kw = *(device const uint*)(rw + 4 * w);
-                vw = *(device const uint*)(rw + D + 4 * w);
+                kw = *(device const uint*)(kcache + ulong(ps) * PLANE_ROW + 4 * w);
+                vw = *(device const uint*)(vcache + ulong(ps) * PLANE_ROW + 4 * w);
             }
             threadgroup half* kd = Kt + j * KSTR + 4 * w;
             threadgroup half* vd = Vt + j * KSTR + 4 * w;
