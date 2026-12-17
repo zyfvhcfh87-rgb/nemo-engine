@@ -163,7 +163,7 @@ def convert(src: Path, out: Path, shard_limit: int | None = None):
                 expert_cur[gkey] = pos
                 manifest["expert_ranges"].setdefault(str(lay), {})[str(ex)] = {"off": pos, "n": 0}
             rng = manifest["expert_ranges"][str(lay)][str(ex)]
-            rng["n"] = cursor["experts"] - pos
+            rng["n"] = cursor["experts"] - expert_cur[gkey]
 
     total = len(dense) + len(experts)
     for i, t in enumerate(dense + experts, 1):
