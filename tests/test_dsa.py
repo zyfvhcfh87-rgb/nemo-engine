@@ -31,6 +31,8 @@ REL_TOL = 1e-5
 HQ, D, HI, DI, ROW = ref.HQ, ref.D, ref.HI, ref.DI, ref.ROW_BYTES
 LOG2E = 1.4426950408889634
 SM_LOG2 = np.float32(ref.SM_SCALE * LOG2E)
+MQA_THREADS = {"dsa_sparse_mqa": 512, "dsa_sparse_mqa_mma": 128}
+MQA_DEFAULT = "dsa_sparse_mqa_mma"
 
 results = []   # (name, ok, detail)
 timings = []   # (label, info)
@@ -134,8 +136,9 @@ class Plan:
     def topk(self, bsc, bidx, C, pos0, ld, K):
         self.step("dsa_topk", (C, 1, 1), (1024, 1, 1), [bsc, bidx], struct.pack("<4I", C, pos0, ld, K))
 
-    def mqa(self, bq, bcache, bidx, bo, blse, T, pos0, K, nsplit=1, dense=False):
-        self.step("dsa_sparse_mqa", (nsplit, T, 1), (512, 1, 1), [bq, bcache, bidx, bo, blse],
+    def mqa(self, bq, bcache, bidx, bo, blse, T, pos0, K, nsplit=1, dense=False, kernel=None):
+        kernel = kernel or MQA_DEFAULT
+        self.step(kernel, (nsplit, T, 1), (MQA_THREADS[kernel], 1, 1), [bq, bcache, bidx, bo, blse],
                   struct.pack("<5If", T, pos0, K, nsplit, int(dense), SM_LOG2))
 
     def merge(self, bo, blse, bout, T, nsplit):
@@ -161,7 +164,7 @@ def rel(a, b):
 
 
 # --------------------------------------------------------------------------- metal wrappers
-def m_attention(q, rows, idx, pos0, nsplit=1, dense=False, K=None):
+def m_attention(q, rows, idx, pos0, nsplit=1, dense=False, K=None, kernel=None):
     T = q.shape[0]
     K = K or (idx.shape[1] if idx is not None else 1)
     idx = np.zeros((T, K), np.int32) if idx is None else idx.astype(np.int32)
@@ -169,12 +172,12 @@ def m_attention(q, rows, idx, pos0, nsplit=1, dense=False, K=None):
     bq, bc, bi = P.inp(q.astype(np.float32)), P.inp(rows), P.inp(idx)
     if nsplit == 1:
         bo, bl = P.out(T * HQ * D * 4), P.out(T * HQ * 4)
-        P.mqa(bq, bc, bi, bo, bl, T, pos0, K, 1, dense)
+        P.mqa(bq, bc, bi, bo, bl, T, pos0, K, 1, dense, kernel)
         r = P.run()
         return f32(r[bo]).reshape(T, HQ, D), f32(r[bl]).reshape(T, HQ)
     bo, bl = P.scratch(T * nsplit * HQ * D * 4), P.scratch(T * nsplit * HQ * 4)
     bout = P.out(T * HQ * D * 4)
-    P.mqa(bq, bc, bi, bo, bl, T, pos0, K, nsplit, dense)
+    P.mqa(bq, bc, bi, bo, bl, T, pos0, K, nsplit, dense, kernel)
     P.merge(bo, bl, bout, T, nsplit)
     return f32(P.run()[bout]).reshape(T, HQ, D), None
 
@@ -400,30 +403,35 @@ def test_attention(rng):
         idx[c, :m] = np.sort(rng.choice(pos0 + c + 1, m, replace=False))
     idx[0, :] = -1                                           # empty selection -> 0
     exp = ref.masked_dense_mqa(q, kd, vd, ref.idx_to_mask(idx, N))
-    for ns in (1, 4, 16):
-        o, _ = m_attention(q, rows, idx, pos0, nsplit=ns)
-        check(f"sparse MQA (fp8 K/V gathered + decoded) == dense attention masked to the "
-              f"selected set, nsplit={ns}", rel(o, exp) < REL_TOL and np.all(o[0] == 0),
-              f"C={C}, N={N}, |sel| 1..{K}, one empty row; max|d|/max|ref| {rel(o, exp):.2e}")
-    # -1 holes and out-of-causal-range entries anywhere in the list are skipped
-    idx2 = idx.copy()
+    idx2 = idx.copy()                                        # -1 holes + out-of-range entries
     idx2[:, 3::7] = -1
     idx2[:, 5::11] = N + 5
     idx2[5, 0] = pos0 + 5 + 1                                # just beyond the causal limit
     exp2 = ref.masked_dense_mqa(q, kd, vd, ref.idx_to_mask(np.where(idx2 > pos0 + np.arange(C)[:, None], -1, idx2), N))
-    o2, _ = m_attention(q, rows, idx2, pos0)
-    check("sparse MQA skips -1 holes and out-of-range (> t) indices", rel(o2, exp2) < REL_TOL,
-          f"max|d|/max|ref| {rel(o2, exp2):.2e}")
-    # bit-exact: explicit selection of every visible key == dense mode
     full = np.full((C, N), -1, np.int32)
     for c in range(C):
         full[c, :pos0 + c + 1] = np.arange(pos0 + c + 1)
-    for ns in (1, 16):
-        o_sp, _ = m_attention(q, rows, full, pos0, nsplit=ns)
-        o_dn, _ = m_attention(q, rows, None, pos0, nsplit=ns, dense=True, K=1)
-        check(f"selection = all visible keys: sparse kernel == dense causal kernel bit-for-bit "
-              f"(nsplit={ns})", np.array_equal(o_sp.view(np.uint32), o_dn.view(np.uint32)),
-              f"and vs fp64 causal reference {rel(o_dn, ref.masked_dense_mqa(q, kd, vd, full >= 0)):.2e}")
+    outs = {}
+    for kern in ("dsa_sparse_mqa", "dsa_sparse_mqa_mma"):
+        tag = "scalar" if kern == "dsa_sparse_mqa" else "MMA"
+        for ns in (1, 4, 16):
+            o, _ = m_attention(q, rows, idx, pos0, nsplit=ns, kernel=kern)
+            outs[(kern, ns)] = o
+            check(f"[{tag}] sparse MQA (fp8 K/V gathered + decoded) == dense attention masked to "
+                  f"the selected set, nsplit={ns}", rel(o, exp) < REL_TOL and np.all(o[0] == 0),
+                  f"C={C}, N={N}, |sel| 1..{K}, one empty row; max|d|/max|ref| {rel(o, exp):.2e}")
+        o2, _ = m_attention(q, rows, idx2, pos0, kernel=kern)
+        check(f"[{tag}] sparse MQA skips -1 holes and out-of-range (> t) indices",
+              rel(o2, exp2) < REL_TOL, f"max|d|/max|ref| {rel(o2, exp2):.2e}")
+        for ns in (1, 16):                                   # bit-exact: all visible == dense mode
+            o_sp, _ = m_attention(q, rows, full, pos0, nsplit=ns, kernel=kern)
+            o_dn, _ = m_attention(q, rows, None, pos0, nsplit=ns, dense=True, K=1, kernel=kern)
+            check(f"[{tag}] selection = all visible keys: sparse path == dense causal path "
+                  f"bit-for-bit (nsplit={ns})", np.array_equal(o_sp.view(np.uint32), o_dn.view(np.uint32)),
+                  f"and vs fp64 causal reference {rel(o_dn, ref.masked_dense_mqa(q, kd, vd, full >= 0)):.2e}")
+    d = rel(outs[("dsa_sparse_mqa_mma", 1)], outs[("dsa_sparse_mqa", 1)])
+    check("MMA kernel vs scalar kernel (two independent implementations)", d < REL_TOL,
+          f"max|d|/max|ref| {d:.2e}")
 
 
 def test_pipeline(rng):
@@ -514,7 +522,7 @@ def bench(rng, Ts):
         for C, label in ((1, "decode"), (64, "prefill64")):
             pos0 = N - C
             Pn = ref.synth_inputs(rng, C)
-            nsplit = 32 if C == 1 else 8          # best of the sweep in REPORT-dsa.md
+            nsplit = 32 if C == 1 else 4          # best of the sweep in REPORT-dsa.md
             P = Plan()
             bq = P.inp(Pn["q"])
             bk, bv, bqi, bwi, bki = (P.inp(Pn[x]) for x in ("kv_k", "kv_v", "qI", "wI", "kI"))
@@ -537,6 +545,19 @@ def bench(rng, Ts):
                       label=f"DSA layer {label} T={N} (C={C} at pos {pos0}, nsplit={nsplit})")
             check(f"timing run DSA layer {label} T={N}: output finite", np.isfinite(f32(r[bo])).all(),
                   f"{C} x 16 x 256")
+        # attention kernels alone, scalar vs MMA, on a random 2048-of-N selection
+        for C, ns in ((1, 32), (64, 4)):
+            q = rng.standard_normal((C, HQ, D)).astype(np.float32)
+            idx = np.stack([np.sort(rng.choice(N - C + c + 1, ref.TOPK, replace=False))
+                            for c in range(C)]).astype(np.int32)
+            for kern in ("dsa_sparse_mqa", "dsa_sparse_mqa_mma"):
+                P = Plan()
+                bq, brows, bi = P.inp(q), P.inp(rows), P.inp(idx)
+                bo1, bl = P.scratch(C * ns * HQ * D * 4), P.scratch(C * ns * HQ * 4)
+                bo = P.out(C * HQ * D * 4)
+                P.mqa(bq, brows, bi, bo1, bl, C, N - C, ref.TOPK, ns, kernel=kern)
+                P.merge(bo1, bl, bo, C, ns)
+                P.run(iters=30, label=f"attention only {kern} C={C} T={N} nsplit={ns}")
         # dense causal decode over all N keys (reference cost of attending without selection)
         Pn = ref.synth_inputs(rng, 1)
         for ns in (32, 128):
