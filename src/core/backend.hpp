@@ -85,14 +85,17 @@ struct BackendOptions {
     // (plain decode gets the faster kernel too -- same bits); 0 = off.
     int sw_dense_min = 2;
     static constexpr int kSwDenseMaxN = 8;
-    // Metal: int8 / wide-FP8 projections of n >= mma_dense_min tokens (prefill chunks) run on the
-    // GPU tensor units (kernels/backend/mma_kernels.metal, prefill-mma round): 64-token x 64-row
-    // tiles, X rounded to fp16, W dequantized to fp16 (int8) / bf16 (fp8, exact), f32 accumulate.
-    // One weight read per 64 tokens instead of per 8. Not bitwise the per-token kernels (~3e-4
-    // rel-L2 per projection); a token's result does not depend on the other tokens of its chunk.
-    // 0 = off (every n uses the kernels above). Needs Metal 4 (MetalPerformancePrimitives);
-    // without it the backend silently keeps the kernels above.
+    // Metal: int8 / wide-FP8 / wide-BF16 projections of n >= mma_dense_min tokens (prefill chunks)
+    // run on the GPU tensor units (kernels/backend/mma_kernels.metal, prefill-mma round): 64-token
+    // x 64-row tiles, W dequantized to fp16 (int8) / bf16 (fp8, bf16: exact), f32 accumulate.
+    // X rounded to fp16 for int8 / FP8 (~3e-4 rel-L2 per projection vs the per-token kernels);
+    // BF16 (the router gates) always, and int8 / FP8 with mma_dense_xs, carry X as fp16 hi + lo
+    // (~f32-class, twice the tensor work). One weight read per 64 tokens instead of per 8. Not
+    // bitwise the per-token kernels; a token's result does not depend on the other tokens of
+    // its chunk. 0 = off (every n uses the kernels above). Needs Metal 4
+    // (MetalPerformancePrimitives); without it the backend silently keeps the kernels above.
     int mma_dense_min = 16;
+    bool mma_dense_xs = false;
 };
 
 // Projected GDP inputs of n tokens (see layouts above).

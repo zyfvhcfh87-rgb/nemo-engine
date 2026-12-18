@@ -11,7 +11,7 @@
 //                                       int8 / fp8 dense projections), ffn_act
 //   kernels/backend/glue_kernels.metal  wide_read_norm, wide_write, rmsnorm_rows, layer_norm_rows,
 //                                       vec_add, moe_combine
-//   kernels/backend/mma_kernels.metal   dense_mma_{i8,fp8}, dense_mma_reduce{,4} (prefill projections
+//   kernels/backend/mma_kernels.metal   dense_mma_{i8,fp8}{,_xs}, dense_mma_bf16_xs, dense_mma_reduce{,4} (prefill projections
 //                                       on the tensor units; Metal 4 language, optional: compiled
 //                                       only when the device supports it, else never routed to)
 //
@@ -304,11 +304,14 @@ public:
         // The wide kernels' TB = 8 pass is bitwise their TB = 1 pass (test_metal_equiv), so
         // chunked prefill == token-by-token holds on every route.
         const bool al16 = w.off % 16 == 0 && x.off % 16 == 0;
-        // Prefill-sized n (>= mma_dense_min): tensor-unit tiles (mma_kernels.metal), int8 and
-        // wide FP8 only (BF16 -- the router gates -- keeps the exact f32 path below).
-        if (mma_ok_ && opt_.mma_dense_min > 0 && n >= opt_.mma_dense_min && (i8 || (f8 && W.wide)) && al16 &&
-            W.cols % int(kMmaK) == 0 && (W.cols / W.s_cols) % 16 == 0) {
-            mma_matmul(c, i8, w, sc, x, y, p);
+        // Prefill-sized n (>= mma_dense_min): tensor-unit tiles (mma_kernels.metal) for int8,
+        // wide FP8 and wide BF16 (the router gates; x as fp16 hi + lo, ~f32-class products).
+        const bool bf = W.dt == ref::WDType::BF16;
+        if (mma_ok_ && opt_.mma_dense_min > 0 && n >= opt_.mma_dense_min && (i8 || (W.wide && (f8 || bf))) && al16 &&
+            W.cols % int(kMmaK) == 0 && (bf || (W.cols / W.s_cols) % 16 == 0)) {
+            const bool xs = opt_.mma_dense_xs;
+            mma_matmul(c, bf ? "dense_mma_bf16_xs" : i8 ? (xs ? "dense_mma_i8_xs" : "dense_mma_i8") : (xs ? "dense_mma_fp8_xs" : "dense_mma_fp8"), w, sc, x, y,
+                       bf ? DenseParams{p.rows, p.cols, p.n, 1, 1} : p);
             return;
         }
         const bool wide = (i8 && al16) ||
@@ -330,7 +333,6 @@ public:
             // in n up to TB = 4 (probe: tools/dense_sw_probe.mm). BF16 one row per simdgroup,
             // FP8 two (more bytes in flight per lane; probe-best). n > 4: ceil(n / 4) passes.
             TB = n == 1 ? 1 : n == 2 ? 2 : 4;
-            const bool bf = W.dt == ref::WDType::BF16;
             static const char* const kBf[] = {"dense_matmul_bf16_sw1r1", "dense_matmul_bf16_sw2r1", "dense_matmul_bf16_sw4r1"};
             static const char* const kF8[] = {"dense_matmul_fp8_sw1r2", "dense_matmul_fp8_sw2r2", "dense_matmul_fp8_sw4r2"};
             const int ti = TB == 1 ? 0 : TB == 2 ? 1 : 2;
@@ -738,10 +740,12 @@ private:
 
     // Tensor-unit projection (mma_kernels.metal): one 64 x 64 output tile per threadgroup.
     // Split K when the row tiles alone would leave the GPU idle (fewer than 128 threadgroups,
-    // e.g. 3072 rows = 48 tiles): partial planes in scratch + an in-order reduce. The split
-    // depends on the weight shape only, never on n, so a token's result is independent of how
-    // many tokens share its call (chunk-size invariance within this route).
-    void mma_matmul(Call& c, bool i8, const Arg& w, const Arg& sc, const Arg& x, const Arg& y, const DenseParams& p) {
+    // e.g. 3072 rows = 48 tiles): partial planes + an in-order reduce. The split depends on the
+    // weight shape only, never on n, so a token's result is independent of how many tokens
+    // share its call (chunk-size invariance within this route). The partial planes live in one
+    // private buffer reused by every call (serial encoder + tracked hazards order the reuse),
+    // so a deferred prefill chunk does not pile them up in the staging memory.
+    void mma_matmul(Call& c, const char* k, const Arg& w, const Arg& sc, const Arg& x, const Arg& y, const DenseParams& p) {
         const uint32_t tiles = (p.rows + kMmaTN - 1) / kMmaTN;
         uint32_t splits = 1;
         while (splits < kMmaMaxSplit && tiles * splits < 128 && (p.cols / (2 * splits)) % kMmaK == 0 &&
@@ -749,14 +753,19 @@ private:
             splits *= 2;
         const MmaParams mp{p.rows, p.cols, p.n, p.s_rows, p.s_cols, p.cols / splits};
         const MTLSize grid = MTLSizeMake(tiles, (p.n + kMmaTM - 1) / kMmaTM, splits);
-        const char* k = i8 ? "dense_mma_i8" : "dense_mma_fp8";
         if (splits == 1) {
             c.run([&](id<MTLComputeCommandEncoder> e) { dispatch(e, k, {w, sc, x, y}, &mp, sizeof mp, grid, MTLSizeMake(128, 1, 1)); });
             return;
         }
-        const size_t count = size_t(p.n) * size_t(p.rows);
-        const Arg part = c.scratch(count * splits * 4);
-        const bool v4 = count % 4 == 0 && y.off % 16 == 0 && part.off % 16 == 0;
+        const size_t count = size_t(p.n) * size_t(p.rows), bytes = count * splits * 4;
+        if (!mma_part_ || mma_part_.length < bytes) {
+            size_t cap = mma_part_ ? size_t(mma_part_.length) : size_t(1) << 24;
+            while (cap < bytes) cap *= 2;
+            mma_part_ = [dev_ newBufferWithLength:cap options:MTLResourceStorageModePrivate];   // old one: retained by queued work
+            if (!mma_part_) fail("mma partial buffer allocation failed");
+        }
+        const Arg part{mma_part_, 0};
+        const bool v4 = count % 4 == 0 && y.off % 16 == 0;
         const MmaReduceParams rp{u32(int64_t(v4 ? count / 4 : count)), splits};
         c.run([&](id<MTLComputeCommandEncoder> e) {
             dispatch(e, k, {w, sc, x, part}, &mp, sizeof mp, grid, MTLSizeMake(128, 1, 1));
@@ -779,7 +788,8 @@ private:
             id<MTLLibrary> lib = [dev_ newLibraryWithSource:src options:opts error:&err];
             if (!lib) return false;
             std::unordered_map<std::string, id<MTLComputePipelineState>> ps;
-            for (const char* k : {"dense_mma_i8", "dense_mma_fp8", "dense_mma_reduce4", "dense_mma_reduce"}) {
+            for (const char* k : {"dense_mma_i8", "dense_mma_fp8", "dense_mma_i8_xs", "dense_mma_fp8_xs", "dense_mma_bf16_xs",
+                                  "dense_mma_reduce4", "dense_mma_reduce"}) {
                 id<MTLFunction> fn = [lib newFunctionWithName:@(k)];
                 if (!fn) return false;
                 id<MTLComputePipelineState> s = [dev_ newComputePipelineStateWithFunction:fn error:&err];
@@ -936,6 +946,7 @@ private:
 
     BackendOptions opt_;
     bool mma_ok_ = false;   // mma_kernels.metal compiled (Metal 4 device + MetalPerformancePrimitives)
+    id<MTLBuffer> mma_part_ = nil;   // split-K partial planes (mma_matmul)
     id<MTLDevice> dev_ = nil;
     id<MTLCommandQueue> q_ = nil;
     size_t page_ = 16384;

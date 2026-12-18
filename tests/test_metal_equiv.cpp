@@ -1898,7 +1898,7 @@ static void test_dense_model() {
 }
 
 // =====================================================================================
-// 4d. prefill-mma round (REPORT-prefill-mma.md): int8 / wide-FP8 projections of n >= 16 tokens
+// 4d. prefill-mma round (REPORT-prefill-mma.md): int8 / wide-FP8 / wide-BF16 projections of n >= 16 tokens
 //     on the tensor units (kernels/backend/mma_kernels.metal)
 // =====================================================================================
 static void test_dense_mma() {
@@ -1910,14 +1910,17 @@ static void test_dense_mma() {
         keep.push_back(std::make_unique<Pages>(bytes));
         return *keep.back();
     };
-    BackendOptions off = metal_opts();
+    BackendOptions off = metal_opts(), xso = metal_opts();
     off.mma_dense_min = 0;
-    auto mma = make_backend(BackendKind::Metal, metal_opts()), tb = make_backend(BackendKind::Metal, off);
+    xso.mma_dense_xs = true;
+    auto mma = make_backend(BackendKind::Metal, metal_opts()), tb = make_backend(BackendKind::Metal, off),
+         mxs = make_backend(BackendKind::Metal, xso);
     if (mma->mma_dense_min() == 0) {   // no Metal 4 / MetalPerformancePrimitives: the route is off
         std::printf("    SKIP: tensor-unit route unavailable on this device / OS (kernels never routed to)\n");
         return;
     }
     CHECK(mma->mma_dense_min() == 16 && tb->mma_dense_min() == 0);
+    const auto bes = {mma.get(), tb.get(), mxs.get()};
     Gauss G(4242);
     auto run = [](Backend& be, const ref::DenseW& W, const float* X, int n) {
         std::vector<float> Y(size_t(n) * size_t(W.rows), 7.f);
@@ -1925,22 +1928,31 @@ static void test_dense_mma() {
         return Y;
     };
     // The kernel's math, in double: X and W rounded exactly as the kernel rounds them
-    // (x -> fp16; int8: fp16(code * scale); fp8: e4m3 * scale, exact in bf16), exact products.
-    auto ref_mm = [](const ref::DenseW& W, const float* X, int n) {
+    // (x -> fp16, or exact for the hi + lo kernels; int8: fp16(code * scale); fp8: e4m3 * scale,
+    // exact in bf16; bf16: exact), exact products.
+    auto ref_mm = [](const ref::DenseW& W, const float* X, int n, bool x_exact) {
         const int R = W.rows, C = W.cols, bm = R / W.s_rows, bn = C / W.s_cols;
         std::vector<double> wq(size_t(R) * size_t(C));
         for (int r = 0; r < R; ++r)
             for (int c = 0; c < C; ++c) {
                 const size_t i = size_t(r) * size_t(C) + size_t(c);
+                if (W.dt == ref::WDType::BF16) {
+                    uint16_t h;
+                    std::memcpy(&h, W.p + 2 * i, 2);
+                    wq[i] = double(ref::bf16_to_f32(h));
+                    continue;
+                }
                 const float s = W.scale[size_t(r / bm) * size_t(W.s_cols) + size_t(c / bn)];
                 wq[i] = W.dt == ref::WDType::I8 ? double(_Float16(float(int8_t(W.p[i])) * s))
                                                 : double(ref::fp8_e4m3_decode(W.p[i])) * double(s);
             }
+        std::vector<double> xq(size_t(n) * size_t(C));
+        for (size_t i = 0; i < xq.size(); ++i) xq[i] = x_exact ? double(X[i]) : double(_Float16(X[i]));
         std::vector<float> Y(size_t(n) * size_t(R));
         for (int t = 0; t < n; ++t)
             for (int r = 0; r < R; ++r) {
                 double a = 0;
-                for (int c = 0; c < C; ++c) a += double(_Float16(X[size_t(t) * C + size_t(c)])) * wq[size_t(r) * C + size_t(c)];
+                for (int c = 0; c < C; ++c) a += xq[size_t(t) * C + size_t(c)] * wq[size_t(r) * C + size_t(c)];
                 Y[size_t(t) * R + size_t(r)] = float(a);
             }
         return Y;
@@ -1948,14 +1960,15 @@ static void test_dense_mma() {
     struct Case { int R, C; };
     // row tails (4, 72, 100, 136), split K (1 to 8 planes: rows / 64 tiles < 128), K = 96 / 256 / 768 / 3072
     const std::vector<Case> cases = {{4, 256}, {72, 3072}, {100, 768}, {136, 96}, {1536, 3072}, {8320, 256}};
-    Err e_ref, e_tb;
+    // fp16-x kernels; hi + lo x with exact W (fp8 with mma_dense_xs, bf16); hi + lo x, int8 W
+    Err e_ref, e_tb, x_ref, x_tb, i_ref, i_tb;
     int det = 0, indep = 0, ncase = 0;
     for (const Case& cs : cases) {
         const int R = cs.R, C = cs.C;
         Pages &wp = pages(size_t(R) * C), &qp = pages(size_t(R) * size_t(C / 32) * 4), &xp = pages(size_t(129) * C * 4),
               &bp = pages(size_t(R) * C * 2);
         for (Pages* pg : {&wp, &qp, &xp, &bp})
-            for (Backend* b : {mma.get(), tb.get()}) b->register_region(pg->p, pg->n);
+            for (Backend* b : bes) b->register_region(pg->p, pg->n);
         float* X = reinterpret_cast<float*>(xp.p);
         const std::vector<float> xv = G.vec(size_t(129) * C);
         std::copy(xv.begin(), xv.end(), X);
@@ -1969,7 +1982,7 @@ static void test_dense_mma() {
         // fp8 (1, 32) blocks / per-row / one per-tensor scale, codes from the same random weights
         Pages &fp = pages(size_t(R) * C), &fs = pages(size_t(R) * size_t(C / 32) * 4);
         for (Pages* pg : {&fp, &fs})
-            for (Backend* b : {mma.get(), tb.get()}) b->register_region(pg->p, pg->n);
+            for (Backend* b : bes) b->register_region(pg->p, pg->n);
         float* fsc = reinterpret_cast<float*>(fs.p);
         for (int r = 0; r < R; ++r)
             for (int b = 0; b < C / 32; ++b) {
@@ -1981,14 +1994,24 @@ static void test_dense_mma() {
         for (int r = 0; r < R; ++r) srow[size_t(r)] = std::ldexp(1.f, -10 + r % 6);
         const std::vector<ref::DenseW> Ws = {Wi, {fp.p, ref::WDType::F8E4M3, R, C, fsc, R, C / 32, true},
                                              {fp.p, ref::WDType::F8E4M3, R, C, srow.data(), R, 1, true},
-                                             {fp.p, ref::WDType::F8E4M3, R, C, sten.data(), 1, 1, true}};
+                                             {fp.p, ref::WDType::F8E4M3, R, C, sten.data(), 1, 1, true},
+                                             {bp.p, ref::WDType::BF16, R, C, nullptr, 1, 1, true}};
         for (const ref::DenseW& W : Ws)
             for (int n : {16, 37, 64, 129}) {
                 if (R * C > 3000000 && n != 64) continue;   // big shapes: one n (the reference is O(n R C))
-                const std::vector<float> ym = run(*mma, W, X, n);
+                const bool bf = W.dt == ref::WDType::BF16;
+                const std::vector<float> ym = run(*mma, W, X, n), yt = run(*tb, W, X, n), yr = ref_mm(W, X, n, true);
                 ++ncase;
-                e_ref.merge(cmp(ym, ref_mm(W, X, n)));
-                e_tb.merge(cmp(ym, run(*tb, W, X, n)));
+                if (bf) {   // always hi + lo
+                    x_ref.merge(cmp(ym, yr));
+                    x_tb.merge(cmp(ym, yt));
+                } else {
+                    e_ref.merge(cmp(ym, ref_mm(W, X, n, false)));
+                    e_tb.merge(cmp(ym, yt));
+                    const std::vector<float> yx = run(*mxs, W, X, n);
+                    (W.dt == ref::WDType::I8 ? i_ref : x_ref).merge(cmp(yx, yr));
+                    (W.dt == ref::WDType::I8 ? i_tb : x_tb).merge(cmp(yx, yt));
+                }
                 det += ym == run(*mma, W, X, n);
                 // a token's output does not depend on the other tokens of the call: rows 0..n-9 of
                 // an (n - 8)-token call == the first rows here; tokens 8.. of a call starting at X + 8
@@ -2001,17 +2024,26 @@ static void test_dense_mma() {
     }
     // vs the double reference: f32 accumulation only (no tolerance for any coarser arithmetic);
     // vs the f32 TB kernels: the fp16 rounding of x (and of int8 * scale) -- ~3e-4 rel-L2.
+    // hi + lo x: vs the exact-x reference the same f32 budget; vs TB: exact W (fp8, bf16) f32-class
+    // (two f32 summation orders), int8 keeps the fp16 rounding of code * scale.
     CHECK(e_ref.max_rel < 1e-4 && e_ref.l2 < 1e-5 && e_tb.l2 < 1e-3 && det == ncase && indep == ncase);
-    std::printf("    mma [rows 4..8320 x cols 96..3072, tails, split K 1..8] int8 + fp8 (3 scale layouts), n in {16,37,64,129}: "
-                "%d cases\n      vs exact-rounding f64 reference: max rel %.1e rel-L2 %.1e (f32 accumulation); vs f32 TB kernels: "
-                "max rel %.1e rel-L2 %.1e;\n      repeat bitwise %d/%d; token independent of call composition %d/%d\n",
-                ncase, e_ref.max_rel, e_ref.l2, e_tb.max_rel, e_tb.l2, det, ncase, indep, ncase);
-    // routing: n < 16, an unaligned X, BF16 and non-wide FP8 never take the route (bitwise the TB path)
+    CHECK(x_ref.max_rel < 1e-4 && x_ref.l2 < 1e-5 && x_tb.l2 < 1e-5 && i_ref.max_rel < 1e-4 && i_ref.l2 < 1e-5 &&
+          i_tb.l2 < 1e-3);
+    std::printf("    mma [rows 4..8320 x cols 96..3072, tails, split K 1..8] int8 + fp8 (3 scale layouts) + bf16, n in "
+                "{16,37,64,129}: %d cases\n      fp16 x (int8, fp8): vs exact-rounding f64 reference: max rel %.1e rel-L2 %.1e "
+                "(f32 accumulation); vs f32 TB kernels: max rel %.1e rel-L2 %.1e\n      hi + lo x, exact W (fp8 --mma-xs, "
+                "bf16): vs f64 reference max rel %.1e rel-L2 %.1e; vs TB max rel %.1e rel-L2 %.1e\n      hi + lo x, int8 "
+                "(--mma-xs): vs f64 reference max rel %.1e rel-L2 %.1e; vs TB max rel %.1e rel-L2 %.1e\n      repeat bitwise "
+                "%d/%d; token independent of call composition %d/%d\n",
+                ncase, e_ref.max_rel, e_ref.l2, e_tb.max_rel, e_tb.l2, x_ref.max_rel, x_ref.l2, x_tb.max_rel,
+                x_tb.l2, i_ref.max_rel, i_ref.l2, i_tb.max_rel, i_tb.l2, det, ncase, indep, ncase);
+
+    // routing: n < 16, an unaligned X, non-wide BF16 / FP8 never take the route (bitwise the TB path)
     {
         const int R = 136, C = 256;
         Pages &wp = pages(size_t(R) * C), &qp = pages(size_t(R) * 8 * 4), &xp = pages(size_t(65) * C * 4);
         for (Pages* pg : {&wp, &qp, &xp})
-            for (Backend* b : {mma.get(), tb.get()}) b->register_region(pg->p, pg->n);
+            for (Backend* b : bes) b->register_region(pg->p, pg->n);
         for (size_t i = 0; i < size_t(R) * C; ++i) wp.p[i] = uint8_t(G() > 0 ? 0x30 : 0xb4);
         float* sc = reinterpret_cast<float*>(qp.p);
         for (int i = 0; i < R * 8; ++i) sc[i] = 0.01f;
@@ -2020,13 +2052,16 @@ static void test_dense_mma() {
         std::copy(xv.begin(), xv.end(), X);
         const ref::DenseW Wi{wp.p, ref::WDType::I8, R, C, sc, R, 2, true};
         const ref::DenseW Wf{wp.p, ref::WDType::F8E4M3, R, C, sc, R, 8, false};   // not wide
-        const ref::DenseW Wb{wp.p, ref::WDType::BF16, R, C / 2, nullptr, 1, 1, true};
+        const ref::DenseW Wb{wp.p, ref::WDType::BF16, R, C / 2, nullptr, 1, 1, false};   // not wide
+        const ref::DenseW Wbw{wp.p, ref::WDType::BF16, R, C / 2, nullptr, 1, 1, true};
         bool same = run(*mma, Wi, X, 15) == run(*tb, Wi, X, 15) && run(*mma, Wi, X + 1, 40) == run(*tb, Wi, X + 1, 40) &&
-                    run(*mma, Wf, X, 40) == run(*tb, Wf, X, 40) && run(*mma, Wb, X, 40) == run(*tb, Wb, X, 40);
-        const bool taken = run(*mma, Wi, X, 16) != run(*tb, Wi, X, 16);
+                    run(*mma, Wf, X, 40) == run(*tb, Wf, X, 40) && run(*mma, Wb, X, 40) == run(*tb, Wb, X, 40) &&
+                    run(*mma, Wbw, X, 15) == run(*tb, Wbw, X, 15);
+        const bool taken = run(*mma, Wi, X, 16) != run(*tb, Wi, X, 16) && run(*mma, Wbw, X, 16) != run(*tb, Wbw, X, 16) &&
+                           run(*mxs, Wi, X, 16) != run(*mma, Wi, X, 16) && run(*mxs, Wbw, X, 16) == run(*mma, Wbw, X, 16);
         CHECK(same && taken);
-        std::printf("    routing: n = 15 / unaligned X / non-wide fp8 / bf16 stay on the TB kernels bitwise %s; n = 16 int8 "
-                    "takes the route %s\n", same ? "yes" : "NO", taken ? "yes" : "NO");
+        std::printf("    routing: n = 15 / unaligned X / non-wide fp8, bf16 stay on the TB kernels bitwise %s; n = 16 int8, wide "
+                    "bf16 take the route, --mma-xs switches int8 only %s\n", same ? "yes" : "NO", taken ? "yes" : "NO");
     }
     // model: int8 + wide dense (the real config) -- MMA chunk 16 == 32 == 96 bitwise (every chunk
     // >= 16 tokens, prompt 96); vs the TB kernels (mma off) teacher-forced: within the flip envelope
@@ -2036,28 +2071,34 @@ static void test_dense_mma() {
         const ModelParams p = ModelParams::load(dir + "/params.json");
         const int V = p.vocab_size, STEPS = 8;
         const std::vector<int32_t> prompt = make_prompt(96, 515, V);
-        auto q = [](EngineConfig c, int mma_min) {
+        auto q = [](EngineConfig c, int mma_min, bool xs = false) {
             c.dense_quant = DenseQuant::Int8;
             c.dense_wide = true;
             c.backend_opts.mma_dense_min = mma_min;
+            c.backend_opts.mma_dense_xs = xs;
             return c;
         };
         NemoModel m16(ws, dir, p, q(cfg_of(BackendKind::Metal, 16), 16)), m32(ws, dir, p, q(cfg_of(BackendKind::Metal, 32), 16));
         NemoModel m96(ws, dir, p, q(cfg_of(BackendKind::Metal, 96), 16)), mtb(ws, dir, p, q(cfg_of(BackendKind::Metal, 64), 0));
+        NemoModel mx(ws, dir, p, q(cfg_of(BackendKind::Metal, 64), 16, true));
         const Trace t_tb = run_trace(mtb, 0, prompt, STEPS);
         const Trace t16 = run_trace(m16, 0, prompt, STEPS, &t_tb.tokens), t32 = run_trace(m32, 0, prompt, STEPS, &t_tb.tokens),
-                    t96 = run_trace(m96, 0, prompt, STEPS, &t_tb.tokens);
+                    t96 = run_trace(m96, 0, prompt, STEPS, &t_tb.tokens), tx = run_trace(mx, 0, prompt, STEPS, &t_tb.tokens);
         const bool chunk_inv = t16.logits == t32.logits && t16.logits == t96.logits;
-        Err e;
-        int agree = 0;
+        Err e, ex;
+        int agree = 0, agree_x = 0;
         for (size_t i = 0; i < t_tb.logits.size(); ++i) {
             e.merge(cmp(t96.logits[i], t_tb.logits[i]));
+            ex.merge(cmp(tx.logits[i], t_tb.logits[i]));
             agree += argmax(t96.logits[i].data(), V) == argmax(t_tb.logits[i].data(), V);
+            agree_x += argmax(tx.logits[i].data(), V) == argmax(t_tb.logits[i].data(), V);
         }
-        CHECK(chunk_inv && e.max_rel < kFlipElem && e.l2 < kFlipL2);
+        CHECK(chunk_inv && e.max_rel < kFlipElem && e.l2 < kFlipL2 && ex.max_rel < kFlipElem && ex.l2 < kFlipL2);
         std::printf("    model (int8 + wide, 96-tok prompt + %d decode): mma chunk 16 == 32 == 96 logits bitwise %s; vs TB kernels "
-                    "(teacher-forced): max rel %.2e rel-L2 %.2e (envelope %.2f / %.0e), argmax %d/%zu\n",
-                    STEPS, chunk_inv ? "yes" : "NO", e.max_rel, e.l2, kFlipElem, kFlipL2, agree, t_tb.logits.size());
+                    "(teacher-forced): max rel %.2e rel-L2 %.2e (envelope %.2f / %.0e), argmax %d/%zu;\n      with --mma-xs: "
+                    "max rel %.2e rel-L2 %.2e, argmax %d/%zu\n",
+                    STEPS, chunk_inv ? "yes" : "NO", e.max_rel, e.l2, kFlipElem, kFlipL2, agree, t_tb.logits.size(), ex.max_rel,
+                    ex.l2, agree_x, t_tb.logits.size());
     }
 }
 
