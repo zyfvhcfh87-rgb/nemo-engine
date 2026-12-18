@@ -10,6 +10,7 @@
 #include <fstream>
 #include <numeric>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -1330,7 +1331,10 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
                                                                   pf_width, p_.bias_space))
                 want.insert(e);
         const std::vector<int> ids(want.begin(), want.end());
-        if (cfg_.record_events) events_.push_back({ArenaEvent::Prefetch, nx->layer_id, -1, int(ids.size())});
+        if (cfg_.record_events) {
+            events_.push_back({ArenaEvent::Prefetch, nx->layer_id, -1, int(ids.size())});
+            look_pred_[nx->layer_id] = ids;
+        }
         arena_->prefetch(nx->layer_id, ids);
     };
     auto prefetch_next = [&] {
@@ -1346,6 +1350,15 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
     info.layer_id = moe_layer;
     info.n = n;
     info.route_wait_us = std::chrono::duration<double, std::micro>(t_routed - t_wait0).count();
+    if (cfg_.record_events) {
+        auto it = look_pred_.find(moe_layer);
+        if (it != look_pred_.end()) {
+            info.n_pred = int(it->second.size());
+            for (int e : used)
+                if (std::binary_search(it->second.begin(), it->second.end(), e)) ++info.n_pred_hit;
+            look_pred_.erase(it);
+        }
+    }
     if (!deferred || !cfg_.expert_waves) {
         // ---- synchronous path (CPU) / waves off: demand warm-up, lookahead, expert-major batches ----
         // A batch of B experts (B = backend.expert_batch(): CPU 1 = one pinned slot at a time;
@@ -1540,6 +1553,7 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
         const bool cap = gdp_capture_;
         cap_.valid = false;
         cap_.blocks.clear();
+        if (cfg_.record_events) look_pred_.clear();
         PageArena& A = *act_;
         float* streams = A.make<float>(N * size_t(S) * size_t(D));
         {
@@ -1912,10 +1926,38 @@ void SpecTarget::verify(const std::vector<int32_t>& seq, const DraftProposal& d,
         m_.forward_verify(in_.data(), int(in_.size()), slot_, &lg_, &hidden_);
     }
     if (p_.size() < in_.size()) p_.resize(in_.size());
+    if (scratch_rows_.size() < in_.size()) scratch_rows_.resize(in_.size());
     for (size_t i = 0; i < in_.size(); ++i) {
         p_[i].resize(size_t(V));
-        sampler_probs(lg_.data() + i * size_t(V), V, sp_, p_[i].data(), &scratch_);
         p_out[i] = p_[i].data();
+    }
+    if (in_.size() >= 2) {
+        // Rows are independent processed distributions; compute them on worker threads (the
+        // main thread takes row 0). Bitwise identical per row: sampler_probs is deterministic.
+        std::vector<std::thread> workers;
+        workers.reserve(in_.size() - 1);
+        std::exception_ptr err;
+        std::mutex err_mu;
+        for (size_t i = 1; i < in_.size(); ++i) {
+            workers.emplace_back([&, i] {
+                try {
+                    sampler_probs(lg_.data() + i * size_t(V), V, sp_, p_[i].data(), &scratch_rows_[i]);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!err) err = std::current_exception();
+                }
+            });
+        }
+        try {
+            sampler_probs(lg_.data(), V, sp_, p_[0].data(), &scratch_rows_[0]);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (!err) err = std::current_exception();
+        }
+        for (auto& t : workers) t.join();
+        if (err) std::rethrow_exception(err);
+    } else {
+        sampler_probs(lg_.data(), V, sp_, p_[0].data(), &scratch_);
     }
     n_drafted_ = d.n;
 }
@@ -1966,13 +2008,15 @@ void LookupSession::propose(const std::vector<int32_t>& seq, int max_n, DraftPro
 }
 
 AutoSession::AutoSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed, uint64_t verify_seed,
-                         int max_lookup_depth, int max_ngram, int min_ngram, int cooldown_steps)
+                         int max_lookup_depth, int max_ngram, int min_ngram, int cooldown_steps,
+                         float mtp_d2_thresh, float mtp_d2_q2_thresh)
     : m_(m), slot_(slot), sp_(sp), max_lookup_depth_(max_lookup_depth), max_ngram_(max_ngram),
-      min_ngram_(min_ngram), cooldown_steps_(cooldown_steps), t_(m, slot, sp),
-      verify_rng_(verify_seed), draft_rng_(draft_seed) {
+      min_ngram_(min_ngram), cooldown_steps_(cooldown_steps), mtp_d2_thresh_(mtp_d2_thresh),
+      mtp_d2_q2_thresh_(mtp_d2_q2_thresh), t_(m, slot, sp), verify_rng_(verify_seed), draft_rng_(draft_seed) {
     if (min_ngram < 1 || max_ngram < min_ngram) throw std::invalid_argument("AutoSession: bad n-gram range");
     if (max_lookup_depth < 1 || max_lookup_depth > kMaxDraft) throw std::invalid_argument("AutoSession: bad lookup depth");
     if (cooldown_steps < 0) throw std::invalid_argument("AutoSession: bad cooldown");
+    if (mtp_d2_thresh < 0.f || mtp_d2_q2_thresh < 0.f) throw std::invalid_argument("AutoSession: bad d2 threshold");
     lookup_depth_ = 1;
     ast_.lookup_depth = lookup_depth_;
     if (!m_.has_mtp()) mtp_active_ = false;
@@ -2088,7 +2132,7 @@ void AutoSession::update_mtp_gate(const VerifyResult& r, float q_top) {
     ++ast_.mtp_drafted_steps;
     ast_.mtp_drafted += uint64_t(r.n_drafted);
     ast_.mtp_accepted += uint64_t(r.n_accepted);
-    const double k = r.n_drafted ? double(r.n_accepted) / double(r.n_drafted) : 0.0;
+    const double k = r.n_drafted ? (r.n_accepted > 0 ? 1.0 : 0.0) : 0.0;   // MTP source quality: d1 accepted
     mtp_acc_ema_ = 0.65 * mtp_acc_ema_ + 0.35 * k;
     mtp_q_ema_ = 0.65 * mtp_q_ema_ + 0.35 * double(q_top);
     ++mtp_obs_;
@@ -2202,15 +2246,12 @@ int AutoSession::step(std::vector<int32_t>& seq, Sampler& plain_sampler) {
         if (m_.mtp_len(slot_) != L - 2) throw std::logic_error("AutoSession: MTP rows != L-2 (propose)");
         const auto t0 = std::chrono::steady_clock::now();
         q_mtp_.resize(size_t(V));
-        std::vector<float> h = m_.last_hidden(slot_);
-        std::vector<float> hn(static_cast<size_t>(D), 0.f);
-        std::vector<float> hp(static_cast<size_t>(D), 0.f);
-        std::vector<float> lg(static_cast<size_t>(V), 0.f);
-        m_.mtp_step(slot_, h.data(), seq.back(), lg.data(), hn.data(), hp.data());
-        sampler_probs(lg.data(), V, sp_, q_mtp_.data());
+        mtp_lg_.resize(size_t(V));
+        mtp_hn_.resize(size_t(D));
+        mtp_hp_.resize(size_t(D));
+        m_.mtp_step(slot_, m_.last_hidden(slot_).data(), seq.back(), mtp_lg_.data(), mtp_hn_.data(), mtp_hp_.data());
+        sampler_probs_ids(mtp_lg_.data(), V, sp_, q_mtp_.data(), &mtp_scratch_, &q_mtp_ids_, &q_top);
         phase_us_[0] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-        for (int x = 0; x < V; ++x)
-            if (q_mtp_[size_t(x)] > q_top) q_top = q_mtp_[size_t(x)];
         if (mtp_obs_ == 0 && q_top < 0.30f) {
             // Unproven MTP probe whose draft distribution is nearly flat: do not pay for the
             // verify forward. Undo the speculative MTP row and take a plain step; cooldown.
@@ -2218,11 +2259,35 @@ int AutoSession::step(std::vector<int32_t>& seq, Sampler& plain_sampler) {
             ++ast_.mtp_lowconf_skips;
             disable_mtp();
         } else {
-            const int32_t tok = sample_from_probs(q_mtp_.data(), V, draft_rng_.uniform());
+            const int32_t tok = sample_from_probs_ids(q_mtp_.data(), q_mtp_ids_, draft_rng_.uniform());
             d.n = 1;
             d.tokens[0] = tok;
             d.q[0] = q_mtp_.data();
             did_mtp = true;
+            // Adaptive MTP depth 2: only draft a second token when the first draft
+            // distribution is sharp (q_top >= threshold) and the chained second draft is sharp
+            // too (q2_top >= threshold2). On code the sharp steps accept the 2nd draft at
+            // 0.75-0.82, so the extra draft+verify pays for itself; flat steps stay depth 1.
+            if (mtp_d2_thresh_ > 0.f && q_top >= mtp_d2_thresh_ && m_.params().mtp_depth >= 2) {
+                const auto t2 = std::chrono::steady_clock::now();
+                q_mtp2_.resize(size_t(V));
+                mtp_lg2_.resize(size_t(V));
+                mtp_hn2_.resize(size_t(D));
+                mtp_hp2_.resize(size_t(D));
+                m_.mtp_step(slot_, mtp_hn_.data(), tok, mtp_lg2_.data(), mtp_hn2_.data(), mtp_hp2_.data());
+                float q2_top = 0.f;
+                sampler_probs_ids(mtp_lg2_.data(), V, sp_, q_mtp2_.data(), &mtp_scratch_, &q_mtp2_ids_, &q2_top);
+                phase_us_[0] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t2).count();
+                if (q2_top >= mtp_d2_q2_thresh_) {
+                    const int32_t tok2 = sample_from_probs_ids(q_mtp2_.data(), q_mtp2_ids_, draft_rng_.uniform());
+                    d.n = 2;
+                    d.tokens[1] = tok2;
+                    d.q[1] = q_mtp2_.data();
+                    ++ast_.mtp2_steps;
+                } else {
+                    m_.mtp_truncate(slot_, L - 1);   // drop the speculative second MTP row
+                }
+            }
         }
     }
     if (!did_lookup && !did_mtp) return plain_step(seq, plain_sampler);
