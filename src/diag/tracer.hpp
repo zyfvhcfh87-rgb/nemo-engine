@@ -100,6 +100,11 @@ public:
     BatchStats batch_stats() const override { return in_->batch_stats(); }
 
     void matmul(const ref::DenseW& W, const float* X, int n, float* Y) override;
+    // One "matmul_group" event: r = total rows, c = cols, k = weights, r0 = first weight's rows,
+    // wb = weight + scale bytes.
+    void matmul_group(const ref::DenseW* const* Ws, float* const* Ys, int k, const float* X, int n) override;
+    // Timed under the matmul's own name (matmul_i8 / _fp8 / _bf16): the fused elementwise ops are tiny.
+    void matmul_ep(const ref::DenseW& W, const float* X, int n, float* Y, const MatmulEpilogue& ep) override;
     void gdp_mixer(const ref::GdpDims& d, const ref::GdpParams& p, int n, const GdpProj& in, ref::GdpState st,
                    float* y) override;
     void dsa_kv_append(const ref::DsaDims& d, int n, const float* k, const float* v, uint8_t* k_rows, uint8_t* v_rows,
@@ -113,6 +118,8 @@ public:
     void experts(const ExpertShape& s, const ExpertCall* calls, int n_calls) override;
     void wide_read_norm(int n, int S, int D, const float* streams, const float* logit, const float* norm_w, float eps,
                         float* out) override;
+    void wide_read_norm2(int n, int S, int D, const float* streams, float eps, const float* logit_a, const float* norm_a,
+                         float* out_a, const float* logit_b, const float* norm_b, float* out_b) override;
     void wide_write(int n, int S, int D, float* streams, const float* write_logit, const float* retention_logit,
                     float max_forget, const float* u) override;
     void rmsnorm(int n, int D, const float* x, const float* w, float eps, float* out) override;
@@ -130,10 +137,12 @@ private:
         uint64_t seq, fwd;
         const char *phase, *kind, *name;
         int id, n, r, c;
+        int k = 0, r0 = -1;   // matmul_group only (+ weight / scale bytes read)
+        int64_t wb = -1;
     };
     // Run `op` on the inner backend and account it under `name` (n tokens / calls; r, c for matmul).
     template <class F>
-    void timed(const char* name, int n, F&& op, int r = -1, int c = -1);
+    void timed(const char* name, int n, F&& op, int r = -1, int c = -1, int k = 0, int r0 = -1, int64_t wb = -1);
     void drain();
     void emit(const Meta& m, double us, bool gpu);
     std::unique_ptr<Backend> in_;

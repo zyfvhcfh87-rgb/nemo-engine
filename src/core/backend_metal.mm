@@ -69,6 +69,8 @@ struct DenseParams { uint32_t rows, cols, n, s_rows, s_cols; };
 struct ActParams { uint32_t n; float c; };
 struct ConvParams { uint32_t T, C; };
 struct GateParams { uint32_t T, H, NH, neg_eig, has_lb; float lb; };
+struct PrepParams { uint32_t cq, ck, cv, pad; GateParams g; };   // gdp_prep (dense-wide round)
+static_assert(sizeof(PrepParams) == 40, "PrepParams layout");
 struct RecParams { uint32_t T, H, NH, DV, l2norm; float scale, eps; };
 struct OutParams { uint32_t T, D, G, norm_before_gate; float eps; };
 struct KVAppendParams { uint32_t T, pos0; float amax_floor; };
@@ -82,6 +84,11 @@ struct MatvecCall { uint64_t w, s, x, y; };
 struct GroupedMatvecParams { uint32_t N, K, n_tiles; };
 struct GroupTile { uint64_t w, s; uint32_t c0, n; };   // == mxfp4_kernels.metal GroupTile (24 B)
 struct CallXY { uint64_t x, y; };
+constexpr uint32_t kGroupMax = 8, kGroupSlots = 6;     // == backend_kernels.metal GROUP_MAX / GROUP_SLOTS
+struct GroupEntry { DenseParams p; uint32_t dt, tg0, slots; uint64_t w, s, y; };
+struct GroupParams { uint32_t n_entries, pad0, pad1, pad2; GroupEntry e[kGroupMax]; };
+struct EpParams { uint32_t act; float clamp; uint32_t add, S; float w[16]; float r[16]; };   // == backend_kernels.metal
+static_assert(sizeof(GroupEntry) == 56 && sizeof(GroupParams) == 464, "GroupParams must match backend_kernels.metal");
 constexpr uint32_t kGroupTile = 8;                     // == MXFP4_GROUP_TILE
 constexpr uint32_t kBatchRows = 2;                     // == MXFP4_BATCH_ROWS (wide batched kernel rows/simdgroup)
 constexpr uint32_t kDenseTile = 8;                     // == backend_kernels.metal DENSE_TILE
@@ -127,7 +134,7 @@ public:
             }
             if (root.empty()) fail("no kernel source root (BackendOptions::source_root / NEMO_SOURCE_ROOT)");
             load(root + "/kernels/gdp/gdp_kernels.metal",
-                 {"gdp_conv_silu", "gdp_gates", "gdp_recurrence_f32_c1", "gdp_recurrence_f32_c2", "gdp_recurrence_f32_c4",
+                 {"gdp_conv_silu", "gdp_gates", "gdp_prep", "gdp_recurrence_f32_c1", "gdp_recurrence_f32_c2", "gdp_recurrence_f32_c4",
                   "gdp_out_gate"});
             load(root + "/kernels/dsa/dsa_kernels.metal",
                  {"dsa_kv_append", "dsa_indexer_k_append", "dsa_indexer_scores_q1", "dsa_indexer_scores_q8", "dsa_topk",
@@ -140,9 +147,11 @@ public:
                   "dense_matvec_fp8_wide_t1", "dense_matvec_fp8_wide_t8", "ffn_act", "dense_matmul_bf16_t",
                   "dense_matmul_f32_t", "dense_matmul_fp8_t", "dense_matmul_i8_t", "dense_matmul_bf16_sw1r1",
                   "dense_matmul_bf16_sw2r1", "dense_matmul_bf16_sw4r1", "dense_matmul_fp8_sw1r2", "dense_matmul_fp8_sw2r2",
-                  "dense_matmul_fp8_sw4r2"});
+                  "dense_matmul_fp8_sw4r2", "dense_group_wide_t1", "dense_group_wide_t8", "dense_matvec_i8_wide_ep_t1",
+                  "dense_matvec_i8_wide_ep_t8", "dense_matvec_fp8_wide_ep_t1", "dense_matvec_fp8_wide_ep_t8",
+                  "dense_matvec_bf16_wide_ep_t1", "dense_matvec_bf16_wide_ep_t8"});
             load(root + "/kernels/backend/glue_kernels.metal",
-                 {"wide_read_norm", "wide_write", "rmsnorm_rows", "layer_norm_rows", "vec_add", "moe_combine", "vec_copy16"});
+                 {"wide_read_norm", "wide_read_norm2", "wide_write", "rmsnorm_rows", "layer_norm_rows", "vec_add", "moe_combine", "vec_copy16"});
             if (opt_.mma_dense_min > 0) mma_ok_ = load_mma(root + "/kernels/backend/mma_kernels.metal");
             if ([dev_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
                 for (id<MTLCounterSet> cs in dev_.counterSets)
@@ -314,9 +323,7 @@ public:
                        bf ? DenseParams{p.rows, p.cols, p.n, 1, 1} : p);
             return;
         }
-        const bool wide = (i8 && al16) ||
-                          (W.wide && f8 && W.cols % 16 == 0 && (W.cols / W.s_cols) % 16 == 0 && al16) ||
-                          (W.wide && W.dt == ref::WDType::BF16 && W.cols % 4 == 0 && w.off % 8 == 0 && x.off % 16 == 0);
+        const bool wide = wide_kind(W, w.off, x.off) >= 0;
         const char* k = nullptr;
         uint32_t NSG = 4, gy = 0, TB = 1;
         if (wide) {
@@ -357,6 +364,166 @@ public:
         });
     }
 
+    // matmul()'s wide route for W read at byte offset `woff` with X at `xoff`: the grouped
+    // kernel's dtype index (0 int8, 1 fp8, 2 bf16), or -1 when matmul() takes another kernel.
+    static int wide_kind(const ref::DenseW& W, NSUInteger woff, NSUInteger xoff) {
+        const bool al16 = woff % 16 == 0 && xoff % 16 == 0;
+        if (W.dt == ref::WDType::I8) return al16 ? 0 : -1;
+        if (W.dt == ref::WDType::F8E4M3)
+            return W.wide && W.cols % 16 == 0 && (W.cols / W.s_cols) % 16 == 0 && al16 ? 1 : -1;
+        if (W.dt == ref::WDType::BF16) return W.wide && W.cols % 4 == 0 && woff % 8 == 0 && xoff % 16 == 0 ? 2 : -1;
+        return -1;
+    }
+    // Prefill-MMA round: does matmul() route this weight, at these bound offsets and n, onto the
+    // tensor units? (keep in sync with matmul()'s MMA branch). matmul_group / matmul_ep fall back
+    // to the default per-weight matmul() when true, so prefill chunks keep using the MMA route
+    // instead of being captured by the grouped / epilogue wide kernels for n >= mma_dense_min.
+    bool mma_route(const ref::DenseW& W, NSUInteger woff, NSUInteger xoff, int n) const {
+        if (!mma_ok_ || opt_.mma_dense_min <= 0 || n < opt_.mma_dense_min || !W.p || woff % 16 || xoff % 16) return false;
+        const bool i8 = W.dt == ref::WDType::I8, f8 = W.dt == ref::WDType::F8E4M3, bf = W.dt == ref::WDType::BF16;
+        if (!(i8 || (W.wide && (f8 || bf)))) return false;
+        if (W.cols <= 0 || W.cols % int(kMmaK)) return false;
+        if (!bf && (W.s_cols <= 0 || (W.cols / W.s_cols) % 16)) return false;
+        return true;
+    }
+    // Byte offset a pointer will be bound at: its registered region's, else 0 (staged:
+    // scratch offsets are 256-aligned, so alignment checks on 0 are exact).
+    NSUInteger bound_off(const void* p, size_t bytes, bool input) const {
+        Arg a{nil, 0};
+        if (resolve_in(regions_, p, bytes, a) || (input && resolve_in(consts_, p, bytes, a))) return a.off;
+        return 0;
+    }
+
+    // Dense-wide round: the whole group in ONE dispatch (dense_group_wide_t{1,8}) when every
+    // weight takes matmul()'s wide route with this X (same kernels per row: bitwise the
+    // per-matrix dispatches); anything else -- or more than kGroupMax weights -- falls back
+    // to one matmul() per weight. W / scale / Y buffers are bound in up to kGroupSlots slots;
+    // more distinct buffers than that: the same wide kernels, one dispatch per weight.
+    void matmul_group(const ref::DenseW* const* Ws, float* const* Ys, int k, const float* X, int n) override {
+        if (k <= 1 || n <= 0 || k > int(kGroupMax) || !X) return Backend::matmul_group(Ws, Ys, k, X, n);
+        const int cols = Ws[0]->cols;
+        const NSUInteger xoff = bound_off(X, size_t(n) * size_t(cols) * 4, true);
+        for (int i = 0; i < k; ++i) {   // prefill-sized n: let per-weight matmul() take the MMA route
+            const ref::DenseW& W = *Ws[i];
+            const size_t es = W.dt == ref::WDType::BF16 ? 2 : 1;
+            if (W.p && W.rows > 0 && mma_route(W, bound_off(W.p, size_t(W.rows) * size_t(W.cols) * es, true), xoff, n))
+                return Backend::matmul_group(Ws, Ys, k, X, n);
+        }
+        for (int i = 0; i < k; ++i) {
+            const ref::DenseW& W = *Ws[i];
+            const bool scaled = W.dt == ref::WDType::I8 || W.dt == ref::WDType::F8E4M3;
+            if (W.cols != cols || !W.p || !Ys[i] || W.rows <= 0 ||
+                (scaled && (!W.scale || W.s_rows <= 0 || W.s_cols <= 0 || W.rows % W.s_rows || W.cols % W.s_cols)) ||
+                (W.dt == ref::WDType::I8 && (W.cols % 16 || (W.cols / W.s_cols) % 16)))
+                return Backend::matmul_group(Ws, Ys, k, X, n);
+            const size_t es = W.dt == ref::WDType::BF16 ? 2 : 1;
+            if (wide_kind(W, bound_off(W.p, size_t(W.rows) * size_t(W.cols) * es, true), xoff) < 0)
+                return Backend::matmul_group(Ws, Ys, k, X, n);
+        }
+        ++seq_;
+        Call c(*this);
+        const Arg x = c.in(X, size_t(n) * size_t(cols) * 4);
+        constexpr uint32_t NSG = 8;   // == matmul()'s wide grid
+        const uint32_t TB = n > 1 ? 8 : 1;
+        GroupParams gp{};
+        gp.n_entries = uint32_t(k);
+        struct One { Arg w, sc, y; DenseParams p; int kind; };
+        std::vector<One> ones;
+        std::vector<id<MTLBuffer>> slots;
+        auto slot_of = [&](id<MTLBuffer> b) {
+            for (size_t j = 0; j < slots.size(); ++j)
+                if (slots[j] == b) return uint32_t(j);
+            slots.push_back(b);
+            return uint32_t(slots.size() - 1);
+        };
+        uint32_t tg = 0;
+        for (int i = 0; i < k; ++i) {
+            const ref::DenseW& W = *Ws[i];
+            const bool scaled = W.dt == ref::WDType::I8 || W.dt == ref::WDType::F8E4M3;
+            const size_t es = W.dt == ref::WDType::BF16 ? 2 : 1;
+            One o;
+            o.w = c.in(W.p, size_t(W.rows) * size_t(W.cols) * es);
+            o.sc = scaled ? c.in(W.scale, size_t(W.s_rows) * size_t(W.s_cols) * 4) : x;
+            o.y = c.out(Ys[i], size_t(n) * size_t(W.rows) * 4);
+            o.p = DenseParams{u32(W.rows), u32(W.cols), u32(n), u32(scaled ? W.s_rows : 0), u32(scaled ? W.s_cols : 0)};
+            o.kind = wide_kind(W, o.w.off, x.off);
+            if (o.kind < 0) fail("matmul_group: wide route changed after binding");
+            GroupEntry& e = gp.e[i];
+            e.p = o.p;
+            e.dt = uint32_t(o.kind);
+            e.tg0 = tg;
+            tg += (o.p.rows + NSG - 1) / NSG;
+            e.slots = slot_of(o.w.buf) | slot_of(scaled ? o.sc.buf : o.w.buf) << 4 | slot_of(o.y.buf) << 8;   // bf16: no scale
+            e.w = o.w.off;
+            e.s = scaled ? o.sc.off : o.w.off;
+            e.y = o.y.off;
+            ones.push_back(o);
+        }
+        const uint32_t gy = (uint32_t(n) + TB - 1) / TB;
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            if (slots.size() <= kGroupSlots) {
+                Arg b[kGroupSlots];
+                for (size_t j = 0; j < kGroupSlots; ++j) b[j] = Arg{slots[j < slots.size() ? j : 0], 0};
+                dispatch(e, TB == 1 ? "dense_group_wide_t1" : "dense_group_wide_t8", {b[0], b[1], b[2], b[3], b[4], b[5], x},
+                         &gp, sizeof gp, MTLSizeMake(tg, gy, 1), MTLSizeMake(32 * NSG, 1, 1));
+                return;
+            }
+            static const char* const kT1[] = {"dense_matvec_i8_wide_t1", "dense_matvec_fp8_wide_t1", "dense_matvec_bf16_wide_t1"};
+            static const char* const kT8[] = {"dense_matvec_i8_wide_t8", "dense_matvec_fp8_wide_t8", "dense_matvec_bf16_wide_t8"};
+            for (const One& o : ones)
+                dispatch(e, (TB == 1 ? kT1 : kT8)[o.kind], {o.w, o.sc, x, o.y}, &o.p, sizeof o.p,
+                         MTLSizeMake((o.p.rows + NSG - 1) / NSG, gy, 1), MTLSizeMake(32 * NSG, 1, 1));
+        });
+    }
+
+    // Dense-wide round: matmul + its elementwise epilogue (ffn_act / add / wide_write) in ONE
+    // dispatch (dense_matvec_{i8,fp8,bf16}_wide_ep_t{1,8}) when W takes matmul()'s wide route;
+    // the reduction is the wide kernel's and the elementwise math is the glue kernels' (bitwise
+    // the op sequence). Anything else: matmul() + the separate ops (Backend default).
+    void matmul_ep(const ref::DenseW& W, const float* X, int n, float* Y, const MatmulEpilogue& ep) override {
+        const bool scaled = W.dt == ref::WDType::I8 || W.dt == ref::WDType::F8E4M3;
+        if (n <= 0 || !X || !W.p || !Y || W.rows <= 0 || W.cols <= 0 || (ep.add && !ep.add_out) ||
+            (ep.ww_streams && (ep.ww_S < 1 || ep.ww_S > 16 || !ep.ww_write || !ep.ww_retention)) ||
+            (scaled && (!W.scale || W.s_rows <= 0 || W.s_cols <= 0 || W.rows % W.s_rows || W.cols % W.s_cols)) ||
+            (W.dt == ref::WDType::I8 && (W.cols % 16 || (W.cols / W.s_cols) % 16)))
+            return Backend::matmul_ep(W, X, n, Y, ep);
+        const size_t es = W.dt == ref::WDType::BF16 ? 2 : 1;
+        const NSUInteger woff = bound_off(W.p, size_t(W.rows) * size_t(W.cols) * es, true);
+        const NSUInteger xoff = bound_off(X, size_t(n) * size_t(W.cols) * 4, true);
+        if (mma_route(W, woff, xoff, n)) return Backend::matmul_ep(W, X, n, Y, ep);   // matmul() then separate epilogue ops
+        const int kind = wide_kind(W, woff, xoff);
+        if (kind < 0) return Backend::matmul_ep(W, X, n, Y, ep);
+        ++seq_;
+        Call c(*this);
+        const size_t N = size_t(n), R = size_t(W.rows);
+        const Arg w = c.in(W.p, R * size_t(W.cols) * es);
+        const Arg x = c.in(X, N * size_t(W.cols) * 4);
+        const Arg sc = scaled ? c.in(W.scale, size_t(W.s_rows) * size_t(W.s_cols) * 4) : x;
+        const Arg y = c.out(Y, N * R * 4);
+        const Arg a = ep.add ? c.in(ep.add, N * R * 4) : y;
+        const Arg ao = ep.add ? c.out(ep.add_out, N * R * 4) : y;
+        const Arg st = ep.ww_streams ? c.io(ep.ww_streams, N * size_t(ep.ww_S) * R * 4) : y;
+        if (wide_kind(W, w.off, x.off) != kind) fail("matmul_ep: wide route changed after binding");
+        const DenseParams p{u32(W.rows), u32(W.cols), u32(n), u32(scaled ? W.s_rows : 0), u32(scaled ? W.s_cols : 0)};
+        EpParams e{ep.act ? 1u : 0u, ep.act_clamp, ep.add ? 1u : 0u, ep.ww_streams ? u32(ep.ww_S) : 0u, {}, {}};
+        for (int s = 0; s < int(e.S); ++s) {   // == wide_write's w, r (ref::wide_write), bit for bit
+            e.w[s] = 2.f * ref::sigmoid(ep.ww_write[s]);
+            e.r[s] = 1.f - ep.ww_max_forget * ref::sigmoid(-ep.ww_retention[s]);
+        }
+        constexpr uint32_t NSG = 8;   // == matmul()'s wide grid
+        const uint32_t TB = n > 1 ? 8 : 1;
+        static const char* const kT1[] = {"dense_matvec_i8_wide_ep_t1", "dense_matvec_fp8_wide_ep_t1", "dense_matvec_bf16_wide_ep_t1"};
+        static const char* const kT8[] = {"dense_matvec_i8_wide_ep_t8", "dense_matvec_fp8_wide_ep_t8", "dense_matvec_bf16_wide_ep_t8"};
+        c.run([&](id<MTLComputeCommandEncoder> enc) {
+            [enc setBytes:&e length:sizeof e atIndex:5];
+            [enc setBuffer:a.buf offset:a.off atIndex:6];
+            [enc setBuffer:ao.buf offset:ao.off atIndex:7];
+            [enc setBuffer:st.buf offset:st.off atIndex:8];
+            dispatch(enc, (TB == 1 ? kT1 : kT8)[kind], {w, sc, x, y}, &p, sizeof p,
+                     MTLSizeMake((p.rows + NSG - 1) / NSG, (p.n + TB - 1) / TB, 1), MTLSizeMake(32 * NSG, 1, 1));
+        });
+    }
+
     void gdp_mixer(const ref::GdpDims& d, const ref::GdpParams& gp, int n, const GdpProj& in, ref::GdpState st,
                    float* y) override {
         ++seq_;
@@ -385,11 +552,18 @@ public:
             auto conv = [&](const Arg& x, const Arg& w, const Arg& cs, const Arg& yy, const ConvParams& p) {
                 dispatch(e, "gdp_conv_silu", {x, w, cs, yy}, &p, sizeof p, MTLSizeMake((p.C + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
             };
-            conv(qp, wq, csq, qc, pq);
-            conv(kp, wk, csk, kc, pk);
-            conv(vp, wv, csv, vc, pv);
-            dispatch(e, "gdp_gates", {bp, ap, alog, dtb, beta, g}, &pg, sizeof pg,
-                     MTLSizeMake((nb + H + 31) / 32, N, 1), MTLSizeMake(32, 1, 1));
+            if (opt_.gdp_fused_prep) {   // dense-wide round: the 3 convs + gates in one dispatch (bitwise)
+                const PrepParams pp{u32(cq), u32(ck), u32(cv), 0u, pg};
+                const size_t nth = cq + ck + cv + N * (nb + H);
+                dispatch(e, "gdp_prep", {qp, wq, csq, qc, kp, wk, csk, kc, vp, wv, csv, vc, bp, ap, alog, dtb, beta, g}, &pp,
+                         sizeof pp, MTLSizeMake((nth + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
+            } else {
+                conv(qp, wq, csq, qc, pq);
+                conv(kp, wk, csk, kc, pk);
+                conv(vp, wv, csv, vc, pv);
+                dispatch(e, "gdp_gates", {bp, ap, alog, dtb, beta, g}, &pg, sizeof pg,
+                         MTLSizeMake((nb + H + 31) / 32, N, 1), MTLSizeMake(32, 1, 1));
+            }
             dispatch(e, rec, {qc, kc, vc, beta, g, S, o}, &pr, sizeof pr,
                      MTLSizeMake((size_t(d.DV) + size_t(cps * sgs) - 1) / size_t(cps * sgs), H, 1), MTLSizeMake(32 * size_t(sgs), 1, 1));
             const size_t ntg = std::min<size_t>(256, size_t(d.DV));
@@ -582,6 +756,29 @@ public:
         const Arg st = c.in(streams, N * SD * 4), w = c.in(norm_w, size_t(D) * 4), o = c.out(out, N * size_t(D) * 4);
         c.run([&](id<MTLComputeCommandEncoder> e) {
             dispatch(e, "wide_read_norm", {st, w, o}, &p, sizeof p, MTLSizeMake(N, 1, 1), MTLSizeMake(row_threads(D), 1, 1));
+        });
+    }
+
+    void wide_read_norm2(int n, int S, int D, const float* streams, float eps, const float* logit_a, const float* norm_a,
+                         float* out_a, const float* logit_b, const float* norm_b, float* out_b) override {
+        ++seq_;
+        if (n <= 0) return;
+        if (S < 1 || S > int(kMaxS)) fail("wide_read_norm: unsupported number of residual streams");
+        ReadNormParams pa{u32(S), u32(D), eps, {}}, pb{u32(S), u32(D), eps, {}};
+        for (int s = 0; s < S; ++s) {   // == wide_read_norm's coef, bit for bit
+            pa.coef[s] = ref::sigmoid(logit_a[s]);
+            pb.coef[s] = ref::sigmoid(logit_b[s]);
+        }
+        const size_t N = size_t(n), SD = size_t(S) * size_t(D);
+        Call c(*this);
+        const Arg st = c.in(streams, N * SD * 4), wa = c.in(norm_a, size_t(D) * 4), wb = c.in(norm_b, size_t(D) * 4);
+        const Arg oa = c.out(out_a, N * size_t(D) * 4), ob = c.out(out_b, N * size_t(D) * 4);
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            // dispatch() binds params at index 3 (after st, wa, oa); pb + wb / ob follow.
+            [e setBuffer:wb.buf offset:wb.off atIndex:4];
+            [e setBuffer:ob.buf offset:ob.off atIndex:5];
+            [e setBytes:&pb length:sizeof pb atIndex:6];
+            dispatch(e, "wide_read_norm2", {st, wa, oa}, &pa, sizeof pa, MTLSizeMake(N, 2, 1), MTLSizeMake(row_threads(D), 1, 1));
         });
     }
 

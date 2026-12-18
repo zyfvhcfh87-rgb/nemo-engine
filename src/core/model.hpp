@@ -524,11 +524,15 @@ private:
     // moe_finish: wait for that ticket, route on the host, prefetch, expert batches through
     // the arena, combine, latent norm, up projection, + shared (already computed) -> out.
     uint64_t moe_issue(const MoeW& w, const MoeW* next, const MoeW* next2, int n, const float* sc, MoeBufs& b);
-    void moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, int n, uint64_t ticket, MoeBufs& b, float* out);
+    // out = up(...) + shared; out_ep (optional): its wide_write, fused into the same op (dense-wide round).
+    void moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, int n, uint64_t ticket, MoeBufs& b, float* out,
+                    const MatmulEpilogue* out_ep = nullptr);
     // The (skip+1)-th MoE block after block_index (nullptr if none or prefetch is off).
     const MoeW* next_moe(int block_index, int skip = 0) const;
     // y = w2 act(w1 x); h: scratch [n, w1.rows]
-    void dense_ffn(const TRef& w1, const TRef& w2, const float* x, int n, float* h, float* y);
+    // y = w2 act(w1 x); y_ep (optional): the epilogue of the w2 matmul (e.g. the block's wide_write).
+    void dense_ffn(const TRef& w1, const TRef& w2, const float* x, int n, float* h, float* y,
+                   const MatmulEpilogue* y_ep = nullptr);
     void embed(int32_t tok, float* out) const;
     void logits_of(const float* h, float* out);
     void register_regions();

@@ -69,7 +69,7 @@ def out(name):
 SMALL = ["--ctx", "256", "--arena-mb", "1", "--chunk", "16"]
 KNOWN_EVENTS = {"log_open", "init", "phase", "forward", "layer", "kernel", "token", "stats", "warn", "error",
                 "summary", "bench", "prefix", "reset", "residency", "arena_warm_save", "load_phase"}
-KERNELS = {"matmul_bf16", "matmul_f32", "matmul_fp8", "matmul_i8", "gdp_mixer", "dsa_kv_append", "dsa_indexer_k_append",
+KERNELS = {"matmul_bf16", "matmul_f32", "matmul_fp8", "matmul_i8", "matmul_group", "gdp_mixer", "dsa_kv_append", "dsa_indexer_k_append",
            "dsa_indexer_topk", "dsa_sparse_mqa", "experts",
            # glue ops (batching round: host code before, backend ops now)
            "wide_read_norm", "wide_write", "rmsnorm", "layer_norm", "ffn_act", "add", "moe_combine",
@@ -530,14 +530,18 @@ def test_metal():
     CHECK(init["backend"] == "metal" and init["kernel_events"] is True, "metal: backend metal, kernel events auto-on")
     kern = [e for e in evs if e["ev"] == "kernel"]
     names = {e["name"] for e in kern}
+    # (dense-wide round: on Metal wide_write / ffn_act / add run fused into the preceding
+    # projection's store -- Backend::matmul_ep -- so they no longer show up as separate ops)
     CHECK({"gdp_mixer", "dsa_kv_append", "dsa_indexer_topk", "dsa_sparse_mqa", "experts",
-           "wide_read_norm", "wide_write", "moe_combine"} <= names and bool({"matmul_bf16", "matmul_i8"} & names) and names <= KERNELS,
+           "wide_read_norm", "moe_combine"} <= names and bool({"matmul_bf16", "matmul_i8"} & names) and names <= KERNELS,
           f"metal: kernel events for every op class ({sorted(names)})")
     # batched Metal: device-clocked events, emitted before their forward ends, router work
     # issued ahead of the mixer still attributed to its MoE layer, GPU time <= wall time.
     CHECK(all(e.get("clock") == "gpu" for e in kern), "metal kernel events: gpu clock")
     CHECK(all(e["kind"] != "none" for e in kern), "metal kernel events: every op attributed to a layer")
-    moe_mm = {(e["fwd"], e["id"]) for e in kern if e["kind"] == "moe" and e["name"] in ("matmul_bf16", "matmul_i8") and e.get("r") == 16}
+    # (dense-wide round: the router gate(s) + latent down run as one matmul_group, router first: r0)
+    moe_mm = {(e["fwd"], e["id"]) for e in kern if e["kind"] == "moe" and
+              ((e["name"] in ("matmul_bf16", "matmul_i8") and e.get("r") == 16) or (e["name"] == "matmul_group" and e.get("r0") == 16))}
     CHECK(len(moe_mm) > 0, "metal: router logits (r = n_experts) attributed to their MoE layer")
     fwd_us = {e["fwd"]: e["us"] for e in evs if e["ev"] == "forward"}
     gpu_us = {}

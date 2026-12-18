@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <numeric>
 #include <map>
 #include <mutex>
@@ -1261,6 +1262,41 @@ void mm(Backend& be, const TRef& W, const float* X, int n, float* Y) {
     if (W.check) W.check->observe(be, W, X, n, Y);
 }
 
+// mm() plus the elementwise ops of `ep` (Backend::matmul_ep: one fused dispatch on Metal).
+// dense_check observes the raw matmul output before the ops run, so it stays unfused there.
+void mm_ep(Backend& be, const TRef& W, const float* X, int n, float* Y, const MatmulEpilogue& ep) {
+    if (!W.check) return be.matmul_ep(W.dense(), X, n, Y, ep);
+    mm(be, W, X, n, Y);
+    be.epilogue_ops(W.rows(), n, Y, ep);
+}
+
+// Several projections of the SAME input X (dense-wide round): Backend::matmul_group, one
+// dispatch on Metal, bitwise the mm() sequence in list order. Null TRefs are skipped.
+struct MmOut { const TRef* w; float* y; };
+void mm_group(Backend& be, std::initializer_list<MmOut> outs, const float* X, int n) {
+    constexpr int kMax = 8;
+    ref::DenseW dw[kMax];
+    const ref::DenseW* ws[kMax];
+    float* ys[kMax];
+    const MmOut* os[kMax];
+    int k = 0;
+    for (const MmOut& o : outs) {
+        if (!o.w || !*o.w) continue;
+        if (k == kMax) throw std::logic_error("mm_group: too many projections");
+        dw[k] = o.w->dense();
+        ws[k] = &dw[k];
+        ys[k] = o.y;
+        os[k] = &o;
+        ++k;
+    }
+    if (k == 1)
+        be.matmul(*ws[0], X, n, ys[0]);
+    else if (k > 1)
+        be.matmul_group(ws, ys, k, X, n);
+    for (int i = 0; i < k; ++i)
+        if (os[i]->w->check) os[i]->w->check->observe(be, *os[i]->w, X, n, os[i]->y);
+}
+
 // RAII wall timer into OpProfile and/or the ForwardObserver (no-op when both are off).
 // On a deferred backend this is the HOST time to issue the layer (plus any wait inside it),
 // not GPU time -- device time per op comes from the backend's op timing (kernel events).
@@ -1336,21 +1372,22 @@ struct DsaBufs {
 // indexer keys if w.has_indexer, which also rewrites B.idx [n, topk]); attends with B.idx.
 void dsa_mixer(Backend& be, DsaBufs& B, const DsaW& w, const ref::DsaDims& d, float ln_eps, float kv_floor, KVCache& kv,
                int kv_layer, IndexerCache* ic, int ic_layer, int slot, int64_t p0, int n, const float* x_in, int D,
-               float* out) {
+               float* out, const MatmulEpilogue* wo_ep = nullptr) {
     const size_t rb = kv.row_bytes();
-    mm(be, w.wq, x_in, n, B.q);
-    mm(be, w.wk, x_in, n, B.k);
-    mm(be, w.wv, x_in, n, B.v);
+    // q / k / v and the indexer's k / head-weight projections all read x_in: one group
+    // (weights_proj reads the block input, not q_input_norm (S6); its output is used only by
+    // the top-k below, so issuing it first changes nothing).
+    mm_group(be, {{&w.wq, B.q}, {&w.wk, B.k}, {&w.wv, B.v}, {w.has_indexer ? &w.iwk : nullptr, B.kraw},
+                  {w.has_indexer ? &w.iwp : nullptr, B.wi}},
+             x_in, n);
     KVSpan span = kv.reserve(kv_layer, slot, n);
     be.dsa_kv_append(d, n, B.k, B.v, span.k, span.v, rb, 448.f * kv_floor);
     if (w.has_indexer) {
         if (!ic) throw std::logic_error("dsa_mixer: indexer block without an indexer cache");
-        mm(be, w.iwk, x_in, n, B.kraw);
         IndexerSpan is = ic->reserve(ic_layer, slot, n);
         be.dsa_indexer_k_append(d, n, B.kraw, w.ik_norm_w.data(), w.ik_norm_b.data(), ln_eps, is.key, is.scale);
         be.layer_norm(n, D, x_in, w.iq_norm_w.data(), w.iq_norm_b.data(), ln_eps, B.qn);
         mm(be, w.iwq_b, B.qn, n, B.qi);
-        mm(be, w.iwp, x_in, n, B.wi);   // weights_proj reads the block input, not q_input_norm (S6)
         const IndexerView iv = ic->view(ic_layer, slot, {0, p0 + n});
         be.dsa_indexer_topk(d, n, p0, B.qi, B.wi, iv.key, iv.scale, B.idx);   // all n x topk written (-1 padded)
         B.idx_n = n;
@@ -1358,7 +1395,10 @@ void dsa_mixer(Backend& be, DsaBufs& B, const DsaW& w, const ref::DsaDims& d, fl
     if (B.idx_n != n) throw std::logic_error("dsa_mixer: no top-k indices for this chunk");
     const KVView view = kv.view(kv_layer, slot, {0, p0 + n});
     be.dsa_sparse_mqa(d, n, p0, B.q, view.k, view.v, rb, B.idx, B.att);
-    mm(be, w.wo, B.att, n, out);
+    if (wo_ep)
+        mm_ep(be, w.wo, B.att, n, out, *wo_ep);   // + the block's wide_write (dense-wide round)
+    else
+        mm(be, w.wo, B.att, n, out);
 }
 }  // namespace
 
@@ -1389,10 +1429,16 @@ void NemoModel::embed(int32_t tok, float* out) const {
 void NemoModel::logits_of(const float* h, float* out) { mm(*be_, output_, h, 1, out); }
 
 // y = w2 act(w1 x) for n tokens (ref::ffn_dense, batched: same per-token values).
-void NemoModel::dense_ffn(const TRef& w1, const TRef& w2, const float* x, int n, float* h, float* y) {
-    mm(*be_, w1, x, n, h);
-    be_->ffn_act(size_t(n) * size_t(w1.rows()), p_.clamp_scale, h);
-    mm(*be_, w2, h, n, y);
+void NemoModel::dense_ffn(const TRef& w1, const TRef& w2, const float* x, int n, float* h, float* y,
+                          const MatmulEpilogue* y_ep) {
+    MatmulEpilogue act;   // ffn_act fused into w1's store (dense-wide round)
+    act.act = true;
+    act.act_clamp = p_.clamp_scale;
+    mm_ep(*be_, w1, x, n, h, act);
+    if (y_ep)
+        mm_ep(*be_, w2, h, n, y, *y_ep);
+    else
+        mm(*be_, w2, h, n, y);
 }
 
 // =====================================================================================
@@ -1408,15 +1454,16 @@ const NemoModel::MoeW* NemoModel::next_moe(int block_index, int skip) const {
 uint64_t NemoModel::moe_issue(const MoeW& w, const MoeW* next, const MoeW* next2, int n, const float* sc, MoeBufs& b) {
     // The BF16 gate through matmul: on CPU ref::matvec == router::router_logits (same f32
     // multiply-add sequence), so the CPU golden is unchanged.
-    mm(*be_, w.gate, sc, n, b.rl);
-    if (next) mm(*be_, next->gate, sc, n, b.pl);     // lookahead: N+1's router on N's shortcut input
-    if (next2) mm(*be_, next2->gate, sc, n, b.pl2);  // depth 2: N+2's router on the same input
-    mm(*be_, w.down, sc, n, b.lat);
+    // One group on the shortcut input: this router, the lookahead routers (N+1's on N's
+    // shortcut input; depth 2: N+2's too) and the latent down projection.
+    mm_group(*be_, {{&w.gate, b.rl}, {next ? &next->gate : nullptr, b.pl}, {next2 ? &next2->gate : nullptr, b.pl2},
+                    {&w.down, b.lat}},
+             sc, n);
     return be_->submit();
 }
 
 void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, int n, uint64_t ticket, MoeBufs& b,
-                           float* out) {
+                           float* out, const MatmulEpilogue* out_ep) {
     const int D = p_.dim, E = p_.n_experts, L = p_.expert_latent, moe_layer = w.layer_id;
     ForwardObserver* obs = cfg_.observer;
     const auto t_wait0 = std::chrono::steady_clock::now();
@@ -1624,8 +1671,12 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
     if (obs) obs->moe_wave(info);
     be_->moe_combine(n, L, int(calls.size()), tok.data(), wt.data(), b.ys, b.r);
     be_->rmsnorm(n, L, b.r, w.lat_norm.data(), p_.norm_eps, b.rn);
-    mm(*be_, w.up, b.rn, n, b.routed);
-    be_->add(size_t(n) * size_t(D), b.routed, b.shared, out);
+    // out = routed + shared (+ the caller's wide_write): fused into the up projection's store.
+    MatmulEpilogue ep = out_ep ? *out_ep : MatmulEpilogue{};
+    ep.add = b.shared;
+    ep.add_out = out;
+    if (w.up.rows() != D) throw std::logic_error("moe_finish: up projection rows != dim");
+    mm_ep(*be_, w.up, b.rn, n, b.routed, ep);
 }
 
 // =====================================================================================
@@ -1697,23 +1748,39 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
         if (!sched_.moe_tensor_ids.empty()) moe = std::make_unique<MoeBufs>(A, p_, n);
         float* ffn_h = A.make<float>(N * size_t(std::max(1, p_.hidden_dim)));
 
+        // A block's residual write (wide_write of its mixer / FFN output), fused into the
+        // projection that produces that output (dense-wide round; bitwise the separate op).
+        auto ww_ep = [&](const auto& conn) {
+            MatmulEpilogue e;
+            e.ww_streams = streams;
+            e.ww_S = S;
+            e.ww_write = conn.write.data();
+            e.ww_retention = conn.retention.data();
+            e.ww_max_forget = p_.max_forget;
+            return e;
+        };
         for (size_t bi = 0; bi < blocks_w_.size(); ++bi) {
             const BlockW& w = blocks_w_[bi];
             const Block& b = *w.b;
             const MoeW* nxt = nullptr;
             const MoeW* nxt2 = nullptr;
             uint64_t route = 0;
+            bool x_in_read = false;     // the mixer's input already read (paired with the shortcut read)
             if (b.ffn == FfnKind::Moe) {
                 Attrib at(obs, b.ffn_tensor_id, LayerKind::Moe);
-                // shortcut read: PRE-mixer streams (model.py:436-443)
-                be_->wide_read_norm(n, S, D, streams, w.sc_read.data(), w.sc_norm.data(), eps, sc);
+                // shortcut read: PRE-mixer streams (model.py:436-443). The mixer's attention read
+                // takes the same pre-mixer streams: both in one op (dense-wide round; the
+                // reads are independent, so the values are those of two wide_read_norm calls).
+                be_->wide_read_norm2(n, S, D, streams, eps, w.sc_read.data(), w.sc_norm.data(), sc, w.ac.read.data(),
+                                     w.attn_norm.data(), x_in);
+                x_in_read = true;
                 nxt = next_moe(int(bi));
                 nxt2 = cfg_.prefetch_depth >= 2 ? next_moe(int(bi), 1) : nullptr;
                 route = moe_issue(w.moe, nxt, nxt2, n, sc, *moe);
             }
             if (b.mixer == MixerKind::Gdp) {
                 ProfScope ps(prof, OpProfile::GdpMixer, n, obs, int(bi), b.mixer_id, LayerKind::Gdp);
-                be_->wide_read_norm(n, S, D, streams, w.ac.read.data(), w.attn_norm.data(), eps, x_in);
+                if (!x_in_read) be_->wide_read_norm(n, S, D, streams, w.ac.read.data(), w.attn_norm.data(), eps, x_in);
                 GdpProj pj{qp, kp, vp, bp, ap, zp};
                 if (cap) {              // verify forward: this layer's projections stay alive for rollback_verify
                     float *cq = A.make<float>(N * size_t(g.cq())), *ck = A.make<float>(N * size_t(g.ck())),
@@ -1722,37 +1789,35 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
                     pj = GdpProj{cq, ck, cv, cb, ca, cz};
                     cap_.blocks.push_back({bi, pj});
                 }
-                mm(*be_, w.gdp.wq, x_in, n, const_cast<float*>(pj.q));
-                mm(*be_, w.gdp.wk, x_in, n, const_cast<float*>(pj.k));
-                mm(*be_, w.gdp.wv, x_in, n, const_cast<float*>(pj.v));
-                mm(*be_, w.gdp.w_beta, x_in, n, const_cast<float*>(pj.b));
-                mm(*be_, w.gdp.w_decay, x_in, n, const_cast<float*>(pj.a));
-                mm(*be_, w.gdp.wo_gate, x_in, n, const_cast<float*>(pj.z));
+                mm_group(*be_, {{&w.gdp.wq, const_cast<float*>(pj.q)}, {&w.gdp.wk, const_cast<float*>(pj.k)},
+                                 {&w.gdp.wv, const_cast<float*>(pj.v)}, {&w.gdp.w_beta, const_cast<float*>(pj.b)},
+                                 {&w.gdp.w_decay, const_cast<float*>(pj.a)}, {&w.gdp.wo_gate, const_cast<float*>(pj.z)}},
+                         x_in, n);
                 const ref::GdpState st{gdp_->S(slot, b.gdp_slot), gdp_->conv_q(slot, b.gdp_slot), gdp_->conv_k(slot, b.gdp_slot),
                                        gdp_->conv_v(slot, b.gdp_slot)};
                 be_->gdp_mixer(g, w.gdp.gp, n, pj, st, gy);
-                mm(*be_, w.gdp.wo, gy, n, mix);
-                be_->wide_write(n, S, D, streams, w.ac.write.data(), w.ac.retention.data(), p_.max_forget, mix);
+                const MatmulEpilogue we = ww_ep(w.ac);
+                mm_ep(*be_, w.gdp.wo, gy, n, mix, we);   // + wide_write(mix)
             } else {
                 ProfScope ps(prof, OpProfile::DsaMixer, n, obs, int(bi), b.mixer_id, LayerKind::Dsa);
-                be_->wide_read_norm(n, S, D, streams, w.ac.read.data(), w.attn_norm.data(), eps, x_in);
+                if (!x_in_read) be_->wide_read_norm(n, S, D, streams, w.ac.read.data(), w.attn_norm.data(), eps, x_in);
+                const MatmulEpilogue we = ww_ep(w.ac);   // wo + wide_write(mix), one op
                 dsa_mixer(*be_, *dsa, w.dsa, p_.dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *kv_, b.dsa_slot, idx_.get(),
-                          b.indexer_slot, slot, p0, n, x_in, D, mix);
-                be_->wide_write(n, S, D, streams, w.ac.write.data(), w.ac.retention.data(), p_.max_forget, mix);
+                          b.indexer_slot, slot, p0, n, x_in, D, mix, &we);
             }
             if (b.ffn == FfnKind::None) continue;
             if (b.ffn == FfnKind::Dense) {
                 ProfScope ps(prof, OpProfile::DenseFfn, n, obs, int(bi), b.ffn_tensor_id, LayerKind::Dense);
                 be_->wide_read_norm(n, S, D, streams, w.fc.read.data(), w.ffn_norm.data(), eps, xffn);
-                dense_ffn(w.ffn_w1, w.ffn_w2, xffn, n, ffn_h, u);
-                be_->wide_write(n, S, D, streams, w.fc.write.data(), w.fc.retention.data(), p_.max_forget, u);
+                const MatmulEpilogue we = ww_ep(w.fc);   // w2 + wide_write(u), one op
+                dense_ffn(w.ffn_w1, w.ffn_w2, xffn, n, ffn_h, u, &we);
             } else {
                 ProfScope ps(prof, OpProfile::MoeFfn, n, obs, int(bi), b.ffn_tensor_id, LayerKind::Moe);
                 be_->wide_read_norm(n, S, D, streams, w.fc.read.data(), w.ffn_norm.data(), eps, xffn);
                 dense_ffn(w.moe.sh_w1, w.moe.sh_w2, xffn, n, moe->sh_h, moe->shared);
                 be_->submit();          // GPU: mixer + shared expert, while the host routes
-                moe_finish(w.moe, nxt, nxt2, n, route, *moe, u);
-                be_->wide_write(n, S, D, streams, w.fc.write.data(), w.fc.retention.data(), p_.max_forget, u);
+                const MatmulEpilogue we = ww_ep(w.fc);   // up + add(shared) + wide_write(u), one op
+                moe_finish(w.moe, nxt, nxt2, n, route, *moe, u, &we);
             }
         }
         // ---- readout ------------------------------------------------------------------------

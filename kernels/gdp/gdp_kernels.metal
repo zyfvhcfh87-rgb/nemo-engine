@@ -6,6 +6,7 @@
 //   gdp_conv_silu      causal depthwise conv (kernel 4) + SiLU, conv state carried
 //   gdp_gates          beta = sigmoid(b) [x2 if neg-eigval], g = -exp(A_log)*softplus(a+dt_bias)
 //                      [g = max(g, lower_bound) when gdp.decay.lower_bound is set]
+//   gdp_prep           the three convs + gates in one dispatch (same per-thread code)
 //   gdp_recurrence_*   per-token Gated DeltaProduct state update over a chunk
 //                        S <- exp(g_t) S;  for j<NH: S <- S + b k (v - S^T k)^T;  o = S^T q
 //   gdp_out_gate       mamba2 gated RMSNorm: RMSNorm_G(o*silu(z))*w  (or norm-before-gate)
@@ -133,23 +134,28 @@ struct ConvParams { uint T; uint C; };
 // One thread per channel walks the chunk with a 3-tap register window.
 // x [T, C]; w [C, 4] (w[c,3] multiplies the current token); cs [3, C] in/out =
 // previous 3 inputs, oldest first; y [T, C] = silu(conv).
+inline void conv_silu_ch(device const float* x, device const float* w, device float* cs, device float* y,
+                         uint T, uint C, uint c) {
+    const float4 wc = ((device const float4*)w)[c];
+    float x0 = cs[c], x1 = cs[C + c], x2 = cs[2 * C + c];
+    for (uint t = 0; t < T; ++t) {
+        const float xt = x[(ulong)t * C + c];
+        float acc = x0 * wc.x;
+        acc = fma(x1, wc.y, acc);
+        acc = fma(x2, wc.z, acc);
+        acc = fma(xt, wc.w, acc);
+        y[(ulong)t * C + c] = acc / (1.0f + exp(-acc));
+        x0 = x1; x1 = x2; x2 = xt;
+    }
+    cs[c] = x0; cs[C + c] = x1; cs[2 * C + c] = x2;
+}
+
 kernel void gdp_conv_silu(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
                           device float* cs [[buffer(2)]], device float* y [[buffer(3)]],
                           constant ConvParams& p [[buffer(4)]],
                           uint c [[thread_position_in_grid]]) {
     if (c >= p.C) return;
-    const float4 wc = ((device const float4*)w)[c];
-    float x0 = cs[c], x1 = cs[p.C + c], x2 = cs[2 * p.C + c];
-    for (uint t = 0; t < p.T; ++t) {
-        const float xt = x[(ulong)t * p.C + c];
-        float acc = x0 * wc.x;
-        acc = fma(x1, wc.y, acc);
-        acc = fma(x2, wc.z, acc);
-        acc = fma(xt, wc.w, acc);
-        y[(ulong)t * p.C + c] = acc / (1.0f + exp(-acc));
-        x0 = x1; x1 = x2; x2 = xt;
-    }
-    cs[c] = x0; cs[p.C + c] = x1; cs[2 * p.C + c] = x2;
+    conv_silu_ch(x, w, cs, y, p.T, p.C, c);
 }
 
 // ------------------------------------------------------------------ gates
@@ -159,16 +165,10 @@ struct GateParams { uint T; uint H; uint NH; uint neg_eig; uint has_lb; float lb
 
 // grid (NH*H + H, T): columns [0, NH*H) -> beta, [NH*H, NH*H+H) -> g.
 // Elementwise, so beta keeps w_beta's native (h n) order = the recurrence's [T, H, NH].
-kernel void gdp_gates(device const float* b_logit [[buffer(0)]],  // [T, H*NH] (h n)
-                      device const float* a_logit [[buffer(1)]],  // [T, H]
-                      device const float* A_log [[buffer(2)]],    // [H]
-                      device const float* dt_bias [[buffer(3)]],  // [H]
-                      device float* beta [[buffer(4)]],           // [T, H*NH] (h n)
-                      device float* g [[buffer(5)]],              // [T, H]
-                      constant GateParams& p [[buffer(6)]],
-                      uint2 gid [[thread_position_in_grid]]) {
-    const uint nb = p.NH * p.H, t = gid.y, i = gid.x;
-    if (t >= p.T || i >= nb + p.H) return;
+inline void gates_el(device const float* b_logit, device const float* a_logit, device const float* A_log,
+                     device const float* dt_bias, device float* beta, device float* g, constant GateParams& p,
+                     uint i, uint t) {
+    const uint nb = p.NH * p.H;
     if (i < nb) {
         const float x = b_logit[t * nb + i];
         const float e = exp(-fabs(x));
@@ -181,6 +181,49 @@ kernel void gdp_gates(device const float* b_logit [[buffer(0)]],  // [T, H*NH] (
         const float gv = -exp(A_log[h]) * sp;
         g[t * p.H + h] = p.has_lb ? max(gv, p.lb) : gv;
     }
+}
+
+kernel void gdp_gates(device const float* b_logit [[buffer(0)]],  // [T, H*NH] (h n)
+                      device const float* a_logit [[buffer(1)]],  // [T, H]
+                      device const float* A_log [[buffer(2)]],    // [H]
+                      device const float* dt_bias [[buffer(3)]],  // [H]
+                      device float* beta [[buffer(4)]],           // [T, H*NH] (h n)
+                      device float* g [[buffer(5)]],              // [T, H]
+                      constant GateParams& p [[buffer(6)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    const uint nb = p.NH * p.H, t = gid.y, i = gid.x;
+    if (t >= p.T || i >= nb + p.H) return;
+    gates_el(b_logit, a_logit, A_log, dt_bias, beta, g, p, i, t);
+}
+
+// ------------------------------------------------------------------ conv q/k/v + gates, one dispatch
+// Dense-wide round: decode pays a fixed cost per serial dispatch, and these four are tiny.
+// 1-D grid: threads [0, cq) q conv, [cq, cq+ck) k, [cq+ck, cq+ck+cv) v (one channel each, as
+// gdp_conv_silu), then T * (NH*H + H) gate elements (i, t) as gdp_gates. Same per-thread code
+// (conv_silu_ch / gates_el), so bitwise the four dispatches.
+struct PrepParams { uint cq; uint ck; uint cv; uint pad; GateParams g; };
+
+kernel void gdp_prep(device const float* xq [[buffer(0)]], device const float* wq [[buffer(1)]],
+                     device float* csq [[buffer(2)]], device float* yq [[buffer(3)]],
+                     device const float* xk [[buffer(4)]], device const float* wk [[buffer(5)]],
+                     device float* csk [[buffer(6)]], device float* yk [[buffer(7)]],
+                     device const float* xv [[buffer(8)]], device const float* wv [[buffer(9)]],
+                     device float* csv [[buffer(10)]], device float* yv [[buffer(11)]],
+                     device const float* b_logit [[buffer(12)]], device const float* a_logit [[buffer(13)]],
+                     device const float* A_log [[buffer(14)]], device const float* dt_bias [[buffer(15)]],
+                     device float* beta [[buffer(16)]], device float* g [[buffer(17)]],
+                     constant PrepParams& p [[buffer(18)]],
+                     uint c [[thread_position_in_grid]]) {
+    const uint T = p.g.T;
+    if (c < p.cq) { conv_silu_ch(xq, wq, csq, yq, T, p.cq, c); return; }
+    c -= p.cq;
+    if (c < p.ck) { conv_silu_ch(xk, wk, csk, yk, T, p.ck, c); return; }
+    c -= p.ck;
+    if (c < p.cv) { conv_silu_ch(xv, wv, csv, yv, T, p.cv, c); return; }
+    c -= p.cv;
+    const uint ng = p.g.NH * p.g.H + p.g.H;
+    if (c >= T * ng) return;
+    gates_el(b_logit, a_logit, A_log, dt_bias, beta, g, p.g, c % ng, c / ng);
 }
 
 // ------------------------------------------------------------------ output gate

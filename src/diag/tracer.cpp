@@ -93,13 +93,14 @@ void TimedBackend::emit(const Meta& m, double us, bool gpu) {
     j.u64("fwd", m.fwd).str("phase", m.phase).i64("id", m.id).str("kind", m.kind).str("name", m.name).i64("n", m.n)
         .i64("us", rnd(us)).str("clock", gpu ? "gpu" : "host");
     if (m.r >= 0) j.i64("r", m.r).i64("c", m.c);
+    if (m.k > 0) j.i64("k", m.k).i64("r0", m.r0).i64("wb", m.wb);
     log_.emit(Level::Debug, "kernel", j);
 }
 
 template <class F>
-void TimedBackend::timed(const char* name, int n, F&& op, int r, int c) {
+void TimedBackend::timed(const char* name, int n, F&& op, int r, int c, int k, int r0, int64_t wb) {
     if (!on_) return op();
-    const Meta m{0, tr_.fwd(), tr_.phase(), tr_.cur_kind(), name, tr_.cur_layer(), n, r, c};
+    const Meta m{0, tr_.fwd(), tr_.phase(), tr_.cur_kind(), name, tr_.cur_layer(), n, r, c, k, r0, wb};
     if (!dev_) {
         const Clock::time_point t0 = Clock::now();
         op();
@@ -137,6 +138,26 @@ void TimedBackend::matmul(const ref::DenseW& W, const float* X, int n, float* Y)
     timed(nm, n, [&] { in_->matmul(W, X, n, Y); }, W.rows, W.cols);
 }
 
+void TimedBackend::matmul_ep(const ref::DenseW& W, const float* X, int n, float* Y, const MatmulEpilogue& ep) {
+    const char* nm = W.dt == ref::WDType::BF16 ? "matmul_bf16" : W.dt == ref::WDType::F32 ? "matmul_f32"
+                   : W.dt == ref::WDType::I8 ? "matmul_i8" : "matmul_fp8";
+    timed(nm, n, [&] { in_->matmul_ep(W, X, n, Y, ep); }, W.rows, W.cols);
+}
+
+void TimedBackend::matmul_group(const ref::DenseW* const* Ws, float* const* Ys, int k, const float* X, int n) {
+    int rows = 0;
+    int64_t wb = 0;
+    for (int i = 0; i < k; ++i) {
+        const ref::DenseW& W = *Ws[i];
+        const int64_t es = W.dt == ref::WDType::BF16 ? 2 : W.dt == ref::WDType::F32 ? 4 : 1;
+        const bool scaled = W.dt == ref::WDType::I8 || W.dt == ref::WDType::F8E4M3;
+        rows += W.rows;
+        wb += int64_t(W.rows) * W.cols * es + (scaled ? int64_t(W.s_rows) * W.s_cols * 4 : 0);
+    }
+    timed("matmul_group", n, [&] { in_->matmul_group(Ws, Ys, k, X, n); }, rows, k > 0 ? Ws[0]->cols : 0, k,
+          k > 0 ? Ws[0]->rows : -1, wb);
+}
+
 void TimedBackend::gdp_mixer(const ref::GdpDims& d, const ref::GdpParams& p, int n, const GdpProj& in,
                              ref::GdpState st, float* y) {
     timed("gdp_mixer", n, [&] { in_->gdp_mixer(d, p, n, in, st, y); });
@@ -169,6 +190,11 @@ void TimedBackend::experts(const ExpertShape& s, const ExpertCall* calls, int n_
 void TimedBackend::wide_read_norm(int n, int S, int D, const float* streams, const float* logit, const float* norm_w,
                                   float eps, float* out) {
     timed("wide_read_norm", n, [&] { in_->wide_read_norm(n, S, D, streams, logit, norm_w, eps, out); });
+}
+
+void TimedBackend::wide_read_norm2(int n, int S, int D, const float* streams, float eps, const float* logit_a,
+                                   const float* norm_a, float* out_a, const float* logit_b, const float* norm_b, float* out_b) {
+    timed("wide_read_norm", n, [&] { in_->wide_read_norm2(n, S, D, streams, eps, logit_a, norm_a, out_a, logit_b, norm_b, out_b); });
 }
 
 void TimedBackend::wide_write(int n, int S, int D, float* streams, const float* write_logit, const float* retention_logit,

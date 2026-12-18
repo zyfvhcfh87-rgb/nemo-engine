@@ -377,41 +377,60 @@ static void test_ops() {
         std::printf("    dsa_sparse_mqa (MMA kernel, fp16 tiles of exact e4m3/256): rel err %.1e\n", e.max_rel);
     }
     // ---- GDP mixer: 2 chunks (state carried), with and without the decay lower bound ----
-    for (int lbcase = 0; lbcase < 2; ++lbcase) {
+    // Cases 2-3: the real layer dims (H24 DV64 NH3). Every case also runs on a backend with
+    // gdp_fused_prep off (conv q/k/v + gates as four dispatches): y and state must be BITWISE
+    // the fused gdp_prep dispatch's (dense-wide round).
+    BackendOptions unf = metal_opts();
+    unf.gdp_fused_prep = false;
+    auto mtu = make_backend(BackendKind::Metal, unf);
+    for (int lbcase = 0; lbcase < 4; ++lbcase) {
+        const bool real = lbcase >= 2;
         ref::GdpDims gd;
-        gd.H = 2; gd.DK = 128; gd.DV = 16; gd.NH = 3; gd.KCONV = 4;
+        gd.H = real ? 24 : 2; gd.DK = 128; gd.DV = real ? 64 : 16; gd.NH = 3; gd.KCONV = 4;
         ref::GdpParams gp;
         gp.q_conv = G.vec(size_t(gd.cq()) * 4, 0.5f);
         gp.k_conv = G.vec(size_t(gd.ck()) * 4, 0.5f);
         gp.v_conv = G.vec(size_t(gd.cv()) * 4, 0.5f);
-        gp.A_log = {std::log(2.f), std::log(9.f)};
-        gp.dt_bias = {-2.5f, -3.2f};
+        gp.A_log.clear();
+        gp.dt_bias.clear();
+        for (int h = 0; h < gd.H; ++h) {
+            gp.A_log.push_back(std::log(h % 2 ? 9.f : 2.f) + 0.01f * float(h));
+            gp.dt_bias.push_back((h % 2 ? -3.2f : -2.5f) + 0.02f * float(h));
+        }
         gp.o_norm = G.vec(size_t(gd.H * gd.DV), 0.1f);
         for (float& x : gp.o_norm) x += 1.f;
-        gp.has_lower_bound = lbcase == 1;
+        gp.has_lower_bound = lbcase % 2 == 1;
         gp.lower_bound = -0.15f;
         GdpShape gs{gd.H, gd.DK, gd.DV, gd.NH, gd.KCONV};
-        Pages rc(gs.layer_bytes()), rm(gs.layer_bytes());   // zero state; metal's in a registered region
+        Pages rc(gs.layer_bytes()), rm(gs.layer_bytes()), ru(gs.layer_bytes());   // zero state; metal's in a registered region
         mtl->register_region(rm.p, rm.n);
+        mtu->register_region(ru.p, ru.n);
         auto state = [&](uint8_t* b) {
             return ref::GdpState{reinterpret_cast<float*>(b + gs.off_S()), reinterpret_cast<float*>(b + gs.off_conv_q()),
                                  reinterpret_cast<float*>(b + gs.off_conv_k()), reinterpret_cast<float*>(b + gs.off_conv_v())};
         };
         Err ey;
-        for (int chunk = 0; chunk < 2; ++chunk) {
+        bool ybits = true;
+        for (int chunk = 0; chunk < 3; ++chunk) {
             const int n = chunk == 0 ? 9 : 1;
             const std::vector<float> q = G.vec(size_t(n) * gd.cq()), k = G.vec(size_t(n) * gd.ck()), v = G.vec(size_t(n) * gd.cv()),
                                      b = G.vec(size_t(n) * gd.H * gd.NH), a = G.vec(size_t(n) * gd.H), z = G.vec(size_t(n) * gd.H * gd.DV);
             const GdpProj in{q.data(), k.data(), v.data(), b.data(), a.data(), z.data()};
-            std::vector<float> yc(size_t(n) * gd.H * gd.DV), ym(yc.size());
+            std::vector<float> yc(size_t(n) * gd.H * gd.DV), ym(yc.size()), yu(yc.size());
             cpu->gdp_mixer(gd, gp, n, in, state(rc.p), yc.data());
             mtl->gdp_mixer(gd, gp, n, in, state(rm.p), ym.data());
+            mtu->gdp_mixer(gd, gp, n, in, state(ru.p), yu.data());
             ey.merge(cmp(ym, yc));
+            ybits = ybits && std::memcmp(ym.data(), yu.data(), ym.size() * 4) == 0;
         }
         const Err es = cmp(reinterpret_cast<const float*>(rm.p), reinterpret_cast<const float*>(rc.p), gs.layer_bytes() / 4);
+        const bool sbits = std::memcmp(rm.p, ru.p, gs.layer_bytes()) == 0;
         CHECK(ey.max_rel < kTolOp && es.max_rel < kTolOp);
-        std::printf("    gdp_mixer H2 DK128 DV16 NH3, chunks 9+1, lower_bound %s: y rel err %.1e, state (S+conv, in place) %.1e\n",
-                    lbcase ? "-0.15" : "null ", ey.max_rel, es.max_rel);
+        CHECK(ybits && sbits);
+        std::printf("    gdp_mixer H%d DK128 DV%d NH3, chunks 9+1+1, lower_bound %s: y rel err %.1e, state (S+conv, in place) %.1e;"
+                    " fused gdp_prep vs 4 dispatches: y %s, state %s\n",
+                    gd.H, gd.DV, lbcase % 2 ? "-0.15" : "null ", ey.max_rel, es.max_rel, ybits ? "BITWISE" : "DIFFER",
+                    sbits ? "BITWISE" : "DIFFER");
     }
     // ---- MXFP4 experts -----------------------------------------------------------------
     {
@@ -484,6 +503,16 @@ static void test_glue_ops() {
         CHECK(er.max_rel < 1e-6 && dw == 0);
         std::printf("    wide_read_norm S%d D%-4d: %zu/%zu elements differ in bits (max rel %.1e); wide_write: %zu differ\n", S, D,
                     dr, oc.size(), er.max_rel, dw);
+        // dense-wide round: two reads of the same streams in one op == the two single reads, bitwise
+        const std::vector<float> lg2 = G.vec(size_t(S)), nw2 = G.vec(size_t(D), 0.2f);
+        std::vector<float> a1(oc.size()), b1(oc.size()), a2(oc.size(), 9.f), b2(oc.size(), 9.f), ac(oc.size()), bc(oc.size());
+        mtl->wide_read_norm(n, S, D, st.data(), lg.data(), nw.data(), 1e-5f, a1.data());
+        mtl->wide_read_norm(n, S, D, st.data(), lg2.data(), nw2.data(), 1e-5f, b1.data());
+        mtl->wide_read_norm2(n, S, D, st.data(), 1e-5f, lg.data(), nw.data(), a2.data(), lg2.data(), nw2.data(), b2.data());
+        cpu->wide_read_norm2(n, S, D, st.data(), 1e-5f, lg.data(), nw.data(), ac.data(), lg2.data(), nw2.data(), bc.data());
+        const size_t d2 = bits_differ(a2.data(), a1.data(), a1.size()) + bits_differ(b2.data(), b1.data(), b1.size());
+        CHECK(d2 == 0 && cmp(b2, bc).max_rel < 1e-6 && cmp(a2, ac).max_rel < 1e-6);
+        std::printf("    wide_read_norm2 (one dispatch) vs two wide_read_norm: %zu/%zu elements differ in bits\n", d2, 2 * a1.size());
     }
     {
         const int n = 6, D = 128;
@@ -1769,6 +1798,237 @@ static void test_dense_ops() {
     }
 }
 
+// Dense-wide round: Backend::matmul_group (several projections of one X in one dispatch)
+// must be bitwise the per-weight matmul() sequence on every route: the grouped kernel
+// (<= 6 bound buffers), the per-weight fallback inside one op (> 6 buffers), staged
+// (unregistered) operands, and the loop fallback (unaligned X, a non-wide weight, > 8).
+static void test_dense_group() {
+    auto cpu = make_cpu_backend();
+    auto mtl = make_backend(BackendKind::Metal, metal_opts());
+    Gauss G(4242);
+    const int C = 3072, Gp = 128;
+    // int8 "qmem": GDP-like q/k/v/beta/decay/z rows + a latent down, codes and scales in one chunk
+    const std::vector<int> i8_rows = {384, 1152, 576, 72, 24, 192, 96};
+    std::vector<size_t> i8_off;
+    size_t qbytes = 0;
+    for (int r : i8_rows) {
+        i8_off.push_back(qbytes);
+        qbytes += (size_t(r) * C + 255) / 256 * 256 + (size_t(r) * (C / Gp) * 4 + 255) / 256 * 256;
+    }
+    Pages qm(qbytes), f8m(size_t(2) << 20), r1(size_t(16) * C * 2), r2(size_t(16) * C * 2), xp(size_t(16) * C * 4 + 64);
+    Pages yp(size_t(16) * 4096 * 4);
+    for (Pages* pg : {&qm, &f8m, &r1, &r2, &xp, &yp}) mtl->register_region(pg->p, pg->n);
+    std::vector<ref::DenseW> i8w;
+    for (size_t i = 0; i < i8_rows.size(); ++i) {
+        const int R = i8_rows[i];
+        const std::vector<uint8_t> w = rand_bf16(G, size_t(R) * C, 0.02f);
+        int8_t* codes = reinterpret_cast<int8_t*>(qm.p + i8_off[i]);
+        float* sc = reinterpret_cast<float*>(qm.p + i8_off[i] + (size_t(R) * C + 255) / 256 * 256);
+        ref::quantize_i8_rows(w.data(), R, C, Gp, codes, sc);
+        i8w.push_back(ref::DenseW{reinterpret_cast<const uint8_t*>(codes), ref::WDType::I8, R, C, sc, R, C / Gp, true});
+    }
+    // fp8 "wmem": DSA-like q (rows 160) and k (rows 16), (1, 32) block scales
+    std::vector<ref::DenseW> f8w;
+    {
+        size_t off = 0;
+        for (int R : {160, 16}) {
+            uint8_t* codes = f8m.p + off;
+            off += (size_t(R) * C + 255) / 256 * 256;
+            float* sc = reinterpret_cast<float*>(f8m.p + off);
+            off += (size_t(R) * (C / 32) * 4 + 255) / 256 * 256;
+            float blk[32];
+            for (int r = 0; r < R; ++r)
+                for (int b = 0; b < C / 32; ++b) {
+                    for (float& x : blk) x = G() * 0.02f;
+                    sc[size_t(r) * (C / 32) + size_t(b)] = ref::quantize_group(blk, 32, codes + size_t(r) * C + size_t(b) * 32);
+                }
+            f8w.push_back(ref::DenseW{codes, ref::WDType::F8E4M3, R, C, sc, R, C / 32, true});
+        }
+    }
+    // bf16 routers (wide), each in its own region (the dense.bin live ranges)
+    std::vector<ref::DenseW> bfw;
+    for (Pages* pg : {&r1, &r2}) {
+        const std::vector<uint8_t> w = rand_bf16(G, size_t(16) * C, 0.05f);
+        std::memcpy(pg->p, w.data(), w.size());
+        bfw.push_back(ref::DenseW{pg->p, ref::WDType::BF16, 16, C, nullptr, 0, 0, true});
+    }
+    float* X = reinterpret_cast<float*>(xp.p);
+    const std::vector<float> xv = G.vec(size_t(16) * C);
+    std::copy(xv.begin(), xv.end(), X);
+    // One case: run the group into ys (registered unless `staged`), the per-weight matmul()s
+    // into separate vectors; bitwise compare, and count the group's dispatches.
+    int cases = 0, bitwise = 0;
+    // ymode 0: outputs in one registered region; 1: staged vectors; 2: one registered region each
+    std::vector<std::unique_ptr<Pages>> yregs;
+    for (int i = 0; i < 8; ++i) {
+        yregs.push_back(std::make_unique<Pages>(size_t(16) * 1152 * 4));
+        mtl->register_region(yregs.back()->p, yregs.back()->n);
+    }
+    auto check = [&](const char* what, const std::vector<const ref::DenseW*>& ws, const float* x, int n, int ymode,
+                     uint64_t want_disp) {
+        const int k = int(ws.size());
+        std::vector<std::vector<float>> ref_y(ws.size()), stg(ws.size());
+        std::vector<float*> ys(ws.size());
+        size_t off = 0;
+        for (int i = 0; i < k; ++i) {
+            ref_y[size_t(i)].assign(size_t(n) * size_t(ws[size_t(i)]->rows), -1.f);
+            mtl->matmul(*ws[size_t(i)], x, n, ref_y[size_t(i)].data());
+            if (ymode == 1) {
+                stg[size_t(i)].assign(ref_y[size_t(i)].size(), -2.f);
+                ys[size_t(i)] = stg[size_t(i)].data();
+            } else if (ymode == 2) {
+                ys[size_t(i)] = reinterpret_cast<float*>(yregs[size_t(i)]->p);
+            } else {
+                ys[size_t(i)] = reinterpret_cast<float*>(yp.p) + off;
+                off += (size_t(n) * size_t(ws[size_t(i)]->rows) + 63) / 64 * 64;
+            }
+        }
+        const Backend::BatchStats b0 = mtl->batch_stats();
+        mtl->matmul_group(ws.data(), ys.data(), k, x, n);
+        const uint64_t disp = mtl->batch_stats().dispatches - b0.dispatches;
+        bool same = true;
+        for (int i = 0; i < k; ++i)
+            same &= std::memcmp(ys[size_t(i)], ref_y[size_t(i)].data(), ref_y[size_t(i)].size() * 4) == 0;
+        ++cases;
+        bitwise += same;
+        CHECK(same && (want_disp == 0 || disp == want_disp));
+        std::printf("    %-46s n=%-2d k=%d: %s, %llu dispatch(es)\n", what, n, k, same ? "BITWISE" : "DIFF",
+                    static_cast<unsigned long long>(disp));
+    };
+    std::vector<const ref::DenseW*> gdp, moe, dsa, all;
+    for (size_t i = 0; i < 6; ++i) gdp.push_back(&i8w[i]);
+    moe = {&bfw[0], &bfw[1], &i8w[6]};
+    dsa = {&f8w[0], &f8w[1], &i8w[3], &i8w[4]};
+    for (int n : {1, 3, 8, 11}) {
+        check("int8 x6 (one qmem chunk)", gdp, X, n, 0, 1);
+        check("bf16 routers x2 + int8 down (4 buffers)", moe, X, n, 0, 1);
+        check("fp8 x2 + int8 x2 (DSA-like)", dsa, X, n, 0, 1);
+    }
+    check("int8 x6, staged outputs", gdp, X, 1, 1, 1);
+    {
+        const std::vector<const ref::DenseW*> many = {&i8w[0], &f8w[0], &bfw[0], &bfw[1], &i8w[1], &f8w[1], &i8w[2]};
+        check("mixed x7, 5 buffers: grouped", many, X, 2, 0, 1);
+        // 4 weight buffers + 7 output regions > 6 slots: per-weight wide dispatches, one op
+        check("mixed x7, 11 buffers: per-weight dispatches", many, X, 1, 2, 7);
+        check("mixed x7, 11 buffers: per-weight dispatches", many, X, 9, 2, 7);
+        // weights staged (vector copies): one stage buffer, still grouped
+        std::vector<std::vector<uint8_t>> wc;
+        std::vector<ref::DenseW> wcopy;
+        for (const ref::DenseW* w : {&i8w[3], &i8w[4]}) {
+            const size_t cb = size_t(w->rows) * C;
+            std::vector<uint8_t> v(cb + size_t(w->rows) * (C / Gp) * 4 + 16);
+            std::memcpy(v.data(), w->p, cb);
+            wc.push_back(std::move(v));
+        }
+        for (size_t i = 0; i < wc.size(); ++i) {
+            ref::DenseW w = i == 0 ? i8w[3] : i8w[4];
+            w.p = wc[i].data();
+            wcopy.push_back(w);
+        }
+        check("int8 x2, staged weights", {&wcopy[0], &wcopy[1]}, X, 1, 0, 1);
+    }
+    // loop fallbacks: X off by 4 bytes (int8 per-element kernels), a non-wide bf16, k > 8
+    check("unaligned X (loop fallback)", gdp, X + 1, 3, 1, 6);
+    ref::DenseW plain = bfw[0];
+    plain.wide = false;
+    check("non-wide bf16 member (loop fallback)", {&plain, &i8w[6]}, X, 1, 0, 2);
+    std::vector<const ref::DenseW*> nine = gdp;
+    nine.insert(nine.end(), {&i8w[6], &f8w[0], &f8w[1]});
+    check("k = 9 (loop fallback)", nine, X, 1, 1, 9);
+    // the CPU default (loop) is the per-weight result too
+    {
+        std::vector<std::vector<float>> a(3), b(3);
+        std::vector<float*> ys;
+        for (size_t i = 0; i < 3; ++i) {
+            a[i].assign(size_t(2) * size_t(moe[i]->rows), 0.f);
+            b[i].assign(a[i].size(), 1.f);
+            cpu->matmul(*moe[i], X, 2, a[i].data());
+            ys.push_back(b[i].data());
+        }
+        cpu->matmul_group(moe.data(), ys.data(), 3, X, 2);
+        bool same = true;
+        for (size_t i = 0; i < 3; ++i) same &= a[i] == b[i];
+        CHECK(same);
+        ++cases;
+        bitwise += same;
+    }
+    std::printf("    matmul_group == per-weight matmul: %d/%d cases bitwise\n", bitwise, cases);
+    CHECK(bitwise == cases);
+
+    // ---- matmul_ep: the fused epilogue kernels == matmul + ffn_act / add / wide_write ops ----
+    // (Backend::matmul_ep, the base-class sequence, run on the same Metal backend), every
+    // output (Y, add_out, the 3 streams) bitwise; D = rows of W (the model's wide_write width).
+    {
+        const int S = 3, Rm = 1152;
+        Pages stp(size_t(11) * S * Rm * 4), adp(size_t(11) * Rm * 4), aop(size_t(11) * Rm * 4);
+        for (Pages* pg : {&stp, &adp, &aop}) mtl->register_region(pg->p, pg->n);
+        const std::vector<float> wl = G.vec(size_t(S)), rl = G.vec(size_t(S)), addv = G.vec(size_t(11) * Rm, 0.3f);
+        const std::vector<float> st0 = G.vec(size_t(11) * S * Rm);
+        int ep_cases = 0, ep_bitwise = 0;
+        for (const ref::DenseW* W : {&i8w[1], &f8w[0], &bfw[0]}) {
+            for (int n : {1, 3, 8, 11}) {
+                for (int mode = 0; mode < 4; ++mode) {   // act | ww | add + ww | act + add
+                    MatmulEpilogue ep;
+                    const size_t cnt = size_t(n) * size_t(W->rows);
+                    ep.act = mode == 0 || mode == 3;
+                    ep.act_clamp = 16.f;
+                    std::vector<float> st_ref(st0.begin(), st0.begin() + long(size_t(n) * S * size_t(W->rows)));
+                    std::vector<float> y_ref(cnt, -1.f), ao_ref(cnt, -1.f);
+                    // reference: the op sequence (Backend::matmul_ep) on vectors (staged)
+                    MatmulEpilogue er = ep;
+                    if (mode >= 2) { er.add = addv.data(); er.add_out = ao_ref.data(); }
+                    if (mode == 1 || mode == 2) {
+                        er.ww_streams = st_ref.data(); er.ww_S = S; er.ww_write = wl.data(); er.ww_retention = rl.data();
+                        er.ww_max_forget = 0.25f;
+                    }
+                    mtl->Backend::matmul_ep(*W, X, n, y_ref.data(), er);
+                    // fused: registered outputs / streams / add input
+                    float* y = reinterpret_cast<float*>(yp.p);
+                    float* st = reinterpret_cast<float*>(stp.p);
+                    float* ao = reinterpret_cast<float*>(aop.p);
+                    float* ad = reinterpret_cast<float*>(adp.p);
+                    std::copy(st0.begin(), st0.begin() + long(st_ref.size()), st);
+                    std::copy(addv.begin(), addv.begin() + long(cnt), ad);
+                    std::fill(y, y + cnt, -2.f);
+                    std::fill(ao, ao + cnt, -2.f);
+                    MatmulEpilogue ef = ep;
+                    if (mode >= 2) { ef.add = ad; ef.add_out = ao; }
+                    if (mode == 1 || mode == 2) {
+                        ef.ww_streams = st; ef.ww_S = S; ef.ww_write = wl.data(); ef.ww_retention = rl.data();
+                        ef.ww_max_forget = 0.25f;
+                    }
+                    const Backend::BatchStats b0 = mtl->batch_stats();
+                    mtl->matmul_ep(*W, X, n, y, ef);
+                    mtl->flush();
+                    const uint64_t disp = mtl->batch_stats().dispatches - b0.dispatches;
+                    bool same = std::memcmp(y, y_ref.data(), cnt * 4) == 0 && disp == 1;
+                    if (mode >= 2) same &= std::memcmp(ao, ao_ref.data(), cnt * 4) == 0;
+                    if (mode == 1 || mode == 2) same &= std::memcmp(st, st_ref.data(), st_ref.size() * 4) == 0;
+                    ++ep_cases;
+                    ep_bitwise += same;
+                    if (!same)
+                        std::printf("    matmul_ep DIFF: dt %d rows %d n %d mode %d (%llu dispatches)\n", int(W->dt), W->rows, n, mode,
+                                    static_cast<unsigned long long>(disp));
+                }
+            }
+        }
+        // unaligned X: falls back to the op sequence itself (equal by construction, still checked vs the CPU)
+        {
+            MatmulEpilogue ep;
+            ep.act = true;
+            ep.act_clamp = 16.f;
+            std::vector<float> ym(size_t(3) * size_t(i8w[0].rows)), yc(ym.size());
+            mtl->matmul_ep(i8w[0], X + 1, 3, ym.data(), ep);
+            cpu->matmul_ep(i8w[0], X + 1, 3, yc.data(), ep);
+            const Err e = cmp(ym, yc);
+            CHECK(e.max_rel < kTolOp);
+        }
+        std::printf("    matmul_ep (act | wide_write | add + wide_write | act + add) x {i8, fp8, bf16} x n {1,3,8,11}: "
+                    "%d/%d cases bitwise the op sequence, 1 dispatch each\n", ep_bitwise, ep_cases);
+        CHECK(ep_bitwise == ep_cases);
+    }
+}
+
 static void test_dense_model() {
     const std::string dir = dir_of("model");
     WeightStore ws(dir);
@@ -2467,6 +2727,7 @@ int main(int argc, char** argv) {
         {"lm head ops: wide bf16 / int8 readout kernels, quantizer", test_lm_head_ops},
         {"lm head model: int8 head across backends, int8 vs bf16 head", test_lm_head_model},
         {"dense ops: wide fp8 (exact decode), int8 fallback kernels", test_dense_ops},
+        {"dense group: matmul_group bitwise per-weight matmul, all routes", test_dense_group},
         {"dense model: int8 projections across backends, chunking, check", test_dense_model},
         {"prefill mma: tensor-unit int8/fp8 projections, tails, split K, model", test_dense_mma},
         {"GDP decay lower bound on both backends", test_lower_bound},

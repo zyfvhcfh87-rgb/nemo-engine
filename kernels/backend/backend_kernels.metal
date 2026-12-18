@@ -112,9 +112,12 @@ inline float4 bf16x4(uint2 q) {   // little-endian: element 2j in the low half o
                   as_type<float>(q.y & 0xFFFF0000u));
 }
 
+// *_wide_dot: the row's simd-summed dot products for tokens t0 .. t0 + TB - 1 (every lane
+// holds them); *_wide_row stores them (lane 0). Split so the epilogue kernels (dense-wide
+// round) share the exact reduction code.
 template <uint TB>
-inline void bf16_wide_row(device const uint2* W, device const float4* X, device float* Y, constant DenseParams& p,
-                          uint row, uint t0, uint lane) {
+inline void bf16_wide_dot(device const uint2* W, device const float4* X, constant DenseParams& p, uint row, uint t0,
+                          uint lane, thread float* res) {
     const uint nv = p.cols / 4, nt = min(TB, p.n - t0);
     device const uint2* w = W + ulong(row) * nv;
     device const float4* x = X + ulong(t0) * nv;
@@ -125,15 +128,27 @@ inline void bf16_wide_row(device const uint2* W, device const float4* X, device 
         for (uint t = 0; t < TB; ++t)
             if (t < nt) acc[t] += dot(a, x[ulong(t) * nv + v]);
     }
-    for (uint t = 0; t < TB; ++t) {
-        const float s = simd_sum(acc[t]);
-        if (lane == 0 && t < nt) Y[ulong(t0 + t) * p.rows + row] = s;
-    }
+    for (uint t = 0; t < TB; ++t) res[t] = simd_sum(acc[t]);
 }
 
 template <uint TB>
-inline void i8_wide_row(device const uint4* W, device const float* S, device const float4* X, device float* Y,
-                        constant DenseParams& p, uint row, uint t0, uint lane) {
+inline void wide_store(thread const float* res, device float* Y, constant DenseParams& p, uint row, uint t0, uint lane) {
+    const uint nt = min(TB, p.n - t0);
+    for (uint t = 0; t < TB; ++t)
+        if (lane == 0 && t < nt) Y[ulong(t0 + t) * p.rows + row] = res[t];
+}
+
+template <uint TB>
+inline void bf16_wide_row(device const uint2* W, device const float4* X, device float* Y, constant DenseParams& p,
+                          uint row, uint t0, uint lane) {
+    float res[TB];
+    bf16_wide_dot<TB>(W, X, p, row, t0, lane, res);
+    wide_store<TB>(res, Y, p, row, t0, lane);
+}
+
+template <uint TB>
+inline void i8_wide_dot(device const uint4* W, device const float* S, device const float4* X, constant DenseParams& p,
+                        uint row, uint t0, uint lane, thread float* res) {
     const uint nv = p.cols / 16, nx = p.cols / 4, nt = min(TB, p.n - t0);
     const uint bm = p.rows / p.s_rows, bv = (p.cols / p.s_cols) / 16;   // 16-code vectors per scale block
     device const uint4* w = W + ulong(row) * nv;
@@ -152,10 +167,15 @@ inline void i8_wide_row(device const uint4* W, device const float* S, device con
                 acc[t] = fma(s, dot(a, xt[0]) + dot(b, xt[1]) + dot(c, xt[2]) + dot(d, xt[3]), acc[t]);
             }
     }
-    for (uint t = 0; t < TB; ++t) {
-        const float r = simd_sum(acc[t]);
-        if (lane == 0 && t < nt) Y[ulong(t0 + t) * p.rows + row] = r;
-    }
+    for (uint t = 0; t < TB; ++t) res[t] = simd_sum(acc[t]);
+}
+
+template <uint TB>
+inline void i8_wide_row(device const uint4* W, device const float* S, device const float4* X, device float* Y,
+                        constant DenseParams& p, uint row, uint t0, uint lane) {
+    float res[TB];
+    i8_wide_dot<TB>(W, S, X, p, row, t0, lane, res);
+    wide_store<TB>(res, Y, p, row, t0, lane);
 }
 
 // ---- wide FP8 (dense-quant round, REPORT-dense-quant.md) -------------------------------
@@ -176,8 +196,8 @@ inline float4 fp8x4(uint q) {   // 4 e4m3 codes (byte j = element j) -> 4 floats
 }
 
 template <uint TB>
-inline void fp8_wide_row(device const uint4* W, device const float* S, device const float4* X, device float* Y,
-                         constant DenseParams& p, uint row, uint t0, uint lane) {
+inline void fp8_wide_dot(device const uint4* W, device const float* S, device const float4* X, constant DenseParams& p,
+                         uint row, uint t0, uint lane, thread float* res) {
     const uint nv = p.cols / 16, nx = p.cols / 4, nt = min(TB, p.n - t0);
     const uint bm = p.rows / p.s_rows, bv = (p.cols / p.s_cols) / 16;   // 16-code vectors per scale block
     device const uint4* w = W + ulong(row) * nv;
@@ -195,10 +215,15 @@ inline void fp8_wide_row(device const uint4* W, device const float* S, device co
                 acc[t] = fma(s, dot(a, xt[0]) + dot(b, xt[1]) + dot(c, xt[2]) + dot(d, xt[3]), acc[t]);
             }
     }
-    for (uint t = 0; t < TB; ++t) {
-        const float r = simd_sum(acc[t]);
-        if (lane == 0 && t < nt) Y[ulong(t0 + t) * p.rows + row] = r;
-    }
+    for (uint t = 0; t < TB; ++t) res[t] = simd_sum(acc[t]);
+}
+
+template <uint TB>
+inline void fp8_wide_row(device const uint4* W, device const float* S, device const float4* X, device float* Y,
+                         constant DenseParams& p, uint row, uint t0, uint lane) {
+    float res[TB];
+    fp8_wide_dot<TB>(W, S, X, p, row, t0, lane, res);
+    wide_store<TB>(res, Y, p, row, t0, lane);
 }
 
 #define WIDE_KERNELS(TB)                                                                                            \
@@ -227,15 +252,71 @@ inline void fp8_wide_row(device const uint4* W, device const float* S, device co
 WIDE_KERNELS(1)
 WIDE_KERNELS(8)
 
+// ---- grouped wide matvecs (dense-wide round, REPORT-densewide.md) ----------------------
+// Several projections of the SAME X in one dispatch (GDP q/k/v/beta/decay/z, DSA q/k/v +
+// indexer k/weights, MoE router gate(s) + latent down). In a serial encoder every dispatch
+// pays ~3-5 us of launch, ramp-up and drain on the M5 Max -- more than the whole runtime
+// of the small gates and a quarter of a 3072 x 3072 int8 matvec -- while the wide kernels
+// themselves already stream at the load-only ceiling. Entry e owns grid.x threadgroups
+// [tg0, tg0 + ceil(rows / NSG)); each simdgroup runs the unchanged {i8,fp8,bf16}_wide_row
+// on its row, so every output is bitwise the single-matrix dispatch's.
+// W / scale / Y live in up to GROUP_SLOTS bound buffers (slot index + byte offset per entry).
+#define GROUP_MAX 8
+#define GROUP_SLOTS 6
+struct GroupEntry {
+    DenseParams p;   // rows, cols, n, s_rows, s_cols of this matrix
+    uint dt;         // 0 int8, 1 fp8 e4m3, 2 bf16
+    uint tg0;        // first threadgroup (grid.x) of this entry
+    uint slots;      // W slot | scale slot << 4 | Y slot << 8
+    ulong w, s, y;   // byte offsets of W / scale / Y in their slots
+};
+struct GroupParams { uint n_entries; uint pad0, pad1, pad2; GroupEntry e[GROUP_MAX]; };
+
+inline device uchar* group_slot(uint i, device uchar* b0, device uchar* b1, device uchar* b2, device uchar* b3,
+                                device uchar* b4, device uchar* b5) {
+    return i == 0 ? b0 : i == 1 ? b1 : i == 2 ? b2 : i == 3 ? b3 : i == 4 ? b4 : b5;
+}
+
+#define GROUP_KERNEL(TB)                                                                                            \
+    kernel void dense_group_wide_t##TB(device uchar* b0 [[buffer(0)]], device uchar* b1 [[buffer(1)]],              \
+                                       device uchar* b2 [[buffer(2)]], device uchar* b3 [[buffer(3)]],              \
+                                       device uchar* b4 [[buffer(4)]], device uchar* b5 [[buffer(5)]],              \
+                                       device const float4* X [[buffer(6)]], constant GroupParams& g [[buffer(7)]], \
+                                       uint2 tg [[threadgroup_position_in_grid]],                                   \
+                                       uint sg [[simdgroup_index_in_threadgroup]],                                  \
+                                       uint nsg [[simdgroups_per_threadgroup]],                                     \
+                                       uint lane [[thread_index_in_simdgroup]]) {                                   \
+        uint e = 0;                                                                                                 \
+        while (e + 1 < g.n_entries && tg.x >= g.e[e + 1].tg0) ++e;                                                  \
+        constant GroupEntry& E = g.e[e];                                                                            \
+        const uint row = (tg.x - E.tg0) * nsg + sg, t0 = tg.y * TB;                                                 \
+        if (row >= E.p.rows || t0 >= E.p.n) return;                                                                 \
+        device uchar* wb = group_slot(E.slots & 15u, b0, b1, b2, b3, b4, b5) + E.w;                                 \
+        device uchar* sb = group_slot((E.slots >> 4) & 15u, b0, b1, b2, b3, b4, b5) + E.s;                          \
+        device float* Y = reinterpret_cast<device float*>(group_slot((E.slots >> 8) & 15u, b0, b1, b2, b3, b4, b5) + E.y); \
+        device const float* S = reinterpret_cast<device const float*>(sb);                                          \
+        if (E.dt == 0u)                                                                                             \
+            i8_wide_row<TB>(reinterpret_cast<device const uint4*>(wb), S, X, Y, E.p, row, t0, lane);                \
+        else if (E.dt == 1u)                                                                                        \
+            fp8_wide_row<TB>(reinterpret_cast<device const uint4*>(wb), S, X, Y, E.p, row, t0, lane);               \
+        else                                                                                                        \
+            bf16_wide_row<TB>(reinterpret_cast<device const uint2*>(wb), X, Y, E.p, row, t0, lane);                 \
+    }
+GROUP_KERNEL(1)
+GROUP_KERNEL(8)
+
 struct ActParams { uint n; float c; };
+
+inline float ffn_act_f(float x, float c) {   // shared with the matmul epilogue (bitwise the same code)
+    const float y = c > 0.0f ? c * tanh(x / c) : x;
+    const float r = max(y, 0.0f);
+    return r * r;
+}
 
 kernel void ffn_act(device float* h [[buffer(0)]], constant ActParams& p [[buffer(1)]],
                     uint i [[thread_position_in_grid]]) {
     if (i >= p.n) return;
-    const float x = h[i];
-    const float y = p.c > 0.0f ? p.c * tanh(x / p.c) : x;
-    const float r = max(y, 0.0f);
-    h[i] = r * r;
+    h[i] = ffn_act_f(h[i], p.c);
 }
 
 // Token-tiled dense projections (prefill / verify, n > 1): one simdgroup = one output row
@@ -426,3 +507,77 @@ SW_KERNELS(2, 4)
 SW_KERNELS(4, 1)
 SW_KERNELS(4, 2)
 SW_KERNELS(4, 4)
+
+// ---- wide matvec + fused epilogue (dense-wide round, REPORT-densewide.md) --------------
+// Backend::matmul_ep: the elementwise op(s) that follow a projection in the model, applied
+// by lane 0 to each (token, row) result instead of 1-3 more serial dispatches:
+//   act:   y = ffn_act_f(y, clamp)            == ffn_act               (Y holds y)
+//   add:   u = y + A[t, row] -> AO[t, row]    == vec_add(Y, A, AO)
+//   S > 0: ST[t, s, row] = ST * r[s] + u * w[s] for s < S   == wide_write (glue_kernels.metal)
+// The reduction is the unchanged *_wide_dot, so Y is bitwise the plain wide kernel's, and
+// the elementwise math is the same expressions -- the wide_write update under contract(off)
+// exactly like its kernel (st*r and u*w rounded separately, then added).
+struct EpParams { uint act; float clamp; uint add; uint S; float w[16]; float r[16]; };
+
+#pragma METAL fp contract(off)
+inline void ep_wide_write(device float* st, uint D, constant EpParams& ep, float u) {
+    for (uint s = 0; s < ep.S; ++s) {
+        const ulong i = ulong(s) * D;
+        st[i] = st[i] * ep.r[s] + u * ep.w[s];
+    }
+}
+#pragma METAL fp contract(on)
+
+template <uint TB>
+inline void ep_store(thread const float* res, device float* Y, constant DenseParams& p, constant EpParams& ep,
+                     device const float* A, device float* AO, device float* ST, uint row, uint t0, uint lane) {
+    if (lane != 0) return;
+    const uint nt = min(TB, p.n - t0);
+    for (uint t = 0; t < TB; ++t) {
+        if (t >= nt) break;
+        const ulong i = ulong(t0 + t) * p.rows + row;
+        float y = res[t];
+        if (ep.act) y = ffn_act_f(y, ep.clamp);
+        Y[i] = y;
+        float u = y;
+        if (ep.add) {
+            u = y + A[i];
+            AO[i] = u;
+        }
+        if (ep.S) ep_wide_write(ST + ulong(t0 + t) * ep.S * p.rows + row, p.rows, ep, u);
+    }
+}
+
+#define EP_ARGS                                                                                                     \
+    constant DenseParams& p [[buffer(4)]], constant EpParams& ep [[buffer(5)]], device const float* A [[buffer(6)]], \
+        device float* AO [[buffer(7)]], device float* ST [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],   \
+        uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]],                       \
+        uint lane [[thread_index_in_simdgroup]]
+#define EP_KERNELS(TB)                                                                                              \
+    kernel void dense_matvec_i8_wide_ep_t##TB(device const uint4* W [[buffer(0)]], device const float* scale [[buffer(1)]], \
+                                              device const float4* X [[buffer(2)]], device float* Y [[buffer(3)]], EP_ARGS) { \
+        const uint row = tg.x * nsg + sg, t0 = tg.y * TB;                                                           \
+        if (row >= p.rows || t0 >= p.n) return;                                                                     \
+        float res[TB];                                                                                              \
+        i8_wide_dot<TB>(W, scale, X, p, row, t0, lane, res);                                                        \
+        ep_store<TB>(res, Y, p, ep, A, AO, ST, row, t0, lane);                                                      \
+    }                                                                                                               \
+    kernel void dense_matvec_fp8_wide_ep_t##TB(device const uint4* W [[buffer(0)]], device const float* scale [[buffer(1)]], \
+                                               device const float4* X [[buffer(2)]], device float* Y [[buffer(3)]], EP_ARGS) { \
+        const uint row = tg.x * nsg + sg, t0 = tg.y * TB;                                                           \
+        if (row >= p.rows || t0 >= p.n) return;                                                                     \
+        float res[TB];                                                                                              \
+        fp8_wide_dot<TB>(W, scale, X, p, row, t0, lane, res);                                                       \
+        ep_store<TB>(res, Y, p, ep, A, AO, ST, row, t0, lane);                                                      \
+    }                                                                                                               \
+    kernel void dense_matvec_bf16_wide_ep_t##TB(device const uint2* W [[buffer(0)]],                                \
+                                                device const float* unused_scale [[buffer(1)]],                     \
+                                                device const float4* X [[buffer(2)]], device float* Y [[buffer(3)]], EP_ARGS) { \
+        const uint row = tg.x * nsg + sg, t0 = tg.y * TB;                                                           \
+        if (row >= p.rows || t0 >= p.n) return;                                                                     \
+        float res[TB];                                                                                              \
+        bf16_wide_dot<TB>(W, X, p, row, t0, lane, res);                                                             \
+        ep_store<TB>(res, Y, p, ep, A, AO, ST, row, t0, lane);                                                      \
+    }
+EP_KERNELS(1)
+EP_KERNELS(8)
