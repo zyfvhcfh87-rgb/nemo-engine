@@ -268,6 +268,26 @@ static void test_ops() {
                     R, C, n, eb.max_rel, ef.max_rel, e8.max_rel, er.max_rel, et.max_rel, kTolOp);
         std::printf("    FP8 codes*scale vs BF16 of the same values: bitwise equal on cpu %s, on metal %s\n",
                     cpu88 ? "yes" : "NO", mtl88 ? "yes" : "NO");
+        // Token batching invariance (multi-token verify / prefill rely on it): an n-token
+        // matmul is bitwise n one-token calls, on every weight type.
+        bool tile_ok = true;
+        double tile_err = 0.0;
+        for (const int nn : {1, 7, 8, 9, 13, 20}) {
+            const std::vector<float> Xn = G.vec(size_t(nn) * C);
+            for (const ref::DenseW* W : {&Wb, &Wf, &W8}) {
+                std::vector<float> Yb(size_t(nn) * R), Y1(static_cast<size_t>(R)), Yc(size_t(nn) * R);
+                mtl->matmul(*W, Xn.data(), nn, Yb.data());
+                cpu->matmul(*W, Xn.data(), nn, Yc.data());
+                for (int t = 0; t < nn; ++t) {
+                    mtl->matmul(*W, Xn.data() + size_t(t) * C, 1, Y1.data());
+                    tile_ok &= std::memcmp(Y1.data(), Yb.data() + size_t(t) * R, size_t(R) * 4) == 0;
+                }
+                tile_err = std::max(tile_err, cmp(Yb, Yc).max_rel);
+            }
+        }
+        CHECK(tile_ok && tile_err < kTolOp);
+        std::printf("    matmul n in {1,7,8,9,13,20}: == per-token metal calls bitwise %s; vs cpu rel err %.1e\n",
+                    tile_ok ? "yes" : "NO", tile_err);
     }
 
     ref::DsaDims d;   // real dims: 16 x 256, indexer 4 x 128, group 128

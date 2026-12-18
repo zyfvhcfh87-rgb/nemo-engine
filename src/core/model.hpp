@@ -235,6 +235,16 @@ public:
     void restore_gdp(int slot);                   // <- scratch slot
     const std::vector<float>& last_hidden(int slot) const;  // post-norm h of the last forwarded token
     const std::vector<float>& last_logits() const { return logits_; }  // logits [V] of the last forward's last token
+    // Speculative verify (MtpSession). forward_verify == forward, but every GDP layer's
+    // projected inputs stay alive in the workspace. rollback_verify(slot, n_keep), valid
+    // right after it (no other forward / MTP pass in between), keeps the first n_keep of its
+    // tokens: restore_gdp (snapshot_gdp must precede forward_verify) + re-advance ONLY the
+    // GDP recurrences over the captured projections (the gdp_mixer op on the same inputs:
+    // the state equals a forward over those tokens), truncate KV/indexer, last_hidden =
+    // hidden of token n_keep-1. Replaces a full-model re-forward on partial accepts.
+    void forward_verify(const int32_t* tokens, int n, int slot, std::vector<float>* logits_all,
+                        std::vector<float>* hidden_all);
+    void rollback_verify(int slot, int n_keep);
 
     // Introspection
     const KVCache& kv() const { return *kv_; }
@@ -261,10 +271,25 @@ public:
     // the MTP FFN/MoE, mtp_norm and readout (no logits / h_out). For rows whose outputs are
     // not consumed: the prompt catch-up (MtpSession::start) and commit_draft.
     void mtp_append(int slot, const float* h, const int32_t* tokens, int n);
+    // n MTP rows in one pass (rows mtp_len .. mtp_len+n-1): h [n*dim], tokens [n]. Each row
+    // equals an mtp_step over the same inputs (causal; per-row ops). logits (optional, [V]):
+    // the LAST row's only -- the lm head is skipped when null (cache-building rows);
+    // h_out / h_pre (optional) [n*dim].
+    void mtp_forward(int slot, const float* h, const int32_t* tokens, int n, float* logits, float* h_out,
+                     float* h_pre = nullptr);
     int64_t mtp_len(int slot) const;
     void mtp_truncate(int slot, int64_t len);
     const KVCache& mtp_kv() const { return *mtp_kv_; }            // has_mtp() only
     const IndexerCache& mtp_indexer() const { return *mtp_idx_; }  // has_mtp() only
+    // A/B diagnostics ONLY (bench --mtp-probe); 0 (default) is the fork contract. Bits:
+    //   kMtpDbgShortcutPostAttn  pre-fix shortcut input (residual AFTER the attention add)
+    //   kMtpDbgSwapConcat        [h ; e] instead of [e ; h] into mtp_linear
+    //   kMtpDbgHiddenPreNorm     trunk hidden before the final norm's weight (h / norm.weight;
+    //                            exact up to eps behind norm_h, rmsnorm being scale-invariant)
+    //   kMtpDbgNoInputNorms      skip mtp_norm_e / mtp_norm_h
+    static constexpr unsigned kMtpDbgShortcutPostAttn = 1, kMtpDbgSwapConcat = 2, kMtpDbgHiddenPreNorm = 4,
+                              kMtpDbgNoInputNorms = 8;
+    void set_mtp_debug(unsigned bits) { mtp_debug_ = bits; }
 
 private:
     struct Impl;
@@ -314,6 +339,17 @@ private:
     std::unique_ptr<GdpStateStore> gdp_;
     std::unique_ptr<KVCache> mtp_kv_;
     std::unique_ptr<IndexerCache> mtp_idx_;
+    unsigned mtp_debug_ = 0;
+    struct GdpCapture {
+        struct Blk { size_t bi; GdpProj pj; };
+        bool valid = false;
+        int slot = -1, n = 0;
+        int64_t p0 = 0;
+        std::vector<Blk> blocks;
+        std::vector<float> hidden;       // n * dim post-norm hiddens of the verify forward
+    };
+    GdpCapture cap_;
+    bool gdp_capture_ = false;
     std::shared_ptr<ExpertReader> reader_;
     std::unique_ptr<ExpertArena> arena_;
     std::vector<int64_t> pos_;
@@ -329,24 +365,21 @@ private:
 };
 
 // Which hidden the MTP head feeds to its NEXT depth step (draft-hidden-state chaining).
-//   PostNorm (default, fork-inferred): h'_j = mtp_norm(x_j + ffn_j), the same vector the
-//            shared output head turns into logits. Evidence (fork @16916ca8):
-//            - transformers_utils/configs/mistral.py:887-894: MistralLarge5MTP is "a single
-//              shared sequential MTP module repeated num_speculative_tokens times"
-//              (n_predict = 1, mtp_depth = depth);
-//            - mistral_large5/nvidia/mtp.py:273-297: forward() returns self.norm(x, residual)
-//              -- the post-norm hidden -- and compute_logits (:399-400) applies no further
-//              norm, so the returned hidden is both the logit input and, on vLLM's single-
-//              module sequential MTP path (EagleProposer, method "mtp": next-step
-//              hidden_states = this step's returned hidden_states), the next step's input.
-//            UNCERTAINTY: the proposer itself (vllm/v1/spec_decode) is outside the sparse
-//            fork clone; the "returned hidden is chained" rule is upstream vLLM behaviour
-//            from memory, not a file:line read. A checkpoint trained with pre-norm chaining
-//            (DeepSeek-V3 MTP returns the pre-shared_head-norm hidden) would want PreNorm.
-//   PreNorm: h'_j = x_j + ffn_j (before mtp_norm). Kept selectable for A/B on real weights.
-// The FIRST draft step always uses the trunk's post-final-norm hidden of position L-2
-// (NemoModel::last_hidden), the vector the target's output head consumes (fork
-// model.py: compute_logits applies no norm), matching vLLM's target_hidden_states.
+// CONFIRMED (REPORT-mtp.md; fork github.com/mistral/Mistral5-NemoChonk-Preview @16916ca8):
+//   PostNorm (default): h'_j = mtp_norm(x_j + ffn_j), the vector the shared lm head reads.
+//     - mistral_large5/nvidia/mtp.py:273-297: MistralLarge5MTPModel.forward returns
+//       self.norm(x, residual) (single tensor); compute_logits (:399-400) adds no norm.
+//     - v1/worker/gpu/spec_decode/mtp/speculator.py:12 MTPSpeculator ->
+//       target_dependent_ar/speculator.py: _run_model (:330-337) uses the single returned
+//       tensor as BOTH the logit hidden and the next step's hidden_states; _decode ->
+//       update_draft_inputs (:427-439, kernel :661-676) copies it into the next step's
+//       input together with the sampled draft token (:657-659).
+//     - transformers_utils/configs/mistral.py:887-894: one shared module repeated depth times.
+//   PreNorm: h'_j = x_j + ffn_j. A/B only (scored below PostNorm on real weights).
+// The FIRST draft step uses the trunk's post-final-norm hidden of position L-2 (fork
+// model.py:831 read_normed -> target last_hidden_states; speculator.py:150-184 copies the
+// target hiddens; the drafter's input ids are the target's shifted by one with the newly
+// sampled token last, :483-492), i.e. row P = (h_P, x_{P+1}) predicts x_{P+2}.
 enum class MtpChain : uint8_t { PostNorm, PreNorm };
 
 // MTP self-speculation over a NemoModel slot. ONE object implements the unified
@@ -356,11 +389,14 @@ enum class MtpChain : uint8_t { PostNorm, PreNorm };
 //   propose: d_1 = MTP(h_{L-2}, seq[L-1]) at MTP row L-2 (valid forever: true inputs);
 //            d_j = MTP(h'_{j-1}, d_{j-1}) at rows L-1.. (speculative; h' per MtpChain).
 //   verify:  GDP snapshot, forward [seq[L-1], d_1..d_n] -> p_1..p_{n+1}.
+//   verify:  (forward_verify keeps every GDP layer's projected inputs alive)
 //   commit:  commit_target then commit_draft:
-//     target: k accepted: truncate KV/indexer to L+k; if k < n restore GDP and re-forward
-//             seq[L-1], d_1..d_k (GDP cannot be truncated); keep h of position L-1+k.
-//     draft:  MTP KV: truncate to L-1 rows, then append rows for the newly committed
-//             positions using TRUE trunk hiddens (so every kept MTP row has real inputs).
+//     target: k accepted: truncate KV/indexer to L+k; if k < n rollback_verify: restore the
+//             GDP snapshot and re-advance ONLY the GDP recurrences over the k+1 captured
+//             projections (no model re-forward); keep h of position L-1+k.
+//     draft:  MTP KV: truncate to L-1 rows, then ONE batched MTP pass (no lm head) appends the
+//             rows of the newly committed positions from TRUE trunk hiddens (so every kept
+//             MTP row has real inputs; vLLM's drafter "prefill" over the verified tokens).
 class MtpSession final : public SpecSession, public DraftProvider, public TargetVerifier {
 public:
     MtpSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed, MtpChain chain = MtpChain::PostNorm);
@@ -376,6 +412,24 @@ public:
     void commit_draft(const std::vector<int32_t>& seq_after, const VerifyResult& r) override;
     uint64_t reforwards() const { return reforwards_; }   // partial-accept GDP re-advances
     MtpChain chain() const { return chain_; }
+
+    // Teacher-forced draft quality over the first <= max_rows tokens of `prompt` (diagnostic:
+    // bench --mtp-probe; resets the slot, leaves it reset). For each MTP row p-1 (inputs
+    // h_{p-1}, x_p) and depth j = 1..3, the chained draft with TRUE tokens x_{p+1}..
+    // predicts x_{p+j}; it is scored against the target distribution at position p+j-1:
+    //   argmax_agree  P[argmax q == argmax p]   (= greedy acceptance at that depth)
+    //   exp_accept    E[sum_x min(p(x), q(x))]  (= sampled acceptance, the session's
+    //                                            SamplerParams applied to both sides)
+    //   true_acc      P[argmax q == the actual next prompt token]
+    // plus target_true_acc: P[argmax p == the actual next prompt token] (the ceiling).
+    struct Probe {
+        int rows[kMtpDepth] = {};
+        double argmax_agree[kMtpDepth] = {};
+        double exp_accept[kMtpDepth] = {};
+        double true_acc[kMtpDepth] = {};
+        double target_true_acc = 0.0;
+    };
+    Probe probe(const std::vector<int32_t>& prompt, int max_rows = 96);
 
 private:
     NemoModel& m_;

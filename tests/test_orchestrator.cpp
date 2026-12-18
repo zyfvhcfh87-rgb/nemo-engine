@@ -47,6 +47,7 @@ static int g_checks = 0, g_failed = 0;
 static std::string g_dir;                   // scratch root
 static std::string model_dir() { return g_dir + "/model"; }
 static std::string shared_dir() { return g_dir + "/model_shared"; }
+static std::string mtpreal_dir() { return g_dir + "/model_mtpreal"; }
 static std::string tekken_path() { return g_dir + "/tekken.json"; }
 
 static std::vector<std::string> tensor_names(const WeightStore& ws) {
@@ -92,8 +93,8 @@ struct RefModel {
     }
     void mv(const M& m, const float* x, float* y) const { ref::matvec(m.p, m.dt, m.rows, m.cols, x, y); }
 
-    // logits [T*V]
-    std::vector<float> run(const std::vector<int32_t>& tok) const {
+    // logits [T*V]; hid (optional) [T*D] post-final-norm hiddens (the MTP head's input)
+    std::vector<float> run(const std::vector<int32_t>& tok, std::vector<float>* hid = nullptr) const {
         const int T = int(tok.size()), D = p.dim, S = p.n_residuals, V = p.vocab_size;
         std::vector<float> st(size_t(T) * S * D);
         const M emb = W("tok_embeddings.weight");
@@ -213,12 +214,87 @@ struct RefModel {
         const std::vector<float> ro = F("wide_residual_readout.read_logit"), nw = F("norm.weight");
         const M outw = W("output.weight");
         std::vector<float> logits(size_t(T) * V), h(static_cast<size_t>(D));
+        if (hid) hid->assign(size_t(T) * D, 0.f);
         for (int t = 0; t < T; ++t) {
             ref::wide_read_norm(&st[size_t(t) * S * D], ro.data(), S, D, nw.data(), p.norm_eps, h.data());
             mv(outw, h.data(), &logits[size_t(t) * V]);
+            if (hid) std::copy(h.begin(), h.end(), hid->begin() + std::ptrdiff_t(size_t(t) * D));
         }
         return logits;
     }
+
+    // Independent MTP head (fork mistral_large5/nvidia/mtp.py), rows appended in order to a
+    // local KV. Row inputs (h, token): e = embed(token); megatron: e = norm_e(e), h = norm_h(h)
+    // (:283-286); x = mtp_linear([e ; h]) (:107-117, 288); single residual stream (:167-192):
+    // shortcut_in = x (BEFORE attention), a = attn_norm(x), x += wo(attn(a)), f = ffn_norm(x),
+    // routed experts on shortcut_norm(shortcut_in) (router AND down-proj), shared on f;
+    // out = mtp_norm(x + routed + shared) (:293-297) = the logit input AND the next depth's h.
+    // Attention over <= topk rows selects every row, so the indexer is not needed here.
+    struct MtpRef {
+        const RefModel& r;
+        std::vector<uint8_t> krows, vrows;
+        int rows = 0;
+        void row(const float* h_in, int32_t token, float* logits, float* h_out) {
+            const ModelParams& pp = r.p;
+            const int D = pp.dim, E = pp.n_experts, L = pp.expert_latent, Hd = pp.expert_hidden;
+            const ref::DsaDims& d = pp.mtp_dsa;
+            const size_t rb = size_t(d.kv_plane_row_bytes());
+            if (rows + 1 > d.topk) throw std::logic_error("MtpRef: more rows than topk (indexer would be needed)");
+            const std::string l = "mtp_layers.0.", a = l + "attention.";
+            const M emb = r.W("tok_embeddings.weight");
+            std::vector<float> e = ref::to_f32(emb.p + size_t(token) * D * 2, size_t(D), emb.dt), h(h_in, h_in + D);
+            std::vector<float> cat(size_t(2 * D)), x(static_cast<size_t>(D)), t1(static_cast<size_t>(D));
+            if (r.ws.tensor("mtp_norm_e.weight")) {
+                ref::rmsnorm(e.data(), r.F("mtp_norm_e.weight").data(), D, pp.norm_eps, t1.data()); e = t1;
+                ref::rmsnorm(h.data(), r.F("mtp_norm_h.weight").data(), D, pp.norm_eps, t1.data()); h = t1;
+            }
+            std::copy(e.begin(), e.end(), cat.begin());
+            std::copy(h.begin(), h.end(), cat.begin() + D);
+            r.mv(r.W("mtp_linear.weight"), cat.data(), x.data());
+            std::vector<float> sc(x);                       // shortcut input: pre-attention residual
+            const bool shortcut = r.ws.tensor(l + "shortcut_moe_pre_norm.weight") != nullptr;
+            if (shortcut) ref::rmsnorm(x.data(), r.F(l + "shortcut_moe_pre_norm.weight").data(), D, pp.norm_eps, sc.data());
+            std::vector<float> an(static_cast<size_t>(D)), q(size_t(d.HQ) * d.HD), k(size_t(d.HD)), v(size_t(d.HD)),
+                att(size_t(d.HQ) * d.HD), o(static_cast<size_t>(D));
+            ref::rmsnorm(x.data(), r.F(l + "attention_norm.weight").data(), D, pp.norm_eps, an.data());
+            r.mv(r.W(a + "wq.weight"), an.data(), q.data());
+            r.mv(r.W(a + "wk.weight"), an.data(), k.data());
+            r.mv(r.W(a + "wv.weight"), an.data(), v.data());
+            krows.resize(size_t(rows + 1) * rb);
+            vrows.resize(size_t(rows + 1) * rb);
+            ref::kv_plane_encode(d, k.data(), &krows[size_t(rows) * rb], 448.f * pp.kv_scale_floor);
+            ref::kv_plane_encode(d, v.data(), &vrows[size_t(rows) * rb], 448.f * pp.kv_scale_floor);
+            std::vector<int32_t> sel(static_cast<size_t>(rows + 1));
+            for (int i = 0; i <= rows; ++i) sel[size_t(i)] = i;
+            ref::sparse_mqa(d, q.data(), krows.data(), vrows.data(), rb, sel, rows, att.data());
+            r.mv(r.W(a + "wo.weight"), att.data(), o.data());
+            for (int i = 0; i < D; ++i) x[size_t(i)] += o[size_t(i)];
+            std::vector<float> f(static_cast<size_t>(D));
+            ref::rmsnorm(x.data(), r.F(l + "ffn_norm.weight").data(), D, pp.norm_eps, f.data());
+            if (!shortcut) sc = f;
+            std::vector<float> lg(static_cast<size_t>(E)), lat(static_cast<size_t>(L)), rr(size_t(L), 0.f), y(static_cast<size_t>(L)),
+                rn(static_cast<size_t>(L)), routed(static_cast<size_t>(D)), shared(static_cast<size_t>(D));
+            const M gate = r.W(l + "gate.weight");
+            router::router_logits(gate.p, sc.data(), size_t(E), size_t(D), lg.data());
+            router::Selection sel_e = router::select_experts_f32(lg.data(), r.F(l + "router_biases").data(), size_t(E), pp.top_k, pp.bias_space);
+            std::sort(sel_e.begin(), sel_e.end());
+            r.mv(r.W(l + "routed_expert_down_proj.weight"), sc.data(), lat.data());
+            for (const auto& [ex, wt] : sel_e) {
+                const std::string ep = l + "experts." + std::to_string(ex) + ".";
+                ref::expert_mxfp4(r.ws.data(ep + "w1.weight"), r.ws.data(ep + "w1.weight_scale"), r.ws.data(ep + "w2.weight"),
+                                  r.ws.data(ep + "w2.weight_scale"), Hd, L, pp.clamp_scale, lat.data(), y.data());
+                for (int i = 0; i < L; ++i) rr[size_t(i)] += wt * pp.routed_scale * y[size_t(i)];
+            }
+            ref::rmsnorm(rr.data(), r.F(l + "routed_expert_norm.weight").data(), L, pp.norm_eps, rn.data());
+            r.mv(r.W(l + "routed_expert_up_proj.weight"), rn.data(), routed.data());
+            const M s1 = r.W(l + "shared_experts.w1.weight"), s2 = r.W(l + "shared_experts.w2.weight");
+            ref::ffn_dense(s1.p, s2.p, s1.dt, D, s1.rows, D, pp.clamp_scale, f.data(), shared.data());
+            for (int i = 0; i < D; ++i) x[size_t(i)] += routed[size_t(i)] + shared[size_t(i)];
+            ref::rmsnorm(x.data(), r.F("mtp_norm.weight").data(), D, pp.norm_eps, h_out);
+            r.mv(r.W("output.weight"), h_out, logits);
+            ++rows;
+        }
+    };
 };
 
 // Greedy transcript from the reference: full recompute at every step.
@@ -731,6 +807,109 @@ static void test_mtp() {
     }
 }
 
+// ---- MTP chaining contract (lever 1 regression) -----------------------------------------
+// Checkpoint-shaped MTP head (params mtp: norm_strategy megatron, shortcut_moe true -- the
+// released NemoChonk params.json) against the independent RefModel::MtpRef (fork
+// mistral_large5/nvidia/mtp.py + vLLM target_dependent_ar/speculator.py), pinning:
+//   * the first draft reads the trunk's post-final-norm hidden h_{L-2} and token seq[L-1];
+//   * row input [norm_e(embed(tok)) ; norm_h(h)] -> mtp_linear;
+//   * shortcut MoE routes (and down-projects) shortcut_norm(PRE-attention residual);
+//   * depth j > 1 chains the previous step's post-mtp_norm hidden + its draft token;
+//   * the pre-fix variant (shortcut after attention) and a swapped concat are detectably wrong;
+//   * mtp_forward over n rows == n mtp_step calls (bitwise); sampled decode with the GDP-replay
+//     rollback leaves caches == a fresh prefill.
+static void test_mtp_contract() {
+    WeightStore ws(mtpreal_dir());
+    const ModelParams p = ModelParams::load(mtpreal_dir() + "/params.json");
+    CHECK(p.mtp_norm_strategy == "megatron" && p.mtp_shortcut_moe);
+    const int V = p.vocab_size, D = p.dim;
+    const LayerSchedule s = schedule_from_manifest(ManifestCensus::from_names(tensor_names(ws), 72));
+    const RefModel r{ws, p, s};
+    NemoModel m(ws, mtpreal_dir(), p, small_cfg());
+    const SamplerParams greedy{0.f, 1.f, 0.f};
+    MtpSession sess(m, 0, greedy, 7);
+    Sampler first(greedy, 1);
+    const std::vector<int32_t> seq = sess.start(make_prompt(3, 57, V), first);   // MTP rows 0..1
+    const int64_t L = int64_t(seq.size());
+    std::vector<float> rh;   // reference trunk hiddens of the forwarded prefix seq[0..L-2]
+    r.run(std::vector<int32_t>(seq.begin(), seq.end() - 1), &rh);
+    auto rel = [](const float* a, const float* b, int n) {
+        double num = 0.0, den = 0.0;
+        for (int i = 0; i < n; ++i) { num = std::max(num, double(std::fabs(a[i] - b[i]))); den = std::max(den, double(std::fabs(b[i]))); }
+        return den > 0.0 ? num / den : num;
+    };
+    const double e_h = rel(m.last_hidden(0).data(), rh.data() + size_t(L - 2) * D, D);
+    CHECK(e_h < 1e-5);
+    // Reference MTP KV: the prompt rows (h_{t-1}, x_t), t = 1..L-2.
+    RefModel::MtpRef base{r, {}, {}, 0};
+    std::vector<float> lg(static_cast<size_t>(V)), hn(static_cast<size_t>(D)), elg(lg), ehn(hn);
+    for (int64_t t = 1; t <= L - 2; ++t) base.row(rh.data() + size_t(t - 1) * D, seq[size_t(t)], lg.data(), hn.data());
+    CHECK(m.mtp_len(0) == L - 2);
+    // (a) 3-deep chain: engine mtp_step (own chained hidden) vs reference (own chained hidden)
+    DraftProposal d;
+    sess.propose(seq, 3, d);
+    CHECK(d.n == 3);
+    m.mtp_truncate(0, L - 2);
+    RefModel::MtpRef mr = base;
+    std::vector<float> h(rh.begin() + std::ptrdiff_t(size_t(L - 2) * D), rh.begin() + std::ptrdiff_t(size_t(L - 1) * D)),
+        eh = m.last_hidden(0);
+    int32_t tok = seq.back();
+    double e_lg = 0.0;
+    bool toks = true;
+    for (int j = 0; j < 3; ++j) {
+        mr.row(h.data(), tok, lg.data(), hn.data());
+        m.mtp_step(0, eh.data(), tok, elg.data(), ehn.data());
+        e_lg = std::max(e_lg, rel(elg.data(), lg.data(), V));
+        toks &= d.tokens[j] == argmax(lg.data(), V) && d.tokens[j] == argmax(elg.data(), V);
+        h = hn;
+        eh = ehn;
+        tok = d.tokens[j];
+    }
+    CHECK(e_lg < 1e-4 && toks);
+    // (b) sensitivity: the pre-fix shortcut input and a swapped concat break depth 1
+    double e_bad[2] = {0.0, 0.0};
+    const unsigned bad[2] = {NemoModel::kMtpDbgShortcutPostAttn, NemoModel::kMtpDbgSwapConcat};
+    {
+        RefModel::MtpRef m1 = base;
+        m1.row(rh.data() + size_t(L - 2) * D, seq.back(), lg.data(), hn.data());
+    }
+    for (int b = 0; b < 2; ++b) {
+        m.set_mtp_debug(bad[b]);
+        m.mtp_truncate(0, L - 2);
+        m.mtp_step(0, m.last_hidden(0).data(), seq.back(), elg.data(), ehn.data());
+        e_bad[b] = rel(elg.data(), lg.data(), V);
+        CHECK(e_bad[b] > 1e-2);
+    }
+    m.set_mtp_debug(0);
+    // (c) one batched MTP pass over the prompt rows == row-by-row (bitwise)
+    std::vector<float> lb(static_cast<size_t>(V)), ls(lb);
+    m.mtp_truncate(0, 0);
+    m.mtp_forward(0, rh.data(), seq.data() + 1, int(L - 2), nullptr, nullptr);
+    m.mtp_step(0, rh.data() + size_t(L - 2) * D, seq.back(), lb.data(), ehn.data());
+    m.mtp_truncate(0, 0);
+    for (int64_t t = 1; t <= L - 2; ++t) m.mtp_step(0, rh.data() + size_t(t - 1) * D, seq[size_t(t)], ls.data(), ehn.data());
+    m.mtp_step(0, rh.data() + size_t(L - 2) * D, seq.back(), ls.data(), ehn.data());
+    CHECK(lb == ls);
+    // (d) sampled decode on this head: GDP-replay rollback keeps caches == a fresh prefill
+    const SamplerParams sp;
+    MtpSession ss(m, 0, sp, 11);
+    Sampler f2(sp, 3);
+    std::vector<int32_t> sq = ss.start(make_prompt(3, 58, V), f2);
+    MtpDecoder dec(ss, V, 12, 3);
+    while (sq.size() < 3 + 20) dec.step(sq);
+    const int64_t P = m.pos(0);
+    m.reset(1);
+    m.prefill(std::vector<int32_t>(sq.begin(), sq.begin() + P), 1);
+    CHECK(caches_equal(m, 0, 1, P) && m.mtp_len(0) == P - 1);
+    std::printf("    megatron+shortcut head: first-draft h == ref trunk post-norm h (rel %.1e); 3-deep chain logits vs ref rel %.1e,"
+                " greedy drafts == ref: %s\n", e_h, e_lg, toks ? "yes" : "NO");
+    std::printf("    detectably wrong: pre-fix shortcut-after-attention rel %.2f, swapped [h;e] rel %.2f; batched MTP rows == "
+                "row-by-row: %s\n", e_bad[0], e_bad[1], lb == ls ? "yes" : "NO");
+    std::printf("    sampled decode (%llu steps, %llu rollbacks): caches == fresh prefill of %lld tokens: %s\n",
+                (unsigned long long)dec.stats().steps, (unsigned long long)ss.reforwards(), (long long)P,
+                caches_equal(m, 0, 1, P) ? "yes" : "NO");
+}
+
 // ---- chat template ---------------------------------------------------------------------
 static void test_chat_template() {
     NemoTokenizer tok(tekken_path());
@@ -925,6 +1104,10 @@ int main(int argc, char** argv) {
     synth::MiniDims shd = dims;
     shd.sharing = sharing_string();
     synth::write_synth_model(shared_dir(), shd, 1234);
+    synth::MiniDims mrd = dims;
+    mrd.mtp_real = true;
+    mkdir(mtpreal_dir().c_str(), 0755);
+    synth::write_synth_model(mtpreal_dir(), mrd, 1234);
     synth::write_synth_tekken(tekken_path());
     struct stat sb {}, se {};
     stat((model_dir() + "/dense.bin").c_str(), &sb);
@@ -942,6 +1125,7 @@ int main(int argc, char** argv) {
         {"golden with dsa.sharing reuse", test_golden_shared},
         {"arena: prefetch(N+1) before fetch(N+1), async IO", test_arena_pipelining},
         {"sampler + MTP: determinism, greedy == golden, rollback", test_mtp},
+        {"MTP chaining contract: megatron + shortcut head vs reference", test_mtp_contract},
         {"chat template (Mistral v5 / tekken v15)", test_chat_template},
         {"chat -> tokens -> prefill -> sampled decode", test_chat_to_decode},
         {"params/manifest contract errors", test_contracts},

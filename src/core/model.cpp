@@ -824,6 +824,9 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
         const size_t N = size_t(n);
         sync_all();                     // nothing queued may still use the workspace
         act_->reset();
+        const bool cap = gdp_capture_;
+        cap_.valid = false;
+        cap_.blocks.clear();
         PageArena& A = *act_;
         float* streams = A.make<float>(N * size_t(S) * size_t(D));
         {
@@ -867,15 +870,23 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
             if (b.mixer == MixerKind::Gdp) {
                 ProfScope ps(prof, OpProfile::GdpMixer, n, obs, int(bi), b.mixer_id, LayerKind::Gdp);
                 be_->wide_read_norm(n, S, D, streams, w.ac.read.data(), w.attn_norm.data(), eps, x_in);
-                mm(*be_, w.gdp.wq, x_in, n, qp);
-                mm(*be_, w.gdp.wk, x_in, n, kp);
-                mm(*be_, w.gdp.wv, x_in, n, vp);
-                mm(*be_, w.gdp.w_beta, x_in, n, bp);
-                mm(*be_, w.gdp.w_decay, x_in, n, ap);
-                mm(*be_, w.gdp.wo_gate, x_in, n, zp);
+                GdpProj pj{qp, kp, vp, bp, ap, zp};
+                if (cap) {              // verify forward: this layer's projections stay alive for rollback_verify
+                    float *cq = A.make<float>(N * size_t(g.cq())), *ck = A.make<float>(N * size_t(g.ck())),
+                          *cv = A.make<float>(N * size_t(g.cv())), *cb = A.make<float>(N * size_t(g.H * g.NH)),
+                          *ca = A.make<float>(N * size_t(g.H)), *cz = A.make<float>(N * size_t(g.H * g.DV));
+                    pj = GdpProj{cq, ck, cv, cb, ca, cz};
+                    cap_.blocks.push_back({bi, pj});
+                }
+                mm(*be_, w.gdp.wq, x_in, n, const_cast<float*>(pj.q));
+                mm(*be_, w.gdp.wk, x_in, n, const_cast<float*>(pj.k));
+                mm(*be_, w.gdp.wv, x_in, n, const_cast<float*>(pj.v));
+                mm(*be_, w.gdp.w_beta, x_in, n, const_cast<float*>(pj.b));
+                mm(*be_, w.gdp.w_decay, x_in, n, const_cast<float*>(pj.a));
+                mm(*be_, w.gdp.wo_gate, x_in, n, const_cast<float*>(pj.z));
                 const ref::GdpState st{gdp_->S(slot, b.gdp_slot), gdp_->conv_q(slot, b.gdp_slot), gdp_->conv_k(slot, b.gdp_slot),
                                        gdp_->conv_v(slot, b.gdp_slot)};
-                be_->gdp_mixer(g, w.gdp.gp, n, GdpProj{qp, kp, vp, bp, ap, zp}, st, gy);
+                be_->gdp_mixer(g, w.gdp.gp, n, pj, st, gy);
                 mm(*be_, w.gdp.wo, gy, n, mix);
                 be_->wide_write(n, S, D, streams, w.ac.write.data(), w.ac.retention.data(), p_.max_forget, mix);
             } else {
@@ -915,6 +926,13 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
             if (hidden_all) hidden_all->assign(hs, hs + N * size_t(D));
             last_h_[size_t(slot)].assign(hs + (N - 1) * size_t(D), hs + N * size_t(D));
             pos_[size_t(slot)] = p0 + n;
+            if (cap) {
+                cap_.hidden.assign(hs, hs + N * size_t(D));
+                cap_.slot = slot;
+                cap_.p0 = p0;
+                cap_.n = n;
+                cap_.valid = true;
+            }
         }
     } catch (...) {
         abort_pending();
@@ -967,6 +985,46 @@ void NemoModel::restore_gdp(int slot) {
     sync_all();
     if (gdp_) gdp_->copy(slot + cfg_.n_slots, slot);
 }
+void NemoModel::forward_verify(const int32_t* tokens, int n, int slot, std::vector<float>* logits_all,
+                               std::vector<float>* hidden_all) {
+    gdp_capture_ = true;
+    try {
+        forward(tokens, n, slot, logits_all, hidden_all);
+    } catch (...) {
+        gdp_capture_ = false;
+        throw;
+    }
+    gdp_capture_ = false;
+}
+
+void NemoModel::rollback_verify(int slot, int n_keep) {
+    if (!cap_.valid || cap_.slot != slot || pos_.at(size_t(slot)) != cap_.p0 + cap_.n)
+        throw std::logic_error("model: rollback_verify without a live forward_verify on this slot");
+    if (n_keep < 1 || n_keep > cap_.n) throw std::out_of_range("model: rollback_verify keep out of range");
+    try {
+        restore_gdp(slot);              // syncs; the captured projections are untouched (no reset since)
+        PageArena& A = *act_;
+        const ref::GdpDims& g = p_.gdp;
+        float* gy = A.make<float>(size_t(n_keep) * size_t(g.H * g.DV));   // output unused: state only
+        for (const GdpCapture::Blk& c : cap_.blocks) {
+            const Block& b = *blocks_w_[c.bi].b;
+            Attrib at(cfg_.observer, b.mixer_id, LayerKind::Gdp);   // kernel events keep their GDP layer context
+            const ref::GdpState st{gdp_->S(slot, b.gdp_slot), gdp_->conv_q(slot, b.gdp_slot), gdp_->conv_k(slot, b.gdp_slot),
+                                   gdp_->conv_v(slot, b.gdp_slot)};
+            be_->gdp_mixer(g, blocks_w_[c.bi].gdp.gp, n_keep, c.pj, st, gy);
+        }
+        sync_all();
+    } catch (...) {
+        abort_pending();
+        throw;
+    }
+    truncate(slot, cap_.p0 + n_keep);
+    const size_t D = size_t(p_.dim);
+    last_h_[size_t(slot)].assign(cap_.hidden.begin() + std::ptrdiff_t(size_t(n_keep - 1) * D),
+                                 cap_.hidden.begin() + std::ptrdiff_t(size_t(n_keep) * D));
+    cap_.valid = false;
+}
+
 const std::vector<float>& NemoModel::last_hidden(int slot) const { return last_h_.at(static_cast<size_t>(slot)); }
 
 // =====================================================================================
@@ -981,52 +1039,86 @@ void NemoModel::mtp_truncate(int slot, int64_t len) {
 }
 
 void NemoModel::mtp_step(int slot, const float* h, int32_t token, float* logits, float* h_out, float* h_pre) {
+    mtp_forward(slot, h, &token, 1, logits, h_out, h_pre);
+}
+
+void NemoModel::mtp_forward(int slot, const float* h, const int32_t* tokens, int n, float* logits, float* h_out,
+                            float* h_pre) {
     if (!mtp_) throw std::logic_error("model: no MTP head");
-    ProfScope ps(cfg_.profile ? &prof_ : nullptr, OpProfile::MtpHead, 1, cfg_.observer, -1, -1, LayerKind::Mtp);
+    if (n <= 0) throw std::invalid_argument("model: empty MTP forward");
+    if (mtp_kv_->length(0, slot) + n > cfg_.capacity) throw std::length_error("model: MTP capacity exceeded");
+    ProfScope ps(cfg_.profile ? &prof_ : nullptr, OpProfile::MtpHead, n, cfg_.observer, -1, -1, LayerKind::Mtp);
     try {
         const MtpW& M = *mtp_;
         const int D = p_.dim;
+        const size_t N = size_t(n), ND = N * size_t(D);
         const float eps = p_.norm_eps;
         sync_all();                     // the workspace is rewritten below
         act_->reset();
+        cap_.valid = false;
         PageArena& A = *act_;
-        float* cat = A.make<float>(size_t(2 * D));
-        embed(token, cat);                              // [embed(next token) ; h]  (mtp.py:115)
-        std::copy(h, h + D, cat + D);
-        float *x = A.make<float>(size_t(D)), *a = A.make<float>(size_t(D)), *att = A.make<float>(size_t(D));
-        float *f = A.make<float>(size_t(D)), *uu = A.make<float>(size_t(D)), *hn = A.make<float>(size_t(D));
-        if (!M.norm_e.empty()) {
-            be_->rmsnorm(1, D, cat, M.norm_e.data(), eps, cat);
-            be_->rmsnorm(1, D, cat + D, M.norm_h.data(), eps, cat + D);
+        // [embed(token_t) ; h_t] per row -> mtp_linear (mtp.py:107-117, 288)
+        float* cat = A.make<float>(N * size_t(2 * D));
+        const bool swap = mtp_debug_ & kMtpDbgSwapConcat;
+        for (int t = 0; t < n; ++t) {
+            float* row = cat + size_t(t) * size_t(2 * D);
+            embed(tokens[t], row + (swap ? D : 0));
+            float* hdst = row + (swap ? 0 : D);
+            std::copy(h + size_t(t) * size_t(D), h + size_t(t + 1) * size_t(D), hdst);
+            if (mtp_debug_ & kMtpDbgHiddenPreNorm)
+                for (int i = 0; i < D; ++i) hdst[i] = final_norm_[size_t(i)] != 0.f ? hdst[i] / final_norm_[size_t(i)] : 0.f;
         }
-        mm(*be_, M.linear, cat, 1, x);
-        be_->rmsnorm(1, D, x, M.attn_norm.data(), eps, a);
-        DsaBufs db(A, p_.mtp_dsa, 1, D);
-        dsa_mixer(*be_, db, M.dsa, p_.mtp_dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *mtp_kv_, 0, mtp_idx_.get(), 0, slot,
-                  mtp_kv_->length(0, slot), 1, a, D, att);
-        be_->add(size_t(D), x, att, x);                 // single-stream residual (mistral.py:897)
-        be_->rmsnorm(1, D, x, M.ffn_norm.data(), eps, f);
-        if (M.is_moe) {
-            MoeBufs mb(A, p_, 1);
-            float* rin = f;
-            if (!M.sc_norm.empty()) {
-                rin = A.make<float>(size_t(D));
-                be_->rmsnorm(1, D, x, M.sc_norm.data(), eps, rin);
+        float *x = A.make<float>(ND), *a = A.make<float>(ND), *att = A.make<float>(ND);
+        float *f = A.make<float>(ND), *uu = A.make<float>(ND), *hn = A.make<float>(ND);
+        if (!M.norm_e.empty() && !(mtp_debug_ & kMtpDbgNoInputNorms))   // megatron: norm_e(e), norm_h(h) (mtp.py:283-286)
+            for (int t = 0; t < n; ++t) {
+                float* row = cat + size_t(t) * size_t(2 * D);
+                float *ce = row + (swap ? D : 0), *ch = row + (swap ? 0 : D);
+                be_->rmsnorm(1, D, ce, M.norm_e.data(), eps, ce);
+                be_->rmsnorm(1, D, ch, M.norm_h.data(), eps, ch);
             }
-            const uint64_t route = moe_issue(M.moe, nullptr, 1, rin, mb);
-            dense_ffn(M.moe.sh_w1, M.moe.sh_w2, f, 1, mb.sh_h, mb.shared);
-            be_->submit();
-            moe_finish(M.moe, nullptr, 1, route, mb, uu);
-        } else {
-            float* hh = A.make<float>(size_t(M.ffn_w1.rows()));
-            dense_ffn(M.ffn_w1, M.ffn_w2, f, 1, hh, uu);
+        mm(*be_, M.linear, cat, n, x);
+        // Shortcut MoE: the router + routed down-projection read shortcut_norm(block INPUT),
+        // i.e. the residual BEFORE the attention update -- fork mtp.py:172-185
+        // (`shortcut_in = residual` is taken before post_attention_layernorm adds attn_out),
+        // the same pre-mixer read as the trunk's shortcut (model.py:436-443). Issued before
+        // the mixer, like the trunk, so the host routes while the GPU runs attention.
+        std::unique_ptr<MoeBufs> mb;
+        uint64_t route = 0;
+        const bool shortcut = M.is_moe && !M.sc_norm.empty();
+        if (M.is_moe) mb = std::make_unique<MoeBufs>(A, p_, n);
+        if (shortcut && !(mtp_debug_ & kMtpDbgShortcutPostAttn)) {
+            float* rin = A.make<float>(ND);
+            be_->rmsnorm(n, D, x, M.sc_norm.data(), eps, rin);
+            route = moe_issue(M.moe, nullptr, n, rin, *mb);
         }
-        be_->add(size_t(D), uu, x, uu);
-        be_->rmsnorm(1, D, uu, M.norm.data(), eps, hn);
-        logits_of(hn, logits);                          // host output: the op flushes
+        be_->rmsnorm(n, D, x, M.attn_norm.data(), eps, a);
+        DsaBufs db(A, p_.mtp_dsa, n, D);
+        dsa_mixer(*be_, db, M.dsa, p_.mtp_dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *mtp_kv_, 0, mtp_idx_.get(), 0, slot,
+                  mtp_kv_->length(0, slot), n, a, D, att);
+        be_->add(ND, x, att, x);                        // single-stream residual (mtp.py:180)
+        be_->rmsnorm(n, D, x, M.ffn_norm.data(), eps, f);
+        if (M.is_moe) {
+            if (!shortcut) {
+                route = moe_issue(M.moe, nullptr, n, f, *mb);   // no shortcut: routed_in = normed_ffn
+            } else if (mtp_debug_ & kMtpDbgShortcutPostAttn) {   // pre-fix A/B only (see header)
+                float* rin = A.make<float>(ND);
+                be_->rmsnorm(n, D, x, M.sc_norm.data(), eps, rin);
+                route = moe_issue(M.moe, nullptr, n, rin, *mb);
+            }
+            dense_ffn(M.moe.sh_w1, M.moe.sh_w2, f, n, mb->sh_h, mb->shared);
+            be_->submit();
+            moe_finish(M.moe, nullptr, n, route, *mb, uu);
+        } else {
+            float* hh = A.make<float>(N * size_t(M.ffn_w1.rows()));
+            dense_ffn(M.ffn_w1, M.ffn_w2, f, n, hh, uu);
+        }
+        be_->add(ND, uu, x, uu);
+        be_->rmsnorm(n, D, uu, M.norm.data(), eps, hn);   // mtp.py:293-297
+        if (logits) logits_of(hn + (N - 1) * size_t(D), logits);   // last row only; host output: the op flushes
         sync_all();
-        std::copy(hn, hn + D, h_out);
-        if (h_pre) std::copy(uu, uu + D, h_pre);
+        if (h_out) std::copy(hn, hn + ND, h_out);
+        if (h_pre) std::copy(uu, uu + ND, h_pre);
     } catch (...) {
         abort_pending();
         throw;
@@ -1106,6 +1198,46 @@ std::vector<int32_t> MtpSession::start(const std::vector<int32_t>& prompt, Sampl
     return seq;
 }
 
+MtpSession::Probe MtpSession::probe(const std::vector<int32_t>& prompt, int max_rows) {
+    const int D = m_.params().dim, V = m_.vocab();
+    const int n = int(std::min<size_t>(prompt.size(), size_t(std::max(2, max_rows))));
+    if (n < 2) throw std::invalid_argument("MtpSession::probe: need >= 2 prompt tokens");
+    m_.reset(slot_);
+    std::vector<float> all_h, all_p(size_t(n) * size_t(V)), hid, lg;
+    for (const TokenRange& r : chunk_ranges(0, int64_t(n), m_.config().prefill_chunk)) {
+        m_.forward(prompt.data() + r.begin, int(r.n()), slot_, &lg, &hid);
+        all_h.insert(all_h.end(), hid.begin(), hid.end());
+        for (int64_t i = 0; i < r.n(); ++i)
+            sampler_probs(lg.data() + size_t(i) * size_t(V), V, sp_, all_p.data() + size_t(r.begin + i) * size_t(V));
+    }
+    auto amax = [V](const float* x) { return int(std::max_element(x, x + V) - x); };
+    Probe out;
+    std::vector<float> ml(size_t(V), 0.f), q(size_t(V), 0.f), hn(size_t(D), 0.f), hp(size_t(D), 0.f), h(size_t(D), 0.f);
+    for (int p = 1; p < n; ++p) {
+        m_.mtp_truncate(slot_, p - 1);              // keep only the true rows 0..p-2
+        h.assign(all_h.begin() + std::ptrdiff_t(size_t(p - 1) * size_t(D)), all_h.begin() + std::ptrdiff_t(size_t(p) * size_t(D)));
+        for (int j = 0; j < kMtpDepth && p + j < n; ++j) {
+            m_.mtp_step(slot_, h.data(), prompt[size_t(p + j)], ml.data(), hn.data(), hp.data());
+            sampler_probs(ml.data(), V, sp_, q.data());
+            const float* pt = all_p.data() + size_t(p + j) * size_t(V);
+            double mn = 0.0;
+            for (int x = 0; x < V; ++x) mn += std::min(pt[x], q[size_t(x)]);
+            ++out.rows[j];
+            if (p + j + 1 < int(prompt.size())) out.true_acc[j] += amax(q.data()) == prompt[size_t(p + j + 1)] ? 1.0 : 0.0;
+            out.argmax_agree[j] += amax(pt) == amax(q.data()) ? 1.0 : 0.0;
+            out.exp_accept[j] += mn;
+            h = chain_ == MtpChain::PostNorm ? hn : hp;
+        }
+    }
+    for (int j = 0; j < kMtpDepth; ++j)
+        if (out.rows[j]) { out.argmax_agree[j] /= out.rows[j]; out.exp_accept[j] /= out.rows[j]; out.true_acc[j] /= out.rows[j]; }
+    int tn = 0;
+    for (int p = 0; p + 1 < n; ++p, ++tn) out.target_true_acc += amax(all_p.data() + size_t(p) * size_t(V)) == prompt[size_t(p + 1)] ? 1.0 : 0.0;
+    if (tn) out.target_true_acc /= tn;
+    m_.reset(slot_);
+    return out;
+}
+
 void MtpSession::propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) {
     const int D = m_.params().dim, V = m_.vocab();
     const int64_t L = int64_t(seq.size());
@@ -1146,7 +1278,7 @@ void MtpSession::verify(const std::vector<int32_t>& seq, const DraftProposal& d,
     for (int i = 0; i < d.n; ++i) in[size_t(i) + 1] = d.tokens[i];
     m_.snapshot_gdp(slot_);
     std::vector<float> lg;
-    m_.forward(in.data(), int(in.size()), slot_, &lg, &verify_hidden_);
+    m_.forward_verify(in.data(), int(in.size()), slot_, &lg, &verify_hidden_);
     p_.assign(in.size(), std::vector<float>(size_t(V)));
     for (size_t i = 0; i < in.size(); ++i) {
         sampler_probs(lg.data() + i * size_t(V), V, sp_, p_[i].data());
@@ -1160,12 +1292,10 @@ void MtpSession::commit_target(const std::vector<int32_t>& /*seq_after*/, const 
     const int k = r.n_accepted;
     const int64_t keep = L_ + k;                          // rows L-1 .. L-1+k are valid
     if (k < n_drafted_) {
-        // GDP cannot be truncated: restore the pre-verify snapshot and re-advance over
-        // the k+1 valid inputs seq[L-1], d_1..d_k (kvsam rollback contract).
-        m_.truncate(slot_, L_ - 1);
-        m_.restore_gdp(slot_);
-        std::vector<float> h;
-        m_.forward(drafts_.data(), k + 1, slot_, nullptr, &h);
+        // GDP cannot be truncated: restore the pre-verify snapshot and re-advance the GDP
+        // recurrences over the k+1 valid inputs seq[L-1], d_1..d_k from the projections the
+        // verify forward captured (kvsam rollback contract; no model re-forward).
+        m_.rollback_verify(slot_, k + 1);
         ++reforwards_;
     } else {
         m_.truncate(slot_, keep);                         // no-op when all accepted

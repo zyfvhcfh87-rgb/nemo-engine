@@ -33,7 +33,8 @@
 //   invariant "caches hold L'-1 rows" for the new length L' = L + k + 1.
 //   GDP state cannot be truncated. Snapshot before verify (GdpStateStore::copy to
 //   a scratch slot). If k < n, restore it and re-advance over the k+1 inputs
-//   seq[L-1], d_1..d_k. If k == n, keep the post-verify state.
+//   seq[L-1], d_1..d_k (NemoModel::rollback_verify: only the GDP recurrences are re-run,
+//   over the projections the verify forward captured). If k == n, keep the post-verify state.
 //   The MTP head's own state (its attention layer's KV) follows the same rule in the
 //   same SpecSession::commit() (draft side after target side).
 #pragma once
