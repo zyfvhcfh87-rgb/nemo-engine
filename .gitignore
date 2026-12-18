@@ -1,5 +1,8 @@
 weights/
-__pycache__/
-*.pyc.venv/
 build/
 logs/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+*.dSYM/
