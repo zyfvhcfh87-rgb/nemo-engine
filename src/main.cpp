@@ -83,10 +83,11 @@ struct Opts {
     int io_threads = 4;
     bool prefetch = true;
     int prefetch_depth = 1;
-    int prefetch_width = 16;              // lookahead predicts top-16 (not top-10) per token: decode misses
-                                          // -38% (64/64) / -24% (512/256), p50 step -3% on 64/64 (REPORT-arena.md)
+    int prefetch_width = 0;               // 0 = top_k per token (the true union scale). Width 16 caused
+                                          // prefetch churn/mispredict evictions: plain en 55.6 -> 65.9 tok/s
+                                          // with --demote-unused-prefetch (REPORT-spec-polish.md; round 6)
     bool demand_request = true;
-    bool demote_unused = false;
+    bool demote_unused = true;            // demote mispredicted prefetches to LRU (same report)
     bool io_nocache = false;
     // warm-start arena (CLI default ON; EngineConfig default off so tests are unchanged)
     bool arena_warm = true;
