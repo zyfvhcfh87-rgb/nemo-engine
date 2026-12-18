@@ -2159,6 +2159,7 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
             frac = double(c) / double(n);
         }
         ast_.prompt_repeat_frac = frac;
+        mtp_gain_close_ = kMtpGainClose;
         if (frac >= 0.25) {
             prompt_repetitive_ = true;
             lookup_depth_ = max_lookup_depth_;
@@ -2171,6 +2172,10 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
             mtp_active_ = false;
             mtp_cd_until_ = mtp_cooldown_steps_;
             ast_.mtp_deferred_start = true;
+            // Prose MTP sits near break-even (d1 acceptance ~0.45-0.55 -> gain ~0.92-0.98), above
+            // the generic close threshold: close near break-even instead (sampled raw prose
+            // 0.97x -> 1.00x plain; predictable stretches, gain > 1.1, still stay open).
+            mtp_gain_close_ = kMtpGainCloseFlat;
         }
         ast_.start_lookup_depth = lookup_depth_;
         ast_.lookup_depth = lookup_depth_;
@@ -2257,7 +2262,7 @@ void AutoSession::update_mtp_gate(const VerifyResult& r) {
     const double cost = r.n_drafted >= 2 ? kMtpCostD2 : kMtpCostD1;
     mtp_gain_ema_ = (1.0 - kMtpGainAlpha) * mtp_gain_ema_ + kMtpGainAlpha * double(r.n_tokens) / cost;
     ++mtp_obs_;
-    if (mtp_obs_ >= kMtpMinObs && mtp_gain_ema_ < kMtpGainClose) disable_mtp();
+    if (mtp_obs_ >= kMtpMinObs && mtp_gain_ema_ < mtp_gain_close_) disable_mtp();
     else if (mtp_obs_ >= 16 && mtp_gain_ema_ >= 1.0) mtp_fail_streak_ = 0;
 }
 
@@ -2393,6 +2398,8 @@ int AutoSession::step(std::vector<int32_t>& seq, Sampler& plain_sampler) {
             // ... and only while the first draft has been accepted recently (acceptance EMA >=
             // mtp_d2_min_acc_, 0.7): the 2nd draft pays only when d1 lands (P(d1) * P(d2|d1) must
             // cover the ~0.5 plain-step extra cost), so a fresh or failing probe stays depth 1.
+            // (0.6 measured: greedy code +2.5%, but sampled code at temp 1.0 -4% -- marginal d2
+            // misses drag the gain EMA under the close threshold.)
             if (mtp_d2_thresh_ > 0.f && q_top >= mtp_d2_thresh_ && mtp_acc_ema_ >= mtp_d2_min_acc_ &&
                 m_.params().mtp_depth >= 2) {
                 const auto t2 = std::chrono::steady_clock::now();

@@ -762,6 +762,7 @@ private:
     static constexpr double kMtpGainAlpha = 0.15;   // EMA weight of the per-step gain
     static constexpr double kMtpGainPrior = 1.15;   // gain EMA at a (re-)probe
     static constexpr double kMtpGainClose = 0.88;   // close the gate below this (after kMtpMinObs)
+    static constexpr double kMtpGainCloseFlat = 0.97;   // ... after a flat (prose) prompt
     static constexpr int kMtpMinObs = 4;
     static constexpr int kMtpBackoffMax = 2;        // cooldown multiplier after a repeated failure
     bool mtp_active_ = true;
@@ -769,6 +770,7 @@ private:
     int mtp_cooldown_steps_ = 32;             // cooldown_steps / 2
     double mtp_acc_ema_ = 0.62;               // d1 accepted (depth-2 gate)
     double mtp_gain_ema_ = kMtpGainPrior;     // tokens / cost (open/close gate)
+    double mtp_gain_close_ = kMtpGainClose;   // close threshold for this prompt
     int mtp_obs_ = 0;
     int mtp_fail_streak_ = 0;                 // consecutive probes that closed (backoff)
     StepInfo last_;
