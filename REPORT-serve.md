@@ -1,6 +1,7 @@
 # REPORT-serve — `nemo serve` P0 + P1 (engine host, OpenAI-compatible API, admin API)
 
-Branch `serve`. P0 is commit `37a6c73` (engine host extraction). P1 is the commit that adds this report. The authoritative design is
+Branch `serve`. P0 is commit `37a6c73` (engine host extraction). P1 is `dea6b1c`. `main` (with the vision encoder,
+`bea71af`) was then merged into `serve`; §9 covers that merge. Line refs in §1 are for the merged tree. The authoritative design is
 `docs/design-gui-app.md`, including §10 (Razvan's answers). Scope is §9 P0 + P1 only. Not built here: the GUI, the
 Anthropic API, tools, auto-idle, two slots, launch at login, the dev lock, and auth on by default.
 
@@ -14,8 +15,8 @@ parent should run after the merge are listed in §7.
 
 | File | What |
 |---|---|
-| `src/app/engine_host.hpp` / `.cpp` | Code moved out of `main.cpp`, unchanged in behaviour: `Opts`, `parse_common_option` (`engine_host.cpp:46`), `validate_opts` (`:107`), signals and the crash protocol (`install_signals` `:180`, `g_stop`, `g_phase`), `Engine`, `load` (`:440`), the `Generator` (`start` `:830`), the summary, and `finish` (`:1180`, the exit tail). Serve additions to `Engine`: `on_load_phase` (thread-safe live load marks), `stop_pred` / `on_forward_end` (tracer hooks), `token_level`, `prefix_rollback` + `snap` (reuse path B: rollback at `:871`, snapshot at `:899`), and `reset_cache()`. New functions `unload` (`:1164`) and `save_snapshot`. `Generator::set_sampling` sets up a per-request Sampler; `last_path` / `last_reuse` / `last_prefill_us` report each request. |
-| `src/main.cpp` | Now only chat / bench / help. `nemo serve` dispatches to `server::serve_main` (`main.cpp:389`). |
+| `src/app/engine_host.hpp` / `.cpp` | Code moved out of `main.cpp`, unchanged in behaviour: `Opts`, `parse_common_option` (`engine_host.cpp:48`), `validate_opts` (`:109`), signals and the crash protocol (`install_signals` `:189`, `g_stop`, `g_phase`), `Engine`, `load` (`:475`), the `Generator` (`start` `:872`), the summary, and `finish` (`:1332`, the exit tail). Serve additions to `Engine`: `on_load_phase` (thread-safe live load marks), `stop_pred` / `on_forward_end` (tracer hooks), `token_level`, `prefix_rollback` + `snap` (reuse path B: rollback at `:924`, snapshot at `:958`), and `reset_cache()`. New functions `unload` (`:1226`) and `save_snapshot`. `Generator::set_sampling` sets up a per-request Sampler; `last_path` / `last_reuse` / `last_prefill_us` report each request. Since the vision merge it also holds the image helpers and the embedding overrides (§9). |
+| `src/main.cpp` | Now only chat / bench / vision / help. `nemo serve` dispatches to `server::serve_main` (`main.cpp:491`). |
 | `src/core/model.{hpp,cpp}` | `EngineConfig::load_phase_cb` is called from `load_mark` (`model.cpp:772`). |
 | `src/diag/tracer.{hpp,cpp}` | `set_progress` is called at `forward_end` before the stop check (`tracer.cpp:29`). |
 | `src/diag/log.{hpp,cpp}` | `set_sink` (`log.cpp:150`) gives the line sink that feeds `/admin/logs` and `/admin/events`. The event table now documents `listening`, `request`, `unload`, `shutdown` and the serve `prefix` actions. |
@@ -26,7 +27,7 @@ parent should run after the merge are listed in §7.
 |---|---|---|
 | `serve.cpp` | 974 | `serve_main` (`:849`): args, log, tokenizer, bind (exit 3) at `:923`, the listening line, the main stop loop, and graceful shutdown (`:957`). Also: `acceptor` (`:802`), `serve_connection` (`:767`), `route` (`:704`, which applies Host / Origin / API-key / admin-token checks), `handle_chat` (`:411`), `handle_completion` (`:490`), `handle_models` (`:558`), `handle_admin` (`:618`), `admin_events` (`:570`), `stream_job` (`:260`, SSE plus keep-alives), `wait_job` (`:210`, non-streaming wait plus disconnect cancel), and the security helpers (`:174`–`:195`). |
 | `core.{hpp,cpp}` | 165 + 650 | The engine thread `Core::engine_main` (`core.cpp:431`). Admission `submit` (`:194`, FIFO, `--queue`, 429). Lifecycle: `request_load` / `request_unload` / `reset_cache` (`:222`, `:242`, `:267`), `do_load` / `do_unload` (`:342`, `:389`). Also the `request` log event (`on_job_end` `:401`), `status_json` (`:570`), `tick` (`:550`, `request_progress`), `EventBus` (`:47`), `LogRing`, and the lifecycle stdout lines (`set_state` `:135`). |
-| `session.{hpp,cpp}` | 137 + 311 | Engine mapping. `build_chat_prompt` (`session.cpp:42`) applies the splice. `Job` holds the cancel flag, progress atomics, and a bounded 1 MB delta channel (`Job::push` `:72`). `Session::run` (`:118`) is the decode loop: a fresh Sampler, every token inspected, usage, the turn record, prefill-cancel handling (`:168`). `stop_predicate` is at `:14`. |
+| `session.{hpp,cpp}` | 137 + 313 | Engine mapping. `build_chat_prompt` (`session.cpp:42`) applies the splice. `Job` holds the cancel flag, progress atomics, and a bounded 1 MB delta channel (`Job::push` `:72`). `Session::run` (`:118`) is the decode loop: a fresh Sampler, every token inspected, usage, the turn record, prefill-cancel handling (`:168`). `stop_predicate` is at `:14`. |
 | `textstream.{hpp,cpp}` | 149 + 208 | `Utf8Assembler` (`:23`), `StopMatcher` (`:46`), `OutputStream` (`feed` `:113`: the `[THINK]` channel, hidden control ids, stops), and the splice (`match_last_turn` `:174`, `splice_ids` `:193`). |
 | `api_openai.{hpp,cpp}` | 120 + 521 | `parse_chat_request` (`:212`), `parse_completion_request` (`:331`), the ignored-parameter list (`:55`), the response / chunk / usage / models builders (`:417`, `:492`), and the error shape. |
 | `config.{hpp,cpp}` | 83 + 544 | Serve defaults, `kServeUsage` (`:18`), `parse_serve_args` (`:407`, precedence flags > `--config` > defaults), `apply_config_doc` (`:180`), `put_config` + `tier_of` (`:374`, `:365`), `config_json`, and `auto_arena_mb` (`:78`). |
@@ -38,9 +39,9 @@ parent should run after the merge are listed in §7.
 
 | File | What |
 |---|---|
-| `tests/test_serve.cpp` | Unit tests, 453 checks. Covers json, sse, textstream, splice (`:351`), openai, config, http (`:767`), `reuse_b_bitwise` (`:924`), session (`:1004`) and `prefill_cancel` (`:1151`). |
+| `tests/test_serve.cpp` | Unit tests, 490 checks. Covers json, sse, textstream, splice (`:351`), openai, config, http (`:767`), `reuse_b_bitwise` (`:924`), session (`:1004`), `prefill_cancel` (`:1151`) and, added at the vision merge, `generator_overrides` (`:1189`). |
 | `tests/test_serve.py` | HTTP integration test, 178 checks, stdlib only. Includes parity at `:281`, reuse at `:362` and lifecycle at `:571`. |
-| `tests/serve.mk` | Builds `build/test_serve` (-O2) and `build/test_serve_san` (ASan + UBSan) with the `diag.mk` flags. It includes `diag.mk`. |
+| `tests/serve.mk` | Builds `build/test_serve` (-O2) and `build/test_serve_san` (ASan + UBSan) with the `diag.mk` flags. It includes `diag.mk`, and links `image_io.mm` since the vision merge. |
 | `tests/run_serve.sh` | `opt` / `san` / `all`. For each mode: unit binary, then `nemo` / `nemo_san` plus `test_serve.py`. |
 | `tests/serve_perf.py` | The §6 measurements (synthetic only; not a pass/fail test). |
 | `tests/diag.mk` | `SERVE_CORE` lists every server `.cpp`. `make -f tests/diag.mk nemo` builds the CLI with serve. |
@@ -193,7 +194,7 @@ Exit codes: 0 for a graceful stop (SIGTERM / SIGINT / `POST /admin/shutdown`; th
 
 ## 5. Test evidence
 
-All of these ran green on the final tree:
+All of these ran green on the P1 tree (`dea6b1c`). The merged tree's results are in §9.4.
 
 | Suite | Result |
 |---|---|
@@ -306,3 +307,101 @@ test-serve: ; tests/run_serve.sh
 `make -f tests/diag.mk nemo` builds `build/nemo` with serve (all server sources are in `SERVE_CORE`). `tests/serve.mk`
 builds the unit binaries. Nothing else in the root `Makefile` compiles `src/main.cpp`, so no other source list needs
 the new files.
+
+## 9. Merge with vision (`bea71af`)
+
+`main` (`396a93b` plus the vision encoder `bea71af`; see `REPORT-vision.md`) was merged into `serve`. Everything
+merged automatically except two files.
+
+### 9.1 Conflicts and resolution
+
+| File | Conflict | Resolution |
+|---|---|---|
+| `tests/diag.mk` | Both sides edited the source lists. | Union of both. `DIAG_CORE` has vision's `src/core/vision.cpp src/core/image_io.cpp` and serve's `src/app/engine_host.cpp $(SERVE_CORE) src/main.cpp`. `DIAG_SRC` adds `backend_metal.mm` and `image_io.mm`. `DIAG_HDR` adds `src/app/*.hpp` and `src/server/*.hpp`. The ImageIO / CoreGraphics frameworks came from `main`. `tests/serve.mk` was not in conflict, but now also links `image_io.mm`, because its unit binary is built from `DIAG_CORE`. |
+| `src/main.cpp` | P0 had moved the engine into `engine_host`. Vision added `nemo vision` and `chat --image` to the old single-file `main.cpp`. | Kept the P0 layout and moved vision's code onto it, verbatim where possible (§9.2). |
+
+Checked after the automatic merge:
+
+- `model.{hpp,cpp}` has both P0's `EngineConfig::load_phase_cb` (`model.cpp:773`) and vision's embedding-override API: `forward(.., emb)`, `prefill(tokens, slot, emb)`, `encode_image`, `release_vision` and `vision_info`.
+- `forward`'s new parameter defaults to null. The engine host calls the 2-argument `prefill` for text and the 3-argument one only when it has overrides.
+- `tracer.{hpp,cpp}` has both `set_progress` (serve) and the vision op forwards.
+- Backends, kernels and the vision tests came over unchanged.
+
+### 9.2 Where image support lives now
+
+| Piece | Place |
+|---|---|
+| `Opts::image` / `out` / `json` | `engine_host.hpp` (`Opts`) |
+| `Engine::Vis vis` (grid, timings, the `[tokens, dim]` rows) | `engine_host.hpp:245` |
+| Vision option checks: `vision` needs `--image` and `--out`. `--image` is a usage error with `bench` and with any `--spec` / `--mtp` mode. | `validate_opts` (`engine_host.cpp:137`–`:143`) |
+| `vision_json`, the `vision` summary branch, and the `vision` block of chat summaries | `engine_host.cpp:366`, `:383` |
+| The template's image grid from the vision params (`tc.image`) | `load` (`engine_host.cpp:604`) |
+| `image_config_of`, `prepare_image`, `emit_vision_event`, `encode_chat_image`, `image_rows` | `engine_host.cpp:1246`–`:1330` |
+| Embedding overrides in the reuse paths | `Generator::start` (`engine_host.cpp:872`) |
+| `nemo vision` (WeightStore + backend + VisionModel; no NemoModel) | `run_vision` (`main.cpp:306`) |
+| `chat --image`: encode before the first turn and release the tower (`:375`), attach `Chunk::image` to the first user message, `image_rows` on each turn (`:436`); `/reset` drops the image (`:413`) | `run_chat` (`main.cpp:368`) |
+| Usage text, `--image` / `--out` / `--json` parsing, dispatch | `main.cpp` |
+
+`nemo serve` is unchanged. Image content parts still get 400 `unsupported_content` (P1 scope). Only the message
+changed: it said "not supported by this model" and now says "not supported by nemo serve (text only; images: nemo chat
+--image)".
+
+### 9.3 API adjustments
+
+- **`Generator::start(prompt, emb = {})`.** With overrides, the forwarded tail gets `emb[reuse..]`:
+  - path a: the new tail
+  - path b: from the snapshot length L
+  - path c: everything from 0
+
+  Overrides together with a speculative mode, or with a size mismatch, throw `std::logic_error`. The CLI rejects those combinations earlier.
+- **Override identity in prefix reuse.** Vision's `main.cpp` decided reuse by token ids alone. That is sound for its chat: one image per conversation, and `/reset` drops it. It is not enough in the engine host, because path b (serve) and any future image-capable server can see the same `[IMG]` ids with a different image.
+  - `Engine` now records the override pointer of every cached position (`Engine::cached_emb`, `engine_host.hpp:217`) and of the snapshot (`Snapshot::emb`).
+  - Reuse now requires the ids and the pointers to match (`engine_host.cpp:911`, `:921`).
+  - Text-only prompts compare null with null, so their reuse is unchanged.
+  - `chat --image` keeps one buffer (`E.vis.emb`) per conversation, so its reuse is the same as under vision's ids-only rule.
+  - Contract: an override buffer must stay at one address as long as its prefix is cached. `reset_cache()`, `/reset` and `unload()` clear the record. Decoded tokens extend it with nulls (`:1010`).
+
+### 9.4 Evidence on the merged tree
+
+| Suite | Result |
+|---|---|
+| `make -f tests/diag.mk nemo` / `nemo-san` | build, `-Werror` |
+| `bash tests/run_serve.sh all` | opt: unit 11/11 tests, 490 checks; integration 15/15, 178 checks. ASan + UBSan: same counts. 0 failed. |
+| `bash tests/run_diag.sh all` | opt 13/13 (647 checks) + san 8/8 (282 checks); one test more in each than before the merge. Both include `vision: nemo vision JSON + f32 file, errors, chat --image`. |
+| `bash tests/run_metal.sh all` | 25/25 (261 checks) ×2, vision ops / regions / tower / decode included |
+| `bash tests/run_orchestrator.sh` | 21/21 (324 checks) ×2, vision preprocessing / tower / prefill overrides included |
+| `make test-router` | 29/29 (553 checks) |
+| `make -f tests/kvsam.mk test-kvsam` | 19/19 (18628 checks) |
+
+**Text-only output is bit-identical.** The pre-merge `nemo` (`dea6b1c`, built from `git archive`) and the merged `nemo` were run on synthetic CPU, Metal and vision checkpoints:
+
+- chat greedy, chat sampled (seeded), and chat `--spec lookup`, each 4 turns with a `/reset`
+- `bench` with 100 prompt + 48 generated tokens
+- chat on the vision checkpoint without `--image`
+
+All 10 runs gave identical stdout transcripts and identical summary counts.
+
+**New unit test `generator_overrides`** (37 checks; `test_serve.cpp:1189`):
+
+- Overrides change the logits.
+- Paths a and b, with the image rows before and inside the re-prefilled tail: logits are bitwise equal to a cold prefill with the same overrides.
+- Same ids with a different image: the result is cold. There is no reuse past the text head and the rollback is refused, so it is bitwise the cold reference.
+- `cached_emb` stays aligned with the cached ids across decode steps.
+- Misuse throws.
+- A text-only prompt after an image prompt gives the text-only cold result.
+
+Mutation check:
+
+- ids-only reuse (the pre-merge rule): 6 checks fail
+- slicing the overrides from 0 instead of from `reuse`: 2 checks fail
+
+### 9.5 Gaps for the parent's real-weight run
+
+- **Vision parity.** Run `nemo vision --json` and `nemo chat --image` on the real checkpoint (the checks in `REPORT-vision.md`). The code now runs through `engine_host`. Run each on `--backend metal` too.
+- **Text-only on the vision checkpoint.** `nemo chat` and `nemo serve`: the template gets `tc.image` from params.json's vision block (vision's change to `load`). Text requests never read it. Compare transcripts with a pre-merge binary once.
+- **Images in serve (not built).** `nemo serve` builds its template at startup, before any model is loaded, so the template has no `tc.image`. When serve takes images:
+  - set `tc.image` from `VisionParams::load(params.json)` at startup
+  - put `image_rows` overrides in `JobSpec` and pass them to `Generator::start`
+
+  The override identity in §9.3 already makes paths a and b safe for that.
+- **Tower memory in serve.** `encode_image` binds the tower (BF16, ~3.3 GB of pages) next to the resident arena until `release_vision`. If serve takes images, measure the footprint against the §7 (1b) budget.

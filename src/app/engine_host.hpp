@@ -1,4 +1,4 @@
-// Engine host: the engine lifecycle shared by the CLI commands (src/main.cpp: chat, bench)
+// Engine host: the engine lifecycle shared by the CLI commands (src/main.cpp: chat, bench, vision)
 // and the API server (src/server/serve.cpp: serve). Moved out of main.cpp unchanged (P0 of
 // docs/design-gui-app.md §9): options + common flag parsing, the signal / crash protocol,
 // Engine (model + tokenizer + template + diag log + run stats), load() with its load-phase
@@ -17,6 +17,13 @@
 //   * Engine::stop_pred / on_forward_end   tracer stop predicate and per-forward progress hook.
 //   * Generator::set_sampling    per-request SamplerParams + seed (fresh Sampler).
 //   * unload()                   save snapshot + destroy model / weights (tokenizer kept).
+//
+// Vision (merged from main, bea71af; REPORT-vision.md §2.5, REPORT-serve.md §9): the image
+// helpers of `nemo vision` / `chat --image` live here next to the engine they feed --
+// prepare_image (decode + grid + patches), encode_chat_image (lazy tower, encode once, release),
+// image_rows (per-position override rows for one rendered prompt) -- and Generator::start takes
+// the per-token embedding overrides (plain decoding only) down to NemoModel::prefill(.., emb),
+// sliced to the positions actually prefilled. Text-only runs pass no overrides: same paths.
 #pragma once
 #include <atomic>
 #include <chrono>
@@ -32,6 +39,7 @@
 #include "core/model.hpp"
 #include "core/mtp.hpp"
 #include "core/sampler.hpp"
+#include "core/vision.hpp"
 #include "core/weights.hpp"
 #include "diag/log.hpp"
 #include "diag/tracer.hpp"
@@ -113,6 +121,10 @@ struct Opts {
     int max_tokens = 512;
     std::string system, reasoning_effort = "high";
     bool echo = false;
+    // vision (and chat --image)
+    std::string image;                    // image file (ImageIO: PNG, JPEG, ...)
+    std::string out;                      // vision: raw f32 LE [tokens, dim] embeddings
+    bool json = false;                    // vision: stdout is the summary JSON line only
 };
 
 struct UsageError : std::runtime_error {
@@ -198,6 +210,11 @@ struct Engine {
     int exit_code = 0;
     Clock::time_point t_start = Clock::now();
     std::vector<int32_t> cached;   // tokens forwarded into slot 0 (chat prefix reuse)
+    // The embedding override each cached position was forwarded with (vision): empty when no
+    // cached position had one, else cached.size() entries (null = the token's own embedding).
+    // Prefix reuse matches ids AND these pointers, so a caller must keep an image's rows at
+    // one address for as long as the prefix is cached (chat: E.vis.emb until /reset).
+    std::vector<const float*> cached_emb;
     double init_dense_res = -1, init_experts_res = -1;
     double wall_us_frozen = -1;   // frozen pre-teardown wall for the summary (startup timing)
     diag::Json frozen_summary;    // summary captured before the explicit teardown
@@ -221,8 +238,18 @@ struct Engine {
         bool valid = false;
         std::vector<int32_t> ids;  // the prompt whose prefill ended at the snapshot
         std::vector<float> logits; // its last-token logits (plain regenerate)
+        std::vector<const float*> emb;   // its embedding overrides (empty = none)
     } snap;
     double load_ms = 0;            // last load() wall
+    // vision / chat --image: the encoded image (summary + the "vision" event)
+    struct Vis {
+        bool done = false;
+        int image_width = 0, image_height = 0;
+        int width_tokens = 0, height_tokens = 0, tokens = 0, dim = 0, resized_width = 0, resized_height = 0;
+        double decode_ms = 0, preprocess_ms = 0, bind_ms = 0, prefault_ms = 0, attach_ms = 0, encode_ms = 0;
+        uint64_t weight_bytes = 0, resident_bytes = 0, workspace_bytes = 0;
+        std::vector<float> emb;            // chat --image: [tokens, dim], kept for re-prefills
+    } vis;
 
     Engine() = default;
     Engine(const Engine&) = delete;
@@ -235,12 +262,13 @@ struct Engine {
     bool has_arena() const { return m && !m->schedule().moe_tensor_ids.empty(); }
     ArenaStats arena_stats() const { return has_arena() ? m->arena().stats() : ArenaStats{}; }
     uint64_t arena_used() const { return has_arena() ? uint64_t(m->arena().used_slots()) * m->arena().slot_bytes() : 0; }
-    // Drop the slot-0 prefix cache (KV, GDP, cached ids, rollback snapshot).
+    // Drop the slot-0 prefix cache (KV, GDP, cached ids + overrides, rollback snapshot).
     void reset_cache();
 };
 
 std::string arena_json(const ArenaStats& a);
 std::string mtp_json(const Engine& E);
+diag::Json vision_json(const Engine& E);
 diag::Json summary_json(Engine& E);
 void sample_mem(Engine& E);
 void emit_model_phases(Engine& E);
@@ -252,6 +280,23 @@ void load(Engine& E);
 bool unload(Engine& E, bool save_snapshot);
 // Saves the warm-start snapshot and logs "arena_warm_save" with `trigger`. Returns ok.
 bool save_snapshot(Engine& E, const char* trigger);
+
+// =====================================================================================
+// images (nemo vision / chat --image; REPORT-vision.md)
+// =====================================================================================
+// The chat template's image grid parameters for the checkpoint's vision encoder.
+chat::ImageConfig image_config_of(const VisionParams& vp);
+// Decode E.o.image, size it with the chat template's grid rule and preprocess it into patches
+// [rows*cols, patch_dim]; fills E.vis's image / grid fields.
+std::vector<float> prepare_image(Engine& E, const VisionParams& vp);
+// The "vision" info event (vision_json + backend).
+void emit_vision_event(Engine& E);
+// chat --image: encode E.o.image once with the loaded model's tower (lazy bind), then release
+// the tower; the [tokens, dim] rows stay in E.vis.emb for every later prefill.
+void encode_chat_image(Engine& E);
+// Per-prompt embedding overrides: E.vis.emb rows at the [IMG] positions of the (one) image
+// placement of `enc`, null elsewhere (one entry per id).
+std::vector<const float*> image_rows(const Engine& E, const chat::Encoded& enc, const std::vector<int32_t>& ids);
 
 // =====================================================================================
 // generation (shared by chat, bench and serve)
@@ -269,8 +314,10 @@ public:
     void set_sampling(const SamplerParams& sp, uint64_t seed);
 
     // Prefill `prompt` (reusing the cached prefix when it is an exact prefix and MTP is
-    // off) and sample the first token. Returns it.
-    int32_t start(const std::vector<int32_t>& prompt);
+    // off) and sample the first token. Returns it. emb: empty, or one embedding override per
+    // prompt token (non-null at the [IMG] positions; NemoModel::prefill) -- plain decoding
+    // only. Reuse compares ids and override pointers; the forwarded tail gets emb[reuse..].
+    int32_t start(const std::vector<int32_t>& prompt, const std::vector<const float*>& emb = {});
     // One decode step: forwards the pending token(s) and returns the newly emitted ones
     // (1 without MTP, 1..depth+1 with).
     std::vector<int32_t> step();

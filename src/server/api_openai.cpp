@@ -89,8 +89,8 @@ bool content_texts(const Value* c, const std::string& where, bool allow_null, st
             texts->push_back(tx->as_string());
         } else if (type == "image_url" || type == "input_image" || type == "image" || type == "input_audio" || type == "audio" ||
                    type == "file" || type == "input_file") {
-            return fail(err, "content part type '" + type + "' is not supported by this model (text only)", pw + ".type",
-                        "unsupported_content");
+            return fail(err, "content part type '" + type + "' is not supported by nemo serve (text only; images: nemo chat --image)",
+                        pw + ".type", "unsupported_content");
         } else {
             return fail(err, "unknown content part type '" + type + "'", pw + ".type");
         }

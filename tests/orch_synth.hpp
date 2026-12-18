@@ -154,6 +154,14 @@ struct MiniDims {
     // grows to O(1) logit differences over 40 layers. < 1 makes each block a small update
     // on a persistent residual (with a small max_forget), like a trained network.
     float out_gain = 1.f;
+    // Vision tower (vision round): vis_layers > 0 also writes a Pixtral-style image encoder
+    // (vision_encoder.*, pre_mm_projector_norm, patch_merger, vision_language_adapter; the
+    // released checkpoint's names and layouts) AFTER every text tensor and expert, from the
+    // same random stream continued -- so the text model (dense.bin prefix, experts.bin) is
+    // byte-identical to the vis_layers = 0 model -- plus the params.json vision_encoder block.
+    int vis_layers = 0, vis_hidden = 64, vis_heads = 4, vis_inter = 128;
+    int vis_patch = 14, vis_merge = 2, vis_image = 1540;
+    bool vis_pre_norm = true;
 };
 
 class Writer {
@@ -307,8 +315,43 @@ inline std::string params_json(const MiniDims& d) {
         o << ", \"mtp\": {\"n_layers\": 1, \"depth\": 3, \"is_moe\": true, \"shortcut_moe\": "
           << (d.mtp_real ? "true, \"norm_strategy\": \"megatron\"" : "false, \"norm_strategy\": \"eagle\"")
           << ", \"dsa\": {\"topk\": " << d.topk << ", \"n_heads\": " << d.HI << ", \"head_dim\": " << d.DI << "}}";
+    if (d.vis_layers > 0)
+        o << ", \"vision_encoder\": {\"hidden_size\": " << d.vis_hidden << ", \"num_channels\": 3, \"max_image_size\": " << d.vis_image
+          << ", \"patch_size\": " << d.vis_patch << ", \"rope_theta\": 10000.0, \"intermediate_size\": " << d.vis_inter
+          << ", \"num_hidden_layers\": " << d.vis_layers << ", \"num_attention_heads\": " << d.vis_heads
+          << ", \"image_size\": " << d.vis_image << ", \"spatial_merge_size\": " << d.vis_merge
+          << ", \"add_pre_mm_projector_layer_norm\": " << (d.vis_pre_norm ? "true" : "false")
+          << ", \"mm_projector_id\": \"patch_merge\", \"adapter_bias\": false, \"projector_gelu_tanh_approximate\": true"
+          << ", \"image_token_id\": 10, \"image_break_token_id\": 12, \"image_end_token_id\": 13}";
     o << "}\n";
     return o.str();
+}
+
+// The vision tower tensors (MiniDims::vis_*), real checkpoint names. Scales keep a random
+// tower well conditioned: unit-variance projections of normed inputs, half-gain residual updates.
+inline void write_vision(Writer& w, const MiniDims& d) {
+    const int H = d.vis_hidden, I = d.vis_inter, P = d.vis_patch, s2 = d.vis_merge * d.vis_merge, T = d.D;
+    auto rn = [&](float s) { return [&w, s] { return w.normal() * s; }; };
+    auto near1 = [&] { return 1.f + 0.1f * w.normal(); };
+    const float sH = 1.f / std::sqrt(float(H));
+    w.bf16("patch_merger.merging_layer.weight", {H, int64_t(s2) * H}, rn(1.f / std::sqrt(float(s2 * H))), -1);
+    if (d.vis_pre_norm) w.bf16("pre_mm_projector_norm.weight", {H}, near1, -1);
+    w.bf16("vision_encoder.patch_conv.weight", {H, 3, P, P}, rn(1.f / std::sqrt(float(3 * P * P))), -1);
+    w.bf16("vision_encoder.ln_pre.weight", {H}, near1, -1);
+    for (int l = 0; l < d.vis_layers; ++l) {
+        const std::string b = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
+        w.bf16(b + "attention.wk.weight", {H, H}, rn(sH), -1);
+        w.bf16(b + "attention.wo.weight", {H, H}, rn(0.5f * sH), -1);
+        w.bf16(b + "attention.wq.weight", {H, H}, rn(sH), -1);
+        w.bf16(b + "attention.wv.weight", {H, H}, rn(sH), -1);
+        w.bf16(b + "attention_norm.weight", {H}, near1, -1);
+        w.bf16(b + "feed_forward.w1.weight", {I, H}, rn(sH), -1);
+        w.bf16(b + "feed_forward.w2.weight", {H, I}, rn(0.5f / std::sqrt(float(I))), -1);
+        w.bf16(b + "feed_forward.w3.weight", {I, H}, rn(sH), -1);
+        w.bf16(b + "ffn_norm.weight", {H}, near1, -1);
+    }
+    w.bf16("vision_language_adapter.w_in.weight", {T, H}, rn(sH), -1);
+    w.bf16("vision_language_adapter.w_out.weight", {T, T}, rn(1.f / std::sqrt(float(T))), -1);
 }
 
 // Returns the number of tensors written.
@@ -426,6 +469,7 @@ inline size_t write_synth_model(const std::string& dir, const MiniDims& d, uint6
         if ((pat[size_t(i)] == 'M' || pat[size_t(i)] == '*') && i + 1 < int(pat.size()) && pat[size_t(i + 1)] == 'E')
             experts("layers." + std::to_string(i) + ".", i, "expert");
     if (d.mtp) experts("mtp_layers.0.", 72, "mtp_expert");
+    if (d.vis_layers > 0) write_vision(w, d);
 
     w.save(dir);
     std::ofstream(dir + "/params.json") << params_json(d);

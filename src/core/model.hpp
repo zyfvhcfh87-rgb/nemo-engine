@@ -77,6 +77,7 @@
 #include "core/router.hpp"
 #include "core/sampler.hpp"
 #include "core/schedule.hpp"
+#include "core/vision.hpp"
 #include "core/weights.hpp"
 
 namespace nemo {
@@ -124,6 +125,8 @@ struct ModelParams {
     bool mtp_is_moe = false, mtp_shortcut_moe = false;
     std::string mtp_norm_strategy = "eagle";
     ref::DsaDims mtp_dsa;
+    // vision_encoder block (vision round); never throws here: vision.supported / vision.why
+    VisionParams vision;
 
     static ModelParams from_json_text(const std::string& text);
     static ModelParams load(const std::string& path);
@@ -423,12 +426,42 @@ public:
     // the last token. Batch form: one prompt per slot.
     const std::vector<float>& prefill(const std::vector<int32_t>& tokens, int slot);
     void prefill(const std::vector<std::vector<int32_t>>& prompts, const std::vector<int>& slots);
+    // Vision round: prefill with embedding overrides. emb is empty (== the plain prefill) or
+    // one pointer per token: non-null emb[i] ([dim] floats, e.g. a row of encode_image's
+    // output) REPLACES the token embedding of tokens[i] in every residual stream (the [IMG]
+    // positions; the token id still names the position, nothing else reads it). Null entries
+    // embed their token as usual. The pointed-to rows must stay valid during the call.
+    const std::vector<float>& prefill(const std::vector<int32_t>& tokens, int slot, const std::vector<const float*>& emb);
     // Forward one token at pos(slot); returns its logits.
     const std::vector<float>& decode_step(int slot, int32_t token);
     // One forward over n tokens (no chunk split); logits_all gets n*V floats, hidden_all
-    // n*dim final post-norm hiddens (either may be null).
+    // n*dim final post-norm hiddens (either may be null). emb: optional per-token embedding
+    // overrides (see prefill above), emb[0..n).
     void forward(const int32_t* tokens, int n, int slot, std::vector<float>* logits_all,
-                 std::vector<float>* hidden_all);
+                 std::vector<float>* hidden_all, const float* const* emb = nullptr);
+
+    // ---- vision encoder (vision round, REPORT-vision.md) ---------------------------------
+    // Lazy: nothing about the tower is bound, faulted, registered or allocated until the
+    // first encode_image(); text-only runs are unchanged (same startup, memory, live ranges).
+    bool has_vision() const { return p_.vision.present && p_.vision.supported; }
+    const VisionParams& vision_params() const { return p_.vision; }
+    // patches [rows*cols, patch_dim] (image_io) -> out [(rows/s)*(cols/s), dim], s = merge.
+    // First call: binds the tower (BF16 in dense.bin, in place), prefaults its pages and
+    // registers them with the backend; they stay resident (and out of the dead-page drop)
+    // until release_vision(). Throws if the checkpoint has no supported vision encoder.
+    void encode_image(const float* patches, int rows, int cols, float* out);
+    // Unregisters + releases the tower and drops its dense.bin pages again (int8 dense mode).
+    void release_vision();
+    struct VisionInfo {
+        bool loaded = false;               // tower bound (between encode_image and release_vision)
+        uint64_t weight_bytes = 0;         // tower tensor bytes in dense.bin
+        uint64_t resident_bytes = 0;       // page-rounded ranges faulted + registered while loaded
+        uint64_t owned_bytes = 0;          // f32 norms + permuted merging weight (anon memory)
+        size_t workspace_bytes = 0;        // last encode's transient workspace (freed after it)
+        double bind_ms = 0, prefault_ms = 0, attach_ms = 0, encode_ms = 0;   // last load / encode
+        int images = 0;                    // encode_image calls
+    };
+    const VisionInfo& vision_info() const { return vinfo_; }
 
     int64_t pos(int slot) const;
     void reset(int slot);
@@ -619,9 +652,13 @@ private:
     uint64_t fp8_quant_bytes_ = 0;
     std::vector<Fp8Job> fp8_jobs_;
     bool dead_dense_dropped_ = false;
-    // Last member: destroyed FIRST, so GPU wrappers of the caches/arena/weights/workspace
-    // above are released while that memory is still mapped.
+    // Destroyed before every member above, so GPU wrappers of the caches/arena/weights/
+    // workspace above are released while that memory is still mapped.
     std::unique_ptr<Backend> be_;
+    // Vision tower (lazy; released explicitly in ~NemoModel while be_ is still alive -- it
+    // unregisters its regions from be_ before unmapping its own buffer).
+    std::unique_ptr<VisionModel> vision_;
+    VisionInfo vinfo_;
 };
 
 // The target side of a speculative step, shared by every drafter (MtpSession, LookupSession).

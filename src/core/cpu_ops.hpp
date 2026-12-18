@@ -173,5 +173,18 @@ void wide_write(float* streams, const float* write_logit, const float* retention
 // LayerNorm with weight + bias (indexer q_input_norm), double statistics.
 void layer_norm(const float* x, const float* w, const float* b, int n, float eps, float* out);
 
+// ---- vision encoder (Pixtral-style tower, ref_pixtral.py; vision round) -----------
+// Rotary rotation of consecutive pairs of one head vector x [2*pairs]: pair p = (x0, x1)
+// -> (x0 c - x1 s, x0 s + x1 c) with (c, s) = cs[2p], cs[2p+1] -- the complex product of
+// apply_rotary (view_as_complex over the last dim, freqs_cis polar(1, angle)).
+void rope_pairs(const float* cs, int pairs, float* x);
+// One query row of full (bidirectional, unmasked) softmax attention over nk keys of one
+// head: s_j = (q . k_j) * scale (f32, sequential dot), p = softmax(s) (double sums),
+// out = sum_j p_j v_j (double accumulate). k_j / v_j at k + j*stride / v + j*stride.
+void attention_row(const float* q, const float* k, const float* v, int nk, int head_dim, size_t stride, float scale,
+                   float* out);
+// nn.GELU(approximate="tanh"): 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))) (double inside).
+float gelu_tanh(float x);
+
 }  // namespace ref
 }  // namespace nemo

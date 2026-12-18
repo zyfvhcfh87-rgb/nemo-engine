@@ -223,6 +223,23 @@ void TimedBackend::copy(void* dst, const void* src, size_t bytes) {
     timed("copy", int(std::min<size_t>(bytes, size_t(INT32_MAX))), [&] { in_->copy(dst, src, bytes); });
 }
 
+void TimedBackend::rope_pairs(int n, int heads, int head_dim, const float* cs, float* q, float* k) {
+    timed("rope_pairs", n, [&] { in_->rope_pairs(n, heads, head_dim, cs, q, k); });
+}
+
+void TimedBackend::attention(int nq, int nk, int heads, int head_dim, float scale, const float* q, const float* k,
+                             const float* v, float* out) {
+    timed("attention", nq, [&] { in_->attention(nq, nk, heads, head_dim, scale, q, k, v, out); }, nk, heads * head_dim);
+}
+
+void TimedBackend::silu_mul(size_t count, const float* g, const float* u, float* out) {
+    timed("silu_mul", int(std::min<size_t>(count, size_t(INT32_MAX))), [&] { in_->silu_mul(count, g, u, out); });
+}
+
+void TimedBackend::gelu_tanh(size_t count, float* x) {
+    timed("gelu_tanh", int(std::min<size_t>(count, size_t(INT32_MAX))), [&] { in_->gelu_tanh(count, x); });
+}
+
 void TimedBackend::moe_combine(int n, int L, int n_calls, const int32_t* tok, const float* wt, const float* ys, float* r) {
     timed("moe_combine", n, [&] { in_->moe_combine(n, L, n_calls, tok, wt, ys, r); });
 }

@@ -16,6 +16,8 @@
 #include <iterator>
 #include <thread>
 
+#include "core/image_io.hpp"
+
 namespace nemo {
 namespace app {
 
@@ -132,6 +134,13 @@ void validate_opts(Opts& o) {
     if (o.prefetch_width < 0) throw UsageError("--prefetch-width must be >= 0");
     if (o.cmd == "bench" && (o.tokens <= 0 || o.prompt <= 0)) throw UsageError("--tokens and --prompt must be > 0");
     if (o.cmd == "chat" && o.max_tokens <= 0) throw UsageError("--max-tokens must be > 0");
+    if (o.cmd == "vision" && (o.image.empty() || o.out.empty())) throw UsageError("vision needs --image and --out");
+    if (o.cmd == "bench" && !o.image.empty()) throw UsageError("--image is a chat / vision option");
+    if (o.cmd != "vision" && (!o.out.empty() || o.json)) throw UsageError("--out / --json are vision options");
+    // The speculative sessions prefill token ids only (no embedding overrides): an image
+    // conversation decodes plainly.
+    if (o.cmd == "chat" && !o.image.empty() && ((!o.spec.empty() && o.spec != "off") || o.mtp != "off"))
+        throw UsageError("chat --image needs --spec off (speculative decoding does not carry image embeddings)");
 }
 
 // =====================================================================================
@@ -303,6 +312,7 @@ uint64_t Engine::kv_bytes() const {
 void Engine::reset_cache() {
     if (m) m->reset(0);
     cached.clear();
+    cached_emb.clear();
     snap = Snapshot{};
 }
 
@@ -353,11 +363,35 @@ std::string mtp_json(const Engine& E) {
 
 static Json lm_check_json(const Stats::LmCheck& c);
 
+Json vision_json(const Engine& E) {
+    const Engine::Vis& v = E.vis;
+    Json j;
+    j.str("image", E.o.image).i64("image_width", v.image_width).i64("image_height", v.image_height)
+        .i64("width_tokens", v.width_tokens).i64("height_tokens", v.height_tokens).i64("tokens", v.tokens).i64("dim", v.dim)
+        .i64("resized_width", v.resized_width).i64("resized_height", v.resized_height)
+        .num("decode_ms", v.decode_ms).num("preprocess_ms", v.preprocess_ms).num("bind_ms", v.bind_ms)
+        .num("prefault_ms", v.prefault_ms).num("attach_ms", v.attach_ms).num("encode_ms", v.encode_ms)
+        .u64("weight_bytes", v.weight_bytes).u64("resident_bytes", v.resident_bytes).u64("workspace_bytes", v.workspace_bytes);
+    return j;
+}
+
 Json summary_json(Engine& E) {
     Stats& s = E.st;
     Json j;
     j.str("status", E.status).str("cmd", E.o.cmd).i64("exit_code", E.exit_code);
     if (!E.error.empty()) j.str("error", E.error);
+    if (E.o.cmd == "vision") {
+        // The parity-check contract: the grid / shape keys at the top level (zeros on error).
+        const Engine::Vis& v = E.vis;
+        j.i64("width_tokens", v.width_tokens).i64("height_tokens", v.height_tokens).i64("tokens", v.tokens).i64("dim", v.dim)
+            .i64("resized_width", v.resized_width).i64("resized_height", v.resized_height)
+            .str("out", E.o.out).str("backend", E.o.backend).str("weights_dir", E.o.weights_dir).str("log_file", E.o.log_file)
+            .obj("vision", vision_json(E));
+        j.u64("peak_rss", s.peak_rss).u64("peak_footprint", s.peak_fp);
+        j.u64("warnings", E.log.n_warn()).u64("errors", E.log.n_error());
+        j.num("wall_ms", (E.wall_us_frozen >= 0 ? E.wall_us_frozen : us_since(E.t_start)) / 1e3);
+        return j;
+    }
     j.str("backend", E.o.backend).str("weights_dir", E.o.weights_dir).str("log_file", E.o.log_file).str("lm_head", E.o.lm_head);
     j.i64("prompt_tokens", s.prompt_tokens).i64("prefilled_tokens", s.prefilled).i64("reused_tokens", s.reused)
         .i64("generated_tokens", s.generated).i64("steps", s.steps);
@@ -412,6 +446,7 @@ Json summary_json(Engine& E) {
             j.obj("arena_budget", bj);
         }
     }
+    if (E.vis.done) j.obj("vision", vision_json(E));
     j.u64("warnings", E.log.n_warn()).u64("errors", E.log.n_error());
     j.num("wall_ms", (E.wall_us_frozen >= 0 ? E.wall_us_frozen : us_since(E.t_start)) / 1e3);
     return j;
@@ -563,6 +598,10 @@ void load(Engine& E) {
         chat::TemplateConfig tc;
         tc.default_reasoning_effort = o.reasoning_effort;
         tc.allowed_reasoning_efforts = {"low", "high", "max"};
+        // The [IMG] grid must be the one the encoder produces: take it from the vision
+        // params (tekken.json "image" carries the same patch 14 / max 1540 / merge 2 for this
+        // checkpoint; NemoTokenizer does not parse it). Text-only requests never read it.
+        if (E.m->has_vision()) tc.image = image_config_of(E.m->vision_params());
         E.tmpl = std::make_unique<chat::ChatTemplate>(*E.tok, tc);
     } else if (E.tok && int(E.tok->vocab_size()) != E.m->vocab()) {
         E.log.warn("tokenizer vocab != model vocab", Json().i64("tokenizer", E.tok->vocab_size()).i64("model", E.m->vocab()));
@@ -827,9 +866,14 @@ void Generator::set_sampling(const SamplerParams& sp, uint64_t seed) {
     sampler_ = Sampler(sp, seed);
 }
 
-int32_t Generator::start(const std::vector<int32_t>& prompt) {
+// Override pointer at position i (null past the end: an empty vector = no overrides).
+static const float* emb_at(const std::vector<const float*>& v, size_t i) { return i < v.size() ? v[i] : nullptr; }
+
+int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<const float*>& emb) {
     Engine& E = E_;
     NemoModel& m = *E.m;
+    if (!emb.empty() && (E.spec != "off" || emb.size() != prompt.size()))
+        throw std::logic_error("Generator::start: embedding overrides need plain decoding and one entry per token");
     E.phase("prefill");
     E.st.prompt_tokens = int64_t(prompt.size());
     const Clock::time_point t0 = Clock::now();
@@ -861,17 +905,27 @@ int32_t Generator::start(const std::vector<int32_t>& prompt) {
         E.mtp_last = MtpStats{};
     } else {
         last_path_ = 'a';
-        while (reuse < E.cached.size() && reuse < prompt.size() && E.cached[reuse] == prompt[reuse]) ++reuse;
+        // A cached position is reusable when its id AND its embedding override (vision: the
+        // image row pointer, null for text) match; text-only prompts compare null == null.
+        while (reuse < E.cached.size() && reuse < prompt.size() && E.cached[reuse] == prompt[reuse] &&
+               emb_at(E.cached_emb, reuse) == emb_at(emb, reuse))
+            ++reuse;
         if (reuse < E.cached.size() || reuse == prompt.size()) {   // not a strict extension: start over
             const size_t L = E.snap.ids.size();
+            auto snap_emb_match = [&] {
+                for (size_t i = 0; i < L; ++i)
+                    if (emb_at(E.snap.emb, i) != emb_at(emb, i)) return false;
+                return true;
+            };
             if (E.prefix_rollback && E.snap.valid && L > 0 && prompt.size() >= L && E.cached.size() >= L && m.pos(0) >= int64_t(L) &&
-                std::equal(E.snap.ids.begin(), E.snap.ids.end(), prompt.begin())) {
+                std::equal(E.snap.ids.begin(), E.snap.ids.end(), prompt.begin()) && snap_emb_match()) {
                 // serve, path B: roll back to the snapshot taken right after the previous prefill.
                 E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(reuse))
                                                      .str("action", "rollback").i64("to", int64_t(L)));
                 m.truncate(0, int64_t(L));
                 m.restore_gdp(0);
                 E.cached.resize(L);
+                if (!E.cached_emb.empty()) E.cached_emb.resize(L);
                 reuse = L;
                 last_path_ = 'b';
             } else {
@@ -881,6 +935,7 @@ int32_t Generator::start(const std::vector<int32_t>& prompt) {
                 reuse = 0;
                 m.reset(0);
                 E.cached.clear();
+                E.cached_emb.clear();
                 E.snap.valid = false;
                 last_path_ = 'c';
             }
@@ -892,17 +947,23 @@ int32_t Generator::start(const std::vector<int32_t>& prompt) {
             const std::vector<float>& lg = E.snap.logits;
             first = logits_tap(E, lg, sp_, sampler_.sample(lg.data(), m.vocab()));
         } else {
-            const std::vector<float>& lg = m.prefill(rest, 0);
+            // Overrides at the absolute positions being forwarded: emb[reuse..] (path a: the new
+            // tail; b: from the snapshot length L; c: everything from 0).
+            const std::vector<float>& lg =
+                emb.empty() ? m.prefill(rest, 0)
+                            : m.prefill(rest, 0, std::vector<const float*>(emb.begin() + std::ptrdiff_t(reuse), emb.end()));
             lm_head_check(E, lg, sp_);
             first = logits_tap(E, lg, sp_, sampler_.sample(lg.data(), m.vocab()));
             if (E.prefix_rollback) {   // serve: the rollback point for the next request
                 m.snapshot_gdp(0);
                 E.snap.ids = prompt;
                 E.snap.logits = lg;
+                E.snap.emb = emb;
                 E.snap.valid = true;
             }
         }
         E.cached = prompt;
+        E.cached_emb = emb;
         next_ = first;
     }
     const double us = us_since(t0);
@@ -946,6 +1007,7 @@ std::vector<int32_t> Generator::step() {
         const std::vector<float>& lg = m.decode_step(0, next_);
         lm_head_check(E, lg, sp_);
         E.cached.push_back(next_);
+        if (!E.cached_emb.empty()) E.cached_emb.push_back(nullptr);   // decoded tokens: own embeddings
         next_ = logits_tap(E, lg, sp_, sampler_.sample(lg.data(), m.vocab()));
         out.push_back(next_);
     }
@@ -1166,6 +1228,7 @@ bool unload(Engine& E, bool save) {
     if (save && E.m && E.o.arena_warm && E.o.arena_warm_save) ok = save_snapshot(E, "unload");
     sample_mem(E);
     E.cached.clear();
+    E.cached_emb.clear();
     E.snap = Engine::Snapshot{};
     const Clock::time_point td = Clock::now();
     E.m.reset();
@@ -1175,6 +1238,95 @@ bool unload(Engine& E, bool save) {
     E.log.emit(Level::Info, "unload", Json().num("ms", us_since(td) / 1e3));
     E.log.flush();
     return ok;
+}
+
+// =====================================================================================
+// images (vision / chat --image) -- moved from main.cpp of main bea71af unchanged
+// =====================================================================================
+chat::ImageConfig image_config_of(const VisionParams& vp) {
+    chat::ImageConfig c;
+    c.patch_size = vp.patch;
+    c.max_image_size = vp.max_image_size;
+    c.spatial_merge_size = vp.merge_tokens() > 1 ? vp.merge : 1;
+    return c;
+}
+
+// Decode --image, size it with the chat template's grid rule (MC _image_to_num_tokens) and
+// preprocess it into patches [rows*cols, patch_dim]; fills E.vis's image / grid fields.
+std::vector<float> prepare_image(Engine& E, const VisionParams& vp) {
+    Engine::Vis& v = E.vis;
+    Clock::time_point t = Clock::now();
+    const image::Rgb8 img = image::decode_file(E.o.image);
+    v.decode_ms = us_since(t) / 1e3;
+    v.image_width = img.width;
+    v.image_height = img.height;
+    chat::ChatTemplate::image_grid(image_config_of(vp), img.width, img.height, &v.width_tokens, &v.height_tokens,
+                                   &v.resized_width, &v.resized_height);
+    v.tokens = v.width_tokens * v.height_tokens;
+    v.dim = vp.text_dim;
+    t = Clock::now();
+    std::vector<float> patches = image::preprocess_rgb(img, v.resized_width, v.resized_height, vp.patch);
+    v.preprocess_ms = us_since(t) / 1e3;
+    return patches;
+}
+
+void emit_vision_event(Engine& E) {
+    Json j = vision_json(E);
+    j.str("backend", E.o.backend);
+    E.log.emit(Level::Info, "vision", j);
+    E.log.flush();
+}
+
+// chat --image: encode once before the first turn, then release the tower (its ~3.3 GB of
+// weights leave the GPU-registered / resident set again); the embeddings stay in E.vis.emb
+// for every later full re-prefill of the conversation.
+void encode_chat_image(Engine& E) {
+    NemoModel& m = *E.m;
+    const VisionParams& vp = m.vision_params();
+    if (!vp.present) throw std::runtime_error("chat --image: the checkpoint has no vision encoder (params.json vision_encoder)");
+    vp.require();
+    if (!E.tmpl) throw std::runtime_error("chat --image needs the tokenizer");
+    E.phase("image");
+    const std::vector<float> patches = prepare_image(E, vp);
+    Engine::Vis& v = E.vis;
+    E.phase("vision");
+    v.emb.assign(size_t(v.tokens) * size_t(v.dim), 0.0f);
+    m.encode_image(patches.data(), v.resized_height / vp.patch, v.resized_width / vp.patch, v.emb.data());
+    const NemoModel::VisionInfo& vi = m.vision_info();
+    v.bind_ms = vi.bind_ms;
+    v.prefault_ms = vi.prefault_ms;
+    v.attach_ms = vi.attach_ms;
+    v.encode_ms = vi.encode_ms;
+    v.weight_bytes = vi.weight_bytes;
+    v.resident_bytes = vi.resident_bytes;
+    v.workspace_bytes = vi.workspace_bytes;
+    sample_mem(E);
+    m.release_vision();
+    v.done = true;
+    emit_vision_event(E);
+}
+
+// Per-prompt embedding overrides: E.vis.emb rows at the [IMG] positions of the (one) image
+// placement, row-major over the merged grid == the template's [IMG] order (rows of Wt [IMG]
+// then one [IMG_BREAK] / [IMG_END]).
+std::vector<const float*> image_rows(const Engine& E, const chat::Encoded& enc, const std::vector<int32_t>& ids) {
+    const Engine::Vis& v = E.vis;
+    if (enc.images.size() != 1 || !v.done || v.emb.empty())
+        throw std::runtime_error("chat: one encoded image per conversation is supported");
+    const chat::ImagePlacement& pl = enc.images[0];
+    if (pl.width_tokens != v.width_tokens || pl.height_tokens != v.height_tokens)
+        throw std::runtime_error("chat: the template's image grid differs from the encoder's");
+    uint32_t img_id = UINT32_MAX;
+    if (!E.tok->special_id("[IMG]", &img_id)) throw std::runtime_error("chat: the tokenizer has no [IMG] token");
+    std::vector<const float*> emb(ids.size(), nullptr);
+    const size_t W = size_t(pl.width_tokens), D = size_t(v.dim);
+    for (size_t y = 0; y < size_t(pl.height_tokens); ++y)
+        for (size_t x = 0; x < W; ++x) {
+            const size_t pos = pl.offset + y * (W + 1) + x;
+            if (pos >= ids.size() || uint32_t(ids[pos]) != img_id) throw std::runtime_error("chat: [IMG] token layout mismatch");
+            emb[pos] = v.emb.data() + (y * W + x) * D;
+        }
+    return emb;
 }
 
 int finish(Engine& E) {

@@ -43,6 +43,7 @@
 
 #include "core/backend.hpp"
 #include "core/cpu_ops.hpp"
+#include "core/image_io.hpp"
 #include "core/kvcache.hpp"
 #include "core/model.hpp"
 #include "core/mtp.hpp"
@@ -2707,6 +2708,317 @@ static void test_experts_wide() {
 
 
 
+// =====================================================================================
+// vision round (REPORT-vision.md): the encoder's ops, region lifetime, the tower and an
+// image prefill on Metal vs CPU, ImageIO decoding, and real-dims kernel timings on
+// synthetic tensors (<= ~60 MB). No real weights.
+// =====================================================================================
+static void test_vision_ops() {
+    auto cpu = make_cpu_backend();
+    auto mtl = make_backend(BackendKind::Metal, metal_opts());
+    Gauss G(41);
+    // rope_pairs: contract(off) kernel == ref::rope_pairs bitwise (q + k, and q alone)
+    {
+        const int n = 7, heads = 3, hd = 16;
+        const std::vector<float> q = G.vec(size_t(n * heads * hd)), k = G.vec(q.size()), cs0 = G.vec(size_t(n * hd));
+        std::vector<float> cs(cs0.size());
+        for (size_t i = 0; i < cs.size(); i += 2) {   // unit (cos, sin) pairs
+            cs[i] = std::cos(cs0[i]);
+            cs[i + 1] = std::sin(cs0[i]);
+        }
+        std::vector<float> qc = q, kc = k, qm = q, km = k, q1 = q;
+        cpu->rope_pairs(n, heads, hd, cs.data(), qc.data(), kc.data());
+        mtl->rope_pairs(n, heads, hd, cs.data(), qm.data(), km.data());
+        mtl->rope_pairs(n, heads, hd, cs.data(), q1.data(), nullptr);
+        CHECK(same_bits(qm.data(), qc.data(), q.size() * 4) && same_bits(km.data(), kc.data(), k.size() * 4) &&
+              same_bits(q1.data(), qc.data(), q.size() * 4));
+    }
+    // attention: every compiled head dim, tails (n % 32 != 0), nq != nk, n = 1, sharp softmax
+    struct Case { int nq, nk, heads, hd; float qs; };
+    const Case cases[] = {{17, 17, 3, 8, 1.f}, {1, 1, 2, 16, 1.f}, {33, 33, 2, 32, 1.f}, {40, 70, 2, 64, 1.f},
+                          {100, 100, 1, 128, 1.f}, {64, 64, 4, 128, 6.f}, {5, 129, 2, 16, 8.f}, {31, 31, 2, 24, 1.f}};
+    double worst = 0;
+    for (const Case& c : cases) {
+        const size_t ld = size_t(c.heads * c.hd);
+        const std::vector<float> q = G.vec(size_t(c.nq) * ld, c.qs), k = G.vec(size_t(c.nk) * ld, c.qs), v = G.vec(size_t(c.nk) * ld);
+        std::vector<float> oc(size_t(c.nq) * ld), om(oc.size(), 7.f);
+        const float scale = 1.f / std::sqrt(float(c.hd));
+        cpu->attention(c.nq, c.nk, c.heads, c.hd, scale, q.data(), k.data(), v.data(), oc.data());
+        mtl->attention(c.nq, c.nk, c.heads, c.hd, scale, q.data(), k.data(), v.data(), om.data());
+        const Err e = cmp(om, oc);
+        if (c.hd == 24) CHECK(same_bits(om.data(), oc.data(), oc.size() * 4));   // no kernel: the reference
+        else worst = std::max(worst, e.max_rel);
+        std::printf("      attention nq %3d nk %3d heads %d hd %3d q-scale %.0f: max rel %.2e rel-L2 %.2e max abs %.2e\n", c.nq, c.nk,
+                    c.heads, c.hd, double(c.qs), e.max_rel, e.l2, e.max_abs);
+        // Sharp softmax (q-scale 6: scores ~36 sigma) is ill-conditioned: the f32 rounding of a
+        // score (the CPU reference rounds it too, in another order) moves its weight by ~2e-5,
+        // so elementwise error grows while rel-L2 stays ~1e-6.
+        CHECK(e.l2 < 1e-5 && e.max_rel < (c.qs > 1.f ? 2e-3 : 1e-4));
+    }
+    // silu_mul (aliasing out == g), gelu_tanh
+    {
+        const size_t N = 5000;
+        const std::vector<float> g = G.vec(N, 6.f), u = G.vec(N);
+        std::vector<float> oc(N), gm = g, gc(N), xm = g;
+        cpu->silu_mul(N, g.data(), u.data(), oc.data());
+        mtl->silu_mul(N, gm.data(), u.data(), gm.data());
+        cpu->gelu_tanh(N, (gc = g).data());
+        mtl->gelu_tanh(N, xm.data());
+        const Err es = cmp(gm, oc), eg = cmp(xm, gc);
+        CHECK(es.max_rel < 1e-5 && eg.max_rel < 1e-5);
+        std::printf("    rope_pairs BITWISE; attention hd 8/16/32/64/128 (tails, nq != nk, n = 1, sharp) max rel %.1e, hd 24 -> reference;\n"
+                    "    silu_mul (in place) %.1e (%zu/%zu bits differ), gelu_tanh %.1e\n",
+                    worst, es.max_rel, bits_differ(gm.data(), oc.data(), N), N, eg.max_rel);
+    }
+}
+
+static void test_vision_regions() {
+    auto mtl = make_backend(BackendKind::Metal, metal_opts());
+    const size_t pg = 16384;
+    Pages A(4 * pg), C(8 * pg);
+    float* a = reinterpret_cast<float*>(A.p);
+    const size_t n = 1024;
+    for (size_t i = 0; i < 2 * n; ++i) a[i] = float(i);
+    mtl->set_deferred(true);
+    // queued (no commit) iff the output is bound in place
+    auto in_place = [&](float* x, float* y, float* out) {
+        const uint64_t c0 = mtl->batch_stats().command_buffers;
+        std::fill(out, out + n, -1.f);
+        mtl->add(n, x, y, out);
+        const bool queued = mtl->batch_stats().command_buffers == c0;
+        mtl->flush();
+        bool ok = true;
+        for (size_t i = 0; i < n; ++i) ok &= out[i] == x[i] + y[i];
+        CHECK(ok);
+        return queued;
+    };
+    float* out = a + 2 * n;
+    CHECK(!in_place(a, a + n, out));                     // unregistered: staged, the op flushes
+    mtl->register_region(A.p, A.n);
+    CHECK(in_place(a, a + n, out));
+    mtl->register_region(A.p + pg, pg);                  // covered: absorbed (no new buffer)
+    mtl->unregister_region(A.p + pg, pg);                // ... and its unregister is a no-op
+    CHECK(in_place(a, a + n, out));
+    mtl->register_region(A.p, A.n);                      // same range twice: nests
+    mtl->unregister_region(A.p, A.n);
+    CHECK(in_place(a, a + n, out));
+    mtl->unregister_region(A.p, A.n);                    // last reference: gone (staged again)
+    CHECK(!in_place(a, a + n, out));
+    // a region registered INSIDE a later, larger one: pointers past the inner one still bind
+    // through the outer region (resolve_region's outer list)
+    float* c = reinterpret_cast<float*>(C.p + 5 * pg);
+    for (size_t i = 0; i < 2 * n; ++i) c[i] = float(i % 97);
+    mtl->register_region(C.p + 2 * pg, pg);
+    mtl->register_region(C.p, C.n);
+    CHECK(in_place(c, c + n, c + 2 * n));
+    mtl->unregister_region(C.p + 2 * pg, pg);
+    CHECK(in_place(c, c + n, c + 2 * n));
+    mtl->unregister_region(C.p, C.n);
+    CHECK(!in_place(c, c + n, c + 2 * n));
+    std::printf("    register / covered / nested / unregister: in-place binding exactly while registered; outer-region lookup\n");
+}
+
+static void test_vision_model() {
+    const std::string dir = dir_of("model_vis");
+    WeightStore ws(dir);
+    const VisionParams p = VisionParams::load(dir + "/params.json");
+    auto cpu = make_cpu_backend();
+    auto mtl = make_backend(BackendKind::Metal, metal_opts());
+    VisionModel vc(ws, p);
+    VisionModel::Options of;
+    of.tensor_units = false;
+    VisionModel vm(ws, p), vf(ws, p, of);
+    vm.attach(*mtl);
+    Gauss G(57);
+    double wm = 0, wf = 0;
+    bool det = true;
+    for (auto [rows, cols] : {std::pair<int, int>{2, 2}, {4, 4}, {6, 4}, {8, 10}}) {
+        const std::vector<float> patches = G.vec(size_t(rows * cols * 588), 0.8f);
+        const size_t nt = size_t(rows / 2) * size_t(cols / 2) * size_t(p.text_dim);
+        std::vector<float> oc(nt), om(nt), of2(nt), od(nt);
+        vc.encode(*cpu, patches.data(), rows, cols, oc.data());
+        vm.encode(*mtl, patches.data(), rows, cols, om.data());
+        vf.encode(*mtl, patches.data(), rows, cols, of2.data());   // weights not registered: staged per op
+        mtl->set_deferred(true);                                   // as inside NemoModel
+        vm.encode(*mtl, patches.data(), rows, cols, od.data());
+        mtl->set_deferred(false);
+        det &= same_bits(od.data(), om.data(), nt * 4);
+        wm = std::max(wm, cmp(om, oc).max_rel);
+        wf = std::max(wf, cmp(of2, oc).max_rel);
+    }
+    CHECK(det && wm < 1e-4 && wf < 1e-4);
+    vm.detach(*mtl);
+    std::printf("    tower Metal vs CPU, grids 2x2..8x10 (4..80 patches): tensor-unit route max rel %.1e, f32 tiled route %.1e;\n"
+                "    deferred == synchronous BITWISE: %s (mma route %s)\n",
+                wm, wf, det ? "yes" : "NO", mtl->mma_dense_min() > 0 ? "available" : "unavailable");
+
+    // NemoModel: encode_image + [IMG] overrides, Metal vs CPU, then release
+    const ModelParams mp = ModelParams::load(dir + "/params.json");
+    NemoModel mm(ws, dir, mp, cfg_of(BackendKind::Metal, 64)), mc(ws, dir, mp, cfg_of(BackendKind::Cpu, 64));
+    const int rows = 4, cols = 6, wt = cols / 2, ht = rows / 2, D = mp.dim, V = mm.vocab();
+    const std::vector<float> patches = G.vec(size_t(rows * cols * 588), 0.8f);
+    std::vector<float> fm(size_t(wt * ht * D)), fc(fm.size());
+    mm.encode_image(patches.data(), rows, cols, fm.data());
+    mc.encode_image(patches.data(), rows, cols, fc.data());
+    const Err ef = cmp(fm, fc);
+    CHECK(ef.max_rel < 1e-4 && mm.vision_info().loaded && mm.vision_info().resident_bytes > 0);
+    std::vector<int32_t> ids = make_prompt(6, 8, V);
+    size_t off = ids.size();
+    for (int y = 0; y < ht; ++y) {
+        for (int x = 0; x < wt; ++x) ids.push_back(10);
+        ids.push_back(y + 1 < ht ? 12 : 13);
+    }
+    for (int32_t t : make_prompt(5, 9, V)) ids.push_back(t);
+    std::vector<const float*> em(ids.size(), nullptr), ec(ids.size(), nullptr);
+    for (int y = 0; y < ht; ++y)
+        for (int x = 0; x < wt; ++x) {
+            em[off + size_t(y * (wt + 1) + x)] = fm.data() + size_t(y * wt + x) * size_t(D);
+            ec[off + size_t(y * (wt + 1) + x)] = fc.data() + size_t(y * wt + x) * size_t(D);
+        }
+    // (a) the SAME image rows on both backends: the override path itself, within the text model's
+    //     end-to-end tolerance; (b) each backend's own rows (features differ ~1e-5): the model's
+    //     bf16 / e4m3 quantizers may flip one rounding -> the flip envelope (see the file header).
+    // Cross-backend logits of these short prompts sit in the synthetic model's flip envelope
+    // even WITHOUT an image (control: the same ids, plain token embeddings), so: (1) the override
+    // path on Metal is checked exactly (own embedding rows == plain, bitwise), (2) Metal vs CPU
+    // with the SAME image rows and with each backend's OWN rows stay in the envelope.
+    const std::vector<float> pm = mm.prefill(ids, 1), pc = mc.prefill(ids, 1);
+    const Err ep = cmp(pm, pc);
+    mm.reset(1);
+    {
+        const TensorMeta* te = ws.tensor("tok_embeddings.weight");
+        std::vector<std::vector<float>> rws;
+        std::vector<const float*> own;
+        for (int32_t t : ids) rws.push_back(ref::to_f32(ws.data(*te) + size_t(t) * size_t(D) * 2, size_t(D), "BF16"));
+        for (const auto& r : rws) own.push_back(r.data());
+        CHECK(same_bits(mm.prefill(ids, 1, own).data(), pm.data(), size_t(V) * 4));
+        mm.reset(1);
+    }
+    const std::vector<float> ls = mm.prefill(ids, 0, ec), lc = mc.prefill(ids, 0, ec);
+    const Err es = cmp(ls, lc);
+    CHECK(es.max_rel < kFlipElem && es.l2 < kFlipL2 && argmax(ls.data(), V) == argmax(lc.data(), V));
+    mm.reset(0);
+    const std::vector<float> lm = mm.prefill(ids, 0, em);
+    const Err el = cmp(lm, lc);
+    CHECK(el.max_rel < kFlipElem && el.l2 < kFlipL2 && argmax(lm.data(), V) == argmax(lc.data(), V));
+    // after release the model is the text model again: a text prefill == a fresh Metal model's
+    mm.release_vision();
+    CHECK(!mm.vision_info().loaded);
+    const std::vector<int32_t> tp = make_prompt(9, 10, V);
+    const std::vector<float> after = mm.prefill(tp, 1);
+    NemoModel fresh(ws, dir, mp, cfg_of(BackendKind::Metal, 64));
+    CHECK(same_bits(fresh.prefill(tp, 1).data(), after.data(), size_t(V) * 4));
+    std::printf("    NemoModel encode_image Metal vs CPU max rel %.1e; Metal own-row overrides == plain BITWISE; image prefill (%zu ids,\n"
+                "    %d [IMG]) Metal vs CPU logits: same rows %.1e / %.1e, own rows %.1e / %.1e (max rel / rel-L2; control: the same ids\n"
+                "    without the image %.1e / %.1e; envelope %.2f / %.0e), argmax equal; after release_vision a text prefill == a fresh\n"
+                "    Metal model BITWISE\n",
+                ef.max_rel, ids.size(), wt * ht, es.max_rel, es.l2, el.max_rel, el.l2, ep.max_rel, ep.l2, kFlipElem, kFlipL2);
+}
+
+static void test_vision_decode() {
+    // ImageIO round trip: straight-alpha RGBA PNG -> decode_file == rgba_over_white (raw path)
+    const int w = 37, h = 23;
+    std::vector<uint8_t> rgba(size_t(w * h * 4));
+    Rng r(12);
+    for (uint8_t& b : rgba) b = uint8_t(r.next());
+    for (int i = 0; i < 40; ++i) rgba[size_t(4 * i + 3)] = i % 2 ? 0 : 255;   // fully transparent / opaque pixels too
+    const std::string path = g_dir + "/vision_rgba.png";
+    CHECK(image::write_png_rgba(path, rgba.data(), w, h));
+    const image::Rgb8 got = image::decode_file(path);
+    const image::Rgb8 want = image::rgba_over_white(rgba.data(), w, h);
+    CHECK(got.width == w && got.height == h && got.px == want.px);
+    for (size_t i = 0; i < rgba.size(); i += 4) rgba[i + 3] = 255;      // opaque: RGB passes through
+    CHECK(image::write_png_rgba(path, rgba.data(), w, h));
+    const image::Rgb8 op = image::decode_file(path);
+    bool same = op.px.size() == size_t(w * h * 3);
+    for (size_t i = 0; same && i < size_t(w * h); ++i)
+        for (size_t c = 0; c < 3; ++c) same &= op.px[3 * i + c] == rgba[4 * i + c];
+    CHECK(same);
+    bool threw = false;
+    try {
+        image::decode_file(g_dir + "/model_vis/params.json");
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(threw);
+    std::printf("    PNG (straight alpha, 0 / 255 / random) -> ImageIO raw path == PIL paste-over-white BITWISE; opaque == RGB; non-image throws\n");
+}
+
+static void test_vision_timing() {
+    // Real tower dims on synthetic tensors (no checkpoint): one attention head pair at the max
+    // image (1540x1540 -> 110x110 = 12100 patches) and the BF16 projections at 1024 tokens.
+    auto mtl = make_backend(BackendKind::Metal, metal_opts());
+    auto cpu = make_cpu_backend();
+    Gauss G(99);
+    auto time_ms = [&](const std::function<void()>& f, int reps) {
+        f();   // warm (pipeline, residency)
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < reps; ++i) f();
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
+    };
+    const int hd = 128, heads = 2;
+    double att_ms[2] = {0, 0};
+    const int ns[2] = {12100, 4096};
+    for (int k = 0; k < 2; ++k) {
+        const int n = ns[k];
+        const size_t ld = size_t(heads * hd), bytes = size_t(n) * ld * 4;
+        Pages q(bytes), kk(bytes), v(bytes), o(bytes);
+        for (Pages* pp : {&q, &kk, &v}) {
+            const std::vector<float> x = G.vec(size_t(n) * ld);
+            std::memcpy(pp->p, x.data(), bytes);
+        }
+        for (Pages* pp : {&q, &kk, &v, &o}) mtl->register_region(pp->p, pp->n);
+        const float* qf = reinterpret_cast<const float*>(q.p);
+        float* of = reinterpret_cast<float*>(o.p);
+        att_ms[k] = time_ms([&] { mtl->attention(n, n, heads, hd, 0.0883883f, qf, reinterpret_cast<const float*>(kk.p),
+                                                 reinterpret_cast<const float*>(v.p), of); }, k == 0 ? 2 : 4);
+        // spot-check 8 query rows against the reference (full key range)
+        std::vector<float> ref(8 * ld);
+        const int q0 = n / 3;
+        cpu->attention(8, n, heads, hd, 0.0883883f, qf + size_t(q0) * ld, reinterpret_cast<const float*>(kk.p),
+                       reinterpret_cast<const float*>(v.p), ref.data());
+        const Err es = cmp(of + size_t(q0) * ld, ref.data(), ref.size());
+        std::printf("      spot rows n=%d: max rel %.2e rel-L2 %.2e max abs %.2e (ref max %.2e)\n", n, es.max_rel, es.l2, es.max_abs, es.ref_max);
+        CHECK(es.l2 < 1e-5 && es.max_rel < 1e-3);   // f32 online softmax over 12100 keys vs f64 sums
+        for (Pages* pp : {&q, &kk, &v, &o}) mtl->unregister_region(pp->p, pp->n);
+    }
+    // projections: 2048x2048 (q/k/v/o) and 6144x2048 (w1/w3; w2 is its transpose) at n = 1024
+    const int n = 1024;
+    double mm_ms[2][2] = {{0, 0}, {0, 0}};
+    const int shapes[2][2] = {{2048, 2048}, {6144, 2048}};
+    for (int s = 0; s < 2; ++s) {
+        const int R = shapes[s][0], Cc = shapes[s][1];
+        Pages W(size_t(R) * Cc * 2), X(size_t(n) * Cc * 4), Y(size_t(n) * R * 4);
+        for (size_t i = 0; i < size_t(R) * Cc; ++i) {
+            const uint16_t hbits = ref::f32_to_bf16(G() * 0.02f);
+            std::memcpy(W.p + 2 * i, &hbits, 2);
+        }
+        const std::vector<float> x = G.vec(size_t(n) * Cc);
+        std::memcpy(X.p, x.data(), x.size() * 4);
+        for (Pages* pp : {&W, &X, &Y}) mtl->register_region(pp->p, pp->n);
+        for (int wide = 0; wide < 2; ++wide) {
+            ref::DenseW dw;
+            dw.p = W.p;
+            dw.dt = ref::WDType::BF16;
+            dw.rows = R;
+            dw.cols = Cc;
+            dw.wide = wide == 1;
+            mm_ms[s][wide] = time_ms([&] { mtl->matmul(dw, reinterpret_cast<const float*>(X.p), n, reinterpret_cast<float*>(Y.p)); }, 3);
+        }
+        for (Pages* pp : {&W, &X, &Y}) mtl->unregister_region(pp->p, pp->n);
+    }
+    // per-layer estimate at N patches: 4 x (2048^2) + 3 x (6144x2048) projections (linear in N) + attention (16 heads, ~N^2)
+    auto layer_ms = [&](int N, int wide, double att2) {
+        return (4 * mm_ms[0][wide] + 3 * mm_ms[1][wide]) * double(N) / n + att2 * 8.0;
+    };
+    std::printf("    attention (2 heads x 128) n=12100: %.1f ms, n=4096: %.1f ms (spot rows vs reference ok)\n"
+                "    BF16 projections n=1024: 2048x2048 %.2f ms (f32 tiled) / %.2f ms (wide: %s); 6144x2048 %.2f / %.2f ms\n"
+                "    => estimated 30-layer tower: 12100 patches (1540x1540) %.1f s tensor-unit / %.1f s tiled; 4096 patches %.1f s / %.1f s\n",
+                att_ms[0], att_ms[1], mm_ms[0][0], mm_ms[0][1], mtl->mma_dense_min() > 0 ? "tensor units" : "wide f32",
+                mm_ms[1][0], mm_ms[1][1], 30 * layer_ms(12100, 1, att_ms[0]) / 1e3, 30 * layer_ms(12100, 0, att_ms[0]) / 1e3,
+                30 * layer_ms(4096, 1, att_ms[1]) / 1e3, 30 * layer_ms(4096, 0, att_ms[1]) / 1e3);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_metal_equiv <scratch dir>\n"); return 2; }
     g_dir = argv[1];
@@ -2720,6 +3032,7 @@ int main(int argc, char** argv) {
         {"model_bf16", [](synth::MiniDims& d) { d.fp8 = "bf16"; }},
         {"model_lb", [](synth::MiniDims& d) { d.gdp_lb = true; d.gdp_lower_bound = -0.35f; }},
         {"model_lbfar", [](synth::MiniDims& d) { d.gdp_lb = true; d.gdp_lower_bound = -1e9f; }},
+        {"model_vis", [](synth::MiniDims& d) { d.vis_layers = 2; }},   // + vision tower (hidden 64, 4 x 16)
     };
     for (const Variant& v : variants) {
         synth::MiniDims d = metal_dims();
@@ -2755,6 +3068,11 @@ int main(int argc, char** argv) {
         {"prefill mma: tensor-unit int8/fp8 projections, tails, split K, model", test_dense_mma},
         {"GDP decay lower bound on both backends", test_lower_bound},
         {"timing: cpu vs metal per-op vs metal batched, by op class", test_timing},
+        {"vision ops: rope (bitwise), flash attention, silu_mul, gelu", test_vision_ops},
+        {"vision regions: unregister, covered, nested, outer lookup", test_vision_regions},
+        {"vision tower + image prefill: Metal vs CPU, release", test_vision_model},
+        {"vision decode: ImageIO PNG round trip == PIL composite", test_vision_decode},
+        {"vision timing: real-dims attention + projections (synthetic)", test_vision_timing},
     };
     int passed = 0;
     for (const auto& [name, fn] : tests) {

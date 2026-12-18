@@ -1182,6 +1182,134 @@ static void test_prefill_cancel() {
     CHECK(cold->result().gen == again->result().gen);   // resumed prefill == cold prefill
 }
 
+// Embedding overrides (vision merge) through Generator::start's reuse paths: the forwarded
+// tail gets emb[reuse..] on path a (extension), b (rollback to the snapshot) and c (cold), and
+// every reused state is bitwise the cold prefill with the same overrides. A different image at
+// the same [IMG] ids must not reuse the cached rows (override identity, not ids alone).
+static void test_generator_overrides() {
+    app::Engine E;
+    init_engine(E);   // serve-like: plain decoding, prefix_rollback (path b) on
+    CHECK(E.m && E.prefix_rollback && E.spec == "off");
+    NemoModel& m = *E.m;
+    const size_t D = size_t(m.params().dim), V = size_t(m.vocab());
+    const int K = 6;   // image rows
+    auto rows_of = [&](uint64_t seed) {
+        std::vector<float> r(size_t(K) * D);
+        uint64_t s = seed * 0x9E3779B97F4A7C15ull + 7;
+        for (float& x : r) {
+            s = s * 6364136223846793005ull + 1442695040888963407ull;
+            x = float(int((s >> 40) % 2001) - 1000) * 1e-3f;   // embedding-scale values in [-1, 1]
+        }
+        return r;
+    };
+    const std::vector<float> img1 = rows_of(1), img2 = rows_of(2);
+    const std::vector<int32_t> head = cat({1}, ids_range(31, 9));   // 10 text ids
+    const std::vector<int32_t> img_ids(size_t(K), 1500);           // one id at every image position
+    // overrides for `prompt`: img's rows at [at, at + K), null elsewhere
+    auto rows_at = [&](const std::vector<int32_t>& prompt, const std::vector<float>& img, size_t at) {
+        std::vector<const float*> e(prompt.size(), nullptr);
+        for (int k = 0; k < K; ++k) e[at + size_t(k)] = img.data() + size_t(k) * D;
+        return e;
+    };
+    app::Generator g(E);
+    SamplerParams sp;
+    sp.temperature = 0.f;
+    g.set_sampling(sp, 1);
+    auto same = [&](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() == V && b.size() == V && std::memcmp(a.data(), b.data(), V * sizeof(float)) == 0;
+    };
+    auto cold = [&](const std::vector<int32_t>& prompt, const std::vector<const float*>& emb) {
+        E.reset_cache();
+        g.start(prompt, emb);
+        CHECK(g.last_path() == 'c' && g.last_reuse() == 0);
+        return m.last_logits();
+    };
+    const std::vector<int32_t> P1 = cat(cat(head, img_ids), ids_range(32, 8));   // image inside
+    const std::vector<int32_t> P2 = cat(P1, ids_range(33, 5));                    // extension
+    const std::vector<int32_t> Q = cat(cat(head, img_ids), ids_range(34, 6));     // image after `head`
+    const std::vector<const float*> e1 = rows_at(P1, img1, head.size()), e2 = rows_at(P2, img1, head.size()),
+                                    e2b = rows_at(P2, img2, head.size()), eq = rows_at(Q, img1, head.size());
+    // references (cold, overrides applied from 0)
+    const std::vector<float> c_text = cold(P1, {});
+    const std::vector<float> c1 = cold(P1, e1);
+    CHECK(!same(c_text, c1));   // the overrides reach the forward
+    const std::vector<float> c2 = cold(P2, e2), c2b = cold(P2, e2b), cq = cold(Q, eq);
+    CHECK(!same(c2, c2b));
+
+    // path a, tail without image rows: prefix (with the image) reused, emb[|P1|..] all null
+    cold(P1, e1);
+    g.start(P2, e2);
+    CHECK(g.last_path() == 'a' && g.last_reuse() == P1.size());
+    CHECK(same(m.last_logits(), c2));
+    CHECK(E.cached_emb.size() == E.cached.size() && E.cached_emb == e2);
+    // path a, the image rows in the tail: emb[|head|..] starts with the image
+    cold(head, {});
+    g.start(Q, eq);
+    CHECK(g.last_path() == 'a' && g.last_reuse() == head.size());
+    CHECK(same(m.last_logits(), cq));
+    // a different image at the same ids: no reuse past the text head, then nothing to roll
+    // back to (the snapshot's rows differ) -> cold, bitwise the cold reference
+    cold(P1, e1);
+    g.start(P2, e2b);
+    CHECK(g.last_path() == 'c' && g.last_reuse() == 0);
+    CHECK(same(m.last_logits(), c2b));
+    // decoded tokens extend the overrides with nulls (cached_emb stays aligned with cached)
+    cold(P1, e1);
+    for (int i = 0; i < 3; ++i) g.step();
+    CHECK(E.cached.size() == P1.size() + 3 && E.cached_emb.size() == E.cached.size());
+    CHECK(E.cached_emb[P1.size()] == nullptr && E.cached_emb[head.size()] == img1.data());
+    {
+        const std::vector<int32_t> P3 = cat(E.cached, ids_range(35, 4));
+        const std::vector<const float*> e3 = rows_at(P3, img1, head.size());
+        g.start(P3, e3);
+        CHECK(g.last_path() == 'a' && g.last_reuse() == P1.size() + 3);
+    }
+    // path b: the previous reply decoded into the slot; the next prompt diverges after the
+    // snapshot (|P1|) -> truncate + restore_gdp + prefill emb[|P1|..]
+    cold(P1, e1);
+    for (int i = 0; i < 3; ++i) g.step();
+    g.start(P2, e2);
+    CHECK(g.last_path() == 'b' && g.last_reuse() == P1.size());
+    CHECK(same(m.last_logits(), c2));
+    // path b with the image rows in the re-prefilled tail: snapshot = text head only
+    cold(head, {});
+    for (int i = 0; i < 3; ++i) g.step();
+    g.start(Q, eq);
+    CHECK(g.last_path() == 'b' && g.last_reuse() == head.size());
+    CHECK(same(m.last_logits(), cq));
+    // path b refused when the snapshot's rows differ from the request's: cold instead
+    cold(P1, e1);
+    for (int i = 0; i < 3; ++i) g.step();
+    g.start(P2, e2b);
+    CHECK(g.last_path() == 'c' && g.last_reuse() == 0);
+    CHECK(same(m.last_logits(), c2b));
+    // misuse: overrides need one entry per token and plain decoding
+    bool threw = false;
+    try {
+        g.start(P1, std::vector<const float*>(P1.size() - 1, nullptr));
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+    E.spec = "lookup";
+    threw = false;
+    try {
+        g.start(P1, e1);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    E.spec = "off";
+    CHECK(threw);
+    // text-only after an image conversation: the image positions do not match null -> no
+    // reuse of the image rows; the result is the text-only cold reference
+    cold(P1, e1);
+    g.start(P1, {});
+    CHECK(g.last_reuse() <= head.size());
+    CHECK(same(m.last_logits(), c_text));
+    E.reset_cache();
+    CHECK(E.cached.empty() && E.cached_emb.empty() && !E.snap.valid);
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: test_serve <scratch dir>\n");
@@ -1202,6 +1330,7 @@ int main(int argc, char** argv) {
         {"splice", test_splice},   {"openai", test_openai}, {"config", test_config},
         {"http", test_http},       {"reuse_b_bitwise", test_reuse_b_bitwise},
         {"session", test_session}, {"prefill_cancel", test_prefill_cancel},
+        {"generator_overrides", test_generator_overrides},
     };
     int failed_tests = 0;
     for (const T& t : tests) {

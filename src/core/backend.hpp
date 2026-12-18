@@ -7,8 +7,9 @@
 //   MetalBackend  dispatches the verified kernels: kernels/gdp (conv/gates/recurrence/
 //                 out-gate), kernels/dsa (KV + indexer append, indexer scores, top-k,
 //                 sparse MQA), kernels/mxfp4 (expert matvec), plus kernels/backend
-//                 (dense BF16/F32/FP8 matvec, expert activation). Built only with
-//                 -DNEMO_METAL and src/core/backend_metal.mm (tests/run_metal.sh).
+//                 (dense BF16/F32/FP8 matvec, expert activation) and kernels/vision (the
+//                 image tower's 2D RoPE, flash attention, silu_mul, gelu_tanh). Built only
+//                 with -DNEMO_METAL and src/core/backend_metal.mm (tests/run_metal.sh).
 //
 // NemoModel picks one at construction (EngineConfig::backend). The model never holds GPU
 // objects.
@@ -57,6 +58,7 @@
 //   rmsnorm        out[t] = ref::rmsnorm(x[t], w (nullable))      layer_norm: ref::layer_norm
 //   ffn_act        h[i] = ref::ffn_act(h[i], clamp), in place      add: out = a + b
 //   moe_combine    r[t] = 0 + sum over calls c with tok[c] == t, IN CALL ORDER, of wt[c] * y[c]
+//   vision ops     rope_pairs / attention / silu_mul / gelu_tanh (see their declarations)
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -144,8 +146,15 @@ public:
     virtual BackendKind kind() const = 0;
     const char* name() const { return backend_name(kind()); }
 
-    // Host region the backend may bind in place for the lifetime of the backend.
+    // Host region the backend may bind in place for the lifetime of the backend (or until
+    // unregister_region). A range fully inside an already registered region adds no new
+    // binding (Metal); registering the same range twice nests (unregister twice).
     virtual void register_region(const void* /*base*/, size_t /*len*/) {}
+    // Undo one register_region(base, len) (vision round: the encoder's weights and transient
+    // workspace are registered only while an image is encoded). Waits for every queued op
+    // first; after it returns the caller may unmap / reuse the memory -- no stale binding
+    // survives to alias a later allocation at the same address. No-op for unknown ranges.
+    virtual void unregister_region(const void* /*base*/, size_t /*len*/) {}
     // Immutable host data (never written again while the backend lives): may be copied
     // once into device memory instead of being staged per call.
     virtual void register_const(const void* /*p*/, size_t /*len*/) {}
@@ -248,6 +257,22 @@ public:
     // backend it is queued like any op (GDP snapshot / restore for speculative verify without a
     // host memcpy of the whole state). Default: wait for everything queued, then memcpy.
     virtual void copy(void* dst, const void* src, size_t bytes);
+
+    // ---- vision encoder ops (vision round, REPORT-vision.md). Default: the cpu_ops
+    // reference after waiting for queued work (safe under any wrapper). --------------------
+    //   rope_pairs  q [n, heads*head_dim] (and k, nullable) rotated in place per (token, head)
+    //               by consecutive pairs with cs [n, head_dim/2, 2] = (cos, sin)  ref::rope_pairs
+    //   attention   full bidirectional softmax attention, all heads: q [nq, heads*hd], k / v
+    //               [nk, heads*hd] -> out [nq, heads*hd] (no aliasing). Row (i, h) =
+    //               ref::attention_row(q[i,h], k[.,h], v[.,h], scale). Metal: flash-style (online
+    //               softmax over key blocks); never materializes the [nq, nk] scores.
+    //   silu_mul    out[i] = silu(g[i]) * u[i]  (out may alias g or u)
+    //   gelu_tanh   x[i] = ref::gelu_tanh(x[i]) in place
+    virtual void rope_pairs(int n, int heads, int head_dim, const float* cs, float* q, float* k);
+    virtual void attention(int nq, int nk, int heads, int head_dim, float scale, const float* q, const float* k,
+                           const float* v, float* out);
+    virtual void silu_mul(size_t count, const float* g, const float* u, float* out);
+    virtual void gelu_tanh(size_t count, float* x);
     // Metal shuffle-wide dense kernels (BackendOptions::sw_dense_min): read / override the
     // smallest token count that uses them (0 = off). Default: no such kernels.
     virtual int sw_dense_min() const { return 0; }

@@ -169,10 +169,12 @@ void Session::run(Job& job) {
         if (job.cancel.load() == Job::kNone) job.request_cancel(Job::kShutdown);   // SIGTERM / SIGINT
         // KV holds the forwarded prefix of the prompt: keep it reusable.
         const int64_t p = E.m ? E.m->pos(0) : 0;
-        if (E.spec == "off" && p >= 0 && size_t(p) <= s.prompt.size())
+        if (E.spec == "off" && p >= 0 && size_t(p) <= s.prompt.size()) {
             E.cached.assign(s.prompt.begin(), s.prompt.begin() + std::ptrdiff_t(p));
-        else
+            E.cached_emb.clear();   // serve prompts carry no embedding overrides (images: not in P1)
+        } else {
             E.reset_cache();
+        }
         E.log.emit(diag::Level::Info, "prefix", diag::Json().i64("cached", int64_t(E.cached.size())).str("action", "cancelled_prefill"));
         cancelled(res);
         done(res);

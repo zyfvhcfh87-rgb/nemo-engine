@@ -2,6 +2,7 @@
 //
 //   nemo chat  --weights-dir DIR [--backend cpu|metal] [--log-file F] [--chunk N] ...
 //   nemo bench --weights-dir DIR --tokens N --prompt T [--backend cpu|metal] ...
+//   nemo vision --weights-dir DIR --image PATH --out FILE [--json] [--backend cpu|metal]
 //   nemo serve --weights-dir DIR [--host H] [--port P] [--config F] ...   (src/server/serve.cpp)
 //   nemo help
 //
@@ -10,8 +11,16 @@
 //        <weights-dir>/tekken.json), prefilled (reusing the cached prefix when possible),
 //        decoded (MTP self-speculation when the model has an MTP head), and the generated
 //        text is streamed to stdout. Commands: /stats, /reset, /quit (EOF = /quit).
+//        --image PATH: the image is attached to the first user message (a trailing image
+//        chunk; the template puts it first) and the vision encoder's embeddings replace
+//        the [IMG] token embeddings in every prefill of that conversation (REPORT-vision.md).
 // bench  a synthetic prompt of T tokens (deterministic ids, no specials), then N
 //        generated tokens; prints throughput. The stutter-diagnosis run.
+// vision the vision encoder alone (no text model, arena or KV): decode + preprocess the
+//        image, encode it, write the [IMG] embeddings as raw little-endian f32
+//        [tokens, dim] to --out. The closing summary line carries width_tokens,
+//        height_tokens, tokens, dim, resized_width, resized_height (--json: it is the only
+//        stdout line). The parent's real-weight parity check against a reference.
 //
 // Exit protocol (machine readable, ALSO on error paths): the LAST line of stdout is one
 // JSON object {"status": ok|error|usage_error|interrupted, "cmd": .., "exit_code": .., ...};
@@ -19,14 +28,17 @@
 // --summary-file when given. A fatal signal writes {"status":"crash","signal":N} instead.
 // Exit codes: 0 ok, 1 runtime error, 2 usage error, 130 interrupted, 128+N crash.
 //
-// Engine lifecycle (Engine, load(), Generator, summary, signals, exit tail) lives in
-// src/app/engine_host.{hpp,cpp}, shared with `nemo serve`.
+// Engine lifecycle (Engine, load(), Generator, summary, signals, exit tail) and the image
+// helpers (prepare / encode / per-prompt override rows) live in src/app/engine_host.{hpp,cpp},
+// shared with `nemo serve`.
 // Logging: src/diag/log.hpp is the schema (REPORT-diag.md section 1).
 // Memory: nothing is read eagerly -- WeightStore mmaps, the arena streams experts.
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +53,8 @@
 #include "core/model.hpp"
 #include "core/mtp.hpp"
 #include "core/sampler.hpp"
+#include "core/vision.hpp"
+#include "core/weights.hpp"
 #include "diag/log.hpp"
 #include "diag/tracer.hpp"
 #include "server/serve.hpp"
@@ -56,6 +70,7 @@ namespace {
 const char* kUsage =
     "usage: nemo chat  --weights-dir DIR [options]\n"
     "       nemo bench --weights-dir DIR [--tokens N] [--prompt T] [options]\n"
+    "       nemo vision --weights-dir DIR --image PATH --out FILE [--json] [--backend cpu|metal]\n"
     "       nemo serve --weights-dir DIR [options]   (OpenAI-compatible API server; nemo serve --help)\n"
     "       nemo help\n"
     "common options:\n"
@@ -128,14 +143,19 @@ const char* kUsage =
     "        rel-L2, argmax agreement, sampling TV; mtp off)\n"
     "chat:   --max-tokens N (per turn, default 512)  --system TEXT  --reasoning-effort low|high|max  --echo\n"
     "        --prompt-file F (the whole file, multi-line, is the first user message; then stdin)\n"
-    "chat commands: /stats  /reset  /quit\n";
+    "        --image PATH (attach the image to the first user message; vision encoder embeddings at\n"
+    "        its [IMG] tokens; needs --spec off; /reset drops it)\n"
+    "chat commands: /stats  /reset  /quit\n"
+    "vision: --image PATH (PNG, JPEG, ... via ImageIO)  --out FILE (raw little-endian f32 [tokens, dim])\n"
+    "        --json (stdout is only the closing summary line: width_tokens height_tokens tokens dim\n"
+    "        resized_width resized_height + timings)\n";
 
 // Fills o as far as it gets before throwing, so an error can still use --log-file etc.
 void parse_args(int argc, char** argv, Opts& o) {
     if (argc < 2) throw UsageError("missing command");
     o.cmd = argv[1];
     if (o.cmd == "help" || o.cmd == "--help" || o.cmd == "-h") return;
-    if (o.cmd != "chat" && o.cmd != "bench") throw UsageError("unknown command '" + o.cmd + "'");
+    if (o.cmd != "chat" && o.cmd != "bench" && o.cmd != "vision") throw UsageError("unknown command '" + o.cmd + "'");
     std::vector<std::string> deferred;   // errors after the scan, so log flags are honoured
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -155,6 +175,9 @@ void parse_args(int argc, char** argv, Opts& o) {
             else if (a == "--system") o.system = val();
             else if (a == "--reasoning-effort") o.reasoning_effort = val();
             else if (a == "--echo") o.echo = true;
+            else if (a == "--image") o.image = val();
+            else if (a == "--out") o.out = val();
+            else if (a == "--json") o.json = true;
             else deferred.push_back("unknown option '" + a + "'");
         } catch (const UsageError& e) {
             deferred.push_back(e.what());
@@ -278,11 +301,80 @@ bool append_reply(const Engine& E, const std::vector<int32_t>& reply, std::vecto
     return true;
 }
 
+// nemo vision: the tower alone -- no NemoModel (no arena, KV, dense quantization, text
+// weights or tokenizer); one WeightStore, the backend, the VisionModel.
+void run_vision(Engine& E) {
+    const Opts& o = E.o;
+    E.phase("load");
+    struct stat sd {};
+    if (stat(o.weights_dir.c_str(), &sd) != 0 || !S_ISDIR(sd.st_mode))
+        throw std::runtime_error("weights dir '" + o.weights_dir + "' does not exist or is not a directory");
+    // Declaration order = lifetime order: the mapping outlives the backend (its no-copy
+    // buffers alias it), the backend outlives the model's registration.
+    WeightStore ws(o.weights_dir);
+    const VisionParams vp = VisionParams::load(o.weights_dir + "/params.json");
+    if (!vp.present) throw std::runtime_error("vision: the checkpoint has no vision encoder (params.json vision_encoder)");
+    vp.require();
+    E.phase("image");
+    const std::vector<float> patches = prepare_image(E, vp);
+    Engine::Vis& v = E.vis;
+    BackendOptions bo;
+    bo.source_root = o.kernels_dir;
+    const bool kev = o.kernel_events == "on" || (o.kernel_events == "auto" && o.backend == "metal");
+    E.tr = std::make_unique<diag::Tracer>(E.log);
+    std::unique_ptr<Backend> be = std::make_unique<diag::TimedBackend>(
+        make_backend(o.backend == "metal" ? BackendKind::Metal : BackendKind::Cpu, bo), E.log, *E.tr,
+        kev && E.log.enabled(Level::Debug));
+    E.phase("vision");
+    Clock::time_point t = Clock::now();
+    auto vm = std::make_unique<VisionModel>(ws, vp);
+    v.bind_ms = us_since(t) / 1e3;
+    t = Clock::now();
+    vm->prefault(o.warm_threads > 0 ? o.warm_threads : 8);
+    v.prefault_ms = us_since(t) / 1e3;
+    t = Clock::now();
+    vm->attach(*be);
+    v.attach_ms = us_since(t) / 1e3;
+    v.weight_bytes = vm->weight_bytes();
+    for (const auto& [a, b] : vm->ranges()) v.resident_bytes += uint64_t(b - a);
+    std::vector<float> out(size_t(v.tokens) * size_t(v.dim));
+    t = Clock::now();
+    vm->encode(*be, patches.data(), v.resized_height / vp.patch, v.resized_width / vp.patch, out.data());
+    v.encode_ms = us_since(t) / 1e3;
+    v.workspace_bytes = vm->last_stats().workspace_bytes;
+    sample_mem(E);
+    vm->detach(*be);
+    vm.reset();
+    be.reset();
+    v.done = true;
+    size_t bad = 0;
+    for (const float x : out) bad += std::isfinite(x) ? 0 : 1;
+    if (bad) E.log.warn("vision: non-finite embedding values", Json().u64("count", bad));
+    E.phase("write");
+    static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "--out is written as little-endian f32");
+    std::FILE* f = std::fopen(o.out.c_str(), "wb");
+    if (!f) throw std::runtime_error("vision: cannot write " + o.out + ": " + std::strerror(errno));
+    const bool wrote = std::fwrite(out.data(), sizeof(float), out.size(), f) == out.size();
+    if (std::fclose(f) != 0 || !wrote) throw std::runtime_error("vision: write failed: " + o.out);
+    emit_vision_event(E);
+    if (!o.json) {
+        std::printf("vision: %s %dx%d px -> %dx%d px | %d x %d = %d tokens x %d | encode %.1f ms (%s) | wrote %s (%zu bytes)\n",
+                    o.image.c_str(), v.image_width, v.image_height, v.resized_width, v.resized_height, v.width_tokens,
+                    v.height_tokens, v.tokens, v.dim, v.encode_ms, o.backend.c_str(), o.out.c_str(), out.size() * sizeof(float));
+        std::fflush(stdout);
+    }
+}
+
 void run_chat(Engine& E) {
     const Opts& o = E.o;
     const bool tty = isatty(0);
     std::vector<chat::Message> history;
     if (!o.system.empty()) history.push_back(chat::Message::system(o.system));
+    bool image_pending = false;   // --image: attach to the next (first) user message
+    if (!o.image.empty()) {
+        encode_chat_image(E);
+        image_pending = true;
+    }
     Generator g(E);
     Clock::time_point last_save = Clock::now();
     std::string line;
@@ -316,6 +408,10 @@ void run_chat(Engine& E) {
                 if (!o.system.empty()) history.push_back(chat::Message::system(o.system));
                 E.m->reset(0);
                 E.cached.clear();
+                E.cached_emb.clear();
+                image_pending = false;   // the image belonged to the conversation just dropped
+                E.vis.emb.clear();
+                E.vis.emb.shrink_to_fit();
                 E.log.emit(Level::Info, "reset");
                 std::printf("[reset]\n");
                 std::fflush(stdout);
@@ -327,16 +423,22 @@ void run_chat(Engine& E) {
                 continue;
             }
         }
-        history.push_back(chat::Message::user(line));
+        chat::Message um = chat::Message::user(line);
+        if (image_pending) {   // trailing image chunk: the template renders it first (instruct.py:843-852)
+            um.content.push_back(chat::Chunk::image(E.vis.image_width, E.vis.image_height));
+            image_pending = false;
+        }
+        history.push_back(std::move(um));
         chat::Request rq;
         rq.messages = history;
         const chat::Encoded enc = E.tmpl->encode(rq);
         const std::vector<int32_t> ids(enc.ids.begin(), enc.ids.end());
+        const std::vector<const float*> emb = enc.images.empty() ? std::vector<const float*>{} : image_rows(E, enc, ids);
         const int64_t gen0 = E.st.generated;
         const Clock::time_point t0 = Clock::now();
         ++E.st.turns;
         std::vector<int32_t> reply;
-        int32_t t = g.start(ids);
+        int32_t t = g.start(ids, emb);
         const uint32_t eos = E.tok->eos_id();
         bool done = false;
         auto emit_tok = [&](int32_t id) {
@@ -414,7 +516,7 @@ int main(int argc, char** argv) {
         std::fputs(kUsage, stdout);
         return 0;
     }
-    g_cmd = E.o.cmd == "chat" ? "chat" : "bench";
+    g_cmd = E.o.cmd == "chat" ? "chat" : E.o.cmd == "vision" ? "vision" : "bench";
     Level lv = Level::Info;
     diag::parse_level(E.o.log_level, &lv);
     std::string err;
@@ -428,9 +530,13 @@ int main(int argc, char** argv) {
     }
     g_log_fd = E.log.fd();
     try {
-        load(E);
-        if (E.o.cmd == "bench") run_bench(E);
-        else run_chat(E);
+        if (E.o.cmd == "vision") {
+            run_vision(E);
+        } else {
+            load(E);
+            if (E.o.cmd == "bench") run_bench(E);
+            else run_chat(E);
+        }
         emit_model_phases(E);   // first_fwd_prep and anything appended during the run
         if (std::string(E.status) == "interrupted") {
             E.exit_code = 130;

@@ -170,6 +170,7 @@ ModelParams ModelParams::from_json_text(const std::string& text) {
         read_dsa(find(*m, "dsa"), p.mtp_dsa, nullptr);
         if (inum(*m, "n_layers", 1) != 1) throw std::runtime_error("params: only a 1-layer MTP head is wired");
     }
+    p.vision = VisionParams::from_json_text(text);
     return p;
 }
 
@@ -1015,6 +1016,8 @@ std::vector<std::pair<uintptr_t, uintptr_t>> NemoModel::dense_live_ranges() {
     for_each_dense([&](TRef& t, DenseClass) { add(t); });
     add(output_);
     add(output_ref_);   // --lm-head-check keeps the BF16 head GPU-visible
+    if (vision_)        // an encoded image's tower stays live until release_vision()
+        for (const auto& r : vision_->ranges()) live.push_back({std::max(r.first, b / pg * pg), std::min(r.second, e)});
     std::sort(live.begin(), live.end());
     for (const auto& r : live) {
         if (!merged.empty() && r.first <= merged.back().second) merged.back().second = std::max(merged.back().second, r.second);
@@ -1196,6 +1199,15 @@ void NemoModel::register_regions() {
 }
 
 NemoModel::~NemoModel() {
+    if (vision_) {
+        try {
+            sync_all();
+            vision_->detach(*be_);
+        } catch (...) {
+            // a failed command buffer at teardown: nothing left to report to
+        }
+        vision_.reset();
+    }
     warm_stop_ = true;
     join_dense_warm();
     abort_pending();
@@ -1690,7 +1702,7 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
 // are queued too, so the GPU computes those while the host routes. One more wait at the
 // end (logits). CPU: the same op sequence, executed immediately -> bitwise the old golden.
 void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<float>* logits_all,
-                        std::vector<float>* hidden_all) {
+                        std::vector<float>* hidden_all, const float* const* emb) {
     if (slot < 0 || slot >= cfg_.n_slots) throw std::out_of_range("model: bad slot");
     if (n <= 0) throw std::invalid_argument("model: empty forward");
     const int64_t p0 = pos_[size_t(slot)];
@@ -1726,8 +1738,15 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
         {
             std::vector<float> e(static_cast<size_t>(D));
             for (int t = 0; t < n; ++t) {
-                embed(tokens[t], e.data());
-                for (int s = 0; s < S; ++s) std::copy(e.begin(), e.end(), streams + (size_t(t) * size_t(S) + size_t(s)) * size_t(D));
+                // Vision round: an override row (image features at an [IMG] position) replaces
+                // the token embedding in every stream; text-only forwards (emb == nullptr) run
+                // exactly the old loop.
+                const float* src = emb ? emb[t] : nullptr;
+                if (!src) {
+                    embed(tokens[t], e.data());
+                    src = e.data();
+                }
+                for (int s = 0; s < S; ++s) std::copy(src, src + D, streams + (size_t(t) * size_t(S) + size_t(s)) * size_t(D));
             }
         }
         float *x_in = A.make<float>(N * D), *sc = A.make<float>(N * D), *mix = A.make<float>(N * D);
@@ -1863,6 +1882,61 @@ const std::vector<float>& NemoModel::prefill(const std::vector<int32_t>& tokens,
 void NemoModel::prefill(const std::vector<std::vector<int32_t>>& prompts, const std::vector<int>& slots) {
     if (prompts.size() != slots.size()) throw std::invalid_argument("model: prompts/slots size mismatch");
     for (size_t i = 0; i < prompts.size(); ++i) prefill(prompts[i], slots[i]);
+}
+
+const std::vector<float>& NemoModel::prefill(const std::vector<int32_t>& tokens, int slot, const std::vector<const float*>& emb) {
+    if (emb.empty()) return prefill(tokens, slot);
+    if (tokens.empty()) throw std::invalid_argument("model: empty prompt");
+    if (emb.size() != tokens.size()) throw std::invalid_argument("model: one embedding override slot per token");
+    for (const TokenRange& r : chunk_ranges(0, int64_t(tokens.size()), cfg_.prefill_chunk))
+        forward(tokens.data() + r.begin, int(r.n()), slot, nullptr, nullptr, emb.data() + r.begin);
+    return logits_;
+}
+
+// =====================================================================================
+// vision encoder (lazy)
+// =====================================================================================
+void NemoModel::encode_image(const float* patches, int rows, int cols, float* out) {
+    p_.vision.require();
+    if (p_.vision.text_dim != p_.dim) throw std::runtime_error("vision: adapter width != model dim");
+    sync_all();   // the tower's ops queue behind nothing of ours; its workspace is its own
+    auto ms = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    if (!vision_) {
+        join_dense_warm();   // the startup prefault may still be walking dense.bin
+        auto t = std::chrono::steady_clock::now();
+        vision_ = std::make_unique<VisionModel>(ws_, p_.vision);
+        vinfo_.bind_ms = ms(t);
+        t = std::chrono::steady_clock::now();
+        vision_->prefault(cfg_.warm_threads > 0 ? cfg_.warm_threads : 8);
+        vinfo_.prefault_ms = ms(t);
+        t = std::chrono::steady_clock::now();
+        vision_->attach(*be_);
+        vinfo_.attach_ms = ms(t);
+        vinfo_.loaded = true;
+        vinfo_.weight_bytes = vision_->weight_bytes();
+        vinfo_.owned_bytes = vision_->owned_bytes();
+        vinfo_.resident_bytes = 0;
+        for (const auto& [a, b] : vision_->ranges()) vinfo_.resident_bytes += uint64_t(b - a);
+    }
+    const auto t = std::chrono::steady_clock::now();
+    vision_->encode(*be_, patches, rows, cols, out);
+    vinfo_.encode_ms = ms(t);
+    vinfo_.workspace_bytes = vision_->last_stats().workspace_bytes;
+    ++vinfo_.images;
+}
+
+void NemoModel::release_vision() {
+    if (!vision_) return;
+    sync_all();
+    vision_->detach(*be_);
+    vision_.reset();
+    vinfo_.loaded = false;
+    // The tower's pages were faulted after the load-time drop: drop the dead ranges again
+    // (int8 dense mode; a no-op when the whole mapping is GPU-registered).
+    dead_dense_dropped_ = false;
+    drop_dead_dense_pages();
 }
 
 const std::vector<float>& NemoModel::decode_step(int slot, int32_t token) {
