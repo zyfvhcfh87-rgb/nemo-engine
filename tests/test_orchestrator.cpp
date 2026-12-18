@@ -665,8 +665,151 @@ static void test_arena_pipelining() {
     (void)s4; (void)s5;
 }
 
+// Arena memory-budget clamp rule (docs/research/residency-set-spike.md §6).
+static void test_arena_budget_clamp() {
+    const uint64_t GiB = 1ull << 30;
+    bool clamped = true;
+    CHECK(clamp_arena_budget(24 * GiB, 46 * GiB, 1 * GiB, true, &clamped) == 24 * GiB && !clamped);
+    clamped = false;
+    CHECK(clamp_arena_budget(24 * GiB, 20 * GiB, 2 * GiB, true, &clamped) == 12 * GiB && clamped);
+    clamped = false;
+    CHECK(clamp_arena_budget(24 * GiB, 10 * GiB, 2 * GiB, true, &clamped) == 8 * GiB && clamped);   // floor
+    clamped = true;
+    CHECK(clamp_arena_budget(64ull << 20, 4 * GiB, 2 * GiB, true, &clamped) == (64ull << 20) && !clamped);  // never raises
+    clamped = true;
+    CHECK(clamp_arena_budget(24 * GiB, 0, 0, false, &clamped) == 24 * GiB && !clamped);  // unsampled unchanged
+    std::printf("    budget clamp: 24 GiB @avail 46 -> 24; @avail 20 planned 2 -> 12; @avail 10 -> 8 floor; "
+                "small request never raised; unsampled unchanged\n");
+}
+
+// Warm-start arena: cold pass saves the snapshot; restored pass runs the same forwards with
+// bitwise-identical logits, zero misses / zero prefetch issued; corrupt/missing snapshot falls
+// back cold with identical logits.
+static void test_arena_warmstart() {
+    WeightStore ws(model_dir());
+    const ModelParams p = ModelParams::load(model_dir() + "/params.json");
+    const int V = p.vocab_size;
+    const std::vector<int32_t> prompt = make_prompt(17, 5, V);
+    const std::string snap = g_dir + "/arena-warmstart-test.bin";
+    const std::string corrupt = snap + ".corrupt";
+    const std::string missing2 = snap + ".missing";
+    std::remove(snap.c_str());
+    std::remove(corrupt.c_str());
+    std::remove(missing2.c_str());
+
+    EngineConfig cfg = small_cfg();
+    cfg.prefill_chunk = 64;
+    cfg.arena_budget = 2048ull * 16384;  // whole synthetic working set fits: no evictions
+    cfg.arena_warmstart = true;
+    cfg.arena_warmstart_file = snap;
+    cfg.warm_io_threads = 2;
+    cfg.record_events = true;
+
+    struct Out {
+        std::vector<std::vector<float>> logits;
+        ArenaWarmInfo wi;
+        ArenaStats st;
+        std::string inv;
+        int windows = 0;
+    };
+    auto run = [&](const EngineConfig& c, bool save, Out& o) {
+        NemoModel m(ws, model_dir(), p, c);
+        const std::vector<int>& ids = m.schedule().moe_tensor_ids;
+        int ordered = 0;
+        auto check_window = [&] {
+            const std::vector<ArenaEvent>& ev = m.events();
+            ++o.windows;
+            bool ok = true;
+            for (size_t k = 0; k < ids.size(); ++k) {
+                long first_pf = -1, first_f = -1;
+                for (size_t e = 0; e < ev.size(); ++e) {
+                    if (ev[e].layer != ids[k]) continue;
+                    if (ev[e].kind == ArenaEvent::Prefetch && first_pf < 0) first_pf = long(e);
+                    if (ev[e].kind == ArenaEvent::Fetch && first_f < 0) first_f = long(e);
+                }
+                if (k == 0) ok = ok && first_pf < 0 && first_f >= 0;
+                else ok = ok && first_pf >= 0 && first_f > first_pf;
+            }
+            ordered += ok;
+            m.clear_events();
+        };
+        std::vector<float> lg = m.prefill(prompt, 0);
+        check_window();
+        o.logits.push_back(lg);
+        int32_t tok = argmax(lg.data(), V);
+        for (int i = 0; i < 8; ++i) {
+            lg = m.decode_step(0, tok);
+            check_window();
+            o.logits.push_back(lg);
+            tok = argmax(lg.data(), V);
+        }
+        m.arena().wait_idle();
+        CHECK(ordered == o.windows && o.windows == 9);
+        if (save) CHECK(m.save_arena_snapshot());
+        o.wi = m.warm_start_info();
+        o.st = m.arena().stats();
+        o.inv = m.arena().check_invariants();
+    };
+    auto same_logits = [&](const Out& a, const Out& b) {
+        bool same = a.logits.size() == b.logits.size();
+        for (size_t i = 0; same && i < a.logits.size(); ++i)
+            same = same_bits(a.logits[i].data(), b.logits[i].data(), size_t(V));
+        return same;
+    };
+
+    Out cold, warm, bad, miss;
+    run(cfg, true, cold);
+    CHECK(cold.wi.enabled && cold.wi.missing && !cold.wi.ok && cold.wi.restored == 0);
+    CHECK(cold.st.misses > 0 && cold.st.evictions == 0 && cold.st.io_errors == 0);
+    CHECK(cold.inv.empty());
+    CHECK(cold.wi.saved && cold.wi.saved_entries > 0 && cold.wi.saved_entries <= 2048);
+
+    run(cfg, false, warm);
+    CHECK(warm.wi.enabled && warm.wi.ok && !warm.wi.missing && warm.wi.restored > 0);
+    CHECK(warm.wi.restored == cold.wi.saved_entries);
+    CHECK(warm.wi.warm_failed == 0 && warm.wi.warm_bytes == warm.wi.expected_bytes);
+    CHECK(warm.st.warm_restored == warm.wi.restored && warm.st.warm_failed == 0);
+    CHECK(warm.st.warm_bytes == warm.wi.expected_bytes);
+    CHECK(warm.st.misses == 0 && warm.st.prefetch_issued == 0 && warm.st.bytes_read == 0);
+    CHECK(warm.st.hits > 0 && warm.inv.empty());
+    CHECK(same_logits(cold, warm));
+
+    // Corrupt header byte -> reject + cold fallback, same logits.
+    {
+        std::ifstream in(snap, std::ios::binary);
+        std::vector<uint8_t> b((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(!b.empty());
+        b[0] ^= 0xFF;
+        std::ofstream out(corrupt, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size()));
+    }
+    EngineConfig cfg_bad = cfg;
+    cfg_bad.arena_warmstart_file = corrupt;
+    run(cfg_bad, false, bad);
+    CHECK(bad.wi.enabled && !bad.wi.ok && !bad.wi.missing && !bad.wi.error.empty());
+    CHECK(bad.st.warm_restored == 0 && bad.st.misses > 0 && bad.inv.empty());
+    CHECK(same_logits(cold, bad));
+
+    // Missing snapshot file -> silent cold start, same logits.
+    EngineConfig cfg_missing = cfg;
+    cfg_missing.arena_warmstart_file = missing2;
+    run(cfg_missing, false, miss);
+    CHECK(miss.wi.enabled && miss.wi.missing && !miss.wi.ok && miss.wi.restored == 0);
+    CHECK(miss.st.misses > 0 && miss.inv.empty());
+    CHECK(same_logits(cold, miss));
+
+    std::printf("    warm-start: cold misses %llu, entries saved %llu; warm restored %llu, "
+                "warm_bytes %llu, misses %llu, bytes_read %llu; corrupt reject '%s'; logits bitwise equal\n",
+                (unsigned long long)cold.st.misses, (unsigned long long)cold.wi.saved_entries,
+                (unsigned long long)warm.wi.restored, (unsigned long long)warm.st.warm_bytes,
+                (unsigned long long)warm.st.misses, (unsigned long long)warm.st.bytes_read,
+                bad.wi.error.c_str());
+    std::remove(snap.c_str());
+    std::remove(corrupt.c_str());
+}
+
 // Oracle drafter: proposes the golden continuation (one-hot q), corrupting draft 2 on
-// every third step, so both the all-accept and the partial-accept rollback paths run.
+// every third step, so both the all-accept and partial-accept rollback paths run.
 struct OracleDraft : DraftProvider {
     const std::vector<int32_t>& gold;
     int V;
@@ -1250,6 +1393,8 @@ int main(int argc, char** argv) {
         {"greedy decode == golden from reference components", test_golden},
         {"golden with dsa.sharing reuse", test_golden_shared},
         {"arena: prefetch(N+1) before fetch(N+1), async IO", test_arena_pipelining},
+        {"arena warm-start: save/restore, bitwise logits, corrupt/missing fallback", test_arena_warmstart},
+        {"arena budget clamp: avail - planned - reserve, floor 8 GiB", test_arena_budget_clamp},
         {"sampler + MTP: determinism, greedy == golden, rollback", test_mtp},
         {"MTP chaining contract: megatron + shortcut head vs reference", test_mtp_contract},
         {"spec decode: prompt lookup drafting + shared verify target", test_lookup},

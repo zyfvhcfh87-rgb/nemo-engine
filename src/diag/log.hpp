@@ -41,6 +41,7 @@
 //   prefix      info   main (chat)         cached, common, action ("reset": cached prefix unusable)
 //   reset       info   main (chat /reset)  -
 //   residency   info   main (exit)         dense/experts_resident_frac_{start,end} (mincore of the mmaps)
+//   arena_warm_save info main (warm-start) ok, trigger (exit|interval), path, entries, us, error
 //   warn        warn   anywhere            msg, ctx{..}
 //   error       error  anywhere            msg, ctx{..}
 //   summary     info   main (exit)         status (ok|error|usage_error|interrupted), cmd, exit_code, ...

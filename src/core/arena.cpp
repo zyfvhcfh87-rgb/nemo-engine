@@ -4,12 +4,142 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
+#include <string>
+#include <unordered_set>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace nemo {
+
+namespace {
+
+// ---- snapshot format v1 (little endian): 96 B header + n_entries * 16 B records ---------
+constexpr size_t kSnapHeaderBytes = 96;
+constexpr size_t kSnapRecordBytes = 16;
+constexpr uint32_t kSnapVersion = 1;
+constexpr char kSnapMagic[8] = {'N', 'E', 'M', 'O', 'A', 'W', '0', '1'};
+
+constexpr uint64_t kFnvOffset = 14695981039346656037ull;
+constexpr uint64_t kFnvPrime = 1099511628211ull;
+
+uint64_t fnv1a_update(uint64_t h, const uint8_t* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        h ^= uint64_t(p[i]);
+        h *= kFnvPrime;
+    }
+    return h;
+}
+uint64_t fnv1a(const uint8_t* p, size_t n) { return fnv1a_update(kFnvOffset, p, n); }
+
+void put_u16(uint8_t* p, size_t off, uint16_t v) {
+    p[off] = uint8_t(v & 0xFFu);
+    p[off + 1] = uint8_t((v >> 8) & 0xFFu);
+}
+void put_u32(uint8_t* p, size_t off, uint32_t v) {
+    for (int i = 0; i < 4; ++i) p[off + size_t(i)] = uint8_t((v >> (8 * i)) & 0xFFu);
+}
+void put_u64(uint8_t* p, size_t off, uint64_t v) {
+    for (int i = 0; i < 8; ++i) p[off + size_t(i)] = uint8_t((v >> (8 * i)) & 0xFFu);
+}
+uint16_t get_u16(const uint8_t* p, size_t off) {
+    return uint16_t(uint16_t(p[off]) | (uint16_t(p[off + 1]) << 8));
+}
+uint32_t get_u32(const uint8_t* p, size_t off) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) v |= uint32_t(p[off + size_t(i)]) << (8 * i);
+    return v;
+}
+uint64_t get_u64(const uint8_t* p, size_t off) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= uint64_t(p[off + size_t(i)]) << (8 * i);
+    return v;
+}
+
+uint64_t unix_us_now() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count());
+}
+
+// mkdir -p for the parent directory of `path` (best effort; an existing dir is fine).
+bool ensure_parent_dir(const std::string& path) {
+    const size_t slash = path.find_last_of('/');
+    if (slash == std::string::npos || slash == 0) return true;
+    std::string dir = path.substr(0, slash);
+    for (size_t i = 1; i <= dir.size(); ++i) {
+        if (i != dir.size() && dir[i] != '/') continue;
+        const std::string part = dir.substr(0, i);
+        if (::mkdir(part.c_str(), 0700) != 0 && errno != EEXIST) return false;
+    }
+    return true;
+}
+
+bool write_all(int fd, const uint8_t* p, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t w = ::write(fd, p + done, n - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        done += size_t(w);
+    }
+    return true;
+}
+
+// Read exactly n bytes at off (loops on short reads / EINTR).
+bool pread_exact(int fd, uint64_t off, uint8_t* dst, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = ::pread(fd, dst + done, n - done, static_cast<off_t>(off + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        done += size_t(r);
+    }
+    return true;
+}
+
+bool write_snapshot_atomic(const std::string& path, const std::vector<uint8_t>& hdr,
+                           const std::vector<uint8_t>& body, std::string* err) {
+    if (!ensure_parent_dir(path)) {
+        if (err) *err = "cannot create parent directory";
+        return false;
+    }
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        if (err) *err = std::string("open tmp: ") + std::strerror(errno);
+        return false;
+    }
+    bool ok = write_all(fd, hdr.data(), hdr.size()) && write_all(fd, body.data(), body.size());
+    if (ok && ::fsync(fd) != 0) ok = false;
+    if (::close(fd) != 0) ok = false;
+    if (ok && ::rename(tmp.c_str(), path.c_str()) != 0) ok = false;
+    if (!ok) {
+        if (err) *err = std::string("write/rename: ") + std::strerror(errno);
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    // Best-effort directory fsync so the rename is durable.
+    const size_t slash = path.find_last_of('/');
+    const std::string dir = slash == std::string::npos ? "." : path.substr(0, slash);
+    const int dfd = ::open(dir.c_str(), O_RDONLY);
+    if (dfd >= 0) {
+        ::fsync(dfd);
+        ::close(dfd);
+    }
+    return true;
+}
+
+}  // namespace
 
 // ---- PreadReader ---------------------------------------------------------------
 
@@ -136,7 +266,13 @@ void ExpertArena::wait_idle() {
     cv_.wait(lk, [&] { return inflight_ == 0; });
 }
 
+void ExpertArena::wait_restore() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return restore_pending_ == 0; });
+}
+
 void ExpertArena::touch_locked(int s) {
+    slots_[s].use = ++use_seq_;
     lru_.splice(lru_.begin(), lru_, slots_[s].lru);
 }
 
@@ -171,7 +307,9 @@ int ExpertArena::claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard)
     sl.waiters = 0;
     sl.prefetched = false;
     sl.requested = false;
+    sl.restoring = false;
     sl.gen = gen_guard;
+    sl.use = ++use_seq_;
     sl.nbytes = nbytes;
     lru_.push_front(s);
     sl.lru = lru_.begin();
@@ -193,6 +331,27 @@ void ExpertArena::complete(int s, uint64_t key, bool ok) {
     std::lock_guard<std::mutex> lk(mu_);
     Slot& sl = slots_[s];
     // A Loading slot is never evicted, so it still belongs to `key`.
+    if (sl.restoring) {
+        sl.restoring = false;
+        if (ok) {
+            sl.st = St::Ready;
+            st_.warm_bytes += sl.nbytes;
+        } else {
+            ++st_.warm_failed;
+            map_.erase(key);
+            lru_.erase(sl.lru);
+            if (sl.waiters == 0) {
+                sl = Slot{};
+                free_.push_back(s);
+            } else {
+                sl.st = St::Failed;  // the last waiter frees it
+            }
+        }
+        if (restore_pending_ > 0) --restore_pending_;
+        --inflight_;
+        cv_.notify_all();
+        return;
+    }
     if (ok) {
         sl.st = St::Ready;
         st_.bytes_read += sl.nbytes;
@@ -532,6 +691,265 @@ size_t ExpertArena::prefetch_next_layer(int layer, const std::vector<int>& selec
     return prefetch(next, selected_ids);
 }
 
+// ---- warm-start snapshot ------------------------------------------------------------------
+
+bool ExpertArena::save_snapshot(const std::string& path, uint64_t manifest_hash, uint64_t experts_bytes,
+                                std::string* err) {
+    auto fail = [&](const std::string& e) {
+        if (err) *err = e;
+        return false;
+    };
+    if (path.empty()) return fail("empty snapshot path");
+    if (err) err->clear();
+    try {
+        wait_idle();  // clean exit is idle; skip Loading
+        std::vector<uint8_t> body;
+        uint32_t n_slots = 0, n_entries = 0;
+        uint64_t use_seq = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (inflight_ != 0) return fail("arena not idle");
+            if (slots_.empty()) return fail("arena has no slots");
+            if (slots_.size() > 0xFFFFFFFEull) return fail("too many slots");
+            n_slots = uint32_t(slots_.size());
+            body.reserve(lru_.size() * kSnapRecordBytes);
+            // Body order = LRU -> MRU (lru_ back -> front).
+            for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
+                const Slot& sl = slots_[*it];
+                if (sl.st == St::Loading) return fail("arena not idle (loading slot)");
+                const uint32_t layer = uint32_t(sl.key >> 32);
+                const uint32_t expert = uint32_t(sl.key & 0xFFFFFFFFull);
+                if (layer > 0xFFFFu || expert > 0xFFFFu) return fail("layer/expert exceeds u16");
+                uint8_t flags = 0;
+                if (sl.prefetched) flags |= 0x01;
+                if (sl.requested) flags |= 0x02;
+                if (sl.pins > 0) flags |= 0x04;
+                uint8_t rec[kSnapRecordBytes] = {};
+                put_u32(rec, 0, uint32_t(*it));
+                put_u16(rec, 4, uint16_t(layer));
+                put_u16(rec, 6, uint16_t(expert));
+                put_u32(rec, 8, uint32_t(sl.use));
+                rec[12] = flags;
+                body.insert(body.end(), rec, rec + kSnapRecordBytes);
+            }
+            n_entries = uint32_t(body.size() / kSnapRecordBytes);
+            use_seq = use_seq_;
+        }
+        const uint64_t body_fnv = fnv1a(body.data(), body.size());
+        std::vector<uint8_t> hdr(kSnapHeaderBytes, 0);
+        std::memcpy(hdr.data(), kSnapMagic, 8);
+        put_u32(hdr.data(), 8, kSnapVersion);
+        put_u32(hdr.data(), 12, uint32_t(kSnapHeaderBytes));
+        put_u64(hdr.data(), 16, manifest_hash);
+        put_u64(hdr.data(), 24, experts_bytes);
+        put_u64(hdr.data(), 32, slot_bytes_);
+        put_u64(hdr.data(), 40, slot_bytes_ * uint64_t(n_slots));
+        put_u32(hdr.data(), 48, n_slots);
+        put_u32(hdr.data(), 52, n_entries);
+        put_u64(hdr.data(), 56, unix_us_now());
+        put_u64(hdr.data(), 64, body_fnv);
+        put_u64(hdr.data(), 72, use_seq);
+        return write_snapshot_atomic(path, hdr, body, err);
+    } catch (const std::exception& e) {
+        return fail(std::string("save: ") + e.what());
+    } catch (...) {
+        return fail("save: unknown error");
+    }
+}
+
+ArenaRestoreResult ExpertArena::restore_snapshot(const std::string& path, uint64_t manifest_hash,
+                                                 uint64_t experts_bytes,
+                                                 std::shared_ptr<ExpertReader> warm_reader,
+                                                 bool load_prefetched) {
+    ArenaRestoreResult res;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto reject = [&](const std::string& e) {
+        res.ok = false;
+        res.error = e;
+        return res;
+    };
+    if (!warm_reader) return reject("no warm reader");
+    if (path.empty()) return reject("empty snapshot path");
+
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            res.missing = true;
+            res.error = "missing";
+        } else {
+            res.error = std::string("open: ") + std::strerror(errno);
+        }
+        return res;
+    }
+    struct stat sb {};
+    if (::fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0) {
+        ::close(fd);
+        return reject("not a regular file");
+    }
+    const uint64_t fsize = uint64_t(sb.st_size);
+    if (fsize < kSnapHeaderBytes) {
+        ::close(fd);
+        return reject("truncated header");
+    }
+    uint8_t hdr[kSnapHeaderBytes];
+    if (!pread_exact(fd, 0, hdr, kSnapHeaderBytes)) {
+        ::close(fd);
+        return reject("cannot read header");
+    }
+    auto reject_open = [&](const std::string& e) {
+        ::close(fd);
+        return reject(e);
+    };
+    if (std::memcmp(hdr, kSnapMagic, 8) != 0) return reject_open("bad magic");
+    if (get_u32(hdr, 8) != kSnapVersion) return reject_open("bad version");
+    if (get_u32(hdr, 12) != uint32_t(kSnapHeaderBytes)) return reject_open("bad header_bytes");
+    const uint64_t h_manifest = get_u64(hdr, 16);
+    const uint64_t h_experts = get_u64(hdr, 24);
+    const uint64_t h_slot = get_u64(hdr, 32);
+    const uint64_t h_cap = get_u64(hdr, 40);
+    const uint32_t h_n_slots = get_u32(hdr, 48);
+    const uint32_t h_n_entries = get_u32(hdr, 52);
+    const uint64_t created_us = get_u64(hdr, 56);
+    const uint64_t h_body_fnv = get_u64(hdr, 64);
+    const uint64_t h_use_seq = get_u64(hdr, 72);
+    if (h_manifest != manifest_hash) return reject_open("manifest hash mismatch");
+    if (h_experts != experts_bytes) return reject_open("experts_bytes mismatch");
+    if (h_slot != slot_bytes_) return reject_open("slot_bytes mismatch");
+    if (h_n_slots == 0) return reject_open("n_slots == 0");
+    if (h_slot > 0 && uint64_t(h_n_slots) > UINT64_MAX / h_slot) return reject_open("capacity overflow");
+    if (h_cap != h_slot * uint64_t(h_n_slots)) return reject_open("capacity_bytes mismatch");
+    if (h_n_entries > h_n_slots) return reject_open("n_entries > n_slots");
+    if (h_n_entries > (1u << 20)) return reject_open("n_entries implausible");
+    const uint64_t expect = kSnapHeaderBytes + uint64_t(kSnapRecordBytes) * uint64_t(h_n_entries);
+    if (fsize != expect) return reject_open("size mismatch (truncated or trailing bytes)");
+    std::vector<uint8_t> body(size_t(kSnapRecordBytes) * h_n_entries);
+    if (!body.empty() && !pread_exact(fd, kSnapHeaderBytes, body.data(), body.size())) {
+        return reject_open("cannot read body");
+    }
+    ::close(fd);
+    if (fnv1a(body.data(), body.size()) != h_body_fnv) return reject("body fnv mismatch");
+
+    struct Rec {
+        uint32_t slot;
+        uint16_t layer, expert;
+        uint32_t use;
+        uint8_t flags;
+        ExpertRange range;
+    };
+    std::vector<Rec> recs(static_cast<size_t>(h_n_entries));
+    std::unordered_set<uint32_t> seen_slots;
+    std::unordered_set<uint64_t> seen_keys;
+    seen_slots.reserve(size_t(h_n_entries) * 2 + 1);
+    seen_keys.reserve(size_t(h_n_entries) * 2 + 1);
+    try {
+        for (size_t i = 0; i < recs.size(); ++i) {
+            const uint8_t* rp = body.data() + i * kSnapRecordBytes;
+            Rec& rec = recs[i];
+            rec.slot = get_u32(rp, 0);
+            rec.layer = get_u16(rp, 4);
+            rec.expert = get_u16(rp, 6);
+            rec.use = get_u32(rp, 8);
+            rec.flags = rp[12];
+            if (rec.slot >= h_n_slots) return reject("record slot out of range");
+            if ((rec.flags & 0x07u) != rec.flags) return reject("unknown flag bits");
+            if (!seen_slots.insert(rec.slot).second) return reject("duplicate slot");
+            const uint64_t key = key_of(int(rec.layer), int(rec.expert));
+            if (!seen_keys.insert(key).second) return reject("duplicate key");
+            ExpertRange r;
+            if (!resolve_(int(rec.layer), int(rec.expert), &r) || r.n > slot_bytes_)
+                return reject("record does not resolve");
+            rec.range = r;
+        }
+    } catch (const std::exception& e) {
+        return reject(std::string("record validation: ") + e.what());
+    }
+
+    const size_t max_keep = slots_.size();
+    const uint32_t m = uint32_t(std::min<uint64_t>(h_n_entries, max_keep));
+
+    struct Job {
+        int s;
+        uint64_t key;
+        ExpertRange r;
+    };
+    std::vector<Job> jobs;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (inflight_ != 0 || !map_.empty() || !lru_.empty()) return reject("arena not empty");
+        // Capacity: keep the MRU m records (body tail), LRU-truncated on a smaller arena.
+        std::vector<uint8_t> occupied(slots_.size(), 0);
+        std::vector<int> target(size_t(m), -1);
+        for (uint32_t j = 0; j < m; ++j) {
+            const Rec& rec = recs[size_t(h_n_entries - m + j)];
+            int s = -1;
+            if (rec.slot < occupied.size() && !occupied[rec.slot]) {
+                s = int(rec.slot);
+            } else {
+                for (size_t k = 0; k < occupied.size(); ++k)
+                    if (!occupied[k]) {
+                        s = int(k);
+                        break;
+                    }
+            }
+            if (s < 0) return reject("no free slot for restored record");
+            occupied[size_t(s)] = 1;
+            target[size_t(j)] = s;
+        }
+        lru_.clear();
+        map_.clear();
+        free_.clear();
+        use_seq_ = std::max(use_seq_, h_use_seq);
+        jobs.reserve(size_t(m));
+        for (uint32_t j = 0; j < m; ++j) {
+            const Rec& rec = recs[size_t(h_n_entries - m + j)];  // LRU -> MRU
+            const int s = target[size_t(j)];
+            Slot& sl = slots_[size_t(s)];
+            sl = Slot{};
+            sl.key = key_of(int(rec.layer), int(rec.expert));
+            sl.st = St::Loading;
+            sl.pins = 0;
+            sl.waiters = 0;
+            sl.prefetched = load_prefetched && (rec.flags & 0x01u) != 0;
+            sl.requested = false;
+            sl.restoring = true;
+            sl.gen = 0;
+            sl.use = rec.use;
+            sl.nbytes = rec.range.n;
+            lru_.push_front(s);
+            sl.lru = lru_.begin();
+            map_[sl.key] = s;
+            ++inflight_;
+            ++restore_pending_;
+            jobs.push_back({s, sl.key, rec.range});
+            ++res.entries;
+            res.bytes += rec.range.n;
+        }
+        for (int k = int(slots_.size()) - 1; k >= 0; --k)
+            if (!occupied[size_t(k)]) free_.push_back(k);
+        st_.warm_restored += res.entries;
+        res.ok = true;
+        res.created_us = created_us;
+    }
+
+    // Submit MRU-first (so the 8 IO threads start with the hottest entries).
+    for (auto it = jobs.rbegin(); it != jobs.rend(); ++it) {
+        const int s = it->s;
+        const uint64_t key = it->key;
+        const uint64_t off = it->r.off;
+        const uint64_t n = it->r.n;
+        warm_reader->read_async_prio(off, n, slot_ptr(s),
+                                     [this, s, key](bool ok) { complete(s, key, ok); }, IoPrio::Prefetch);
+    }
+    const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - t0)
+                                     .count());
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        st_.warm_us += us;
+    }
+    return res;
+}
+
 bool ExpertArena::resident(int layer, int expert) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = map_.find(key_of(layer, expert));
@@ -584,6 +1002,7 @@ std::string ExpertArena::check_invariants() const {
         if (seen[s]++) return "slot twice in free/lru";
         const Slot& sl = slots_[s];
         if (sl.st != St::Ready && sl.st != St::Loading) return "lru slot not Ready/Loading";
+        if (sl.restoring && sl.st != St::Loading) return "restoring slot not Loading";
         auto it = map_.find(sl.key);
         if (it == map_.end() || it->second != s) return "lru slot missing from map";
         if (sl.st == St::Loading) ++loading;
@@ -592,8 +1011,12 @@ std::string ExpertArena::check_invariants() const {
     for (const Slot& sl : slots_)
         if (sl.pins < 0 || sl.waiters < 0) return "negative pin/waiter count";
     if (loading != inflight_) return "Loading slots != in-flight reads";
-    for (int s : free_)
-        if (slots_[s].prefetched || slots_[s].requested) return "free slot carries prefetched/requested";
+    if (restore_pending_ > inflight_) return "restore_pending > in-flight reads";
+    for (int s : free_) {
+        if (slots_[s].prefetched || slots_[s].requested || slots_[s].restoring)
+            return "free slot carries prefetched/requested/restoring";
+        if (slots_[s].st != St::Empty) return "free slot not Empty";
+    }
     return "";
 }
 

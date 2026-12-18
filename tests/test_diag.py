@@ -68,7 +68,7 @@ def out(name):
 
 SMALL = ["--ctx", "256", "--arena-mb", "1", "--chunk", "16"]
 KNOWN_EVENTS = {"log_open", "init", "phase", "forward", "layer", "kernel", "token", "stats", "warn", "error",
-                "summary", "bench", "prefix", "reset", "residency"}
+                "summary", "bench", "prefix", "reset", "residency", "arena_warm_save"}
 KERNELS = {"matmul_bf16", "matmul_f32", "matmul_fp8", "matmul_i8", "gdp_mixer", "dsa_kv_append", "dsa_indexer_k_append",
            "dsa_indexer_topk", "dsa_sparse_mqa", "experts",
            # glue ops (batching round: host code before, backend ops now)
@@ -612,6 +612,120 @@ def test_summarizer_math():
     CHECK(sum(int(r[1]) for r in drift[1]) == 7, "quarter tables keep every step (7 = sum of quarters)")
 
 
+def test_arena_warmstart_cli():
+    model = cpu_model()
+    snap = out("arena_warm.bin")
+    if os.path.exists(snap):
+        os.remove(snap)
+    base = ["--weights-dir", model, "--tokens", "24", "--prompt", "40", "--mtp", "off", "--temp", "0",
+            "--ctx", "256", "--arena-mb", "16", "--chunk", "16", "--log-level", "info"]
+
+    def greedy_ids(log):
+        evs = read_log(log)
+        first = [e["first_token"] for e in evs if e["ev"] == "phase" and e.get("name") == "prefill"]
+        ids = [first[-1]] if first else []
+        for e in evs:
+            if e["ev"] == "token":
+                ids += e.get("ids", [])
+        return ids
+
+    # Cold run (snapshot missing): silent cold start, snapshot written on clean exit.
+    log1 = out("warm_cold.jsonl")
+    rc, so, se = run([ARGS.nemo, "bench"] + base + ["--arena-warm-file", snap, "--log-file", log1])
+    s1 = last_json(so)
+    CHECK(rc == 0, f"warmstart cold rc 0 (got {rc}; {se[-200:]})")
+    check_summary(s1, "warmstart cold")
+    CHECK(s1.get("arena_warm", {}).get("missing") is True and not s1["arena_warm"].get("ok"), "cold: snapshot missing")
+    CHECK(s1["arena"]["misses"] > 0 and s1["arena"]["bytes_read"] > 0, "cold: misses/reads > 0")
+    CHECK(os.path.exists(snap) and os.path.getsize(snap) >= 96 + 16, "cold: snapshot file written on clean exit")
+    ids1 = greedy_ids(log1)
+    CHECK(len(ids1) >= 20, f"cold: captured greedy token ids ({len(ids1)})")
+
+    # Warm run (same command): restore at load, zero misses/reads, identical greedy output.
+    log2 = out("warm_hot.jsonl")
+    rc, so, se = run([ARGS.nemo, "bench"] + base + ["--arena-warm-file", snap, "--log-file", log2])
+    s2 = last_json(so)
+    CHECK(rc == 0, f"warmstart warm rc 0 (got {rc}; {se[-200:]})")
+    check_summary(s2, "warmstart warm")
+    aw = s2.get("arena_warm", {})
+    CHECK(aw.get("ok") is True and aw.get("restored", 0) > 0 and aw.get("saved") is True, "warm: restored + saved")
+    CHECK(aw.get("warm_failed", 1) == 0 and aw.get("warm_bytes", 0) == aw.get("expected_bytes", -1), "warm: all bytes landed")
+    CHECK(s2["arena"]["misses"] == 0 and s2["arena"]["prefetch_issued"] == 0 and s2["arena"]["bytes_read"] == 0,
+          f"warm: misses 0 / prefetch 0 / read 0 (got {s2['arena']})")
+    CHECK(s2["arena"].get("warm_restored", 0) == aw.get("restored"), "warm: arena warm_restored counters agree")
+    CHECK(greedy_ids(log2) == ids1, "warm: greedy ids bitwise identical to cold")
+    evs2 = read_log(log2)
+    init2 = next(e for e in evs2 if e["ev"] == "init")
+    CHECK(init2["arena"]["warmstart"] is True and init2["arena"]["warm_ok"] is True, "warm: init event warm fields")
+    CHECK(init2["arena"]["warm_io_threads"] == 8 and init2["arena"]["warm_reader_nocache"] is True,
+          "warm: private 8-thread F_NOCACHE reader reported")
+
+    # --no-arena-warm matches the cold baseline and leaves the snapshot alone.
+    before = open(snap, "rb").read()
+    log3 = out("warm_off.jsonl")
+    rc, so, _ = run([ARGS.nemo, "bench"] + base + ["--arena-warm-file", snap, "--no-arena-warm", "--log-file", log3])
+    s3 = last_json(so)
+    CHECK(rc == 0 and s3["status"] == "ok", "warm off: rc 0")
+    CHECK("arena_warm" not in s3 and s3["arena"]["misses"] == s1["arena"]["misses"], "warm off: cold stats")
+    CHECK(greedy_ids(log3) == ids1, "warm off: greedy ids identical")
+    CHECK(open(snap, "rb").read() == before, "warm off: snapshot untouched")
+
+    # Corrupt snapshot header -> warning + cold fallback, identical output; clean exit rewrites it.
+    with open(snap, "rb") as f:
+        bad = bytearray(f.read())
+    bad[0] ^= 0xFF
+    with open(snap, "wb") as f:
+        f.write(bad)
+    log4 = out("warm_corrupt.jsonl")
+    rc, so, se = run([ARGS.nemo, "bench"] + base + ["--arena-warm-file", snap, "--log-file", log4])
+    s4 = last_json(so)
+    CHECK(rc == 0 and s4["status"] == "ok", "corrupt: run succeeds")
+    CHECK(s4.get("arena_warm", {}).get("ok") is False and s4["arena_warm"].get("missing") is False, "corrupt: rejected")
+    CHECK("bad magic" in s4["arena_warm"].get("error", ""), f"corrupt: reason ({s4.get('arena_warm')})")
+    CHECK(s4["arena"]["misses"] == s1["arena"]["misses"] and greedy_ids(log4) == ids1, "corrupt: cold stats + same ids")
+    evs4 = read_log(log4)
+    CHECK(any(e["ev"] == "warn" and "warm-start snapshot rejected" in e.get("msg", "") for e in evs4),
+          "corrupt: warn event recorded")
+    CHECK(open(snap, "rb").read()[:8] == b"NEMOAW01", "corrupt: rewritten at clean exit")
+
+    # Missing snapshot -> silent cold start, identical output.
+    os.remove(snap)
+    log5 = out("warm_missing.jsonl")
+    rc, so, _ = run([ARGS.nemo, "bench"] + base + ["--arena-warm-file", snap, "--log-file", log5])
+    s5 = last_json(so)
+    CHECK(rc == 0 and s5["status"] == "ok", "missing: rc 0")
+    CHECK(s5.get("arena_warm", {}).get("missing") is True and s5["arena"]["misses"] == s1["arena"]["misses"],
+          "missing: silent cold start")
+    CHECK(greedy_ids(log5) == ids1, "missing: greedy ids identical")
+
+    # Chat /quit writes the snapshot; interval save suppressed when the interval has not elapsed;
+    # SIGINT does not overwrite an existing snapshot.
+    os.remove(snap)
+    log6 = out("warm_chat.jsonl")
+    chat_args = ["--weights-dir", model, "--mtp", "off", "--max-tokens", "6", "--ctx", "256", "--arena-mb", "16",
+                 "--chunk", "16", "--arena-warm-file", snap, "--arena-warm-interval", "1000", "--log-file", log6]
+    rc, so, _ = run([ARGS.nemo, "chat"] + chat_args, stdin="hello world\nsecond turn please\n/quit\n")
+    CHECK(rc == 0 and last_json(so)["status"] == "ok", "chat: rc 0 with warmstart")
+    CHECK(os.path.exists(snap) and open(snap, "rb").read()[:8] == b"NEMOAW01", "chat /quit: snapshot written")
+    evs6 = read_log(log6)
+    saves6 = [e for e in evs6 if e["ev"] == "arena_warm_save"]
+    CHECK(len(saves6) == 1 and saves6[0].get("trigger") == "exit", "chat: interval 1000 -> only exit save")
+
+    snap_before = open(snap, "rb").read()
+    log7 = out("warm_sigint.jsonl")
+    p = subprocess.Popen([ARGS.nemo, "bench", "--weights-dir", model, "--tokens", "100000", "--prompt", "16",
+                          "--ctx", "100000", "--arena-mb", "1", "--arena-warm-file", snap, "--log-file", log7],
+                         stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    time.sleep(0.7)
+    p.send_signal(signal.SIGINT)
+    so, _ = p.communicate(timeout=60)
+    s7 = last_json(so)
+    CHECK(p.returncode == 130 and s7 and s7["status"] == "interrupted", f"SIGINT: interrupted (rc {p.returncode})")
+    CHECK(open(snap, "rb").read() == snap_before, "SIGINT: snapshot not overwritten")
+    print(f"    warm-start CLI: cold misses {s1['arena']['misses']}, warm restored {aw.get('restored')} entries / "
+          f"{aw.get('warm_bytes')} B, misses 0; greedy ids {len(ids1)} equal; corrupt/missing/chat/SIGINT ok")
+
+
 def main():
     global ARGS
     ap = argparse.ArgumentParser()
@@ -628,6 +742,7 @@ def main():
         ("bench: log levels / kernel-events auto", test_bench_levels),
         ("error paths -> summary with error inventoried", test_errors),
         ("signals: SIGINT graceful, SIGSEGV crash record", test_signals),
+        ("arena warm-start: CLI cold/warm A/B, fallback, chat/SIGINT", test_arena_warmstart_cli),
     ]
     if not ARGS.quick:
         tests += [

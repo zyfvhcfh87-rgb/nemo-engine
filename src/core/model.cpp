@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <numeric>
@@ -17,14 +18,69 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/vm_statistics.h>
+#endif
+
 #include "core/json_min.hpp"
 
 namespace nemo {
+
+std::string default_arena_warmstart_path() {
+    const char* home = std::getenv("HOME");
+    const std::string base = (home && *home) ? std::string(home) : std::string(".");
+    return base + "/.cache/nemo-engine/arena-warmstart.bin";
+}
+
+uint64_t clamp_arena_budget(uint64_t requested_bytes, uint64_t avail_bytes, uint64_t planned_bytes,
+                            bool sampled, bool* clamped) {
+    if (clamped) *clamped = false;
+    if (!sampled) return requested_bytes;
+    constexpr uint64_t kReserve = 6ull << 30;
+    constexpr uint64_t kFloor = 8ull << 30;
+    const uint64_t headroom =
+        avail_bytes > planned_bytes + kReserve ? avail_bytes - planned_bytes - kReserve : 0;
+    const uint64_t allowed = std::max<uint64_t>(headroom, kFloor);
+    if (allowed < requested_bytes) {
+        if (clamped) *clamped = true;
+        return allowed;
+    }
+    return requested_bytes;
+}
 
 // =====================================================================================
 // params.json
 // =====================================================================================
 namespace {
+constexpr uint64_t kWarmFnvOffset = 14695981039346656037ull;
+constexpr uint64_t kWarmFnvPrime = 1099511628211ull;
+uint64_t warm_fnv64_update(uint64_t h, const uint8_t* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        h ^= uint64_t(p[i]);
+        h *= kWarmFnvPrime;
+    }
+    return h;
+}
+// avail = free + inactive + speculative pages * page size from host_statistics64
+// (docs/research/residency-set-spike.md §6). Returns false when unavailable.
+bool sample_avail_bytes(uint64_t* out) {
+#ifdef __APPLE__
+    const mach_port_t host = mach_host_self();
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) != KERN_SUCCESS)
+        return false;
+    vm_size_t ps = 0;
+    if (host_page_size(host, &ps) != KERN_SUCCESS || ps == 0) ps = 4096;
+    *out = (uint64_t(vm.free_count) + uint64_t(vm.inactive_count) + uint64_t(vm.speculative_count)) * uint64_t(ps);
+    return true;
+#else
+    (void)out;
+    return false;
+#endif
+}
+
 const Value* find(const Value& v, const char* key) {
     if (v.t != Value::T::Obj) return nullptr;
     auto it = v.obj->m.find(key);
@@ -685,6 +741,31 @@ void NemoModel::join_dense_warm() {
 
 void NemoModel::init_rest(const std::string& weights_dir) {
     const WeightStore& ws = ws_;
+    // Warm-start manifest fingerprint: FNV-1a 64 over <weights_dir>/manifest.json bytes
+    // (~10.8 MB, ~10-20 ms), computed once.
+    manifest_hash_ = 0;
+    manifest_hash_ok_ = false;
+    {
+        std::ifstream mf(weights_dir + "/manifest.json", std::ios::binary);
+        if (mf) {
+            uint64_t h = kWarmFnvOffset;
+            char buf[1 << 16];
+            bool read_ok = true;
+            while (mf) {
+                mf.read(buf, sizeof buf);
+                const std::streamsize got = mf.gcount();
+                if (got > 0) h = warm_fnv64_update(h, reinterpret_cast<const uint8_t*>(buf), size_t(got));
+                if (mf.bad()) {
+                    read_ok = false;
+                    break;
+                }
+            }
+            if (read_ok) {
+                manifest_hash_ = h;
+                manifest_hash_ok_ = true;
+            }
+        }
+    }
     // ---- schedule: manifest presence first, pattern as the check ----------------------
     std::vector<std::string> names;
     names.reserve(ws.tensors().size());
@@ -730,6 +811,30 @@ void NemoModel::init_rest(const std::string& weights_dir) {
 
     // ---- expert layout + arena ----------------------------------------------------------
     if (!sched_.moe_tensor_ids.empty()) {
+        // Budget clamp (docs/research/residency-set-spike.md §6): sample avail AFTER dense is
+        // loaded/warmed and dead dense.bin pages are dropped, before the arena is allocated.
+        join_dense_warm();
+        drop_dead_dense_pages();
+        uint64_t requested = cfg_.arena_budget;
+        ArenaBudgetInfo bi;
+        bi.requested_bytes = requested;
+        bi.reserve_bytes = 6ull << 30;  // 6 GiB reserve
+        uint64_t effective = requested;
+        if (sample_avail_bytes(&bi.avail_bytes)) {
+            bi.sampled = true;
+            uint64_t planned = 0;
+            if (kv_) planned += kv_->reserved_bytes();
+            if (idx_) planned += idx_->reserved_bytes();
+            if (gdp_) planned += gdp_->reserved_bytes();
+            bi.planned_bytes = planned;
+            bool clamped = false;
+            effective = clamp_arena_budget(requested, bi.avail_bytes, planned, true, &clamped);
+            bi.clamped = clamped;
+        }
+        if (effective == 0) effective = requested;  // defensive (never disable the arena)
+        bi.effective_bytes = effective;
+        budget_info_ = bi;
+
         const int l0 = sched_.moe_tensor_ids[0];
         const std::string e0 = "layers." + std::to_string(l0) + ".experts.0.";
         const TensorMeta* w1 = ws.tensor(e0 + "w1.weight");
@@ -746,7 +851,7 @@ void NemoModel::init_rest(const std::string& weights_dir) {
         for (const auto& [lay, m] : ws.expert_ranges())
             for (const auto& [ex, rr] : m) max_span = std::max(max_span, rr.n);
         ArenaConfig ac;
-        ac.budget_bytes = cfg_.arena_budget;
+        ac.budget_bytes = effective;
         ac.slot_bytes = max_span;
         ac.moe_layers = sched_.moe_tensor_ids;
         if (mtp_ && mtp_->is_moe) ac.moe_layers.push_back(72);
@@ -755,6 +860,36 @@ void NemoModel::init_rest(const std::string& weights_dir) {
         if (cfg_.io_threads > 0) reader_ = std::make_shared<ThreadedPreadReader>(path, cfg_.io_threads, cfg_.io_nocache);
         else reader_ = std::make_shared<PreadReader>(path, cfg_.io_nocache);
         arena_ = std::make_unique<ExpertArena>(ac, span_resolver(ws), reader_);
+
+        // Warm-start restore: private 8-thread F_NOCACHE reader (the arena IS the cache; a
+        // cached restore read would evict dense.bin's pages). Async; waited before
+        // make_resident / first forward.
+        warm_info_ = ArenaWarmInfo{};
+        restore_waited_ = false;
+        warm_info_.enabled = cfg_.arena_warmstart;
+        if (cfg_.arena_warmstart) {
+            warm_info_.path = cfg_.arena_warmstart_file.empty() ? default_arena_warmstart_path()
+                                                                : cfg_.arena_warmstart_file;
+            if (manifest_hash_ok_) {
+                const int wt = std::max(1, cfg_.warm_io_threads);
+                warm_reader_ = std::make_shared<ThreadedPreadReader>(path, wt, /*no_cache=*/true);
+                const auto t0 = std::chrono::steady_clock::now();
+                const ArenaRestoreResult rr = arena_->restore_snapshot(
+                    warm_info_.path, manifest_hash_, ws.experts_bytes(), warm_reader_,
+                    cfg_.arena_warmstart_prefetched);
+                warm_info_.restore_us =
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                warm_info_.ok = rr.ok;
+                warm_info_.missing = rr.missing;
+                warm_info_.error = rr.error;
+                warm_info_.restored = rr.entries;
+                warm_info_.expected_bytes = rr.bytes;
+                warm_info_.created_unix_us = rr.created_us;
+                if (!rr.ok) warm_reader_.reset();
+            } else {
+                warm_info_.error = "manifest hash unavailable";
+            }
+        }
     }
     logits_.resize(static_cast<size_t>(p_.vocab_size));
 
@@ -764,6 +899,82 @@ void NemoModel::init_rest(const std::string& weights_dir) {
     if (sched_.n_gdp > 0 || sched_.n_dsa > 0) be_->check_dims(p_.gdp, p_.dsa);
     if (mtp_) be_->check_dims(p_.gdp, p_.mtp_dsa);
     register_regions();
+}
+
+std::vector<std::pair<uintptr_t, uintptr_t>> NemoModel::dense_live_ranges() {
+    std::vector<std::pair<uintptr_t, uintptr_t>> merged;
+    const auto dm = ws_.mapping("dense");
+    if (!dm.first || !dm.second || dq_info_.tensors <= 0 || cfg_.dense_check) return merged;
+    const uintptr_t b = reinterpret_cast<uintptr_t>(dm.first), e = b + dm.second;
+    const uintptr_t pg = uintptr_t(getpagesize());
+    std::vector<std::pair<uintptr_t, uintptr_t>> live;
+    auto add = [&](const TRef& t) {
+        if (!t) return;
+        const uintptr_t a = reinterpret_cast<uintptr_t>(t.p);
+        if (a < b || a >= e) return;
+        const size_t bytes = size_t(t.rows()) * size_t(t.cols()) * ref::dtype_size(t.dt);
+        live.push_back({a / pg * pg, std::min(e, (a + bytes + pg - 1) / pg * pg)});
+    };
+    for_each_dense([&](TRef& t, DenseClass) { add(t); });
+    add(output_);
+    add(output_ref_);   // --lm-head-check keeps the BF16 head GPU-visible
+    std::sort(live.begin(), live.end());
+    for (const auto& r : live) {
+        if (!merged.empty() && r.first <= merged.back().second) merged.back().second = std::max(merged.back().second, r.second);
+        else merged.push_back(r);
+    }
+    return merged;
+}
+
+void NemoModel::drop_dead_dense_pages() {
+    if (dq_info_.tensors <= 0 || cfg_.dense_check) return;
+    const auto dm = ws_.mapping("dense");
+    if (!dm.first || !dm.second) return;
+    const auto merged = dense_live_ranges();
+    const uintptr_t b = reinterpret_cast<uintptr_t>(dm.first), e = b + dm.second;
+    const uintptr_t pg = uintptr_t(getpagesize());
+    auto drop = [](uintptr_t x0, uintptr_t x1) {
+        if (x1 > x0) ::madvise(reinterpret_cast<void*>(x0), size_t(x1 - x0), MADV_DONTNEED);
+    };
+    uintptr_t cur = b;
+    for (const auto& [r0, r1] : merged) {
+        drop(cur, r0);
+        cur = std::max(cur, r1);
+    }
+    drop(cur, (e + pg - 1) / pg * pg);
+}
+
+void NemoModel::wait_restore() {
+    if (!arena_ || restore_waited_) return;
+    restore_waited_ = true;
+    const auto t0 = std::chrono::steady_clock::now();
+    arena_->wait_restore();
+    warm_info_.wait_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    warm_info_.waited = true;
+    const ArenaStats st = arena_->stats();
+    warm_info_.warm_bytes = st.warm_bytes;
+    warm_info_.warm_failed = st.warm_failed;
+    warm_reader_.reset();  // all restore reads are done; release the private IO threads
+}
+
+bool NemoModel::save_arena_snapshot(const std::string& path_in) {
+    if (!arena_) return false;
+    const std::string path = !path_in.empty()
+                                 ? path_in
+                                 : (cfg_.arena_warmstart_file.empty() ? default_arena_warmstart_path()
+                                                                      : cfg_.arena_warmstart_file);
+    sync_all();
+    wait_restore();
+    arena_->wait_idle();
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = arena_->save_snapshot(path, manifest_hash_, ws_.experts_bytes(), &err);
+    warm_info_.save_us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    warm_info_.saved = ok;
+    warm_info_.save_error = ok ? "" : err;
+    warm_info_.saved_entries = ok ? uint64_t(arena_->used_slots()) : 0;
+    return ok;
 }
 
 void NemoModel::register_regions() {
@@ -777,26 +988,7 @@ void NemoModel::register_regions() {
         // the int8 head's source, embeddings (host lookup), vision and every host-copied
         // small tensor stay out of the GPU-visible set. Same reason as the lm-head hole below
         // (REPORT-lmhead.md §3.3), and it keeps the GPU-bound set ~13.6 GB smaller.
-        // Anything a GPU op reads outside these ranges would be staged per call (correct).
-        const uintptr_t b = reinterpret_cast<uintptr_t>(dm.first), e = b + dm.second;
-        const uintptr_t pg = uintptr_t(getpagesize());
-        std::vector<std::pair<uintptr_t, uintptr_t>> live;
-        auto add = [&](const TRef& t) {
-            if (!t) return;
-            const uintptr_t a = reinterpret_cast<uintptr_t>(t.p);
-            if (a < b || a >= e) return;
-            const size_t bytes = size_t(t.rows()) * size_t(t.cols()) * ref::dtype_size(t.dt);
-            live.push_back({a / pg * pg, std::min(e, (a + bytes + pg - 1) / pg * pg)});
-        };
-        for_each_dense([&](TRef& t, DenseClass) { add(t); });
-        add(output_);
-        add(output_ref_);   // --lm-head-check keeps the BF16 head GPU-visible
-        std::sort(live.begin(), live.end());
-        std::vector<std::pair<uintptr_t, uintptr_t>> merged;
-        for (const auto& r : live) {
-            if (!merged.empty() && r.first <= merged.back().second) merged.back().second = std::max(merged.back().second, r.second);
-            else merged.push_back(r);
-        }
+        auto merged = dense_live_ranges();
         dq_info_.gpu_ranges = int(merged.size());
         for (const auto& [r0, r1] : merged) {
             be_->register_region(reinterpret_cast<const void*>(r0), size_t(r1 - r0));
@@ -807,15 +999,7 @@ void NemoModel::register_regions() {
         // refaulted from the page cache). Drop those pages from this process (clean, file-backed:
         // MADV_DONTNEED only unmaps them; the file data stays in the unified buffer cache).
         join_dense_warm();
-        uintptr_t cur = b;
-        auto drop = [](uintptr_t x0, uintptr_t x1) {
-            if (x1 > x0) ::madvise(reinterpret_cast<void*>(x0), size_t(x1 - x0), MADV_DONTNEED);
-        };
-        for (const auto& [r0, r1] : merged) {
-            drop(cur, r0);
-            cur = std::max(cur, r1);
-        }
-        drop(cur, (e + pg - 1) / pg * pg);
+        drop_dead_dense_pages();
     } else if (dm.first && dm.second) {
         dq_info_.gpu_ranges = -1;
         dq_info_.gpu_bytes = dm.second;
@@ -894,6 +1078,7 @@ void NemoModel::register_regions() {
         // (Overlapping the arena's residency with the warm-up measured no better: the two
         // compete for the same driver/VM work.)
         join_dense_warm();
+        wait_restore();                 // restore spans written before the residency pass reads them
         residency_ = be_->make_resident();
     }
 }
@@ -902,7 +1087,10 @@ NemoModel::~NemoModel() {
     warm_stop_ = true;
     join_dense_warm();
     abort_pending();
-    if (arena_) arena_->wait_idle();
+    if (arena_) {
+        wait_restore();
+        arena_->wait_idle();
+    }
 }
 
 void NemoModel::sync_to(uint64_t t) {
@@ -1345,6 +1533,7 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
         const float eps = p_.norm_eps;
         const size_t N = size_t(n);
         join_dense_warm();              // first forward: the dense prefault is done (no-op after)
+        wait_restore();                 // warm-start spans landed before any MoE op reads them
         sync_all();                     // nothing queued may still use the workspace
         act_->reset();
         const bool cap = gdp_capture_;
