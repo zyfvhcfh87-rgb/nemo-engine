@@ -38,15 +38,26 @@
 //                                          kv_bytes, gdp_bytes, rss, footprint
 //   stats       info   main (/stats)       same totals as summary
 //   bench       info   main                prompt_tokens, tokens, id_lo (synthetic prompt spec)
-//   prefix      info   main (chat)         cached, common, action ("reset": cached prefix unusable)
+//   prefix      info   main (chat), serve  cached, common, action ("reset": cached prefix unusable;
+//                                          serve: "rollback" + to (path B), "cancelled_prefill",
+//                                          "reset" + trigger admin)
 //   reset       info   main (chat /reset)  -
 //   residency   info   main (exit)         dense/experts_resident_frac_{start,end} (mincore of the mmaps)
-//   arena_warm_save info main (warm-start) ok, trigger (exit|interval), path, entries, us, error
+//   arena_warm_save info main (warm-start) ok, trigger (exit|interval|unload), path, entries, us, error
+//   listening   info   serve               host, port, admin (token set), api_key (auth on)
+//   request     info   serve (per request) id, api, model, stream, prompt_tokens, cached_tokens, generated,
+//                                          reasoning_tokens, path (a|b|c|s), queue_ms, ttft_ms, prefill_ms,
+//                                          prefill_tok_s, decode_tok_s, total_ms, host_us, spliced,
+//                                          substituted, finish (stop|length|cancelled|error) [, error]
+//   unload      info   serve               ms (model + weight store teardown)
+//   shutdown    info   serve               trigger (signal|admin)
+//   (serve: per-step token events are debug; prompt text is never logged)
 //   load_phase  debug  main (startup timing) phase, at_ms (from load() start), ms (phase wall),
 //                                           teardown adds model_ms; emitted only with --log-level debug
 //   warn        warn   anywhere            msg, ctx{..}
 //   error       error  anywhere            msg, ctx{..}
 //   summary     info   main (exit)         status (ok|error|usage_error|interrupted), cmd, exit_code, ...
+//                                          (serve: exit_code 3 = port in use; a graceful stop is ok / 0)
 //
 // Levels: an event is written iff its level <= the configured level (error < warn < info
 // < debug < trace). warn and error are additionally mirrored to stderr (human readable).

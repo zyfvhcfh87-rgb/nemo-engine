@@ -1,0 +1,311 @@
+#include "server/session.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+namespace nemo {
+namespace server {
+
+namespace {
+std::atomic<std::atomic<int>*> g_active_cancel{nullptr};
+double ms_between(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+}  // namespace
+
+bool Session::stop_predicate() {
+    std::atomic<int>* c = g_active_cancel.load();
+    return (app::g_stop.load() > 0 || (c && c->load() != Job::kNone)) && std::strcmp(app::g_phase, "prefill") == 0;
+}
+
+std::string canon_ids(const NemoTokenizer& tok, const std::vector<int32_t>& ids) {
+    std::string s;
+    for (int32_t id : ids) {
+        if (id < 0 || uint32_t(id) >= tok.vocab_size()) {
+            s += "\xFF?" + std::to_string(id) + "\xFF";
+        } else if (tok.is_special(uint32_t(id))) {
+            s += "\xFF" + std::to_string(id) + "\xFF";
+        } else {
+            s += tok.token_bytes(uint32_t(id));
+        }
+    }
+    return s;
+}
+
+SpecialIds special_ids(const NemoTokenizer& tok) {
+    SpecialIds s;
+    uint32_t v = 0;
+    if (tok.special_id("[THINK]", &v)) s.think = int32_t(v);
+    if (tok.special_id("[/THINK]", &v)) s.end_think = int32_t(v);
+    s.eos = int32_t(tok.eos_id());
+    return s;
+}
+
+PromptBuild build_chat_prompt(const chat::ChatTemplate& tmpl, const NemoTokenizer& tok, const std::vector<chat::Message>& msgs,
+                              const std::string& effort, const std::string& json_schema, bool splice, const TurnRecord& rec) {
+    PromptBuild pb;
+    auto encode = [&](std::vector<chat::Message> m) {
+        chat::Request r;
+        r.messages = std::move(m);
+        r.reasoning_effort = effort;
+        r.json_schema = json_schema;
+        const chat::Encoded e = tmpl.encode(r, true);
+        return std::vector<int32_t>(e.ids.begin(), e.ids.end());
+    };
+    pb.ids = encode(msgs);   // also validates the request (throws std::invalid_argument)
+    if (!splice) return pb;
+    const int k = match_last_turn(msgs, effort, json_schema, rec);
+    if (k < 0) return pb;
+    std::vector<int32_t> head;
+    try {
+        head = encode(std::vector<chat::Message>(msgs.begin(), msgs.begin() + k));
+    } catch (const std::exception&) {
+        return pb;
+    }
+    std::vector<int32_t> out;
+    if (!splice_ids(head, pb.ids, rec, int32_t(tok.eos_id()), &out)) return pb;
+    pb.substituted = out != pb.ids;
+    pb.spliced = rec.has_think;
+    pb.ids.swap(out);
+    return pb;
+}
+
+// ---- Job ---------------------------------------------------------------------------
+void Job::push(OutputStream::Delta d) {
+    if (!spec.stream || d.empty()) return;
+    std::lock_guard<std::mutex> g(mu_);
+    bytes_ += d.reasoning.size() + d.content.size();
+    if (bytes_ > (size_t(1) << 20)) {   // the client stopped reading: give up on it
+        request_cancel(kOverflow);
+        return;
+    }
+    q_.push_back(std::move(d));
+    cv_.notify_all();
+}
+
+void Job::finish(JobResult r) {
+    std::lock_guard<std::mutex> g(mu_);
+    res_ = std::move(r);
+    done_ = true;
+    phase.store(kDone);
+    cv_.notify_all();
+}
+
+bool Job::done() const {
+    std::lock_guard<std::mutex> g(mu_);
+    return done_;
+}
+
+std::vector<OutputStream::Delta> Job::wait(int timeout_ms, bool* done) {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return !q_.empty() || done_; });
+    std::vector<OutputStream::Delta> out;
+    out.swap(q_);
+    bytes_ = 0;
+    *done = done_;
+    return out;
+}
+
+// ---- Session -----------------------------------------------------------------------
+TurnRecord Session::record() const {
+    std::lock_guard<std::mutex> g(rec_mu_);
+    return rec_;
+}
+
+void Session::clear_record() {
+    std::lock_guard<std::mutex> g(rec_mu_);
+    rec_ = TurnRecord{};
+}
+
+void Session::run(Job& job) {
+    app::Engine& E = E_;
+    const JobSpec& s = job.spec;
+    JobResult res;
+    const Clock::time_point t0 = Clock::now();
+    res.queue_ms = ms_between(s.t_received, t0);
+    auto done = [&](JobResult& r) {
+        r.total_ms = ms_between(s.t_received, Clock::now());
+        g_active_cancel.store(nullptr);
+        job.finish(std::move(r));
+    };
+    auto cancelled = [&](JobResult& r) {
+        r.ok = false;
+        r.cancelled = true;
+        r.cancel_reason = job.cancel.load();
+        r.error = r.cancel_reason == Job::kShutdown ? api_error(503, "server shutting down: generation cancelled", "cancelled")
+                  : r.cancel_reason == Job::kUnload ? api_error(503, "model unloaded: generation cancelled", "cancelled")
+                                                     : api_error(500, "generation cancelled", "cancelled", "", "server_error");
+    };
+    if (job.cancel.load() != Job::kNone) {
+        cancelled(res);
+        done(res);
+        return;
+    }
+    if (!E.m || !E.tok) {
+        res.error = api_error(503, "model not loaded", "model_not_loaded");
+        done(res);
+        return;
+    }
+    if (int64_t(s.prompt.size()) + kMaxDraft + 1 >= E.o.ctx) {   // ctx may have changed since admission
+        res.error = api_error(400, "prompt does not fit the loaded context window", "context_length_exceeded", "messages");
+        done(res);
+        return;
+    }
+    // max_tokens was clamped at admission; clamp again against the context actually loaded
+    const int64_t max_tokens = std::max<int64_t>(1, std::min<int64_t>(s.max_tokens, E.o.ctx - int64_t(s.prompt.size()) - (kMaxDraft + 1)));
+    const NemoTokenizer& tok = *E.tok;
+    const SpecialIds ids = special_ids(tok);
+    const int32_t V = int32_t(tok.vocab_size());
+    OutputStream os(s.api == Api::Chat ? OutputStream::Mode::Chat : OutputStream::Mode::Raw, ids,
+                    [&tok, V](int32_t id) { return id >= 0 && id < V ? tok.token_bytes(uint32_t(id)) : std::string(); },
+                    [&tok, V](int32_t id) { return id >= 0 && id < V && tok.is_control(uint32_t(id)); }, s.stop);
+    g_active_cancel.store(&job.cancel);
+    job.phase.store(Job::kPrefill);
+    job.prefill_pos.store(0);
+    app::Generator g(E);
+    g.set_sampling(s.sp, s.seed);
+    int32_t first = 0;
+    try {
+        first = g.start(s.prompt);
+    } catch (const diag::Interrupted&) {
+        if (job.cancel.load() == Job::kNone) job.request_cancel(Job::kShutdown);   // SIGTERM / SIGINT
+        // KV holds the forwarded prefix of the prompt: keep it reusable.
+        const int64_t p = E.m ? E.m->pos(0) : 0;
+        if (E.spec == "off" && p >= 0 && size_t(p) <= s.prompt.size())
+            E.cached.assign(s.prompt.begin(), s.prompt.begin() + std::ptrdiff_t(p));
+        else
+            E.reset_cache();
+        E.log.emit(diag::Level::Info, "prefix", diag::Json().i64("cached", int64_t(E.cached.size())).str("action", "cancelled_prefill"));
+        cancelled(res);
+        done(res);
+        return;
+    } catch (const std::exception& e) {
+        E.log.error(std::string("generation failed in prefill: ") + e.what(), diag::Json().str("id", s.id));
+        try {
+            E.reset_cache();
+        } catch (...) {
+        }
+        res.error = api_error(500, std::string("generation failed: ") + e.what(), "server_error");
+        done(res);
+        return;
+    }
+    const Clock::time_point t_first = Clock::now();
+    res.path = g.last_path();
+    res.prefill_ms = g.last_prefill_us() / 1e3;
+    const size_t reuse = g.last_reuse();
+    res.prefill_tok_s = g.last_prefill_us() > 0 ? double(s.prompt.size() - reuse) / (g.last_prefill_us() / 1e6) : 0.0;
+    res.ttft_ms = ms_between(s.t_received, t_first);
+    job.cached.store(int64_t(reuse));
+    job.prefill_pos.store(int64_t(s.prompt.size()));
+    job.phase.store(Job::kGenerating);
+    std::vector<int32_t> gen;
+    std::string finish;
+    double host_us = 0;
+    auto handle = [&](int32_t id) -> bool {
+        if (id == ids.eos) {
+            finish = "stop";
+            return true;
+        }
+        gen.push_back(id);
+        if (os.feed(id)) {
+            finish = "stop";
+            return true;
+        }
+        if (int64_t(gen.size()) >= max_tokens) {
+            finish = "length";
+            return true;
+        }
+        return false;
+    };
+    auto flush_step = [&]() {
+        OutputStream::Delta d = os.take();
+        if (!d.empty()) job.push(std::move(d));
+        job.generated.store(int64_t(gen.size()));
+    };
+    Clock::time_point th = Clock::now();
+    bool stop = handle(first);
+    flush_step();
+    host_us += std::chrono::duration<double, std::micro>(Clock::now() - th).count();
+    bool was_cancelled = false;
+    std::string step_error;
+    while (!stop) {
+        if (job.cancel.load() != Job::kNone || app::g_stop.load() > 0) {
+            if (job.cancel.load() == Job::kNone) job.request_cancel(Job::kShutdown);
+            was_cancelled = true;
+            break;
+        }
+        std::vector<int32_t> out;
+        try {
+            out = g.step();
+        } catch (const std::exception& e) {
+            step_error = e.what();
+            break;
+        }
+        th = Clock::now();
+        for (int32_t id : out)
+            if (handle(id)) {
+                stop = true;
+                break;
+            }
+        flush_step();
+        const double dec_s = ms_between(t_first, Clock::now()) / 1e3;
+        if (dec_s > 0) job.tok_s_milli.store(int64_t(1000.0 * double(gen.size() > 1 ? gen.size() - 1 : 0) / dec_s));
+        host_us += std::chrono::duration<double, std::micro>(Clock::now() - th).count();
+    }
+    th = Clock::now();
+    os.finish();
+    flush_step();
+    host_us += std::chrono::duration<double, std::micro>(Clock::now() - th).count();
+    const Clock::time_point t_end = Clock::now();
+    res.decode_ms = ms_between(t_first, t_end);
+    res.decode_tok_s = res.decode_ms > 0 && gen.size() > 1 ? double(gen.size() - 1) / (res.decode_ms / 1e3) : 0.0;
+    res.host_us = host_us;
+    res.content = os.content();
+    res.reasoning = os.reasoning();
+    res.usage.prompt = int64_t(s.prompt.size());
+    res.usage.cached = int64_t(reuse);
+    res.usage.completion = int64_t(gen.size());
+    res.usage.reasoning = os.reasoning_tokens();
+    E.st.turns += 1;
+    E.st.generated += int64_t(gen.size());
+    if (!step_error.empty()) {
+        E.log.error("generation failed in decode: " + step_error, diag::Json().str("id", s.id).i64("generated", int64_t(gen.size())));
+        try {
+            E.reset_cache();
+        } catch (...) {
+        }
+        res.error = api_error(500, "generation failed: " + step_error, "server_error");
+        res.gen = std::move(gen);
+        done(res);
+        return;
+    }
+    if (was_cancelled) {
+        cancelled(res);
+        res.gen = std::move(gen);
+        done(res);
+        return;
+    }
+    res.ok = true;
+    res.finish = finish.empty() ? "length" : finish;
+    // Remember the turn for the reasoning splice -- not after a stop-string cut: the sampled ids
+    // then carry text the client never received.
+    if (s.record_turn && !os.stopped()) {
+        TurnRecord r;
+        r.valid = true;
+        r.msgs = s.msgs;
+        r.effort = s.effort;
+        r.json_schema = s.json_schema;
+        r.prompt = s.prompt;
+        r.gen = gen;
+        r.has_think = std::find(gen.begin(), gen.end(), ids.think) != gen.end();
+        r.reasoning = os.reasoning();
+        r.content = os.content();
+        std::lock_guard<std::mutex> lk(rec_mu_);
+        rec_ = std::move(r);
+    } else if (s.record_turn) {
+        clear_record();
+    }
+    res.gen = std::move(gen);
+    done(res);
+}
+
+}  // namespace server
+}  // namespace nemo

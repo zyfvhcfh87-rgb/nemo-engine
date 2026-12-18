@@ -176,7 +176,7 @@ void EventLog::emit_impl(Level l, const char* ev, const Json& fields, const std:
             line += fields.body();
         }
         line += '}';
-        if (to_sink) sink_(l, ev, line);
+        if (to_sink && sink_) sink_(l, ev, line);   // re-checked under the lock
         if (f_ && enabled(l)) {
             line += '\n';
             // Buffered in memory: no disk write happens inside a timed layer/kernel. The driver
