@@ -678,6 +678,19 @@ static void test_sampler_distributions() {
         CHECK(throws<std::invalid_argument>([&] { sampler_probs(l.data(), 2, def, out); }));
         l = {0.f, 0.f};
         CHECK(throws<std::invalid_argument>([&] { sampler_probs(l.data(), 2, SamplerParams{1.f, 0.f, 0.f}, out); }));
+        // the same checks inside the vectorized blocks (V = 100: 6 blocks of 16 + a 4-tail)
+        std::vector<float> wide(100), wout(100);
+        for (int pos : {37, 98}) {
+            for (float bad : {NAN, INFINITY}) {
+                std::fill(wide.begin(), wide.end(), 0.5f);
+                wide[size_t(pos)] = bad;
+                CHECK(throws<std::invalid_argument>([&] { sampler_probs(wide.data(), 100, def, wout.data()); }));
+            }
+        }
+        std::fill(wide.begin(), wide.end(), -INFINITY);
+        CHECK(throws<std::invalid_argument>([&] { sampler_probs(wide.data(), 100, def, wout.data()); }));
+        wide[99] = -3.f;   // the only finite logit, in the tail
+        CHECK(sampler_probs(wide.data(), 100, def, wout.data()) == 1 && wout[99] == 1.f);
         float z[2] = {0.f, 0.f};
         CHECK(throws<std::invalid_argument>([&] { sample_from_probs(z, 2, 0.5); }));
     }
@@ -767,6 +780,26 @@ static void test_sampler_fastpath() {
         cases.push_back({l, "V=262144 gaussian+spikes+ties+bans"});
         std::vector<float> flat(262144, 0.25f);
         cases.push_back({flat, "V=262144 all equal"});
+        // experts-gap round (NEON argmax + float min_p pre-cut): V not a multiple of 16 with
+        // the max in the scalar tail; a -0 / +0 tie at the top; logits packed around the
+        // default min_p cut at a large |max| (pre-cut margin vs the exact double test).
+        std::vector<float> tail(262147);
+        for (auto& x : tail) x = float(3.0 * gauss());
+        tail[262146] = 30.f;
+        tail[5] = 30.f - 0.5f;
+        cases.push_back({tail, "V=262147 max in the tail"});
+        std::vector<float> zeros(4099);
+        for (auto& x : zeros) x = float(-1.0 - std::fabs(gauss()));
+        zeros[17] = -0.f;
+        zeros[40] = 0.f;
+        zeros[4098] = -0.f;
+        cases.push_back({zeros, "V=4099 -0/+0 tie at the top"});
+        std::vector<float> cut(70001);
+        const double mxc = 1000.0;
+        for (size_t k = 0; k < cut.size(); ++k)
+            cut[k] = float(mxc + std::log(0.005) + (double(int(k % 401)) - 200.0) * 1e-6 + (k % 7 == 0 ? -3.0 * std::fabs(gauss()) : 0.0));
+        cut[12345] = float(mxc);
+        cases.push_back({cut, "V=70001 logits packed at the min_p cut, max 1000"});
     }
     for (int c = 0; c < 60; ++c) {   // small V, including exact min_p boundaries
         const int V = 2 + int(g.next() % 300);

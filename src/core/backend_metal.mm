@@ -37,15 +37,21 @@
 //     with a start/end-of-encoder timestamp sample (stage-boundary counters; Apple GPUs
 //     cannot sample at dispatch boundaries), resolved when its command buffer completes.
 //     Costs one encoder switch per op; off by default.
+//   command-buffer trace (env NEMO_CB_TRACE=<csv>, experts-gap round): per committed command
+//     buffer its op / dispatch / expert-call counts, host commit + completion-seen time and
+//     GPUStartTime / GPUEndTime, written at teardown (tools/cb_trace.py summarizes). No encoder
+//     changes: measures the decode timeline as it runs with kernel events off.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <mach/mach_time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -126,6 +132,10 @@ public:
             q_ = [dev_ newCommandQueue];
             page_ = size_t(getpagesize());
             calibrate(true);
+            if (const char* tp = std::getenv("NEMO_CB_TRACE"); tp && *tp) {
+                trace_ = true;
+                trace_path_ = tp;
+            }
             std::string root = o.source_root;
             if (root.empty()) root = NEMO_SOURCE_ROOT;
             if (root.empty()) {
@@ -166,6 +176,7 @@ public:
         } catch (...) {
             // a failed command buffer at teardown: nothing left to report to
         }
+        dump_cb_trace();
     }
 
     BackendKind kind() const override { return BackendKind::Metal; }
@@ -248,7 +259,18 @@ public:
         end_encoder();
         [cb_ commit];
         ++stats_.command_buffers;
-        inflight_.push_back(Inflight{++issued_, cb_, sb_, std::move(sb_seqs_)});
+        CbTrace tr{};
+        if (trace_) {
+            tr.commit_s = host_seconds();
+            tr.ops = uint32_t(stats_.ops - cb_ops0_);
+            tr.dispatches = uint32_t(stats_.dispatches - cb_disp0_);
+            tr.expert_calls = cb_expert_calls_;
+            tr.experts_ops = cb_experts_ops_;
+        }
+        cb_ops0_ = stats_.ops;
+        cb_disp0_ = stats_.dispatches;
+        cb_expert_calls_ = cb_experts_ops_ = 0;
+        inflight_.push_back(Inflight{++issued_, cb_, sb_, std::move(sb_seqs_), tr});
         cb_ = nil;
         sb_ = nil;
         sb_seqs_.clear();
@@ -264,6 +286,13 @@ public:
                 [f.cb waitUntilCompleted];
                 if (f.cb.status != MTLCommandBufferStatusCompleted) fail("command buffer failed", f.cb.error);
                 if (f.sb) collect_times(f);
+                if (trace_) {
+                    f.tr.ticket = f.ticket;
+                    f.tr.gpu_start_s = f.cb.GPUStartTime;
+                    f.tr.gpu_end_s = f.cb.GPUEndTime;
+                    f.tr.done_s = host_seconds();
+                    cb_trace_.push_back(f.tr);
+                }
             }
         }
         if (inflight_.empty() && !cb_) {      // nothing references the staging memory any more
@@ -646,6 +675,8 @@ public:
         ++seq_;
         if (n_calls <= 0) return;
         if (s.latent % 32 || s.hidden % 32) fail("MXFP4 expert dims must be multiples of 32");
+        ++cb_experts_ops_;
+        cb_expert_calls_ += uint32_t(n_calls);
         const size_t L = size_t(s.latent), H = size_t(s.hidden), NC = size_t(n_calls);
         Call c(*this);
         struct Bound { Arg w1, w1s, w2, w2s, x, y; };
@@ -883,12 +914,38 @@ public:
 private:
     struct Region { uintptr_t base; size_t len; id<MTLBuffer> buf; NSUInteger off = 0; bool resident = false; };
     struct Arg { id<MTLBuffer> buf; NSUInteger off; };
+    // NEMO_CB_TRACE=<file>: one row per committed command buffer (host commit / completion time,
+    // GPU start / end time, all in the mach host clock's seconds), written at teardown.
+    struct CbTrace {
+        uint64_t ticket = 0;
+        uint32_t ops = 0, dispatches = 0, expert_calls = 0, experts_ops = 0;
+        double commit_s = 0, gpu_start_s = 0, gpu_end_s = 0, done_s = 0;
+    };
     struct Inflight {
         uint64_t ticket;
         id<MTLCommandBuffer> cb;
         id<MTLCounterSampleBuffer> sb;
         std::vector<uint64_t> seqs;   // op seq of sample pair i
+        CbTrace tr;
     };
+    static double host_seconds() {
+        static const double k = [] {
+            mach_timebase_info_data_t tb{};
+            mach_timebase_info(&tb);
+            return double(tb.numer) / double(tb.denom) * 1e-9;
+        }();
+        return double(mach_absolute_time()) * k;
+    }
+    void dump_cb_trace() {
+        if (!trace_ || cb_trace_.empty()) return;
+        FILE* f = std::fopen(trace_path_.c_str(), "w");
+        if (!f) return;
+        std::fprintf(f, "ticket,ops,dispatches,experts_ops,expert_calls,commit_s,gpu_start_s,gpu_end_s,done_s\n");
+        for (const CbTrace& r : cb_trace_)
+            std::fprintf(f, "%llu,%u,%u,%u,%u,%.9f,%.9f,%.9f,%.9f\n", (unsigned long long)r.ticket, r.ops, r.dispatches,
+                         r.experts_ops, r.expert_calls, r.commit_s, r.gpu_start_s, r.gpu_end_s, r.done_s);
+        std::fclose(f);
+    }
 
     // One op: arguments (bound in place, from a const snapshot, or staged), then encode into
     // the open command buffer. Flushes when synchronous or when an output was staged.
@@ -1169,6 +1226,12 @@ private:
     std::vector<uint64_t> sb_seqs_;
     std::vector<id<MTLCounterSampleBuffer>> sb_pool_;
     std::vector<OpTime> times_;
+    // command-buffer trace (NEMO_CB_TRACE)
+    bool trace_ = false;
+    std::string trace_path_;
+    std::vector<CbTrace> cb_trace_;
+    uint64_t cb_ops0_ = 0, cb_disp0_ = 0;
+    uint32_t cb_expert_calls_ = 0, cb_experts_ops_ = 0;
     MTLTimestamp cal_gpu0_ = 0;
     std::chrono::steady_clock::time_point cal_at_{}, cal_t0_{};
     double ns_per_tick_ = 1.0;

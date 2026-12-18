@@ -5,6 +5,10 @@
 #include <numeric>
 #include <stdexcept>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 namespace nemo {
 
 // ---- Rng ----------------------------------------------------------------------------
@@ -41,6 +45,60 @@ double Rng::uniform() { return double(next() >> 11) * 0x1.0p-53; }
 // ---- distribution -------------------------------------------------------------------
 
 namespace {
+// The scalar scan `if (l > mx) { mx = l; arg = i; }` (strict: the lowest id wins ties, -0 and
+// +0 tie) with its input checks: throws on a NaN / +inf logit, or when every logit is -inf.
+// Returns arg; the caller takes mx = logits[arg] (== the scan's mx, bit for bit).
+// NEON (experts-gap round: the sampler runs between decode steps while the GPU idles, and
+// the dependent scalar compare chain cost ~0.28 ms at V = 262144): a NaN-propagating vector
+// max (FMAX / FMAXV) over the row, then the first index comparing equal to it.
+int argmax_checked(const float* l, int V) {
+    float mx = -INFINITY;
+    bool bad = false;
+    int i = 0;
+#if defined(__ARM_NEON)
+    {
+        float32x4_t m0 = vdupq_n_f32(-INFINITY), m1 = m0, m2 = m0, m3 = m0;
+        for (; i + 16 <= V; i += 16) {
+            m0 = vmaxq_f32(m0, vld1q_f32(l + i));
+            m1 = vmaxq_f32(m1, vld1q_f32(l + i + 4));
+            m2 = vmaxq_f32(m2, vld1q_f32(l + i + 8));
+            m3 = vmaxq_f32(m3, vld1q_f32(l + i + 12));
+        }
+        mx = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));   // NaN if any lane saw one
+        bad = std::isnan(mx);
+    }
+#endif
+    for (; i < V; ++i) {
+        const float x = l[i];
+        if (std::isnan(x)) bad = true;
+        else if (x > mx) mx = x;
+    }
+    if (bad || mx == INFINITY) throw std::invalid_argument("sampler_probs: NaN/+inf logit");
+    if (mx == -INFINITY) throw std::invalid_argument("sampler_probs: all logits are -inf");
+    int j = 0;
+#if defined(__ARM_NEON)
+    const float32x4_t t = vdupq_n_f32(mx);
+    for (; j + 4 <= V; j += 4)
+        if (vmaxvq_u32(vceqq_f32(vld1q_f32(l + j), t))) break;
+#endif
+    for (; j < V; ++j)
+        if (l[j] == mx) return j;
+    throw std::logic_error("sampler_probs: max not found");   // unreachable
+}
+
+// Float threshold for the min_p pre-cut below: every logit l < it has
+// z = (l - mx) / T < zcut by a margin (1e-6 relative + 1e-30 absolute, rounded down to a float)
+// far above the rounding of the exact double test, so skipping it changes nothing.
+// -inf: no pre-cut (min_p off, or a threshold out of float range).
+float precut_threshold(float mx, double zcut, double invT) {
+    if (!(zcut > -INFINITY) || !(invT > 0.0)) return -INFINITY;
+    const double span = zcut / invT;   // ~ zcut * T (<= 0)
+    const double b = double(mx) + span - 1e-6 * (std::fabs(double(mx)) + std::fabs(span)) - 1e-30;
+    if (!(b > -double(INFINITY)) || b < -3.0e38) return -INFINITY;
+    float f = float(b);
+    if (double(f) > b) f = std::nextafter(f, -INFINITY);
+    return f;
+}
 // sampler_probs + the ascending ids of every token that may be nonzero (a superset of the
 // nonzero probs: top_p-cut and denormal-rounded ids stay listed with probs 0).
 int probs_impl(const float* logits, int V, const SamplerParams& p, float* probs, std::vector<double>* scratch,
@@ -49,14 +107,8 @@ int probs_impl(const float* logits, int V, const SamplerParams& p, float* probs,
     if (!(p.temperature >= 0.f) || !(p.top_p > 0.f && p.top_p <= 1.f) || !(p.min_p <= 1.f))
         throw std::invalid_argument("sampler_probs: bad params");
 
-    int arg = -1;
-    float mx = -INFINITY;
-    for (int i = 0; i < V; ++i) {
-        float l = logits[i];
-        if (std::isnan(l) || l == INFINITY) throw std::invalid_argument("sampler_probs: NaN/+inf logit");
-        if (l > mx) { mx = l; arg = i; }  // strict: lowest id wins ties
-    }
-    if (arg < 0) throw std::invalid_argument("sampler_probs: all logits are -inf");
+    const int arg = argmax_checked(logits, V);   // strict: lowest id wins ties
+    const float mx = logits[arg];
 
     if (p.temperature == 0.f) {
         std::fill(probs, probs + V, 0.f);
@@ -85,15 +137,30 @@ int probs_impl(const float* logits, int V, const SamplerParams& p, float* probs,
     const double zcut = thr > 0.0 ? std::log(thr) - 1e-9 : -INFINITY;
     kept_ids.clear();
     double kept = 0.0;
-    for (int i = 0; i < V; ++i) {
+    auto visit = [&](int i) {
         const double z = (double(logits[i]) - double(mx)) * invT;
-        if (!(z >= zcut)) continue;                              // certainly below min_p (or -inf)
+        if (!(z >= zcut)) return;                                // certainly below min_p (or -inf)
         const double x = std::exp(z);
-        if (x <= 0.0 || x < thr) continue;
+        if (x <= 0.0 || x < thr) return;
         e[size_t(i)] = x;
         kept += x;
         kept_ids.push_back(i);
+    };
+    int i0 = 0;
+#if defined(__ARM_NEON)
+    // Blocks of 16 with no logit at or above the float pre-cut hold nothing the exact test
+    // keeps (precut_threshold); the others are visited in full, in ascending id order.
+    if (const float pc = precut_threshold(mx, zcut, invT); pc > -INFINITY) {
+        const float32x4_t tv = vdupq_n_f32(pc);
+        for (; i0 + 16 <= V; i0 += 16) {
+            const uint32x4_t c = vorrq_u32(vorrq_u32(vcgeq_f32(vld1q_f32(logits + i0), tv), vcgeq_f32(vld1q_f32(logits + i0 + 4), tv)),
+                                           vorrq_u32(vcgeq_f32(vld1q_f32(logits + i0 + 8), tv), vcgeq_f32(vld1q_f32(logits + i0 + 12), tv)));
+            if (!vmaxvq_u32(c)) continue;
+            for (int i = i0; i < i0 + 16; ++i) visit(i);
+        }
     }
+#endif
+    for (int i = i0; i < V; ++i) visit(i);
     int n_kept = int(kept_ids.size());
 
     if (p.top_p < 1.f && n_kept > 1) {
