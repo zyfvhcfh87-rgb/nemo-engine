@@ -85,6 +85,14 @@ struct BackendOptions {
     // (plain decode gets the faster kernel too -- same bits); 0 = off.
     int sw_dense_min = 2;
     static constexpr int kSwDenseMaxN = 8;
+    // Metal: int8 / wide-FP8 projections of n >= mma_dense_min tokens (prefill chunks) run on the
+    // GPU tensor units (kernels/backend/mma_kernels.metal, prefill-mma round): 64-token x 64-row
+    // tiles, X rounded to fp16, W dequantized to fp16 (int8) / bf16 (fp8, exact), f32 accumulate.
+    // One weight read per 64 tokens instead of per 8. Not bitwise the per-token kernels (~3e-4
+    // rel-L2 per projection); a token's result does not depend on the other tokens of its chunk.
+    // 0 = off (every n uses the kernels above). Needs Metal 4 (MetalPerformancePrimitives);
+    // without it the backend silently keeps the kernels above.
+    int mma_dense_min = 16;
 };
 
 // Projected GDP inputs of n tokens (see layouts above).
@@ -185,6 +193,9 @@ public:
     // smallest token count that uses them (0 = off). Default: no such kernels.
     virtual int sw_dense_min() const { return 0; }
     virtual void set_sw_dense_min(int /*n*/) {}
+    // Metal tensor-unit prefill projections (BackendOptions::mma_dense_min): the threshold in
+    // effect, 0 when the route is off or unavailable (no Metal 4 / MetalPerformancePrimitives).
+    virtual int mma_dense_min() const { return 0; }
 };
 
 std::unique_ptr<Backend> make_cpu_backend();

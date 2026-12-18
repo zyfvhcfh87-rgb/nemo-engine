@@ -11,6 +11,9 @@
 //                                       int8 / fp8 dense projections), ffn_act
 //   kernels/backend/glue_kernels.metal  wide_read_norm, wide_write, rmsnorm_rows, layer_norm_rows,
 //                                       vec_add, moe_combine
+//   kernels/backend/mma_kernels.metal   dense_mma_{i8,fp8}, dense_mma_reduce{,4} (prefill projections
+//                                       on the tensor units; Metal 4 language, optional: compiled
+//                                       only when the device supports it, else never routed to)
 //
 // Memory (unified): register_region() wraps page-aligned host regions (weight mmap, KV /
 // indexer planes, GDP state store, expert arena, the model's workspace + load-time FP8
@@ -82,6 +85,10 @@ struct CallXY { uint64_t x, y; };
 constexpr uint32_t kGroupTile = 8;                     // == MXFP4_GROUP_TILE
 constexpr uint32_t kBatchRows = 2;                     // == MXFP4_BATCH_ROWS (wide batched kernel rows/simdgroup)
 constexpr uint32_t kDenseTile = 8;                     // == backend_kernels.metal DENSE_TILE
+struct MmaParams { uint32_t rows, cols, n, s_rows, s_cols, klen; };   // == mma_kernels.metal
+struct MmaReduceParams { uint32_t count, splits; };
+constexpr uint32_t kMmaTM = 64, kMmaTN = 64, kMmaK = 32;   // == MMA_TM / MMA_TN / MMA_KC
+constexpr uint32_t kMmaMaxSplit = 8;
 constexpr uint32_t kMaxS = 16;   // == glue_kernels.metal MAXS
 struct ReadNormParams { uint32_t S, D; float eps; float coef[kMaxS]; };
 struct WriteParams { uint32_t S, D, n; float w[kMaxS]; float r[kMaxS]; };
@@ -136,6 +143,7 @@ public:
                   "dense_matmul_fp8_sw4r2"});
             load(root + "/kernels/backend/glue_kernels.metal",
                  {"wide_read_norm", "wide_write", "rmsnorm_rows", "layer_norm_rows", "vec_add", "moe_combine", "vec_copy16"});
+            if (opt_.mma_dense_min > 0) mma_ok_ = load_mma(root + "/kernels/backend/mma_kernels.metal");
             if ([dev_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
                 for (id<MTLCounterSet> cs in dev_.counterSets)
                     if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) ts_set_ = cs;
@@ -296,6 +304,13 @@ public:
         // The wide kernels' TB = 8 pass is bitwise their TB = 1 pass (test_metal_equiv), so
         // chunked prefill == token-by-token holds on every route.
         const bool al16 = w.off % 16 == 0 && x.off % 16 == 0;
+        // Prefill-sized n (>= mma_dense_min): tensor-unit tiles (mma_kernels.metal), int8 and
+        // wide FP8 only (BF16 -- the router gates -- keeps the exact f32 path below).
+        if (mma_ok_ && opt_.mma_dense_min > 0 && n >= opt_.mma_dense_min && (i8 || (f8 && W.wide)) && al16 &&
+            W.cols % int(kMmaK) == 0 && (W.cols / W.s_cols) % 16 == 0) {
+            mma_matmul(c, i8, w, sc, x, y, p);
+            return;
+        }
         const bool wide = (i8 && al16) ||
                           (W.wide && f8 && W.cols % 16 == 0 && (W.cols / W.s_cols) % 16 == 0 && al16) ||
                           (W.wide && W.dt == ref::WDType::BF16 && W.cols % 4 == 0 && w.off % 8 == 0 && x.off % 16 == 0);
@@ -664,6 +679,7 @@ public:
     }
     int sw_dense_min() const override { return opt_.sw_dense_min; }
     void set_sw_dense_min(int n) override { opt_.sw_dense_min = std::max(0, n); }
+    int mma_dense_min() const override { return mma_ok_ ? opt_.mma_dense_min : 0; }
 
 private:
     struct Region { uintptr_t base; size_t len; id<MTLBuffer> buf; NSUInteger off = 0; bool resident = false; };
@@ -719,6 +735,62 @@ private:
         MetalBackend& b_;
         std::vector<Back> backs_;
     };
+
+    // Tensor-unit projection (mma_kernels.metal): one 64 x 64 output tile per threadgroup.
+    // Split K when the row tiles alone would leave the GPU idle (fewer than 128 threadgroups,
+    // e.g. 3072 rows = 48 tiles): partial planes in scratch + an in-order reduce. The split
+    // depends on the weight shape only, never on n, so a token's result is independent of how
+    // many tokens share its call (chunk-size invariance within this route).
+    void mma_matmul(Call& c, bool i8, const Arg& w, const Arg& sc, const Arg& x, const Arg& y, const DenseParams& p) {
+        const uint32_t tiles = (p.rows + kMmaTN - 1) / kMmaTN;
+        uint32_t splits = 1;
+        while (splits < kMmaMaxSplit && tiles * splits < 128 && (p.cols / (2 * splits)) % kMmaK == 0 &&
+               p.cols / (2 * splits) >= 2 * kMmaK)
+            splits *= 2;
+        const MmaParams mp{p.rows, p.cols, p.n, p.s_rows, p.s_cols, p.cols / splits};
+        const MTLSize grid = MTLSizeMake(tiles, (p.n + kMmaTM - 1) / kMmaTM, splits);
+        const char* k = i8 ? "dense_mma_i8" : "dense_mma_fp8";
+        if (splits == 1) {
+            c.run([&](id<MTLComputeCommandEncoder> e) { dispatch(e, k, {w, sc, x, y}, &mp, sizeof mp, grid, MTLSizeMake(128, 1, 1)); });
+            return;
+        }
+        const size_t count = size_t(p.n) * size_t(p.rows);
+        const Arg part = c.scratch(count * splits * 4);
+        const bool v4 = count % 4 == 0 && y.off % 16 == 0 && part.off % 16 == 0;
+        const MmaReduceParams rp{u32(int64_t(v4 ? count / 4 : count)), splits};
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            dispatch(e, k, {w, sc, x, part}, &mp, sizeof mp, grid, MTLSizeMake(128, 1, 1));
+            dispatch(e, v4 ? "dense_mma_reduce4" : "dense_mma_reduce", {part, y}, &rp, sizeof rp,
+                     MTLSizeMake((rp.count + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
+        });
+    }
+
+    // Compiles the optional tensor-unit kernels (Metal 4 language). Any failure -- no Metal 4
+    // device, an SDK / OS without MetalPerformancePrimitives -- leaves the route off.
+    bool load_mma(const std::string& path) {
+        if (@available(macOS 26.0, *)) {
+            if (![dev_ supportsFamily:MTLGPUFamilyMetal4]) return false;
+            NSError* err = nil;
+            NSString* src = [NSString stringWithContentsOfFile:@(path.c_str()) encoding:NSUTF8StringEncoding error:&err];
+            if (!src) return false;
+            MTLCompileOptions* opts = [MTLCompileOptions new];
+            opts.mathMode = MTLMathModeSafe;
+            opts.languageVersion = MTLLanguageVersion4_0;
+            id<MTLLibrary> lib = [dev_ newLibraryWithSource:src options:opts error:&err];
+            if (!lib) return false;
+            std::unordered_map<std::string, id<MTLComputePipelineState>> ps;
+            for (const char* k : {"dense_mma_i8", "dense_mma_fp8", "dense_mma_reduce4", "dense_mma_reduce"}) {
+                id<MTLFunction> fn = [lib newFunctionWithName:@(k)];
+                if (!fn) return false;
+                id<MTLComputePipelineState> s = [dev_ newComputePipelineStateWithFunction:fn error:&err];
+                if (!s || s.threadExecutionWidth != 32 || s.maxTotalThreadsPerThreadgroup < 256) return false;
+                ps[k] = s;
+            }
+            for (auto& kv : ps) pso_[kv.first] = kv.second;
+            return true;
+        }
+        return false;
+    }
 
     static bool resolve_in(const std::map<uintptr_t, Region>& m, const void* p, size_t bytes, Arg& a) {
         const uintptr_t u = reinterpret_cast<uintptr_t>(p);
@@ -863,6 +935,7 @@ private:
     static constexpr NSUInteger kSamples = 4096;   // timestamps per sample buffer (2 per op)
 
     BackendOptions opt_;
+    bool mma_ok_ = false;   // mma_kernels.metal compiled (Metal 4 device + MetalPerformancePrimitives)
     id<MTLDevice> dev_ = nil;
     id<MTLCommandQueue> q_ = nil;
     size_t page_ = 16384;

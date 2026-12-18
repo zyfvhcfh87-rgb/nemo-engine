@@ -123,6 +123,7 @@ public:
     void copy(void* dst, const void* src, size_t bytes) override;
     int sw_dense_min() const override { return in_->sw_dense_min(); }
     void set_sw_dense_min(int n) override { in_->set_sw_dense_min(n); }
+    int mma_dense_min() const override { return in_->mma_dense_min(); }
 
 private:
     struct Meta {

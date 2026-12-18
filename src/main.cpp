@@ -99,6 +99,7 @@ struct Opts {
     bool expert_waves = true, grouped_experts = true, tile_dense = true;   // prefill expert-union batching (ablation switches)
     std::string sw_dense = "multi";       // metal: shuffle-wide dense kernels (bitwise the per-token kernel; REPORT-spec-decode.md)
                                           // multi = forwards of 2..8 tokens (speculative verify) | all = also n = 1 decode | off
+    int mma_dense = 16;                   // metal: tensor-unit int8/fp8 projections for forwards of >= N tokens (0 = off)
     int warm_threads = 8;                 // dense.bin prefault threads at load (0 = off)
     bool resident_at_load = true;         // metal: make the registered regions resident at load
     std::string lm_head = "int8";         // int8 (quantized at load; default since the lm-head round, REPORT-lmhead.md:
@@ -167,6 +168,8 @@ const char* kUsage =
     "  --tiled-dense on|off       metal: dense projections read each weight once per 8 tokens (default on)\n"
     "  --sw-dense off|multi|all   metal: shuffle-wide bf16/fp8 projections, bitwise the per-token kernel, ~flat cost\n"
     "                             for 1..4 tokens; multi = 2..8-token forwards (verify; default), all = also decode\n"
+    "  --mma-dense N|off          metal: int8/fp8 projections of forwards of >= N tokens (prefill chunks) on the\n"
+    "                             GPU tensor units, 64-token tiles, fp16 inputs / f32 accumulate (default 16)\n"
     "  --lm-head int8|bf16        lm-head readout weights (default int8: per-128-column scales, quantized\n"
     "                             at load, ~half the readout time, logits ~1e-2 rel-L2 off; bf16 = exact)\n"
     "  --lm-head-check            with --lm-head int8: also run the bf16 head each step; report logit\n"
@@ -271,6 +274,10 @@ void parse_args(int argc, char** argv, Opts& o) {
             else if (a == "--grouped-experts") o.grouped_experts = on_off(a, val());
             else if (a == "--tiled-dense") o.tile_dense = on_off(a, val());
             else if (a == "--sw-dense") o.sw_dense = val();
+            else if (a == "--mma-dense") {
+                const std::string v = val();
+                o.mma_dense = v == "off" ? 0 : int(to_i64(a, v));
+            }
             else if (a == "--lm-head") o.lm_head = val();
             else if (a == "--lm-head-check") o.lm_head_check = true;
             else if (a == "--dense") o.dense = val();
@@ -327,6 +334,7 @@ void parse_args(int argc, char** argv, Opts& o) {
     if (o.mtp2_thresh < 0.f || o.mtp2_q2_thresh < 0.f) throw UsageError("--mtp2-thresh / --mtp2-q2-thresh must be >= 0");
     if (o.lm_head != "bf16" && o.lm_head != "int8") throw UsageError("--lm-head must be bf16 or int8");
     if (o.sw_dense != "off" && o.sw_dense != "multi" && o.sw_dense != "all") throw UsageError("--sw-dense must be off, multi or all");
+    if (o.mma_dense < 0) throw UsageError("--mma-dense must be off or a token count >= 1");
     if (o.lm_head_check && o.lm_head != "int8") throw UsageError("--lm-head-check needs --lm-head int8");
     if (o.dense != "bf16" && o.dense != "int8") throw UsageError("--dense must be bf16 or int8");
     if (o.dense_check && o.dense != "int8") throw UsageError("--dense-check needs --dense int8");
@@ -757,6 +765,7 @@ void load(Engine& E) {
     cfg.backend_opts.group_experts = o.grouped_experts;
     cfg.backend_opts.tile_dense = o.tile_dense;
     cfg.backend_opts.sw_dense_min = o.sw_dense == "off" ? 0 : o.sw_dense == "all" ? 1 : 2;
+    cfg.backend_opts.mma_dense_min = o.mma_dense;
     cfg.lm_head = lm_head_of(o.lm_head);
     cfg.lm_head_check = o.lm_head_check;
     cfg.dense_quant = dense_quant_of(o.dense);
@@ -854,7 +863,7 @@ void load(Engine& E) {
             .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).i64("prefetch_depth", o.prefetch_depth).i64("prefetch_width", o.prefetch_width)
             .b("demand_request", o.demand_request).b("demote_unused_prefetch", o.demote_unused).b("reader_nocache", o.io_nocache)
             .b("expert_waves", o.expert_waves).b("grouped_experts", o.grouped_experts).b("tiled_dense", o.tile_dense)
-            .str("sw_dense", o.sw_dense)
+            .str("sw_dense", o.sw_dense).i64("mma_dense", o.mma_dense)
             .b("warmstart", wi.enabled).str("warmstart_path", wi.path).b("warm_ok", wi.ok)
             .b("warm_missing", wi.missing).str("warm_error", wi.error)
             .u64("warm_entries", wi.restored).u64("warm_expected_bytes", wi.expected_bytes)
