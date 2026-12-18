@@ -682,18 +682,19 @@ struct AutoStats {
     uint64_t mtp_lowconf_skips = 0;           // first MTP probe aborted before verify (low draft confidence)
     double prompt_repeat_frac = 0.0;          // repeated 6-gram token coverage of the prompt
     int start_lookup_depth = 1;               // initial lookup draft depth after prompt analysis
-    bool mtp_deferred_start = false;          // unstructured prompt: MTP probe waits for first window
     int lookup_depth = 1;                     // current adaptive lookup draft depth (1..max)
-    uint64_t mtp2_steps = 0;                  // MTP steps that drafted a 2nd token (q_top gate)
+    uint64_t mtp2_steps = 0;                  // MTP steps that drafted a 2nd token (q_top + acceptance gate)
 };
 
 // Adaptive speculative session (--spec auto): per-step draft-source selection between prompt
 // lookup (when an n-gram match exists and lookup is not on cooldown), MTP depth-1 (when the
 // MTP gate is open) and a plain undrafted step. Both drafters share SpecTarget for verify /
-// commit / rollback. Each source keeps an EMA of its recent success (accepted drafts per
-// step; MTP also guards against a reject streak with the draft top-probability EMA); an
-// underperforming source is put on a cooldown and re-probed later, so the choice adapts as
-// the content changes (prose -> code -> repetitive). Undrafted steps use the plain fast
+// commit / rollback. Each source keeps an EMA of its recent success (lookup: accepted drafts
+// per step; MTP: tokens per step divided by the measured step cost in plain-step units, so it
+// closes on content where MTP loses -- greedy or sampled -- whatever the draft confidence); an
+// underperforming source is put on a cooldown and re-probed later (MTP: half the lookup
+// window, x2 after a repeated failure), so the choice adapts as the content changes
+// (prose -> code -> repetitive). Undrafted steps use the plain fast
 // decode_step + Sampler path (no full-probability round trip), so a plain step is exactly
 // plain decode. The MTP KV rows are kept in lockstep for every step (cache-only
 // mtp_append), so MTP can be enabled at any time. Output distribution: every drafted step
@@ -703,7 +704,7 @@ class AutoSession {
 public:
     AutoSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed, uint64_t verify_seed,
                 int max_lookup_depth = 6, int max_ngram = 3, int min_ngram = 2, int cooldown_steps = 64,
-                float mtp_d2_thresh = 0.f, float mtp_d2_q2_thresh = 0.f);
+                float mtp_d2_thresh = 0.f, float mtp_d2_q2_thresh = 0.f, float mtp_d2_min_acc = 0.7f);
     // Resets the slot, prefills the prompt (chunked) and builds the prompt MTP rows, samples
     // the first new token with `first`. Returns prompt + that token.
     std::vector<int32_t> start(const std::vector<int32_t>& prompt, Sampler& first);
@@ -714,6 +715,13 @@ public:
     const AutoStats& auto_stats() const { return ast_; }
     uint64_t rollbacks() const { return t_.rollbacks(); }
     double phase_us(int i) const { return i >= 0 && i < 3 ? phase_us_[i] : 0.0; }  // draft | verify | commit
+    // The last step's source ('l' lookup, 'm' MTP, 'p' plain) and MTP draft top probabilities
+    // (q1: first draft, q2: chained second draft or 0) -- diagnostics for the token events.
+    struct StepInfo {
+        char src = 'p';
+        float q1 = 0.f, q2 = 0.f;
+    };
+    const StepInfo& last_step() const { return last_; }
 
 private:
     NemoModel& m_;
@@ -721,6 +729,7 @@ private:
     SamplerParams sp_;
     int max_lookup_depth_, max_ngram_, min_ngram_, cooldown_steps_;
     float mtp_d2_thresh_, mtp_d2_q2_thresh_;  // adaptive MTP depth 2: min q1/q2 top probability (0 = off)
+    float mtp_d2_min_acc_;                    // ... and min d1 acceptance EMA (default 0.7; tests: 0)
     std::vector<float> q_mtp2_;               // second draft distribution [V]
     std::vector<float> mtp_lg_, mtp_hn_, mtp_hp_;      // draft scratch (reused across steps)
     std::vector<float> mtp_lg2_, mtp_hn2_, mtp_hp2_;   // second-draft scratch
@@ -745,19 +754,29 @@ private:
     std::vector<float> pend_h_;               // deferred MTP rows (h [pend_rows_*D])
     std::vector<int32_t> pend_tok_;           // deferred MTP row tokens
     int pend_rows_ = 0;
-    // MTP gate (depth 1)
+    // MTP gate. Step costs in plain-step units, measured on M5 Max at 60..700 context
+    // (REPORT-spec-chat.md): MTP d1 (draft + 2-row verify) ~1.58, d1+d2 (3-row verify) ~2.1.
+    static constexpr double kMtpCostD1 = 1.58, kMtpCostD2 = 2.1;
+    static constexpr double kMtpGainAlpha = 0.15;   // EMA weight of the per-step gain
+    static constexpr double kMtpGainPrior = 1.15;   // gain EMA at a (re-)probe
+    static constexpr double kMtpGainClose = 0.88;   // close the gate below this (after kMtpMinObs)
+    static constexpr int kMtpMinObs = 4;
+    static constexpr int kMtpBackoffMax = 2;        // cooldown multiplier after a repeated failure
     bool mtp_active_ = true;
     int mtp_cd_until_ = 0;
-    double mtp_acc_ema_ = 0.62;
-    double mtp_q_ema_ = 0.45;
+    int mtp_cooldown_steps_ = 32;             // cooldown_steps / 2
+    double mtp_acc_ema_ = 0.62;               // d1 accepted (depth-2 gate)
+    double mtp_gain_ema_ = kMtpGainPrior;     // tokens / cost (open/close gate)
     int mtp_obs_ = 0;
+    int mtp_fail_streak_ = 0;                 // consecutive probes that closed (backoff)
+    StepInfo last_;
     double phase_us_[3] = {};
     void disable_lookup();
     void disable_mtp();
     void flush_mtp_pending();
     void queue_mtp_rows(const float* h, const int32_t* toks, int n);
     void update_lookup_gate(const VerifyResult& r, int back_match);
-    void update_mtp_gate(const VerifyResult& r, float q_top);
+    void update_mtp_gate(const VerifyResult& r);
     int plain_step(std::vector<int32_t>& seq, Sampler& plain_sampler);
 };
 

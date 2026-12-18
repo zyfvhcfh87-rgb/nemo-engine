@@ -1,0 +1,36 @@
+import csv
+import statistics
+from collections import defaultdict
+from typing import Dict, Iterable, List
+
+
+def read_rows(path: str) -> List[Dict[str, str]]:
+    """Read a CSV file and return its rows as dictionaries keyed by the header."""
+    with open(path, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def group_by(rows: Iterable[Dict[str, str]], key: str) -> Dict[str, List[Dict[str, str]]]:
+    """Group rows by the value of one column."""
+    groups: Dict[str, List[Dict[str, str]]] = defaultdict(list)
+    for row in rows:
+        groups[row[key]].append(row)
+    return dict(groups)
+
+
+def column_stats(rows: List[Dict[str, str]], column: str) -> Dict[str, float]:
+    """Return count, mean, median, min and max of a numeric column, skipping blank cells."""
+    values = [float(row[column]) for row in rows if row[column].strip()]
+    if not values:
+        return {"count": 0, "mean": 0.0, "median": 0.0, "min": 0.0, "max": 0.0}
+    return {
+        "count": len(values),
+        "mean": statistics.mean(values),
+        "median": statistics.median(values),
+        "min": min(values),
+        "max": max(values),
+    }
+
+
+def summarize(path: str, key: str, column: str) -> Dict[str, Dict[str, float]]:
+    """Per-group statistics of `column`, grouped by `key`, sorted by group name."""

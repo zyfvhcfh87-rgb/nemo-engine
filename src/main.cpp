@@ -119,7 +119,8 @@ struct Opts {
     // bench
     int tokens = 128, prompt = 512;
     bool mtp_probe = false;               // bench: teacher-forced MTP draft quality A/B (diagnostic)
-    std::string prompt_file;              // bench: tokenize this text as the prompt (else synthetic ids)
+    std::string prompt_file;              // bench: tokenize this text as the prompt (else synthetic ids);
+                                          // chat: the file is the first user message
     int mtp_depth = 1;                    // drafts per MTP step (1..3); default 1: depth 2-3 lose on prose/code even here
     std::string spec;                     // off | mtp | lookup | auto ("" = from --mtp: on/auto -> mtp). Default off.
     int spec_depth = 0;                   // max drafts per step (0: mtp -> --mtp-depth; lookup -> 3; auto -> 6)
@@ -200,6 +201,7 @@ const char* kUsage =
     "        --logits-ref F (teacher-force the tokens of a --logits-dump file and compare the logits:\n"
     "        rel-L2, argmax agreement, sampling TV; mtp off)\n"
     "chat:   --max-tokens N (per turn, default 512)  --system TEXT  --reasoning-effort low|high|max  --echo\n"
+    "        --prompt-file F (the whole file, multi-line, is the first user message; then stdin)\n"
     "chat commands: /stats  /reset  /quit\n";
 
 struct UsageError : std::runtime_error {
@@ -611,7 +613,7 @@ std::string mtp_json(const Engine& E) {
             .u64("lookup_probes", a.lookup_probes).u64("mtp_probes", a.mtp_probes)
             .u64("lookup_weak_skips", a.lookup_weak_skips).u64("mtp_lowconf_skips", a.mtp_lowconf_skips)
             .num("prompt_repeat_frac", a.prompt_repeat_frac)
-            .i64("start_lookup_depth", a.start_lookup_depth).b("mtp_deferred_start", a.mtp_deferred_start)
+            .i64("start_lookup_depth", a.start_lookup_depth)
             .i64("lookup_depth", a.lookup_depth).u64("mtp2_steps", a.mtp2_steps);
         j.obj("auto", aj);
     }
@@ -1216,6 +1218,8 @@ public:
             accumulate_mtp(ms, lm);
             E.mtp_last = ms;
             if (E.spec == "auto") {
+                const AutoSession::StepInfo& si = asess_->last_step();
+                mj.str("src", std::string(1, si.src)).num("q1", si.q1).num("q2", si.q2);
                 for (int i = 0; i < 3; ++i) {
                     const double now = asess_->phase_us(i);
                     E.mtp_phase_us[i] += now - auto_phase_last_[i];
@@ -1472,33 +1476,46 @@ void run_chat(Engine& E) {
     Generator g(E);
     Clock::time_point last_save = Clock::now();
     std::string line;
+    // --prompt-file: the whole file (multi-line allowed, e.g. pasted code) is the first user
+    // message; later messages come from stdin as usual (EOF ends the session).
+    bool file_msg = !o.prompt_file.empty();
     for (;;) {
-        if (tty) { std::fprintf(stderr, "> "); std::fflush(stderr); }
-        E.phase("input");
-        if (!read_line(line)) {
-            if (g_stop.load()) E.status = "interrupted";
-            break;
-        }
-        if (g_stop.load()) { E.status = "interrupted"; break; }
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-        if (line.empty()) continue;
-        if (o.echo) std::printf("> %s\n", line.c_str());
-        if (line == "/quit" || line == "/exit") break;
-        if (line == "/stats") { print_stats(E, stdout); continue; }
-        if (line == "/reset") {
-            history.clear();
-            if (!o.system.empty()) history.push_back(chat::Message::system(o.system));
-            E.m->reset(0);
-            E.cached.clear();
-            E.log.emit(Level::Info, "reset");
-            std::printf("[reset]\n");
-            std::fflush(stdout);
-            continue;
-        }
-        if (line[0] == '/') {
-            E.log.warn("unknown chat command", Json().str("line", line));
-            std::printf("[unknown command %s: /stats /reset /quit]\n", line.c_str());
-            continue;
+        if (file_msg) {
+            std::ifstream in(o.prompt_file, std::ios::binary);
+            if (!in) throw std::runtime_error("--prompt-file: cannot read " + o.prompt_file);
+            line.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            file_msg = false;
+            if (line.empty()) throw std::runtime_error("--prompt-file: empty message in " + o.prompt_file);
+            if (o.echo) std::printf("> %s\n", line.c_str());
+        } else {
+            if (tty) { std::fprintf(stderr, "> "); std::fflush(stderr); }
+            E.phase("input");
+            if (!read_line(line)) {
+                if (g_stop.load()) E.status = "interrupted";
+                break;
+            }
+            if (g_stop.load()) { E.status = "interrupted"; break; }
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            if (line.empty()) continue;
+            if (o.echo) std::printf("> %s\n", line.c_str());
+            if (line == "/quit" || line == "/exit") break;
+            if (line == "/stats") { print_stats(E, stdout); continue; }
+            if (line == "/reset") {
+                history.clear();
+                if (!o.system.empty()) history.push_back(chat::Message::system(o.system));
+                E.m->reset(0);
+                E.cached.clear();
+                E.log.emit(Level::Info, "reset");
+                std::printf("[reset]\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (line[0] == '/') {
+                E.log.warn("unknown chat command", Json().str("line", line));
+                std::printf("[unknown command %s: /stats /reset /quit]\n", line.c_str());
+                continue;
+            }
         }
         history.push_back(chat::Message::user(line));
         chat::Request rq;
