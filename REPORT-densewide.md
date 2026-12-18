@@ -118,3 +118,37 @@ in the real single-encoder run.
   (e.g. MoE router group ∥ GDP group).
 * **Notes:** on a fallback path (> 6 buffers, unaligned X), `TimedBackend` times only the last inner
   op (profiling only). Merge: `matmul()` now uses `wide_kind()`; the prefill-MMA round edits it too.
+
+## Addendum (fix after merge): test `Pages` freed registered regions; a stale no-copy buffer aliased later inputs
+
+**Symptom.** `run_metal.sh san`: `CHECK(ybits && sbits)` failed in the last `gdp_mixer` case (H24/DV64,
+lb −0.15). `mtu` (`gdp_fused_prep=false`) was wrong; `mtl` (fused) matched CPU. Only the oldest
+conv-history slice of `conv_k` / `conv_v` differed, and that slice holds chunk 0's last k / v token.
+
+**Root cause: a test-harness use-after-free of a registered region, not the GDP kernels.**
+`Backend::register_region` regions must stay valid for the backend's lifetime (`backend.hpp:136`;
+`PageArena` never unmaps a chunk for this reason). The test's `Pages` helper munmapped on scope exit,
+but each `gdp_mixer` case registers its state `Pages` with `mtl` / `mtu`, and both backends live on.
+Metal keeps the region's no-copy `MTLBuffer` in `regions_`, and `resolve_in` binds any pointer inside a
+registered range in place. Under ASan, the 332 KB `k` and 166 KB `v` inputs of case 3, chunk 0 go to
+ASan's mmap-backed large allocator, which reused case 2's freed `ru` range. So `mtu` bound them to the
+stale buffer, and the GPU read the old state pages (small values) instead of staging the inputs. `q`
+(110 KB, small-size allocator) and the 1-token chunks stayed correct. Temporary instrumentation (now
+removed) showed it directly: `case 3 chunk 0: k [11295c800,+331776) inside FREED mtu region
+[11292c000,+999424)`, the same for `v`, and nothing for `q`. `mtl`'s stale ranges didn't overlap, so
+the fused side passed. The opt build and the other sanitizer mixes use different allocators, so no
+overlap occurred there. My round's own `run_metal.sh all` passed san by layout luck (log: 19/19 in both
+builds). Production code doesn't do this: no registered region is freed while the backend lives.
+
+**Fix (`tests/test_metal_equiv.cpp` only; no shared src touched).** `:132-151` `~Pages()` frees the
+memory but keeps the address range reserved (`mmap(PROT_NONE, MAP_FIXED)` over it, falling back to
+munmap), so no later allocation can land in a range a backend still has registered. This also
+covers the ~10 other scoped `Pages` registrations in the file, which had the same latent hazard.
+`:392-404` adds a deterministic guard: a destroyed `Pages` range must still be mapped
+(`msync == 0`; an munmapped one gives `ENOMEM`, which also shows the old helper would fail). The
+bitwise `CHECK(ybits && sbits)` (`:451`) and the unfused path are unchanged.
+
+**Evidence.** Before: san 18/19 (1 failed, overlap printed). After: san 2/2 runs plus
+`run_metal.sh all` all pass (opt 19/19, san 19/19, 215 checks each, 0 failed), and every
+`gdp_mixer` case, H24 lb −0.15 included, reports `fused gdp_prep vs 4 dispatches: y BITWISE, state
+BITWISE`. The other suites weren't rerun because only the test file changed.
