@@ -1,7 +1,7 @@
 # MTLResidencySet spike — can a residency set raise the expert-arena ceiling (24 → 40 GB)?
 
 Date: 2026-12-18 (03:20–04:05 CET). Machine: Apple M5 Max, 64 GiB unified, macOS 27.2.1 (build 26B131), Xcode SDK `MacOSX.sdk`.
-All probe code/results: `/Users/razvan-constantinbotezatu/.hermes/cache/scratch/residency-spike/` (nothing in `~/nemo-engine` was modified).
+All probe code/results: `~/.hermes/cache/scratch/residency-spike/` (nothing in `~/nemo-engine` was modified).
 Engine sources read only: `REPORT-arena.md`, `REPORT-prefill-batch.md` (§2.5/§3.x), `docs/design-notes.md` §1, `src/core/arena.cpp` (lines 113–126), `src/core/backend_metal.mm` (lines 159–213), `src/main.cpp` (lines 630–646).
 
 ## Verdict (short)

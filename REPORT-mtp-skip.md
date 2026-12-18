@@ -71,7 +71,7 @@ About the brief's "drafting only needs the boundary state": not true for this he
 Command (the `on` runs swap the `--mtp` value):
 
 ```
-tools/realrun_lock.sh build/nemo.{base,new} bench --weights-dir /Users/razvan-constantinbotezatu/nemo-engine/weights --backend metal --mtp {off,on} --prompt 512 --tokens 16 --log-level debug --kernel-events off --log-file /tmp/mtpskip-{base,new}-bench-{off,on}.jsonl
+tools/realrun_lock.sh build/nemo.{base,new} bench --weights-dir ~/nemo-engine/weights --backend metal --mtp {off,on} --prompt 512 --tokens 16 --log-level debug --kernel-events off --log-file /tmp/mtpskip-{base,new}-bench-{off,on}.jsonl
 ```
 
 `build/nemo.base` = HEAD 8827cc3. `build/nemo.new` = this change. Same build flags (`make -f tests/diag.mk nemo`).

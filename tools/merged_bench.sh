@@ -1,6 +1,6 @@
 #!/bin/bash
 # Combined real-weight measurement after all 4 levers merged (f36c36b..725b9c7).
-cd /Users/razvan-constantinbotezatu/nemo-engine || exit 1
+cd $HOME/nemo-engine || exit 1
 W=$PWD/weights
 N=./build/nemo
 echo "=== bench 64/64 (decode, compare to 23.3 baseline at arena 24 GB, mtp off) ==="

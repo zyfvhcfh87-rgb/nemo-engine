@@ -191,7 +191,7 @@ int main(int argc, char** argv) {
         }
         if (!Pool) { std::fprintf(stderr, "pool alloc failed\n"); return 1; }
         if (realpool) {
-            std::ifstream rf("/Users/razvan-constantinbotezatu/nemo-engine/weights/experts.bin", std::ios::binary);
+            std::ifstream rf("weights/experts.bin", std::ios::binary);
             if (!rf) { std::fprintf(stderr, "cannot open real experts.bin\n"); return 1; }
             rf.read((char*)Pool.contents, std::streamsize(poolBytes));
             if (!rf) { std::fprintf(stderr, "short read\n"); return 1; }

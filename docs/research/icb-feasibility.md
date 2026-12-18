@@ -1,7 +1,7 @@
 # MTLIndirectCommandBuffer (compute ICB) feasibility + encode-cost probe — nemo-engine
 
 - Date: 2026-12-18. Host: Apple M5 Max, macOS 27.2.1 (26B131), Xcode SDK macOS 27.3, `Apple clang 21.0.0`.
-- Scope: read-only analysis of `~/nemo-engine`; probe code/notes under `/Users/razvan-constantinbotezatu/.hermes/cache/scratch/icb-probe/`.
+- Scope: read-only analysis of `~/nemo-engine`; probe code/notes under `~/.hermes/cache/scratch/icb-probe/`.
 - Probe: `icb_probe.mm` (build: `clang++ -std=c++17 -fobjc-arc -O2 -framework Foundation -framework Metal icb_probe.mm -o icb_probe`), logs `run1.txt`, `run2.txt`, `run3.txt`.
 
 ## TL;DR
@@ -234,7 +234,7 @@ Best case tok/s: 35.9 ms → 35.8 ms = 27.6 → ~27.7 tok/s (+0.1). **Worst case
 
 ## Appendix: artifacts and citations
 
-Artifacts (all under `/Users/razvan-constantinbotezatu/.hermes/cache/scratch/`):
+Artifacts (all under `~/.hermes/cache/scratch/`):
 - `icb-probe/icb_probe.mm` — standalone ObjC++ probe (source shown above; includes correctness tests + benchmarks).
 - `icb-probe/icb_probe` — built binary; build command in §TL;DR.
 - `icb-probe/run1.txt`, `run2.txt`, `run3.txt` — raw probe output (3 runs × 25 reps medians).

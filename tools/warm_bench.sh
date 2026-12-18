@@ -1,5 +1,5 @@
 #!/bin/bash
-cd /Users/razvan-constantinbotezatu/nemo-engine || exit 1
+cd $HOME/nemo-engine || exit 1
 W=$PWD/weights
 SNAP=$HOME/.cache/nemo-engine/arena-warmstart.bin
 rm -f "$SNAP"

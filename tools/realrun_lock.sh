@@ -2,7 +2,7 @@
 # realrun_lock.sh -- serialize REAL-WEIGHT nemo runs across parallel worktrees.
 # Usage: tools/realrun_lock.sh <command...>
 # Only ONE process may hold a real-weight run (RSS ~24-32 GB) at a time on this 64 GB Mac.
-LOCK=/Users/razvan-constantinbotezatu/nemo-engine/.realrun.lockdir
+LOCK=$HOME/nemo-engine/.realrun.lockdir
 WAIT_S=${REALRUN_WAIT:-1500}
 i=0
 while ! mkdir "$LOCK" 2>/dev/null; do

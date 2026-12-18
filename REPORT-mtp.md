@@ -1,6 +1,6 @@
 # REPORT-mtp — Lever 1: MTP draft chaining on real weights
 
-Branch `mtp-fix`, based on `8827cc3`. Weights: `/Users/razvan-constantinbotezatu/nemo-engine/weights`, read-only. Every
+Branch `mtp-fix`, based on `8827cc3`. Weights: `~/nemo-engine/weights`, read-only. Every
 real-weight run went through `tools/realrun_lock.sh`, one at a time.
 
 ## Verdict
@@ -285,7 +285,7 @@ What would flip it, in order of expected effect (none of these is MTP code):
 
 ```bash
 make -f tests/diag.mk nemo
-W=/Users/razvan-constantinbotezatu/nemo-engine/weights
+W=~/nemo-engine/weights
 tools/realrun_lock.sh ./build/nemo bench --weights-dir $W --backend metal --mtp on --prompt 64 --tokens 64 --log-level warn --kernel-events off
 tools/realrun_lock.sh ./build/nemo bench --weights-dir $W --backend metal --mtp on --mtp-depth 1 --prompt 64 --tokens 64 \
     --log-level warn --kernel-events off --prompt-file tools/mtp_prompt_en.txt

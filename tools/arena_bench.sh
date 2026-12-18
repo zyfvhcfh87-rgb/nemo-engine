@@ -6,7 +6,7 @@
 # Real-weight runs go through tools/realrun_lock.sh (one nemo process at a time machine-wide).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-W=${NEMO_WEIGHTS:-/Users/razvan-constantinbotezatu/nemo-engine/weights}
+W=${NEMO_WEIGHTS:-$HOME/nemo-engine/weights}
 OUT="$ROOT/build/arena_runs"
 mkdir -p "$OUT"
 label="$1"; shift

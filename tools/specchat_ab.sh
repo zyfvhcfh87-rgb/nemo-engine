@@ -11,7 +11,7 @@
 set -u
 BIN=$1 LABEL=$2 CLASS=$3 TEMP=$4 SEED=$5; shift 5
 cd "$(dirname "$0")/.." || exit 1
-W=/Users/razvan-constantinbotezatu/nemo-engine/weights
+W=$HOME/nemo-engine/weights
 TOKENS=${TOKENS:-128}
 SNAP="--arena-warm-file build/ab_snap.$CLASS.bin"
 SAVE="--arena-warm-save off"; [ "${WARM:-0}" = 1 ] && SAVE="--arena-warm-save on"

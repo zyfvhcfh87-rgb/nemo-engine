@@ -72,7 +72,7 @@ Pattern (`config.pattern`):
 
 ```
 .venv/bin/python tests/test_tokenizer.py
-tekken.json: /Users/razvan-constantinbotezatu/Downloads/NemoChonkNano/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL/tekken.json
+tekken.json: ~/Downloads/NemoChonkNano/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL/tekken.json
 python 3.15.2, unicodedata 17.0.0, regex 2026.12.10, tiktoken yes
 cases: 215 (15 fixed + 200 random); tokens: 10900; random alphabet: 6767 chars (17560 Unicode-version-split cps excluded)
 cpp: load 127 ms; encoded 215 records, 44408 bytes -> 10900 ids in 3.4 ms (13.1 MB/s)

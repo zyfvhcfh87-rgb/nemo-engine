@@ -4,7 +4,7 @@
 # Each round runs every variant once back-to-back under ONE realrun lock hold (adjacent in
 # time), rotating the order per round. Prints one JSON-ish line per run + medians per label.
 cd "$(dirname "$0")/.." || exit 1
-W=/Users/razvan-constantinbotezatu/nemo-engine/weights
+W=$HOME/nemo-engine/weights
 ROUNDS=${1:-3}; shift
 PROMPT=${PROMPT:-tools/mtp_prompt_en.txt}
 OUT=${OUT:-build/ab_runs.tsv}

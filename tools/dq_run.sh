@@ -7,7 +7,7 @@
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 1
-W=/Users/razvan-constantinbotezatu/nemo-engine/weights
+W=$HOME/nemo-engine/weights
 which="$1"; tag="$2"; what="$3"; shift 3
 case "$which" in
   base) BIN=(./build/nemo_base); KD=(--kernels-dir build/base_src) ;;

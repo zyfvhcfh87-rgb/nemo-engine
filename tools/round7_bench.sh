@@ -1,6 +1,6 @@
 #!/bin/bash
 # Round-7 verification bench. Warmed (first run after idle reads cold), worktree-local snapshot.
-cd /Users/razvan-constantinbotezatu/nemo-engine || exit 1
+cd $HOME/nemo-engine || exit 1
 W=$PWD/weights; N=./build/nemo; SNAP="--arena-warm-file build/r7_snap.bin"
 bench() { tools/realrun_lock.sh $N bench --weights-dir $W --backend metal --log-level warn --kernel-events off $SNAP "$@" 2>/dev/null | tail -1; }
 run() { local L="$1"; shift; bench "$@" | jq -r --arg L "$L" '"\($L): tok/s \(.decode_tok_s) | p50 \(.ms_per_step.p50) ms | prefill \(.prefill_ms) ms | wall \(.wall_ms) ms"'; }

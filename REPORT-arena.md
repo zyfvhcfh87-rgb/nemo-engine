@@ -233,7 +233,7 @@ Command (the brief's exact bench), 3 interleaved rounds of before / after (defau
 with `--prefetch-width 0` (width 10), 24 GiB:
 
 ```
-tools/realrun_lock.sh <bin> bench --weights-dir /Users/razvan-constantinbotezatu/nemo-engine/weights --backend metal \
+tools/realrun_lock.sh <bin> bench --weights-dir ~/nemo-engine/weights --backend metal \
   --mtp off --arena-mb 24576 --prompt 64 --tokens 64 --log-level warn --kernel-events off [--prefetch-width 0]
 ```
 

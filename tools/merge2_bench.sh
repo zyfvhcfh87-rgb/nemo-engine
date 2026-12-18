@@ -1,7 +1,7 @@
 #!/bin/bash
 # Post-merge (dense-quant + spec-decode) real-weight matrix, locked runs.
-cd /Users/razvan-constantinbotezatu/nemo-engine || exit 1
-W=/Users/razvan-constantinbotezatu/nemo-engine/weights
+cd $HOME/nemo-engine || exit 1
+W=$HOME/nemo-engine/weights
 N=./build/nemo
 run() { # label, prompt file, extra args...
   local label="$1" pf="$2"; shift 2

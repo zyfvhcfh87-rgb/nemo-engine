@@ -10,7 +10,7 @@
 #   tools/densewide_ab.sh ab N            # N interleaved base/new bench pairs (p50, tok/s)
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT" || exit 1
-W=/Users/razvan-constantinbotezatu/nemo-engine/weights
+W=$HOME/nemo-engine/weights
 SNAP=build/ab_snap.bin
 R=build/runs; mkdir -p "$R"
 bin() { [ "$1" = base ] && echo build/base_src/build/nemo || echo build/nemo; }

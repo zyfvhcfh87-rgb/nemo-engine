@@ -2,7 +2,7 @@
 # dq_lock.sh -- tools/realrun_lock.sh with a 0.2 s poll (same lock dir, same protocol: one
 # real-weight nemo process at a time across worktrees). The 3 s poll of realrun_lock.sh
 # lost every race against a worktree running locked jobs back to back.
-LOCK=/Users/razvan-constantinbotezatu/nemo-engine/.realrun.lockdir
+LOCK=$HOME/nemo-engine/.realrun.lockdir
 WAIT_S=${REALRUN_WAIT:-3000}
 start=$(date +%s)
 while ! mkdir "$LOCK" 2>/dev/null; do

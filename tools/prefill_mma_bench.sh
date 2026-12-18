@@ -28,7 +28,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-W=/Users/razvan-constantinbotezatu/nemo-engine/weights
+W=$HOME/nemo-engine/weights
 BASE="${BASE:-build/base_src/build/nemo}"
 NEW="${NEW:-build/nemo}"
 NEW_ROOT="${NEW_ROOT:-$ROOT}"

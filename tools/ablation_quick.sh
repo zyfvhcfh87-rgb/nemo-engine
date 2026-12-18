@@ -1,8 +1,8 @@
 #!/bin/bash
 # Quick ablation: MTP on/off x arena size, real weights, direct bench (no harness overhead)
 cd "$(dirname "$0")"
-N=/Users/razvan-constantinbotezatu/nemo-engine/build/nemo
-W=/Users/razvan-constantinbotezatu/nemo-engine/weights
+N=$HOME/nemo-engine/build/nemo
+W=$HOME/nemo-engine/weights
 run() {
   local label="$1"; shift
   echo "=== $label ==="

@@ -1,5 +1,5 @@
 #!/bin/bash
-cd /Users/razvan-constantinbotezatu/nemo-engine || exit 1
+cd $HOME/nemo-engine || exit 1
 W=$PWD/weights; N=./build/nemo; SNAP="--arena-warm-file build/r6_snap.bin"
 run() { local L="$1" pf="$2"; shift 2
   tools/realrun_lock.sh $N bench --weights-dir $W --backend metal --prompt-file "$pf" --prompt 512 --tokens 64 --log-level warn --kernel-events off $SNAP "$@" 2>/dev/null | tail -1 | jq -r --arg L "$L" '"\($L): \(.decode_tok_s) tok/s | p50 \(.ms_per_step.p50) ms | tok/step \(.mtp.tokens_per_step // 1) | acc \(.mtp.acceptance // 0) | wall \(.wall_ms) ms | \(.status)"'; }
