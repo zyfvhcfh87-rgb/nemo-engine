@@ -145,7 +145,7 @@ Tiers: **live** (next request), **reload** (model reload ~6 s, KV lost; GUI show
 | `network.max_body_mb` / `queue_depth` | 1–512 / 0–16 | 64 / 4 | new | live |
 | `model.weights_dir` | dir with `dense.bin experts.bin manifest.json params.json tekken.json` | `~/nemo-engine/weights` | `--weights-dir` (required) | reload |
 | `model.backend` | `metal` \| `cpu` | **metal** | `--backend` (**cpu**) | reload |
-| `model.ctx` | 2 048–1 048 576; presets 8K/32K/128K/256K/512K/1M/custom | **131 072** | `--ctx` (8192) | reload |
+| `model.ctx` | 2 048–1 048 576; presets 8K/32K/128K/256K/512K/1M/custom | **1 048 576 (1M)** | `--ctx` (8192) | reload |
 | `model.arena_mb` | `auto` \| 8 192–24 576 | `auto` (rule below) | `--arena-mb` (24576; never above) | reload |
 | `model.dense` / `model.lm_head` | `int8` \| `bf16` | int8 / int8 | `--dense` / `--lm-head` (int8 / int8) | reload |
 | `model.spec` | `off` \| `auto` \| `mtp` \| `lookup` | off | `--spec` (off) | reload |
@@ -161,6 +161,7 @@ Tiers: **live** (next request), **reload** (model reload ~6 s, KV lost; GUI show
 | `reasoning.default` | `low` \| `high` \| `max` | high | `--reasoning-effort` (high) → `[MODEL_SETTINGS]` | live |
 | `reasoning.policy` | `client` \| `force` | client | — | live |
 | `reasoning.expose` | `separate` \| `inline` \| `hidden` | separate | — | live |
+| `reasoning.history` | `splice` (re-insert the server's stored `[THINK]` tokens for the last assistant turn → prefix-cache hit) \| `verbatim` | splice | — (§10.3) | live |
 | `idle.minutes` / `autoload` / `load_on_start` / `on_memory_pressure` | 0–720 / bool / eager\|lazy / bool | 15 / true / eager / true | new `--idle-min`, `--autoload` | live |
 | `app.*` | launch_at_login, start_server_on_launch, notifications, log_level (`warn\|info\|debug`), log_retention_days, log_prompts | false, true, …, info, 7, false | `--log-level`, `--log-file` | live / restart |
 
@@ -187,10 +188,10 @@ uses these constants before the first load and the engine's own `kv_bytes_per_to
 |---|---|---|---|---|
 | 8K | 0.05 GiB | 24 GiB | 36.8 GiB (57 %) | ~25 s |
 | 32K | 0.18 GiB | 24 GiB | 37.0 GiB | ~1.7 min |
-| **128K (default)** | 0.73 GiB | 24 GiB | 37.5 GiB | ~7 min |
+| 128K | 0.73 GiB | 24 GiB | 37.5 GiB | ~7 min |
 | 256K | 1.45 GiB | 24 GiB | 38.2 GiB (59.7 %) | ~14 min |
 | 512K | 2.90 GiB | 22 GiB | 37.7 GiB | ~27 min |
-| 1M | 5.80 GiB | 19 GiB | 37.6 GiB | ~55 min |
+| **1M (default)** | 5.80 GiB | 19 GiB | 37.6 GiB | ~55 min |
 
 Measured physical footprint at defaults is lower than the planned set (~29–31 GB at 8K: int8 dense drops the BF16
 originals). Validation: red if planned > 60 % of RAM with a manual arena; amber if `auto` had to go below 16 GiB.
@@ -203,7 +204,7 @@ was only validated below 2 048 tokens (round 2) — Advanced offers `--dense-ski
 ```json
 { "version": 1,
   "network": { "host": "127.0.0.1", "port": 6366, "api_key_enabled": false, "cors_origins": [], "max_body_mb": 64, "queue_depth": 4 },
-  "model": { "weights_dir": "~/nemo-engine/weights", "backend": "metal", "ctx": 131072, "arena_mb": "auto",
+  "model": { "weights_dir": "~/nemo-engine/weights", "backend": "metal", "ctx": 1048576, "arena_mb": "auto",
              "dense": "int8", "lm_head": "int8", "spec": "off", "chunk": 64, "warm_start": true, "slots": 1,
              "aliases": ["mistral-5-nano", "nemo"], "accept_any_model_name": true,
              "advanced": { "io_threads": 4, "prefetch": true, "prefetch_depth": 1, "prefetch_width": 0, "dense_skip": "router" } },
@@ -596,22 +597,11 @@ curl http://127.0.0.1:<port>/v1/models
 | **P4** idle + hardening | auto-idle, in-process unload/reload (or exec fallback), limits/timeouts/auth, launch at login, memory-pressure unload, 2 slots, wiring docs | `src/server/*`, `gui/**`, `docs/client-wiring.md` | 10 load/unload cycles: footprint < 500 MB unloaded, greedy hash stable after each reload; fuzzed HTTP parser under ASan; idle unload → request → reload → answer, end to end | 3 d |
 | P5 (later) | spec sessions resuming a cached prefix, KV persistence across unload, vision content parts | engine | — | — |
 
-## 10. Open questions for Razvan
+## 10. Answers from Razvan (2026-12-18) — accepted decisions
 
-1. **Default context window.** Recommended 128K (0.7 GiB of KV, full arena). Long contexts are unvalidated on real
-   weights (int8 `idx_k` checked only < 2 048 tokens): OK to make a 16K–64K real-weight run part of P1 acceptance, and
-   to default `--dense-skip router,idx_k` if it misbehaves?
-2. **Tool calling as a P2 gate.** The template supports tools but the model's tool-call quality on this engine is
-   untested, and there is no constrained decoding. Recommended: ship tools in P2, treat Claude Code as "works when the
-   model cooperates" (Anthropic documents non-Claude models behind it as unsupported), and keep the OpenAI-style agents
-   (OpenCode, pi, omp, Hermes) as the primary targets.
-3. **Reasoning in history.** Recommended: honour the client's history verbatim (clients that drop reasoning get reuse
-   path B: the last reply is re-prefilled each turn). Alternative: the server splices its original reasoning tokens
-   back in — maximal cache hits, but the server then overrides what the client sent.
-4. **Quit behaviour.** Recommended: Quit stops the server (no background daemon in v1). Alternative: a LaunchAgent
-   keeps `nemo serve` alive without the app.
-5. **Real-run lock.** Recommended: the server holds `~/nemo-engine/.realrun.lockdir` while a model is loaded (toggle in
-   Advanced), so agent benchmarks wait instead of colliding at ~60 GB; idle unload releases it. Acceptable that benches
-   stall while the app is in use?
-6. **Port and naming.** Port 6366, app name "NemoEngine", bundle id `local.nemo.engine`, canonical model id
-   `nemochonk-nano` — fine, or preferences?
+1. **Default context window: 1M** (`model.ctx = 1 048 576`). At 1M the auto arena drops to 19 GiB and the planned set is 37.6 GiB (58.7 % of 64 GB) — within the guard. Long-context real-weight validation (16K–1M) is still a gap: a real-weight long-prompt smoke belongs to the acceptance gates (parent-run), and `--dense-skip router,idx_k` stays available in Advanced for long contexts.
+2. **Tool calling: yes, P2** on both APIs as designed. Primary targets are the OpenAI-style agents (Hermes, OpenCode, pi, omp); Claude Code is best-effort ("works when the model cooperates").
+3. **Reasoning in history: prefer cache hits — splice the server's own reasoning tokens back.** Add `reasoning.history` (`splice` default | `verbatim`). The session layer remembers the thinking token ids it generated for the last assistant turn it produced; when the next request's history contains that assistant message *without* its reasoning (or without a thinking block), the server re-renders the stored `[THINK]…[/THINK]` before the visible text so the prompt is a strict extension of the cached prefix (reuse path A instead of B). If the client supplies its own thinking/reasoning content that differs, honour the client (path B rollback still applies). Never leak stored reasoning to a different conversation: match on the full prior prompt + response text.
+4. **Quit:** the app quits the server too — unload the model (save the warm-start snapshot), stop `nemo serve`, exit. No background daemon in v1.
+5. **Real-run lock explained + decision.** `tools/realrun_lock.sh` is a development-time mkdir mutex in `tools/` that the benchmark scripts and agent children use so that two real-weight engine processes never load the model at once on this 64 GB Mac. It is irrelevant in normal use (nothing else holds it); it only matters while *development* benchmarks run in worktrees. Decision: the server takes the lock while a model is loaded (`model.respect_dev_lock`, default **on**, toggle in Advanced) so a dev bench started while the app has the model loaded waits instead of colliding at ~60 GB; idle unload releases it. Toggle off if it ever gets in the way.
+6. **Naming confirmed:** port 6366, app "NemoEngine", bundle id `local.nemo.engine`, canonical model id `nemochonk-nano`.
