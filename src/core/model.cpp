@@ -248,6 +248,14 @@ struct NemoModel::MtpW {
     bool is_moe = false;
     TRef ffn_w1, ffn_w2;
 };
+// Deferred load-time BF16 -> FP8 conversion (wref): codes row-independent, filled row-parallel
+// in run_fp8_jobs() after bind_weights collects every job.
+struct NemoModel::Fp8Job {
+    const uint8_t* src = nullptr;   // BF16 rows [R, C]
+    const float* scale = nullptr;   // [sr, scn]
+    uint8_t* codes = nullptr;       // [R, C]
+    int R = 0, C = 0, bm = 1, bn = 1;
+};
 
 TRef NemoModel::tref(const std::string& name, bool required) const {
     const TensorMeta* t = ws_.tensor(name);
@@ -296,20 +304,55 @@ TRef NemoModel::wref(const std::string& name, bool required) {
     t.s_cols = scn;
     if (t.dt == "BF16") {
         // Load-time quantization, fork quantize_weight_to_mxfp8 (nvidia/model.py:152-181):
-        // code = e4m3_rne(clamp(w / scale, -448, 448)).
+        // code = e4m3_rne(clamp(w / scale, -448, 448)). Deferred: run_fp8_jobs() fills the
+        // codes row-parallel after bind_weights (each row's codes depend only on that row).
         const int R = t.rows(), C = t.cols(), bm = R / sr, bn = C / scn;
         uint8_t* codes = wmem_->make<uint8_t>(size_t(R) * size_t(C));
-        for (int r = 0; r < R; ++r)
-            for (int c = 0; c < C; ++c) {
-                const size_t i = size_t(r) * size_t(C) + size_t(c);
-                const float w = ref::bf16_to_f32(uint16_t(t.p[2 * i] | (t.p[2 * i + 1] << 8)));
-                const float q = w / t.scale[size_t(r / bm) * size_t(scn) + size_t(c / bn)];
-                codes[i] = ref::fp8_e4m3_encode(std::min(std::max(q, -448.f), 448.f));
-            }
+        fp8_jobs_.push_back(Fp8Job{t.p, t.scale, codes, R, C, bm, bn});
+        fp8_quant_bytes_ += uint64_t(R) * uint64_t(C) * 2;
         t.p = codes;
         t.dt = "F8_E4M3";
     }
     return t;
+}
+
+void NemoModel::run_fp8_jobs() {
+    if (fp8_jobs_.empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    struct Blk { size_t j; int r0, r1; };
+    std::vector<Blk> blocks;
+    size_t nrows = 0;
+    for (size_t j = 0; j < fp8_jobs_.size(); ++j) {
+        const Fp8Job& J = fp8_jobs_[j];
+        nrows += size_t(J.R);
+        for (int r0 = 0; r0 < J.R; r0 += 256) blocks.push_back(Blk{j, r0, std::min(J.R, r0 + 256)});
+    }
+    std::atomic<size_t> next{0};
+    auto worker = [&] {
+        for (size_t b; (b = next.fetch_add(1, std::memory_order_relaxed)) < blocks.size();) {
+            const Blk& bl = blocks[b];
+            const Fp8Job& j = fp8_jobs_[bl.j];
+            for (int r = bl.r0; r < bl.r1; ++r) {
+                const size_t row = size_t(r) * size_t(j.C);
+                const float* sc = j.scale + size_t(r / j.bm) * size_t(j.C / j.bn);
+                for (int c = 0; c < j.C; ++c) {
+                    const size_t i = row + size_t(c);
+                    const float w = ref::bf16_to_f32(uint16_t(j.src[2 * i] | (j.src[2 * i + 1] << 8)));
+                    const float q = w / sc[size_t(c / j.bn)];
+                    j.codes[i] = ref::fp8_e4m3_encode(std::min(std::max(q, -448.f), 448.f));
+                }
+            }
+        }
+    };
+    unsigned nt = std::max(1u, std::thread::hardware_concurrency());
+    nt = std::min(nt, std::max(1u, unsigned(blocks.size())));
+    if (nrows < 4096) nt = 1;
+    std::vector<std::thread> ts;
+    for (unsigned i = 1; i < nt; ++i) ts.emplace_back(worker);
+    worker();
+    for (std::thread& t : ts) t.join();
+    fp8_quant_us_ = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    fp8_jobs_.clear();
 }
 
 const char* lm_head_name(LmHead h) { return h == LmHead::Int8 ? "int8" : "bf16"; }
@@ -333,6 +376,7 @@ void NemoModel::prepare_lm_head() {
         sched_.notes.push_back("lm head is " + output_.dt + ", not BF16: --lm-head int8 ignored, served as stored");
         return;
     }
+    const auto hq0 = std::chrono::steady_clock::now();
     // Scale block: lm_head_group columns, or gcd(group, dim) when it does not divide dim
     // (synthetic dim 64 -> 64). The Metal kernel needs a multiple of 16.
     const int R = output_.rows(), C = output_.cols(), G = cfg_.lm_head_group > 0 ? std::gcd(cfg_.lm_head_group, C) : 0;
@@ -340,7 +384,10 @@ void NemoModel::prepare_lm_head() {
         throw std::invalid_argument("lm head int8: scale block gcd(lm_head_group, dim " + std::to_string(C) + ") must be a positive multiple of 16");
     int8_t* codes = wmem_->make<int8_t>(size_t(R) * size_t(C));
     float* scales = wmem_->make<float>(size_t(R) * size_t(C / G));
+    const auto hq1 = std::chrono::steady_clock::now();
     ref::quantize_i8_rows(output_.p, R, C, G, codes, scales);
+    load_mark("lm_head_quantize", std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hq1).count());
+    load_mark("lm_head_alloc", std::chrono::duration<double, std::micro>(hq1 - hq0).count());
     if (cfg_.lm_head_check) {
         output_ref_ = output_;           // stays GPU-visible: no hole in register_regions
         logits_ref_.assign(size_t(R), 0.f);
@@ -542,6 +589,7 @@ void NemoModel::prepare_dense() {
         t->wide = w;
     }
     dq_info_.quant_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    load_mark("dense_quant", dq_info_.quant_us);
 }
 
 std::vector<float> NemoModel::vecf(const std::string& name, bool required) const {
@@ -687,6 +735,7 @@ void NemoModel::bind_weights() {
         }
     }
     prepare_dense();
+    run_fp8_jobs();
 }
 
 // =====================================================================================
@@ -694,8 +743,10 @@ void NemoModel::bind_weights() {
 // =====================================================================================
 NemoModel::NemoModel(const WeightStore& ws, const std::string& weights_dir, ModelParams p, EngineConfig cfg)
     : ws_(ws), p_(std::move(p)), cfg_(cfg) {
+    load_t0_ = std::chrono::steady_clock::now();
     if (cfg_.n_slots <= 0 || cfg_.capacity <= 0 || cfg_.prefill_chunk <= 0) throw std::invalid_argument("EngineConfig: bad sizes");
     start_dense_warm();   // overlaps everything below (binding, load-time FP8, caches, backend)
+    load_mark("dense_warm_started");
     try {
         init_rest(weights_dir);
     } catch (...) {
@@ -703,6 +754,12 @@ NemoModel::NemoModel(const WeightStore& ws, const std::string& weights_dir, Mode
         join_dense_warm();
         throw;
     }
+    load_mark("ctor_end");
+}
+
+void NemoModel::load_mark(const char* name, double dur_us) {
+    const double at = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - load_t0_).count();
+    load_phases_.push_back(LoadPhase{name, std::max(0.0, at - dur_us), dur_us});
 }
 
 void NemoModel::start_dense_warm() {
@@ -743,6 +800,10 @@ void NemoModel::join_dense_warm() {
 
 void NemoModel::init_rest(const std::string& weights_dir) {
     const WeightStore& ws = ws_;
+    auto phase = [&](const char* name, std::chrono::steady_clock::time_point t0) {
+        load_mark(name, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+    };
+    auto t = std::chrono::steady_clock::now();
     // Warm-start manifest fingerprint: FNV-1a 64 over <weights_dir>/manifest.json bytes
     // (~10.8 MB, ~10-20 ms), computed once.
     manifest_hash_ = 0;
@@ -768,6 +829,8 @@ void NemoModel::init_rest(const std::string& weights_dir) {
             }
         }
     }
+    phase("manifest_hash", t);
+    t = std::chrono::steady_clock::now();
     // ---- schedule: manifest presence first, pattern as the check ----------------------
     std::vector<std::string> names;
     names.reserve(ws.tensors().size());
@@ -789,9 +852,14 @@ void NemoModel::init_rest(const std::string& weights_dir) {
     }
     wmem_ = std::make_unique<PageArena>(size_t(1) << 20);
     act_ = std::make_unique<PageArena>(size_t(4) << 20);
+    phase("schedule_alloc", t);
+    t = std::chrono::steady_clock::now();
     bind_weights();
+    phase("bind_weights", t);
+    if (fp8_quant_bytes_ > 0) load_mark("fp8_quant_total", fp8_quant_us_);
 
     // ---- caches (layer counts come from the schedule, not from n_layers) -------------
+    t = std::chrono::steady_clock::now();
     const int n_slots = cfg_.n_slots;
     if (sched_.n_dsa > 0)
         kv_ = std::make_unique<KVCache>(KVCache::Config{sched_.n_dsa, n_slots, cfg_.capacity, 1, p_.dsa.kv_plane_row_bytes()});
@@ -810,13 +878,19 @@ void NemoModel::init_rest(const std::string& weights_dir) {
     }
     pos_.assign(size_t(n_slots), 0);
     last_h_.assign(size_t(n_slots), std::vector<float>(size_t(p_.dim), 0.f));
+    phase("caches", t);
 
     // ---- expert layout + arena ----------------------------------------------------------
     if (!sched_.moe_tensor_ids.empty()) {
         // Budget clamp (docs/research/residency-set-spike.md §6): sample avail AFTER dense is
         // loaded/warmed and dead dense.bin pages are dropped, before the arena is allocated.
+        t = std::chrono::steady_clock::now();
         join_dense_warm();
+        phase("dense_warm_join", t);
+        t = std::chrono::steady_clock::now();
         drop_dead_dense_pages();
+        phase("drop_dead_pages_clamp", t);
+        t = std::chrono::steady_clock::now();
         uint64_t requested = cfg_.arena_budget;
         ArenaBudgetInfo bi;
         bi.requested_bytes = requested;
@@ -836,6 +910,8 @@ void NemoModel::init_rest(const std::string& weights_dir) {
         if (effective == 0) effective = requested;  // defensive (never disable the arena)
         bi.effective_bytes = effective;
         budget_info_ = bi;
+        phase("budget_clamp", t);
+        t = std::chrono::steady_clock::now();
 
         const int l0 = sched_.moe_tensor_ids[0];
         const std::string e0 = "layers." + std::to_string(l0) + ".experts.0.";
@@ -862,6 +938,8 @@ void NemoModel::init_rest(const std::string& weights_dir) {
         if (cfg_.io_threads > 0) reader_ = std::make_shared<ThreadedPreadReader>(path, cfg_.io_threads, cfg_.io_nocache);
         else reader_ = std::make_shared<PreadReader>(path, cfg_.io_nocache);
         arena_ = std::make_unique<ExpertArena>(ac, span_resolver(ws), reader_);
+        phase("arena_alloc", t);
+        t = std::chrono::steady_clock::now();
 
         // Warm-start restore: private 8-thread F_NOCACHE reader (the arena IS the cache; a
         // cached restore read would evict dense.bin's pages). Async; waited before
@@ -887,20 +965,27 @@ void NemoModel::init_rest(const std::string& weights_dir) {
                 warm_info_.restored = rr.entries;
                 warm_info_.expected_bytes = rr.bytes;
                 warm_info_.created_unix_us = rr.created_us;
+                load_mark("restore_submit", warm_info_.restore_us);
                 if (!rr.ok) warm_reader_.reset();
             } else {
                 warm_info_.error = "manifest hash unavailable";
             }
         }
+        phase("arena_restore_block", t);
     }
     logits_.resize(static_cast<size_t>(p_.vocab_size));
 
     // ---- compute backend ------------------------------------------------------------------
+    t = std::chrono::steady_clock::now();
     be_ = cfg_.backend_factory ? cfg_.backend_factory() : make_backend(cfg_.backend, cfg_.backend_opts);
     if (!be_) throw std::invalid_argument("EngineConfig::backend_factory returned null");
     if (sched_.n_gdp > 0 || sched_.n_dsa > 0) be_->check_dims(p_.gdp, p_.dsa);
     if (mtp_) be_->check_dims(p_.gdp, p_.mtp_dsa);
+    phase("backend_create", t);
+    t = std::chrono::steady_clock::now();
     register_regions();
+    phase("register_regions", t);
+    load_mark("init_rest_end");
 }
 
 std::vector<std::pair<uintptr_t, uintptr_t>> NemoModel::dense_live_ranges() {
@@ -930,6 +1015,7 @@ std::vector<std::pair<uintptr_t, uintptr_t>> NemoModel::dense_live_ranges() {
 
 void NemoModel::drop_dead_dense_pages() {
     if (dq_info_.tensors <= 0 || cfg_.dense_check) return;
+    if (dead_dense_dropped_) return;   // idempotent: no dense page was faulted since the clamp drop
     const auto dm = ws_.mapping("dense");
     if (!dm.first || !dm.second) return;
     const auto merged = dense_live_ranges();
@@ -944,6 +1030,7 @@ void NemoModel::drop_dead_dense_pages() {
         cur = std::max(cur, r1);
     }
     drop(cur, (e + pg - 1) / pg * pg);
+    dead_dense_dropped_ = true;
 }
 
 void NemoModel::wait_restore() {
@@ -982,6 +1069,10 @@ bool NemoModel::save_arena_snapshot(const std::string& path_in) {
 void NemoModel::register_regions() {
     // Everything an op reads or writes in place: dense weights (incl. load-time FP8 codes
     // are model-owned heap -> staged), KV / indexer planes, GDP state, expert arena.
+    auto phase = [&](const char* name, std::chrono::steady_clock::time_point t0) {
+        load_mark(name, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+    };
+    auto t = std::chrono::steady_clock::now();
     const auto dm = ws_.mapping("dense");
     if (dm.first && dm.second && dq_info_.tensors > 0 && !cfg_.dense_check) {
         // Dense-quant round: the int8 copies replaced most of what the GPU read from dense.bin.
@@ -1027,6 +1118,8 @@ void NemoModel::register_regions() {
             be_->register_region(dm.first, dm.second);
         }
     }
+    phase("register_dense", t);
+    t = std::chrono::steady_clock::now();
     auto kv_regions = [&](const KVCache* kv) {
         if (!kv) return;
         for (int l = 0; l < kv->n_layers(); ++l) {
@@ -1074,14 +1167,21 @@ void NemoModel::register_regions() {
         dsa(mtp_->dsa);
     }
     be_->set_deferred(true);   // no-op on CPU and on wrappers that keep their inner backend synchronous
+    phase("register_kv_const", t);
     if (cfg_.resident_at_load) {
         // Wait for the dense warm-up first so the residency pass finds dense.bin's pages in
         // memory instead of faulting them itself; then every region, largest first.
         // (Overlapping the arena's residency with the warm-up measured no better: the two
         // compete for the same driver/VM work.)
+        t = std::chrono::steady_clock::now();
         join_dense_warm();
+        phase("dense_warm_join_prep", t);
+        t = std::chrono::steady_clock::now();
         wait_restore();                 // restore spans written before the residency pass reads them
+        phase("restore_wait", t);
+        t = std::chrono::steady_clock::now();
         residency_ = be_->make_resident();
+        phase("make_resident", t);
     }
 }
 
@@ -1546,9 +1646,16 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
         const int D = p_.dim, S = p_.n_residuals;
         const float eps = p_.norm_eps;
         const size_t N = size_t(n);
+        const auto ft0 = std::chrono::steady_clock::now();
         join_dense_warm();              // first forward: the dense prefault is done (no-op after)
         wait_restore();                 // warm-start spans landed before any MoE op reads them
         sync_all();                     // nothing queued may still use the workspace
+        if (!first_fwd_done_) {
+            first_fwd_done_ = true;
+            first_fwd_prep_us_ =
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ft0).count();
+            load_mark("first_fwd_prep", first_fwd_prep_us_);
+        }
         act_->reset();
         const bool cap = gdp_capture_;
         cap_.valid = false;

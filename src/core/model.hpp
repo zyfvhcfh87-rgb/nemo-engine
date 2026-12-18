@@ -57,6 +57,7 @@
 //   truncate(slot, len) on KV + indexer and a GDP snapshot/restore + re-forward.
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -301,6 +302,14 @@ struct ArenaWarmInfo {
     double save_us = 0;
 };
 
+// Load/init phase timing (startup-round instrumentation): at_us is relative to the
+// NemoModel constructor entry, dur_us is the phase's own wall time (0 for point marks).
+struct LoadPhase {
+    std::string name;
+    double at_us = 0;
+    double dur_us = 0;
+};
+
 // Wall-clock time per op class, accumulated over forwards when EngineConfig::profile.
 // One "call" = one layer/op over one forward chunk.
 struct OpProfile {
@@ -454,6 +463,9 @@ public:
     const ArenaBudgetInfo& arena_budget_info() const { return budget_info_; }
     const ArenaWarmInfo& warm_start_info() const { return warm_info_; }
     uint64_t manifest_hash() const { return manifest_hash_; }
+    // Load-phase timestamps (relative to NemoModel ctor entry) for startup timing reports.
+    const std::vector<LoadPhase>& load_phases() const { return load_phases_; }
+    double first_forward_prep_us() const { return first_fwd_prep_us_; }
     bool save_arena_snapshot(const std::string& path = "");  // sync, wait idle, atomic save
     void wait_restore();                                     // block until restore reads complete
 
@@ -494,6 +506,7 @@ private:
     struct MtpW;
     struct MoeW;
     struct MoeBufs;
+    struct Fp8Job;                         // load-time BF16 -> FP8 quantization job (wref)
     TRef tref(const std::string& name, bool required = true) const;
     // A matmul weight: tref + FP8 handling (F8_E4M3 + scale, or BF16 + qscale_weight
     // quantized at load when params.quant_fp8). Consumes the scale tensors.
@@ -502,6 +515,7 @@ private:
     void bind_weights();
     void prepare_lm_head();
     void prepare_dense();                // dense-quant round: classes, wide marks, int8 quantization
+    void run_fp8_jobs();                 // all load-time BF16->FP8 conversions, row-parallel
     void for_each_dense(const std::function<void(TRef&, DenseClass)>& f);   // every dense projection weight
     // MoE in two halves (batching round). moe_issue: router logits (+ the next MoE layer's
     // lookahead logits) and the down projection of the shortcut input, then submit -> ticket.
@@ -524,6 +538,7 @@ private:
     void init_rest(const std::string& weights_dir);   // constructor body after the warm-up starts
     void start_dense_warm();
     void join_dense_warm();                        // idempotent; first forward + destructor
+    void load_mark(const char* name, double dur_us = 0.0);   // appends to load_phases_
     std::vector<std::pair<uintptr_t, uintptr_t>> dense_live_ranges();
     void drop_dead_dense_pages();
 
@@ -584,6 +599,14 @@ private:
     ArenaBudgetInfo budget_info_;
     ArenaWarmInfo warm_info_;
     bool restore_waited_ = false;
+    std::chrono::steady_clock::time_point load_t0_{};
+    std::vector<LoadPhase> load_phases_;
+    double first_fwd_prep_us_ = 0;
+    bool first_fwd_done_ = false;
+    double fp8_quant_us_ = 0;
+    uint64_t fp8_quant_bytes_ = 0;
+    std::vector<Fp8Job> fp8_jobs_;
+    bool dead_dense_dropped_ = false;
     // Last member: destroyed FIRST, so GPU wrappers of the caches/arena/weights/workspace
     // above are released while that memory is still mapped.
     std::unique_ptr<Backend> be_;
