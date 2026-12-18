@@ -54,6 +54,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -101,6 +102,12 @@ public:
     Level level() const { return level_; }
     bool enabled(Level l) const { return static_cast<uint8_t>(l) <= static_cast<uint8_t>(level_); }
     void set_stderr_mirror(bool on) { mirror_ = on; }
+    // Optional line sink (nemo serve: /admin/logs ring + /admin/events): receives every event
+    // at or below sink_level (warn/error always) as its complete JSON line (no '\n'), whether
+    // or not a file is open. Called under the log lock, in file order: it must not log. Set it
+    // before other threads start logging (the fast-path check reads it without the lock).
+    using Sink = std::function<void(Level, const char* ev, const std::string& line)>;
+    void set_sink(Sink s, Level sink_level);
 
     // Writes {"t":..,"ev":ev,"lvl":..,<fields>} if enabled(l). warn/error are always
     // counted and mirrored to stderr (even with no file, even below the level).
@@ -130,6 +137,8 @@ private:
     Level level_ = Level::Info;
     bool mirror_ = true;
     std::FILE* f_ = nullptr;
+    Sink sink_;
+    Level sink_level_ = Level::Info;
     std::string path_;
     mutable std::mutex mu_;
     uint64_t n_warn_ = 0, n_error_ = 0;

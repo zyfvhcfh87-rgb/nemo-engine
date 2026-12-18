@@ -1,0 +1,315 @@
+// Engine host: the engine lifecycle shared by the CLI commands (src/main.cpp: chat, bench)
+// and the API server (src/server/serve.cpp: serve). Moved out of main.cpp unchanged (P0 of
+// docs/design-gui-app.md §9): options + common flag parsing, the signal / crash protocol,
+// Engine (model + tokenizer + template + diag log + run stats), load() with its load-phase
+// marks, Generator (prefill with prefix reuse + decode steps, plain / MTP / lookup / auto),
+// the exit summary JSON and the exit tail (warm-start save, residency event, teardown).
+//
+// Additions for serve (no effect on chat / bench, whose defaults leave them off):
+//   * Engine::on_load_phase      live load-phase callback (load() marks + NemoModel ctor marks
+//                                via EngineConfig::load_phase_cb), invoked on the loading
+//                                thread; the receiver must be thread-safe.
+//   * Engine::prefix_rollback    prefix-reuse path B (design §5.4.3): snapshot_gdp right after
+//                                every plain prefill (+ its logits); a prompt that is not a strict
+//                                extension of the cached ids but starts with the snapshot's ids
+//                                rolls back with truncate + restore_gdp and prefills the rest.
+//   * Engine::token_level        level of the per-step "token" event (serve: debug).
+//   * Engine::stop_pred / on_forward_end   tracer stop predicate and per-forward progress hook.
+//   * Generator::set_sampling    per-request SamplerParams + seed (fresh Sampler).
+//   * unload()                   save snapshot + destroy model / weights (tokenizer kept).
+#pragma once
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "core/chat_template.hpp"
+#include "core/model.hpp"
+#include "core/mtp.hpp"
+#include "core/sampler.hpp"
+#include "core/weights.hpp"
+#include "diag/log.hpp"
+#include "diag/tracer.hpp"
+#include "tokenizer/nemo_tokenizer.hpp"
+
+namespace nemo {
+namespace app {
+
+using Clock = std::chrono::steady_clock;
+inline double us_since(Clock::time_point t0) { return std::chrono::duration<double, std::micro>(Clock::now() - t0).count(); }
+
+// =====================================================================================
+// options
+// =====================================================================================
+struct Opts {
+    std::string cmd;
+    std::string weights_dir;
+    std::string backend = "cpu";
+    std::string log_file, summary_file, kernels_dir, tekken;
+    std::string log_level = "info";
+    std::string kernel_events = "auto";   // auto = on iff backend == metal
+    std::string mtp = "off";              // off by default (parent decides any flip). Fixed MTP path
+                                          // (REPORT-mtp.md): ~56% depth-1 acceptance on natural text,
+                                          // but decode is still below plain (verify cost, see report).
+    int chunk = 64;
+    int64_t ctx = 8192;
+    int64_t arena_mb = 24576;             // 24 GB: measured 21.3 -> 23.3 tok/s decode vs 16 GB; RSS ~24 GB.
+                                          // 26/28/32 GB COLLAPSE to ~0.3 tok/s on the 64 GB Mac (memory
+                                          // pressure on the GPU-bound set; REPORT-arena.md) -- do not raise.
+    int io_threads = 4;
+    bool prefetch = true;
+    int prefetch_depth = 1;
+    int prefetch_width = 0;               // 0 = top_k per token (the true union scale). Width 16 caused
+                                          // prefetch churn/mispredict evictions: plain en 55.6 -> 65.9 tok/s
+                                          // with --demote-unused-prefetch (REPORT-spec-polish.md; round 6)
+    bool demand_request = true;
+    bool demote_unused = true;            // demote mispredicted prefetches to LRU (same report)
+    bool io_nocache = false;
+    // warm-start arena (CLI default ON; EngineConfig default off so tests are unchanged)
+    bool arena_warm = true;
+    std::string arena_warm_file;          // empty = ~/.cache/nemo-engine/arena-warmstart.bin
+    bool arena_warm_save = true;
+    double arena_warm_interval = 0.0;     // chat: per-turn save interval seconds (default 60)
+    bool arena_warm_interval_set = false;
+    bool arena_warm_prefetched = true;
+    bool expert_waves = true, grouped_experts = true, tile_dense = true;   // prefill expert-union batching (ablation switches)
+    std::string sw_dense = "multi";       // metal: shuffle-wide dense kernels (bitwise the per-token kernel; REPORT-spec-decode.md)
+                                          // multi = forwards of 2..8 tokens (speculative verify) | all = also n = 1 decode | off
+    int mma_dense = 16;                   // metal: tensor-unit int8/fp8 projections for forwards of >= N tokens (0 = off)
+    bool mma_xs = false;                  // metal: tensor-unit int8/fp8 projections carry x as fp16 hi + lo
+    int warm_threads = 8;                 // dense.bin prefault threads at load (0 = off)
+    bool resident_at_load = true;         // metal: make the registered regions resident at load
+    std::string lm_head = "int8";         // int8 (quantized at load; default since the lm-head round, REPORT-lmhead.md:
+                                          // readout kernel 3.5 -> 1.4 ms GPU, decode p50 step -5 ms, identical real-weight
+                                          // greedy and sampled chat transcripts in the checks) | bf16 (exact, as stored)
+    bool lm_head_check = false;           // int8: also run the bf16 head per step and report the difference
+    std::string dense = "int8";           // dense projections: int8 (BF16 classes quantized at load, per-128-column
+                                          // scales, REPORT-dense-quant.md) | bf16 (as stored)
+    std::string dense_skip = "router";    // classes kept exact under --dense int8 (comma list; "none" = quantize all).
+                                          // router: gates pick the experts; int8 gates moved real-weight sampling TV
+                                          // 1.40e-2 -> 1.72e-2 for ~0.1 ms/step (REPORT-dense-quant.md §4)
+    bool dense_wide = true;               // metal: vectorized ("wide") kernels for every dense projection
+    bool dense_check = false;             // int8: per-class output error vs the BF16 originals (diagnostic, slow)
+    std::string logits_dump, logits_ref;  // bench: write / teacher-force-and-compare per-readout logits
+    float temp = 1.0f, top_p = 1.0f, min_p = 0.005f;
+    uint64_t seed = 1234;
+    double stall_factor = 3.0;
+    // bench
+    int tokens = 128, prompt = 512;
+    bool mtp_probe = false;               // bench: teacher-forced MTP draft quality A/B (diagnostic)
+    std::string prompt_file;              // bench: tokenize this text as the prompt (else synthetic ids);
+                                          // chat: the file is the first user message
+    int mtp_depth = 1;                    // drafts per MTP step (1..3); default 1: depth 2-3 lose on prose/code even here
+    std::string spec;                     // off | mtp | lookup | auto ("" = from --mtp: on/auto -> mtp). Default off.
+    int spec_depth = 0;                   // max drafts per step (0: mtp -> --mtp-depth; lookup -> 3; auto -> 6)
+    int lookup_ngram = 3, lookup_min_ngram = 2;   // prompt lookup: longest / shortest suffix n-gram matched
+    float mtp2_thresh = 0.6f, mtp2_q2_thresh = 0.35f;  // --spec auto: adaptive MTP depth-2 q_top gates (0 off)
+    // chat
+    int max_tokens = 512;
+    std::string system, reasoning_effort = "high";
+    bool echo = false;
+};
+
+struct UsageError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+int64_t to_i64(const std::string& flag, const std::string& v);
+double to_f64(const std::string& flag, const std::string& v);
+bool on_off(const std::string& flag, const std::string& v);
+
+// The engine flags shared by chat, bench and serve (same names and semantics). Returns true
+// when `a` was one of them (its value, if any, taken with val(), which throws UsageError
+// when missing).
+bool parse_common_option(const std::string& a, const std::function<std::string()>& val, Opts& o);
+// The post-scan validation of chat / bench (also used by serve with cmd == "serve").
+void validate_opts(Opts& o);
+
+// =====================================================================================
+// signals
+// =====================================================================================
+extern std::atomic<int> g_stop;          // SIGINT / SIGTERM: finish the current step, then stop
+extern int g_log_fd;
+extern const char* volatile g_phase;
+extern const char* g_cmd;
+extern Clock::time_point g_t0;
+
+void install_signals();
+bool stop_in_prefill();
+
+// =====================================================================================
+// small system probes
+// =====================================================================================
+uint64_t sysctl_u64(const char* name);
+double resident_frac(const uint8_t* base, size_t len);
+uint64_t file_size(const std::string& p);
+double pct(std::vector<double> v, double q);   // nearest rank
+
+// =====================================================================================
+// run state
+// =====================================================================================
+struct Stats {
+    int64_t prompt_tokens = 0;     // tokens in the (last) prompt
+    int64_t prefilled = 0;         // tokens actually forwarded by prefill (prefix reuse skips some)
+    int64_t reused = 0;            // prompt tokens served from the cached prefix
+    int64_t generated = 0;
+    int64_t steps = 0;
+    int64_t turns = 0;
+    double prefill_us = 0, decode_us = 0, ttft_us = -1;
+    std::vector<double> step_us_per_tok;
+    std::vector<double> step_us;   // raw step wall time (stall detection / ranking: MTP-neutral)
+    uint64_t peak_kv = 0, peak_rss = 0, peak_fp = 0, peak_arena_used = 0;
+    int64_t slow_steps = 0;
+    // --lm-head-check: int8 head vs the bf16 head, per single-token readout
+    struct LmCheck {
+        int64_t n = 0, argmax_agree = 0;
+        double sum_l2 = 0, max_l2 = 0, max_abs = 0, sum_tv = 0, max_tv = 0, min_flip_margin = 1e30;
+        std::vector<double> l2s;   // per readout (median)
+        double median_l2() const;
+    } lmc;
+    LmCheck lrc;                   // --logits-ref: this run vs the reference file, per readout
+};
+
+struct Engine {
+    Opts o;
+    diag::EventLog log;
+    std::unique_ptr<diag::Tracer> tr;
+    std::unique_ptr<WeightStore> ws;
+    std::unique_ptr<NemoModel> m;
+    std::shared_ptr<NemoTokenizer> tok;          // shared: serve keeps it across unload / reload
+    std::shared_ptr<chat::ChatTemplate> tmpl;
+    bool mtp_on = false;             // speculative decoding on (any drafter; the stats keep the "mtp" name)
+    std::string spec = "off";        // off | mtp | lookup
+    int spec_depth = 0;
+    Stats st;
+    MtpStats mtp_total;
+    ArenaStats arena_last{};
+    MtpStats mtp_last{};
+    AutoStats auto_stats{};
+    double mtp_phase_us[3] = {};     // draft | verify | commit wall time (MTP on)
+    uint64_t mtp_reforwards = 0;
+    const char* status = "ok";
+    std::string error;
+    int exit_code = 0;
+    Clock::time_point t_start = Clock::now();
+    std::vector<int32_t> cached;   // tokens forwarded into slot 0 (chat prefix reuse)
+    double init_dense_res = -1, init_experts_res = -1;
+    double wall_us_frozen = -1;   // frozen pre-teardown wall for the summary (startup timing)
+    diag::Json frozen_summary;    // summary captured before the explicit teardown
+    bool has_frozen_summary = false;
+    double model_ctor0_us = 0;    // NemoModel ctor entry offset from load() t0
+    size_t model_phases_emitted = 0;
+    // --logits-dump / --logits-ref (bench, mtp off): one record per readout = V f32 logits +
+    // the int32 token taken next. Header: "NEMOLG1\0" + int32 V.
+    std::FILE* ldump = nullptr;
+    std::FILE* lref = nullptr;
+    std::vector<float> lref_buf;
+    int64_t lref_records = 0;
+    bool lref_eof = false;
+    // ---- serve additions (defaults = chat / bench behaviour) ---------------------------------
+    std::function<void(const char* phase, double at_ms, double ms)> on_load_phase;
+    bool (*stop_pred)() = stop_in_prefill;       // installed on the tracer by load()
+    std::function<void(int, int64_t)> on_forward_end;   // installed on the tracer by load()
+    diag::Level token_level = diag::Level::Info;
+    bool prefix_rollback = false;  // path B (plain decode only)
+    struct Snapshot {
+        bool valid = false;
+        std::vector<int32_t> ids;  // the prompt whose prefill ended at the snapshot
+        std::vector<float> logits; // its last-token logits (plain regenerate)
+    } snap;
+    double load_ms = 0;            // last load() wall
+
+    Engine() = default;
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+    ~Engine();
+
+    void phase(const char* p);
+    uint64_t kv_bytes() const;
+    uint64_t gdp_bytes() const { return m && m->schedule().n_gdp > 0 ? m->gdp_state().reserved_bytes() : 0; }
+    bool has_arena() const { return m && !m->schedule().moe_tensor_ids.empty(); }
+    ArenaStats arena_stats() const { return has_arena() ? m->arena().stats() : ArenaStats{}; }
+    uint64_t arena_used() const { return has_arena() ? uint64_t(m->arena().used_slots()) * m->arena().slot_bytes() : 0; }
+    // Drop the slot-0 prefix cache (KV, GDP, cached ids, rollback snapshot).
+    void reset_cache();
+};
+
+std::string arena_json(const ArenaStats& a);
+std::string mtp_json(const Engine& E);
+diag::Json summary_json(Engine& E);
+void sample_mem(Engine& E);
+void emit_model_phases(Engine& E);
+
+// Loads weights + model + tokenizer (+ template) per E.o. Throws on failure.
+void load(Engine& E);
+// Serve: save the warm-start snapshot (when enabled; trigger "unload"), destroy the model and
+// the weight store. The tokenizer and template stay. Returns false if the snapshot save failed.
+bool unload(Engine& E, bool save_snapshot);
+// Saves the warm-start snapshot and logs "arena_warm_save" with `trigger`. Returns ok.
+bool save_snapshot(Engine& E, const char* trigger);
+
+// =====================================================================================
+// generation (shared by chat, bench and serve)
+// =====================================================================================
+class PhasedSession;
+
+class Generator {
+public:
+    explicit Generator(Engine& e);
+    ~Generator();
+    Generator(const Generator&) = delete;
+    Generator& operator=(const Generator&) = delete;
+
+    // Serve: per-request sampling (a fresh Sampler; spec sessions derive their seeds from it).
+    void set_sampling(const SamplerParams& sp, uint64_t seed);
+
+    // Prefill `prompt` (reusing the cached prefix when it is an exact prefix and MTP is
+    // off) and sample the first token. Returns it.
+    int32_t start(const std::vector<int32_t>& prompt);
+    // One decode step: forwards the pending token(s) and returns the newly emitted ones
+    // (1 without MTP, 1..depth+1 with).
+    std::vector<int32_t> step();
+
+    // The last start(): prompt tokens served from the cache and how
+    // ('a' strict extension, 'b' rollback to the snapshot, 'c' reset / cold, 's' spec session).
+    size_t last_reuse() const { return last_reuse_; }
+    char last_path() const { return last_path_; }
+    double last_prefill_us() const { return last_prefill_us_; }
+
+private:
+    void accumulate_mtp(const MtpStats& now, const MtpStats& last);
+
+    Engine& E_;
+    SamplerParams sp_;
+    uint64_t seed_;
+    Sampler sampler_;
+    std::unique_ptr<MtpSession> sess_;
+    std::unique_ptr<LookupSession> lsess_;
+    std::unique_ptr<AutoSession> asess_;
+    std::unique_ptr<PhasedSession> phased_;
+    std::unique_ptr<MtpDecoder> dec_;
+    double auto_phase_last_[3] = {};
+    std::vector<int32_t> seq_;
+    int32_t next_ = 0;
+    size_t last_reuse_ = 0;
+    char last_path_ = 'c';
+    double last_prefill_us_ = 0;
+};
+
+// Bytes to show for one generated token (control specials hidden, [THINK] etc. shown).
+std::string token_text(const Engine& E, int32_t id);
+void print_stats(Engine& E, std::FILE* f);
+void write_summary(Engine& E);
+
+// The exit tail of every command after its run: first_fwd/phase marks, warm-start save on a
+// clean ("ok") run, the residency event, the frozen summary, the explicit teardown and the
+// closing summary line (stdout + log + --summary-file). Returns E.exit_code.
+int finish(Engine& E);
+
+}  // namespace app
+}  // namespace nemo

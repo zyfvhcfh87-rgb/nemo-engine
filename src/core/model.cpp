@@ -769,6 +769,7 @@ NemoModel::NemoModel(const WeightStore& ws, const std::string& weights_dir, Mode
 void NemoModel::load_mark(const char* name, double dur_us) {
     const double at = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - load_t0_).count();
     load_phases_.push_back(LoadPhase{name, std::max(0.0, at - dur_us), dur_us});
+    if (cfg_.load_phase_cb) cfg_.load_phase_cb(load_phases_.back());
 }
 
 void NemoModel::start_dense_warm() {

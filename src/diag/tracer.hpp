@@ -9,6 +9,7 @@
 #pragma once
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <vector>
 #include <stdexcept>
@@ -39,6 +40,9 @@ public:
     // Checked at every forward_end; true -> throw Interrupted (after the forward completed,
     // so the caches are consistent).
     void set_stop(bool (*should_stop)()) { stop_ = should_stop; }
+    // Optional: called at every forward_end (before the stop check) with the slot and the
+    // position after the forward (p0 + n). Pure observation (nemo serve: prefill progress).
+    void set_progress(std::function<void(int, int64_t)> f) { progress_ = std::move(f); }
     void set_phase(const char* p) { phase_ = p; }
     const char* phase() const { return phase_; }
     uint64_t fwd() const { return fwd_; }               // forwards begun so far
@@ -70,6 +74,7 @@ private:
     int saved_id_ = -1;
     const char* saved_kind_ = "none";
     bool (*stop_)() = nullptr;
+    std::function<void(int, int64_t)> progress_;
     LayerTotals tot_;
 };
 

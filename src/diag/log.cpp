@@ -147,14 +147,21 @@ bool EventLog::open(const std::string& path, Level level, const std::vector<std:
 
 void EventLog::emit(Level l, const char* ev, const Json& fields) { emit_impl(l, ev, fields, nullptr, nullptr); }
 
+void EventLog::set_sink(Sink s, Level sink_level) {
+    std::lock_guard<std::mutex> g(mu_);
+    sink_ = std::move(s);
+    sink_level_ = sink_level;
+}
+
 void EventLog::emit_impl(Level l, const char* ev, const Json& fields, const std::string* msg, const Json* ctx) {
     const bool warnish = l == Level::Warn || l == Level::Error;
-    if (!warnish && !enabled(l)) return;
+    const bool to_sink = sink_ && (warnish || static_cast<uint8_t>(l) <= static_cast<uint8_t>(sink_level_));
+    if (!warnish && !enabled(l) && !to_sink) return;
     std::lock_guard<std::mutex> g(mu_);
     if (l == Level::Warn) ++n_warn_;
     if (l == Level::Error) ++n_error_;
     const int64_t t = now_us();
-    if (f_ && enabled(l)) {
+    if ((f_ && enabled(l)) || to_sink) {
         std::string line;
         line.reserve(64 + fields.body().size());
         line += "{\"t\":";
@@ -168,11 +175,15 @@ void EventLog::emit_impl(Level l, const char* ev, const Json& fields, const std:
             line += ',';
             line += fields.body();
         }
-        line += "}\n";
-        // Buffered in memory: no disk write happens inside a timed layer/kernel. The driver
-        // flushes at step boundaries; warn/error flush at once (they matter most on a crash).
-        pending_ += line;
-        if (warnish) flush_locked();
+        line += '}';
+        if (to_sink) sink_(l, ev, line);
+        if (f_ && enabled(l)) {
+            line += '\n';
+            // Buffered in memory: no disk write happens inside a timed layer/kernel. The driver
+            // flushes at step boundaries; warn/error flush at once (they matter most on a crash).
+            pending_ += line;
+            if (warnish) flush_locked();
+        }
     }
     if (warnish && mirror_) {
         if (msg)

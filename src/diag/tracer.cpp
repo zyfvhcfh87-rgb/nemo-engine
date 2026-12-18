@@ -26,6 +26,7 @@ void Tracer::forward_end(int slot, int64_t p0, int n, double us) {
         log_.emit(Level::Debug, "forward", j);
         log_.maybe_flush(size_t(4) << 20);   // bounds memory in long prefills; decode steps flush per token
     }
+    if (progress_) progress_(slot, p0 + n);
     if (stop_ && stop_()) throw Interrupted();
 }
 

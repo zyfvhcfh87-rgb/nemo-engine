@@ -1,0 +1,1224 @@
+// Engine host: see engine_host.hpp. Code moved from src/main.cpp (P0, no behaviour change
+// for chat / bench); serve additions are marked "serve:".
+#include "app/engine_host.hpp"
+
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <iterator>
+#include <thread>
+
+namespace nemo {
+namespace app {
+
+using diag::Json;
+using diag::Level;
+
+int64_t to_i64(const std::string& flag, const std::string& v) {
+    char* end = nullptr;
+    errno = 0;
+    const long long x = std::strtoll(v.c_str(), &end, 10);
+    if (errno || !end || *end || v.empty()) throw UsageError("bad integer for " + flag + ": '" + v + "'");
+    return x;
+}
+double to_f64(const std::string& flag, const std::string& v) {
+    char* end = nullptr;
+    errno = 0;
+    const double x = std::strtod(v.c_str(), &end);
+    if (errno || !end || *end || v.empty()) throw UsageError("bad number for " + flag + ": '" + v + "'");
+    return x;
+}
+
+bool on_off(const std::string& flag, const std::string& v) {
+    if (v == "on") return true;
+    if (v == "off") return false;
+    throw UsageError(flag + " must be on or off");
+}
+
+bool parse_common_option(const std::string& a, const std::function<std::string()>& val, Opts& o) {
+    if (a == "--weights-dir") o.weights_dir = val();
+    else if (a == "--backend") o.backend = val();
+    else if (a == "--log-file") o.log_file = val();
+    else if (a == "--log-level") o.log_level = val();
+    else if (a == "--kernel-events") o.kernel_events = val();
+    else if (a == "--summary-file") o.summary_file = val();
+    else if (a == "--chunk") o.chunk = int(to_i64(a, val()));
+    else if (a == "--ctx") o.ctx = to_i64(a, val());
+    else if (a == "--arena-mb") o.arena_mb = to_i64(a, val());
+    else if (a == "--io-threads") o.io_threads = int(to_i64(a, val()));
+    else if (a == "--no-prefetch") o.prefetch = false;
+    else if (a == "--prefetch-depth") o.prefetch_depth = int(to_i64(a, val()));
+    else if (a == "--prefetch-width") o.prefetch_width = int(to_i64(a, val()));
+    else if (a == "--no-demand-request") o.demand_request = false;
+    else if (a == "--demote-unused-prefetch") o.demote_unused = true;
+    else if (a == "--io-nocache") o.io_nocache = true;
+    else if (a == "--arena-warm") o.arena_warm = on_off(a, val());
+    else if (a == "--no-arena-warm") o.arena_warm = false;
+    else if (a == "--arena-warm-file") o.arena_warm_file = val();
+    else if (a == "--arena-warm-save") o.arena_warm_save = on_off(a, val());
+    else if (a == "--arena-warm-interval") {
+        o.arena_warm_interval = to_f64(a, val());
+        o.arena_warm_interval_set = true;
+    } else if (a == "--arena-warm-prefetched") o.arena_warm_prefetched = on_off(a, val());
+    else if (a == "--dense-warm-threads") o.warm_threads = int(to_i64(a, val()));
+    else if (a == "--resident-at-load") o.resident_at_load = on_off(a, val());
+    else if (a == "--expert-waves") o.expert_waves = on_off(a, val());
+    else if (a == "--grouped-experts") o.grouped_experts = on_off(a, val());
+    else if (a == "--tiled-dense") o.tile_dense = on_off(a, val());
+    else if (a == "--sw-dense") o.sw_dense = val();
+    else if (a == "--mma-dense") {
+        const std::string v = val();
+        o.mma_dense = v == "off" ? 0 : int(to_i64(a, v));
+    }
+    else if (a == "--mma-xs") o.mma_xs = on_off(a, val());
+    else if (a == "--lm-head") o.lm_head = val();
+    else if (a == "--lm-head-check") o.lm_head_check = true;
+    else if (a == "--dense") o.dense = val();
+    else if (a == "--dense-skip") o.dense_skip = val();
+    else if (a == "--dense-wide") o.dense_wide = on_off(a, val());
+    else if (a == "--dense-check") o.dense_check = true;
+    else if (a == "--mtp") o.mtp = val();
+    else if (a == "--mtp-depth") o.mtp_depth = int(to_i64(a, val()));
+    else if (a == "--spec") o.spec = val();
+    else if (a == "--spec-depth") o.spec_depth = int(to_i64(a, val()));
+    else if (a == "--lookup-ngram") o.lookup_ngram = int(to_i64(a, val()));
+    else if (a == "--lookup-min-ngram") o.lookup_min_ngram = int(to_i64(a, val()));
+    else if (a == "--mtp2-thresh") o.mtp2_thresh = float(to_f64(a, val()));
+    else if (a == "--mtp2-q2-thresh") o.mtp2_q2_thresh = float(to_f64(a, val()));
+    else if (a == "--temp") o.temp = float(to_f64(a, val()));
+    else if (a == "--top-p") o.top_p = float(to_f64(a, val()));
+    else if (a == "--min-p") o.min_p = float(to_f64(a, val()));
+    else if (a == "--seed") o.seed = uint64_t(to_i64(a, val()));
+    else if (a == "--kernels-dir") o.kernels_dir = val();
+    else if (a == "--tekken") o.tekken = val();
+    else if (a == "--stall-factor") o.stall_factor = to_f64(a, val());
+    else return false;
+    return true;
+}
+
+void validate_opts(Opts& o) {
+    if (o.weights_dir.empty()) throw UsageError("--weights-dir is required");
+    if (o.backend != "cpu" && o.backend != "metal") throw UsageError("--backend must be cpu or metal");
+    if (o.kernel_events != "auto" && o.kernel_events != "on" && o.kernel_events != "off")
+        throw UsageError("--kernel-events must be auto, on or off");
+    if (o.mtp != "auto" && o.mtp != "on" && o.mtp != "off") throw UsageError("--mtp must be auto, on or off");
+    if (o.mtp_depth < 1 || o.mtp_depth > kMtpDepth) throw UsageError("--mtp-depth must be 1..3");
+    if (!o.spec.empty() && o.spec != "off" && o.spec != "mtp" && o.spec != "lookup" && o.spec != "auto")
+        throw UsageError("--spec must be off, mtp, lookup or auto");
+    if (o.spec_depth < 0 || o.spec_depth > kMaxDraft) throw UsageError("--spec-depth must be 1..8");
+    if (o.spec == "mtp" && o.spec_depth > kMtpDepth) throw UsageError("--spec mtp: --spec-depth must be 1..3");
+    if (o.lookup_min_ngram < 1 || o.lookup_ngram < o.lookup_min_ngram) throw UsageError("--lookup-ngram must be >= --lookup-min-ngram >= 1");
+    if (o.mtp2_thresh < 0.f || o.mtp2_q2_thresh < 0.f) throw UsageError("--mtp2-thresh / --mtp2-q2-thresh must be >= 0");
+    if (o.lm_head != "bf16" && o.lm_head != "int8") throw UsageError("--lm-head must be bf16 or int8");
+    if (o.sw_dense != "off" && o.sw_dense != "multi" && o.sw_dense != "all") throw UsageError("--sw-dense must be off, multi or all");
+    if (o.mma_dense < 0) throw UsageError("--mma-dense must be off or a token count >= 1");
+    if (o.lm_head_check && o.lm_head != "int8") throw UsageError("--lm-head-check needs --lm-head int8");
+    if (o.dense != "bf16" && o.dense != "int8") throw UsageError("--dense must be bf16 or int8");
+    if (o.dense_check && o.dense != "int8") throw UsageError("--dense-check needs --dense int8");
+    if ((!o.logits_dump.empty() || !o.logits_ref.empty()) && (o.cmd != "bench" || o.mtp == "on"))
+        throw UsageError("--logits-dump / --logits-ref are bench options and need --mtp off");
+    if (o.chunk <= 0 || o.ctx <= 0 || o.arena_mb <= 0 || o.io_threads < 0 || o.warm_threads < 0) throw UsageError("sizes must be positive");
+    if (o.arena_warm_interval < 0) throw UsageError("--arena-warm-interval must be >= 0");
+    if ((o.cmd == "chat" || o.cmd == "serve") && !o.arena_warm_interval_set) o.arena_warm_interval = 60.0;
+    if (o.prefetch_depth < 1 || o.prefetch_depth > 2) throw UsageError("--prefetch-depth must be 1 or 2");
+    if (o.prefetch_width < 0) throw UsageError("--prefetch-width must be >= 0");
+    if (o.cmd == "bench" && (o.tokens <= 0 || o.prompt <= 0)) throw UsageError("--tokens and --prompt must be > 0");
+    if (o.cmd == "chat" && o.max_tokens <= 0) throw UsageError("--max-tokens must be > 0");
+}
+
+// =====================================================================================
+// signals
+// =====================================================================================
+std::atomic<int> g_stop{0};
+int g_log_fd = -1;
+const char* volatile g_phase = "startup";
+const char* g_cmd = "?";
+std::chrono::steady_clock::time_point g_t0;
+
+// Async-signal-safe: one complete JSON line appended to the log fd with write(2).
+static void write_signal_record(const char* what, int sig) {
+    char buf[384];
+    const long long t = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - g_t0).count();
+    const int n = std::snprintf(buf, sizeof buf,
+                                "{\"t\":%lld,\"ev\":\"error\",\"lvl\":\"error\",\"msg\":\"%s %d\",\"ctx\":{\"phase\":\"%s\",\"signal\":%d}}\n",
+                                t, what, sig, g_phase, sig);
+    if (g_log_fd >= 0 && n > 0) (void)!write(g_log_fd, buf, size_t(n));
+}
+
+static void on_stop(int sig) {
+    if (g_stop.fetch_add(1) > 0) {   // second signal: record it, then die now
+        write_signal_record("second stop signal, exiting without summary: signal", sig);
+        std::signal(sig, SIG_DFL);
+        std::raise(sig);
+    }
+}
+
+// Crash record: one error line appended to the log (after its last flush -- events still
+// pending in memory, at most the current step, are lost) + the crash summary on stdout.
+// write(2) from a fixed buffer only: no stdio flush (its locks may be held by the crashed
+// thread). alarm(2) is a watchdog in case anything here still blocks. Runs on an alternate
+// stack, so a stack overflow is recorded too.
+static void on_crash(int sig) {
+    alarm(2);
+    write_signal_record("fatal signal", sig);
+    char buf[384];
+    const int n = std::snprintf(buf, sizeof buf, "{\"status\":\"crash\",\"cmd\":\"%s\",\"signal\":%d,\"phase\":\"%s\",\"exit_code\":%d}\n",
+                      g_cmd, sig, g_phase, 128 + sig);
+    if (n > 0) (void)!write(1, buf, size_t(n));
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+
+void install_signals() {
+    struct sigaction sa {};
+    sa.sa_handler = on_stop;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;   // no SA_RESTART: a blocked stdin read returns EINTR
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGHUP, &sa, nullptr);    // terminal closed: same graceful stop
+    std::signal(SIGPIPE, SIG_IGN);      // a dead stdout reader -> EPIPE, not a silent death
+    static std::vector<char> alt(size_t(1) << 16);
+    stack_t ss {};
+    ss.ss_sp = alt.data();
+    ss.ss_size = alt.size();
+    sigaltstack(&ss, nullptr);
+    struct sigaction ca {};
+    ca.sa_handler = on_crash;
+    sigemptyset(&ca.sa_mask);
+    ca.sa_flags = SA_ONSTACK | SA_RESETHAND;
+    for (int s : {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE}) sigaction(s, &ca, nullptr);
+}
+
+bool stop_in_prefill() { return g_stop.load() > 0 && std::strcmp(g_phase, "prefill") == 0; }
+// =====================================================================================
+// small system probes
+// =====================================================================================
+uint64_t sysctl_u64(const char* name) {
+    uint64_t v = 0;
+    size_t len = sizeof v;
+    if (sysctlbyname(name, &v, &len, nullptr, 0) != 0) return 0;
+    return v;
+}
+
+// Fraction of a mapping resident in memory (mincore: no page is faulted in). The scan is
+// chunked over threads: the kernel page-table walk of a 49.6 GB mapping costs ~0.8 s on one
+// core at every init/exit diagnostic, ~10x less split over the page-aligned chunks.
+double resident_frac(const uint8_t* base, size_t len) {
+    if (!base || !len) return 0.0;
+    const size_t pg = size_t(getpagesize());
+    const size_t np = (len + pg - 1) / pg;
+    auto count_chunk = [](const uint8_t* a, size_t pgs, size_t* out) {
+        std::vector<char> v(pgs);
+        if (mincore(const_cast<uint8_t*>(a), pgs * size_t(getpagesize()), v.data()) != 0) return false;
+        size_t r = 0;
+        for (char c : v) r += (c & 1) ? 1 : 0;
+        *out = r;
+        return true;
+    };
+    if (np < 8192) {
+        size_t r = 0;
+        if (!count_chunk(base, np, &r)) return -1.0;
+        return double(r) / double(np);
+    }
+    unsigned nt = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    nt = std::min(nt, unsigned(np / 4096));
+    const size_t per = (np + nt - 1) / nt;
+    std::vector<size_t> counts(nt, 0);
+    std::vector<char> ok(nt, 1);
+    auto work = [&](unsigned k) {
+        const size_t p0 = size_t(k) * per;
+        if (p0 >= np) return;
+        const size_t p1 = std::min(np, p0 + per);
+        ok[k] = count_chunk(base + p0 * pg, p1 - p0, &counts[k]) ? 1 : 0;
+    };
+    std::vector<std::thread> ts;
+    for (unsigned k = 1; k < nt; ++k) ts.emplace_back(work, k);
+    work(0);
+    for (std::thread& t : ts) t.join();
+    size_t r = 0;
+    for (unsigned k = 0; k < nt; ++k) {
+        if (!ok[k]) return -1.0;
+        r += counts[k];
+    }
+    return double(r) / double(np);
+}
+
+uint64_t file_size(const std::string& p) {
+    struct stat st {};
+    return stat(p.c_str(), &st) == 0 ? uint64_t(st.st_size) : 0;
+}
+
+double pct(std::vector<double> v, double q) {   // nearest rank
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    size_t k = size_t(q / 100.0 * double(v.size()) + 0.999999);
+    if (k < 1) k = 1;
+    if (k > v.size()) k = v.size();
+    return v[k - 1];
+}
+
+double Stats::LmCheck::median_l2() const {
+    if (l2s.empty()) return 0.0;
+    std::vector<double> v(l2s);
+    std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(v.size() / 2), v.end());
+    return v[v.size() / 2];
+}
+
+Engine::~Engine() {
+    if (ldump) std::fclose(ldump);
+    if (lref) std::fclose(lref);
+}
+
+void Engine::phase(const char* p) {
+    g_phase = p;
+    if (tr) tr->set_phase(p);
+}
+
+uint64_t Engine::kv_bytes() const {
+    if (!m) return 0;
+    uint64_t b = 0;
+    const KVCache& kv = m->kv();
+    for (int l = 0; l < kv.n_layers(); ++l) b += uint64_t(kv.length(l, 0)) * kv.row_bytes() * 2;
+    if (m->schedule().n_indexer > 0) {
+        const IndexerCache& ic = m->indexer();
+        for (int l = 0; l < ic.n_layers(); ++l) b += uint64_t(ic.length(l, 0)) * (ic.key_row_bytes() + 4);
+    }
+    if (m->has_mtp()) {
+        const ref::DsaDims& d = m->params().mtp_dsa;
+        b += uint64_t(m->mtp_len(0)) * uint64_t(2 * d.kv_plane_row_bytes() + d.DI + 4);
+    }
+    return b;
+}
+
+// serve: /admin/reset-cache, error recovery.
+void Engine::reset_cache() {
+    if (m) m->reset(0);
+    cached.clear();
+    snap = Snapshot{};
+}
+
+std::string arena_json(const ArenaStats& a) {
+    Json j;
+    const uint64_t acc = a.hits + a.misses;
+    j.u64("hits", a.hits).u64("misses", a.misses).num("hit_rate", acc ? double(a.hits) / double(acc) : 0.0)
+        .u64("prefetch_issued", a.prefetch_issued).u64("prefetch_hits", a.prefetch_hits)
+        .u64("prefetch_resident", a.prefetch_resident).u64("prefetch_skipped", a.prefetch_skipped)
+        .u64("evictions", a.evictions).u64("bytes_read", a.bytes_read).u64("io_errors", a.io_errors)
+        .u64("exhausted", a.exhausted).u64("demand_issued", a.demand_issued).u64("promoted", a.promoted)
+        .u64("prefetch_wasted", a.prefetch_wasted).u64("wait_us", a.wait_us).u64("wait_count", a.wait_count)
+        .u64("wait_prefetch_us", a.wait_prefetch_us)
+        .u64("warm_restored", a.warm_restored).u64("warm_bytes", a.warm_bytes)
+        .u64("warm_failed", a.warm_failed).u64("warm_us", a.warm_us);
+    return j.text();
+}
+
+std::string mtp_json(const Engine& E) {
+    const MtpStats& s = E.mtp_total;
+    Json j;
+    j.b("enabled", E.mtp_on).str("mode", E.spec).i64("depth", E.spec_depth).u64("steps", s.steps).u64("drafted", s.drafted).u64("accepted", s.accepted)
+        .u64("rejected", s.drafted - s.accepted).num("acceptance", s.acceptance_rate())
+        .num("tokens_per_step", s.tokens_per_step());
+    std::string at = "[";
+    for (int i = 0; i < std::max(1, E.spec_depth); ++i) {
+        char b[32];
+        std::snprintf(b, sizeof b, "%s%.4f", i ? "," : "", s.acceptance_at(i));
+        at += b;
+    }
+    j.raw("acceptance_at_depth", at + "]").u64("empty_steps", s.empty_steps);
+    if (E.spec == "auto") {
+        const AutoStats& a = E.auto_stats;
+        Json aj;
+        aj.u64("lookup_steps", a.lookup_drafted_steps).u64("mtp_steps", a.mtp_drafted_steps)
+            .u64("plain_steps", a.plain_steps).u64("lookup_drafted", a.lookup_drafted).u64("lookup_accepted", a.lookup_accepted)
+            .u64("mtp_drafted", a.mtp_drafted).u64("mtp_accepted", a.mtp_accepted)
+            .u64("lookup_cooldowns", a.lookup_cooldowns).u64("mtp_cooldowns", a.mtp_cooldowns)
+            .u64("lookup_probes", a.lookup_probes).u64("mtp_probes", a.mtp_probes)
+            .u64("lookup_weak_skips", a.lookup_weak_skips).u64("mtp_lowconf_skips", a.mtp_lowconf_skips)
+            .num("prompt_repeat_frac", a.prompt_repeat_frac)
+            .i64("start_lookup_depth", a.start_lookup_depth).b("mtp_deferred_start", a.mtp_deferred_start)
+            .i64("lookup_depth", a.lookup_depth).u64("mtp2_steps", a.mtp2_steps);
+        j.obj("auto", aj);
+    }
+    return j.text();
+}
+
+static Json lm_check_json(const Stats::LmCheck& c);
+
+Json summary_json(Engine& E) {
+    Stats& s = E.st;
+    Json j;
+    j.str("status", E.status).str("cmd", E.o.cmd).i64("exit_code", E.exit_code);
+    if (!E.error.empty()) j.str("error", E.error);
+    j.str("backend", E.o.backend).str("weights_dir", E.o.weights_dir).str("log_file", E.o.log_file).str("lm_head", E.o.lm_head);
+    j.i64("prompt_tokens", s.prompt_tokens).i64("prefilled_tokens", s.prefilled).i64("reused_tokens", s.reused)
+        .i64("generated_tokens", s.generated).i64("steps", s.steps);
+    if (E.o.cmd == "chat") j.i64("turns", s.turns);
+    j.num("prefill_ms", s.prefill_us / 1e3).num("prefill_tok_s", s.prefill_us > 0 ? double(s.prefilled) / (s.prefill_us / 1e6) : 0.0);
+    j.num("ttft_ms", s.ttft_us >= 0 ? s.ttft_us / 1e3 : -1.0);
+    const int64_t dec_tok = std::max<int64_t>(0, s.generated - s.turns);   // first token of a turn comes from prefill
+    j.num("decode_ms", s.decode_us / 1e3).num("decode_tok_s", s.decode_us > 0 ? double(dec_tok) / (s.decode_us / 1e6) : 0.0);
+    Json lat;
+    lat.num("p50", pct(s.step_us_per_tok, 50) / 1e3).num("p95", pct(s.step_us_per_tok, 95) / 1e3)
+        .num("p99", pct(s.step_us_per_tok, 99) / 1e3)
+        .num("max", s.step_us_per_tok.empty() ? 0.0 : *std::max_element(s.step_us_per_tok.begin(), s.step_us_per_tok.end()) / 1e3);
+    j.obj("ms_per_token", lat);
+    Json ls;
+    ls.num("p50", pct(s.step_us, 50) / 1e3).num("p95", pct(s.step_us, 95) / 1e3).num("p99", pct(s.step_us, 99) / 1e3)
+        .num("max", s.step_us.empty() ? 0.0 : *std::max_element(s.step_us.begin(), s.step_us.end()) / 1e3);
+    j.obj("ms_per_step", ls);
+    j.i64("slow_steps", s.slow_steps);
+    j.raw("arena", arena_json(E.arena_stats()));
+    j.raw("mtp", mtp_json(E));
+    Json pk;
+    pk.u64("kv_bytes", s.peak_kv).u64("gdp_bytes", E.gdp_bytes()).u64("arena_used_bytes", s.peak_arena_used)
+        .u64("rss", s.peak_rss).u64("footprint", s.peak_fp);
+    j.obj("peak", pk);
+    if (E.o.lm_head_check) j.obj("lm_head_check", lm_check_json(s.lmc));
+    if (E.lref) j.obj("logits_ref_check", lm_check_json(s.lrc));
+    j.str("dense", E.o.dense);
+    if (E.m) {
+        const DenseQuantInfo& dq = E.m->dense_quant_info();
+        Json dj;
+        dj.i64("int8_tensors", dq.tensors).u64("bf16_bytes", dq.bf16_bytes).u64("int8_bytes", dq.i8_bytes)
+            .i64("wide_tensors", dq.wide_tensors).num("quant_ms", dq.quant_us / 1e3).i64("gpu_ranges", dq.gpu_ranges)
+            .u64("gpu_dense_bytes", dq.gpu_bytes);
+        j.obj("dense_quant", dj);
+        const ArenaWarmInfo& wi = E.m->warm_start_info();
+        if (wi.enabled) {
+            Json wj;
+            wj.b("enabled", wi.enabled).str("path", wi.path).b("ok", wi.ok).b("missing", wi.missing)
+                .str("error", wi.error).u64("restored", wi.restored).u64("expected_bytes", wi.expected_bytes)
+                .u64("warm_bytes", wi.warm_bytes).u64("warm_failed", wi.warm_failed)
+                .u64("created_us", wi.created_unix_us).num("restore_ms", wi.restore_us / 1e3)
+                .num("wait_ms", wi.wait_us / 1e3).b("saved", wi.saved).str("save_error", wi.save_error)
+                .u64("saved_entries", wi.saved_entries).num("save_ms", wi.save_us / 1e3);
+            j.obj("arena_warm", wj);
+        }
+        const ArenaBudgetInfo& abi = E.m->arena_budget_info();
+        if (abi.requested_bytes) {
+            Json bj;
+            bj.u64("requested_bytes", abi.requested_bytes).u64("effective_bytes", abi.effective_bytes)
+                .u64("avail_bytes", abi.avail_bytes).u64("planned_bytes", abi.planned_bytes)
+                .u64("reserve_bytes", abi.reserve_bytes).b("sampled", abi.sampled).b("clamped", abi.clamped);
+            j.obj("arena_budget", bj);
+        }
+    }
+    j.u64("warnings", E.log.n_warn()).u64("errors", E.log.n_error());
+    j.num("wall_ms", (E.wall_us_frozen >= 0 ? E.wall_us_frozen : us_since(E.t_start)) / 1e3);
+    return j;
+}
+
+void sample_mem(Engine& E) {
+    const diag::ProcMem pm = diag::proc_mem();
+    E.st.peak_rss = std::max(E.st.peak_rss, pm.rss);
+    E.st.peak_fp = std::max(E.st.peak_fp, pm.footprint);
+}
+
+// Emit any NemoModel load_phases appended since the last call (debug-level load_phase events,
+// at_ms relative to load() start; the ctor emits its own prefix right after construction).
+void emit_model_phases(Engine& E) {
+    if (!E.m || !E.log.enabled(Level::Debug)) return;
+    const std::vector<LoadPhase>& ps = E.m->load_phases();
+    for (size_t i = E.model_phases_emitted; i < ps.size(); ++i)
+        E.log.emit(Level::Debug, "load_phase",
+                   Json().str("phase", ps[i].name).num("at_ms", (E.model_ctor0_us + ps[i].at_us) / 1e3)
+                       .num("ms", ps[i].dur_us / 1e3));
+    E.model_phases_emitted = ps.size();
+}
+// =====================================================================================
+// init
+// =====================================================================================
+void load(Engine& E) {
+    const Opts& o = E.o;
+    E.phase("load");
+    const Clock::time_point t0 = Clock::now();
+    // Startup timing: debug load_phase events (phase, at_ms from load() start, ms duration).
+    auto phase_ev = [&](const char* name, double at_us, double dur_us) {
+        if (E.on_load_phase) E.on_load_phase(name, at_us / 1e3, dur_us / 1e3);   // serve: live progress
+        if (E.log.enabled(Level::Debug))
+            E.log.emit(Level::Debug, "load_phase",
+                       Json().str("phase", name).num("at_ms", at_us / 1e3).num("ms", dur_us / 1e3));
+    };
+    auto tp = [&](const char* name, Clock::time_point ta) { phase_ev(name, us_since(t0) - us_since(ta), us_since(ta)); };
+    Clock::time_point t1 = Clock::now();
+    struct stat sd {};
+    if (stat(o.weights_dir.c_str(), &sd) != 0 || !S_ISDIR(sd.st_mode))
+        throw std::runtime_error("weights dir '" + o.weights_dir + "' does not exist or is not a directory");
+    E.ws = std::make_unique<WeightStore>(o.weights_dir);
+    tp("ws_open", t1);
+    t1 = Clock::now();
+    const ModelParams p = ModelParams::load(o.weights_dir + "/params.json");
+    tp("params", t1);
+    t1 = Clock::now();
+    EngineConfig cfg;
+    cfg.n_slots = 1;
+    cfg.capacity = o.ctx;
+    cfg.prefill_chunk = o.chunk;
+    cfg.arena_budget = uint64_t(o.arena_mb) << 20;
+    cfg.io_threads = o.io_threads;
+    cfg.prefetch = o.prefetch;
+    cfg.prefetch_depth = o.prefetch_depth;
+    cfg.prefetch_width = o.prefetch_width;
+    cfg.demand_request = o.demand_request;
+    cfg.demote_unused_prefetch = o.demote_unused;
+    if (o.spec == "auto") {
+        // --spec auto verify chunks (n = 2..7): predict top_k per token (the actual union scale)
+        // and demote mispredicted prefetches to LRU (slots stay hot across verify steps). This is
+        // a pure IO-scheduling policy local to auto; plain decode keeps its defaults.
+        cfg.prefetch_width = 0;
+        cfg.demote_unused_prefetch = true;
+    }
+    cfg.io_nocache = o.io_nocache;
+    cfg.arena_warmstart = o.arena_warm;
+    cfg.arena_warmstart_file = o.arena_warm_file.empty() ? default_arena_warmstart_path() : o.arena_warm_file;
+    cfg.warm_io_threads = 8;
+    cfg.arena_warmstart_interval_s = o.arena_warm_interval;
+    cfg.arena_warmstart_prefetched = o.arena_warm_prefetched;
+    cfg.arena_warmstart_save = o.arena_warm_save;
+    cfg.expert_waves = o.expert_waves;
+    cfg.warm_threads = o.warm_threads;
+    cfg.resident_at_load = o.resident_at_load;
+    cfg.backend_opts.group_experts = o.grouped_experts;
+    cfg.backend_opts.tile_dense = o.tile_dense;
+    cfg.backend_opts.sw_dense_min = o.sw_dense == "off" ? 0 : o.sw_dense == "all" ? 1 : 2;
+    cfg.backend_opts.mma_dense_min = o.mma_dense;
+    cfg.backend_opts.mma_dense_xs = o.mma_xs;
+    cfg.lm_head = lm_head_of(o.lm_head);
+    cfg.lm_head_check = o.lm_head_check;
+    cfg.dense_quant = dense_quant_of(o.dense);
+    cfg.dense_quant_skip = o.dense_skip;
+    cfg.dense_wide = o.dense_wide;
+    cfg.dense_check = o.dense_check;
+    cfg.backend = o.backend == "metal" ? BackendKind::Metal : BackendKind::Cpu;
+    cfg.backend_opts.source_root = o.kernels_dir;
+    const bool kev = o.kernel_events == "on" || (o.kernel_events == "auto" && o.backend == "metal");
+    E.tr = std::make_unique<diag::Tracer>(E.log);
+    E.tr->set_stop(E.stop_pred);       // a long prefill is interruptible at forward boundaries
+    if (E.on_forward_end) E.tr->set_progress(E.on_forward_end);   // serve: prefill progress
+    cfg.observer = E.tr.get();
+    cfg.record_events = E.log.enabled(diag::Level::Debug);   // diag: lookahead recall + arena events
+    diag::EventLog* lg = &E.log;
+    diag::Tracer* tr = E.tr.get();
+    const BackendKind bk = cfg.backend;
+    const BackendOptions bo = cfg.backend_opts;
+    // Timing only when the events are written: on Metal it costs one encoder per op.
+    const bool kev_on = kev && E.log.enabled(diag::Level::Debug);
+    cfg.backend_factory = [lg, tr, bk, bo, kev_on]() -> std::unique_ptr<Backend> {
+        return std::make_unique<diag::TimedBackend>(make_backend(bk, bo), *lg, *tr, kev_on);
+    };
+    if (E.on_load_phase) {   // serve: the NemoModel constructor's marks, live
+        Engine* ep = &E;
+        cfg.load_phase_cb = [ep, t0](const LoadPhase& lp) {
+            if (ep->on_load_phase) ep->on_load_phase(lp.name.c_str(), us_since(t0) / 1e3, lp.dur_us / 1e3);
+        };
+    }
+    tp("cfg_diag", t1);
+    const Clock::time_point t_ctor = Clock::now();
+    E.m = std::make_unique<NemoModel>(*E.ws, o.weights_dir, p, cfg);
+    E.model_ctor0_us = us_since(t0) - us_since(t_ctor);
+    emit_model_phases(E);
+    t1 = Clock::now();
+    {
+        const char magic[8] = {'N', 'E', 'M', 'O', 'L', 'G', '1', 0};
+        const int32_t V = int32_t(E.m->vocab());
+        if (!o.logits_dump.empty()) {
+            E.ldump = std::fopen(o.logits_dump.c_str(), "wb");
+            if (!E.ldump || std::fwrite(magic, 1, 8, E.ldump) != 8 || std::fwrite(&V, 4, 1, E.ldump) != 1)
+                throw std::runtime_error("--logits-dump: cannot write " + o.logits_dump);
+        }
+        if (!o.logits_ref.empty()) {
+            E.lref = std::fopen(o.logits_ref.c_str(), "rb");
+            char m[8] = {};
+            int32_t rv = 0;
+            if (!E.lref || std::fread(m, 1, 8, E.lref) != 8 || std::memcmp(m, magic, 8) || std::fread(&rv, 4, 1, E.lref) != 1)
+                throw std::runtime_error("--logits-ref: cannot read a logits dump from " + o.logits_ref);
+            if (rv != V) throw std::runtime_error("--logits-ref: vocab of the dump differs from the model's");
+        }
+    }
+    tp("logits_io", t1);
+    t1 = Clock::now();
+    E.spec = !o.spec.empty() ? o.spec : (o.mtp == "on" || (o.mtp == "auto" && E.m->has_mtp())) ? "mtp" : "off";
+    E.mtp_on = E.spec != "off";
+    if (E.spec == "mtp" && !E.m->has_mtp()) throw std::runtime_error("--mtp on / --spec mtp but the model has no MTP head");
+    E.spec_depth = E.spec == "off" ? 0 : o.spec_depth > 0 ? o.spec_depth : E.spec == "mtp" ? o.mtp_depth : E.spec == "auto" ? 6 : 3;
+    tp("spec_setup", t1);
+    t1 = Clock::now();
+
+    // tokenizer: required for chat; optional for bench (keeps synthetic ids off the specials)
+    const std::string tk = o.tekken.empty() ? o.weights_dir + "/tekken.json" : o.tekken;
+    // serve: the tokenizer + template may already be loaded (kept across unload / reload).
+    if (!E.tok && (o.cmd == "chat" || o.cmd == "serve" || file_size(tk) > 0)) {
+        E.tok = std::make_unique<NemoTokenizer>(tk);
+        if (int(E.tok->vocab_size()) != E.m->vocab())
+            E.log.warn("tokenizer vocab != model vocab", Json().i64("tokenizer", E.tok->vocab_size()).i64("model", E.m->vocab()));
+        chat::TemplateConfig tc;
+        tc.default_reasoning_effort = o.reasoning_effort;
+        tc.allowed_reasoning_efforts = {"low", "high", "max"};
+        E.tmpl = std::make_unique<chat::ChatTemplate>(*E.tok, tc);
+    } else if (E.tok && int(E.tok->vocab_size()) != E.m->vocab()) {
+        E.log.warn("tokenizer vocab != model vocab", Json().i64("tokenizer", E.tok->vocab_size()).i64("model", E.m->vocab()));
+    }
+    tp("tokenizer", t1);
+    t1 = Clock::now();
+    const double init_us = us_since(t0);
+
+    // ---- init event --------------------------------------------------------------------
+    const LayerSchedule& sc = E.m->schedule();
+    const auto dm = E.ws->mapping("dense");
+    const auto xm = E.ws->mapping("experts");
+    E.init_dense_res = resident_frac(dm.first, dm.second);
+    tp("resident_frac_dense", t1);
+    t1 = Clock::now();
+    E.init_experts_res = resident_frac(xm.first, xm.second);
+    tp("resident_frac_experts", t1);
+    t1 = Clock::now();
+    Json mm;
+    mm.u64("dense_bytes", E.ws->dense_bytes()).u64("experts_bytes", E.ws->experts_bytes())
+        .u64("dense_mapped", dm.second).u64("experts_mapped", xm.second)
+        .num("dense_resident_frac", E.init_dense_res).num("experts_resident_frac", E.init_experts_res);
+    const ArenaBudgetInfo abi = E.m->arena_budget_info();
+    const ArenaWarmInfo wi = E.m->warm_start_info();
+    Json ar;
+    if (E.has_arena()) {
+        ExpertArena& a = E.m->arena();
+        ar.u64("budget_bytes", abi.effective_bytes ? abi.effective_bytes : cfg.arena_budget)
+            .u64("requested_bytes", abi.requested_bytes).b("budget_clamped", abi.clamped)
+            .b("avail_sampled", abi.sampled).u64("avail_bytes", abi.avail_bytes)
+            .u64("planned_bytes", abi.planned_bytes).u64("reserve_bytes", abi.reserve_bytes)
+            .u64("capacity_bytes", a.capacity_bytes()).u64("slots", a.slot_count())
+            .u64("slot_bytes", a.slot_bytes()).u64("expert_span_bytes", E.m->expert_layout().span)
+            .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).i64("prefetch_depth", o.prefetch_depth).i64("prefetch_width", o.prefetch_width)
+            .b("demand_request", o.demand_request).b("demote_unused_prefetch", o.demote_unused).b("reader_nocache", o.io_nocache)
+            .b("expert_waves", o.expert_waves).b("grouped_experts", o.grouped_experts).b("tiled_dense", o.tile_dense)
+            .str("sw_dense", o.sw_dense).i64("mma_dense", o.mma_dense).b("mma_xs", o.mma_xs)
+            .b("warmstart", wi.enabled).str("warmstart_path", wi.path).b("warm_ok", wi.ok)
+            .b("warm_missing", wi.missing).str("warm_error", wi.error)
+            .u64("warm_entries", wi.restored).u64("warm_expected_bytes", wi.expected_bytes)
+            .u64("warm_bytes", wi.warm_bytes).u64("warm_failed", wi.warm_failed)
+            .u64("warm_restore_us", uint64_t(wi.restore_us)).u64("warm_wait_us", uint64_t(wi.wait_us))
+            .u64("warm_created_us", wi.created_unix_us).i64("warm_io_threads", cfg.warm_io_threads).b("warm_reader_nocache", true);
+    } else {
+        ar.u64("budget_bytes", 0).u64("slots", 0);
+    }
+    Json kv;
+    const uint64_t kv_res = sc.n_dsa > 0 ? E.m->kv().reserved_bytes() : 0;
+    const uint64_t ix_res = sc.n_indexer > 0 ? E.m->indexer().reserved_bytes() : 0;
+    const CacheDims cd = E.m->cache_dims(true);
+    kv.i64("capacity_tokens", o.ctx).u64("kv_reserved_bytes", kv_res).u64("indexer_reserved_bytes", ix_res)
+        .u64("budget_bytes", kv_res + ix_res).u64("kv_bytes_per_token", cd.kv_bytes_per_token())
+        .u64("indexer_bytes_per_token", cd.indexer_bytes_per_token()).i64("dsa_layers", sc.n_dsa);
+    Json sj;
+    sj.i64("sublayers", sc.n_sublayers).i64("blocks", int64_t(sc.blocks.size())).i64("gdp", sc.n_gdp).i64("dsa", sc.n_dsa)
+        .i64("moe", sc.n_moe).i64("dense_ffn", sc.n_dense_ffn).i64("indexer", sc.n_indexer).str("pattern", sc.pattern)
+        .i64("notes", int64_t(sc.notes.size()));
+    Json mt;
+    mt.b("present", E.m->has_mtp()).i64("depth", p.mtp_depth).b("enabled", E.mtp_on).str("spec", E.spec)
+        .i64("spec_depth", E.spec_depth);
+    Json pj;
+    pj.i64("dim", p.dim).i64("vocab", p.vocab_size).i64("experts", p.n_experts).i64("top_k", p.top_k)
+        .i64("expert_hidden", p.expert_hidden).i64("expert_latent", p.expert_latent);
+    Json smp;
+    smp.num("temperature", o.temp).num("top_p", o.top_p).num("min_p", o.min_p).u64("seed", o.seed);
+    const diag::ProcMem pm = diag::proc_mem();
+    Json j;
+    j.str("cmd", o.cmd).str("backend", E.m->backend().name()).str("weights_dir", o.weights_dir).obj("mmap", mm)
+        .obj("arena", ar).obj("kv", kv).u64("gdp_bytes", E.gdp_bytes()).obj("schedule", sj).obj("mtp", mt)
+        .obj("params", pj).obj("sampler", smp).i64("prefill_chunk", o.chunk)
+        .str("lm_head", o.lm_head).str("lm_head_dtype", E.m->lm_head_weight().dt).str("dense", o.dense)
+        .str("dense_skip", o.dense_skip).b("dense_wide", o.dense_wide)
+        .b("kernel_events", kev).b("tokenizer", bool(E.tok)).u64("hw_memsize", sysctl_u64("hw.memsize"))
+        .u64("rss", pm.rss).u64("footprint", pm.footprint).num("init_us", init_us);
+    {
+        // load-time residency (EngineConfig::resident_at_load): the 4 largest regions + total
+        Json rj;
+        double tot = 0;
+        size_t i = 0;
+        std::string top;
+        for (const auto& r : E.m->residency()) {
+            tot += r.us;
+            if (i++ < 4) top += (top.empty() ? "" : " ") + std::to_string(r.bytes >> 20) + "MB:" + std::to_string(int64_t(r.us / 1000)) + "ms";
+        }
+        rj.b("at_load", o.resident_at_load).u64("regions", E.m->residency().size()).num("us", tot).str("largest", top)
+            .i64("warm_threads", o.warm_threads).num("warm_us", E.m->dense_warm_us());
+        j.obj("residency", rj);
+    }
+    E.log.emit(Level::Info, "init", j);
+    tp("init_event_build", t1);
+    t1 = Clock::now();
+    for (const std::string& n : sc.notes) E.log.warn("schedule note", Json().str("note", n));
+
+    // ---- budget sanity warnings (warn loudly, never refuse) ------------------------------
+    const uint64_t mem = sysctl_u64("hw.memsize");
+    const uint64_t want = E.ws->dense_bytes() + (E.has_arena() ? E.m->arena().capacity_bytes() : 0) + kv_res + ix_res + E.gdp_bytes();
+    if (mem && double(want) > 0.85 * double(mem))
+        E.log.warn("planned resident set exceeds 85% of physical memory",
+                   Json().u64("planned_bytes", want).u64("hw_memsize", mem).u64("dense", E.ws->dense_bytes())
+                       .u64("arena", E.has_arena() ? E.m->arena().capacity_bytes() : 0).u64("kv", kv_res + ix_res));
+    // Metal binds the whole arena + dense mapping as no-copy GPU buffers. Measured on the
+    // 64 GB M5 Max (REPORT-arena.md): arena 24 GiB (planned 57% of RAM) decodes at ~23-24
+    // tok/s; 28 and 32 GiB (planned 64% / 70%) collapse to ~0.3 tok/s (3.4 s/step) under
+    // ordinary desktop load -- the VM compresses/pages arena + dense pages and every GPU
+    // submission faults them back. Warn well before that cliff.
+    else if (mem && o.backend == "metal" && double(want) > 0.60 * double(mem))
+        E.log.warn("planned GPU-bound set exceeds 60% of physical memory: measured decode collapse (~0.3 tok/s) "
+                   "at arena 28 GiB on a 64 GB Mac; lower --arena-mb",
+                   Json().u64("planned_bytes", want).u64("hw_memsize", mem).u64("dense", E.ws->dense_bytes())
+                       .u64("arena", E.has_arena() ? E.m->arena().capacity_bytes() : 0));
+    if (E.has_arena() && E.m->arena().slot_count() < size_t(p.top_k) * 2)
+        E.log.warn("arena holds fewer than 2 layers' worth of selected experts: expect constant misses",
+                   Json().u64("slots", E.m->arena().slot_count()).i64("top_k", p.top_k));
+    if (E.has_arena() && abi.clamped) {
+        char msg[256];
+        std::snprintf(msg, sizeof msg,
+                      "arena clamped from %.2f GiB to %.2f GiB (avail %.2f, planned %.2f, reserve %.2f)",
+                      double(abi.requested_bytes) / double(1ull << 30), double(abi.effective_bytes) / double(1ull << 30),
+                      double(abi.avail_bytes) / double(1ull << 30), double(abi.planned_bytes) / double(1ull << 30),
+                      double(abi.reserve_bytes) / double(1ull << 30));
+        E.log.warn(msg, Json().u64("requested_bytes", abi.requested_bytes).u64("effective_bytes", abi.effective_bytes)
+                            .u64("avail_bytes", abi.avail_bytes).u64("planned_bytes", abi.planned_bytes)
+                            .u64("reserve_bytes", abi.reserve_bytes));
+    }
+    if (wi.enabled && !wi.ok && !wi.missing)
+        E.log.warn("arena warm-start snapshot rejected; cold start",
+                   Json().str("path", wi.path).str("error", wi.error));
+    if (o.cmd == "bench" && int64_t(o.prompt) + o.tokens + kMaxDraft + 1 > o.ctx)
+        E.log.warn("--ctx is smaller than prompt + tokens: the run will hit the capacity limit",
+                   Json().i64("ctx", o.ctx).i64("prompt", o.prompt).i64("tokens", o.tokens));
+    sample_mem(E);
+    tp("load_tail", t1);
+    E.load_ms = us_since(t0) / 1e3;
+    E.log.flush();
+}
+// =====================================================================================
+// generation (shared by chat and bench)
+// =====================================================================================
+// Names the MtpDecoder's sub-calls for the tracer (draft | verify | commit).
+class PhasedSession final : public SpecSession {
+public:
+    PhasedSession(SpecSession& s, std::function<uint64_t()> rollbacks, Engine& e) : s_(s), rb_(std::move(rollbacks)), e_(e) {}
+    void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) override {
+        e_.phase("draft");
+        const Clock::time_point t0 = Clock::now();
+        s_.propose(seq, max_n, out);
+        e_.mtp_phase_us[0] += us_since(t0);
+    }
+    void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) override {
+        e_.phase("verify");
+        const Clock::time_point t0 = Clock::now();
+        s_.verify(seq, d, p_out);
+        e_.mtp_phase_us[1] += us_since(t0);
+    }
+    void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override {
+        e_.phase("commit");
+        const Clock::time_point t0 = Clock::now();
+        const uint64_t rf = rb_();
+        s_.commit(seq_after, r);
+        e_.mtp_reforwards += rb_() - rf;
+        e_.mtp_phase_us[2] += us_since(t0);
+        e_.phase("decode");
+    }
+
+private:
+    SpecSession& s_;
+    std::function<uint64_t()> rb_;
+    Engine& e_;
+};
+
+// --lm-head-check: compare the readout just produced (int8 head) with the bf16 head's.
+// rel-L2 / max |d| on the raw logits; argmax agreement (+ the bf16 top-2 margin where they
+// differ); total-variation distance between the two processed sampling distributions
+// under the run's sampler params (0 = identical sampling behaviour).
+// Compare a readout `lg` with reference logits `r`: rel-L2 / max |d| on the raw logits;
+// argmax agreement (+ the reference top-2 margin where they differ); total-variation
+// distance between the two processed sampling distributions under the run's sampler params
+// (0 = identical sampling behaviour).
+static void compare_logits(Engine& E, const float* lg, const float* r, const SamplerParams& sp, Stats::LmCheck& c, const char* ev,
+                    const char* a_name, const char* b_name) {
+    const int V = E.m->vocab();
+    double dd = 0, rr = 0, mabs = 0;
+    int a = 0, b = 0, b2 = -1;
+    for (int i = 0; i < V; ++i) {
+        const double d = double(lg[size_t(i)]) - double(r[size_t(i)]);
+        dd += d * d;
+        rr += double(r[size_t(i)]) * double(r[size_t(i)]);
+        mabs = std::max(mabs, std::fabs(d));
+        if (lg[size_t(i)] > lg[size_t(a)]) a = i;
+        if (r[size_t(i)] > r[size_t(b)]) { b2 = b; b = i; }
+        else if (i != b && (b2 < 0 || r[size_t(i)] > r[size_t(b2)])) b2 = i;
+    }
+    thread_local std::vector<float> p, q;
+    p.resize(size_t(V));
+    q.resize(size_t(V));
+    sampler_probs(lg, V, sp, p.data());
+    sampler_probs(r, V, sp, q.data());
+    double tv = 0;
+    for (int i = 0; i < V; ++i) tv += std::fabs(double(p[size_t(i)]) - double(q[size_t(i)]));
+    tv *= 0.5;
+    const double l2 = rr > 0 ? std::sqrt(dd / rr) : std::sqrt(dd);
+    ++c.n;
+    c.argmax_agree += a == b;
+    if (a != b && b2 >= 0) c.min_flip_margin = std::min(c.min_flip_margin, double(r[size_t(b)]) - double(r[size_t(b2)]));
+    c.sum_l2 += l2;
+    c.l2s.push_back(l2);
+    c.max_l2 = std::max(c.max_l2, l2);
+    c.max_abs = std::max(c.max_abs, mabs);
+    c.sum_tv += tv;
+    c.max_tv = std::max(c.max_tv, tv);
+    E.log.emit(Level::Debug, ev, Json().num("rel_l2", l2).num("max_abs", mabs).b("argmax_agree", a == b)
+                                     .num("tv", tv).i64(a_name, a).i64(b_name, b));
+}
+
+// --lm-head-check: compare the readout just produced (int8 head) with the bf16 head's.
+static void lm_head_check(Engine& E, const std::vector<float>& lg, const SamplerParams& sp) {
+    const std::vector<float>* ref = E.m->lm_head_ref_logits();
+    if (!ref) return;
+    compare_logits(E, lg.data(), ref->data(), sp, E.st.lmc, "lm_head_check", "argmax_int8", "argmax_bf16");
+}
+
+// --logits-dump / --logits-ref, after a readout `lg` that produced token `tok`. Dump: record
+// (lg, tok). Ref: compare lg with the reference record's logits and return the reference's
+// token instead (teacher forcing: both runs then see the same token sequence, so the
+// comparison measures this run's function, not a diverged transcript). Past the end of the
+// reference file: no comparison, tok unchanged.
+static int32_t logits_tap(Engine& E, const std::vector<float>& lg, const SamplerParams& sp, int32_t tok) {
+    const int V = E.m->vocab();
+    if (E.ldump) {
+        if (std::fwrite(lg.data(), 4, size_t(V), E.ldump) != size_t(V) || std::fwrite(&tok, 4, 1, E.ldump) != 1)
+            throw std::runtime_error("--logits-dump: write failed");
+    }
+    if (E.lref && !E.lref_eof) {
+        E.lref_buf.resize(size_t(V));
+        int32_t rt = 0;
+        if (std::fread(E.lref_buf.data(), 4, size_t(V), E.lref) != size_t(V) || std::fread(&rt, 4, 1, E.lref) != 1) {
+            E.lref_eof = true;
+            return tok;
+        }
+        ++E.lref_records;
+        compare_logits(E, lg.data(), E.lref_buf.data(), sp, E.st.lrc, "logits_ref_check", "argmax", "argmax_ref");
+        return rt;
+    }
+    return tok;
+}
+
+static Json lm_check_json(const Stats::LmCheck& c) {
+    Json j;
+    j.i64("readouts", c.n).i64("argmax_agree", c.argmax_agree).num("rel_l2_mean", c.n ? c.sum_l2 / double(c.n) : 0.0)
+        .num("rel_l2_median", c.median_l2()).num("rel_l2_max", c.max_l2).num("max_abs", c.max_abs).num("tv_mean", c.n ? c.sum_tv / double(c.n) : 0.0)
+        .num("tv_max", c.max_tv).num("min_flip_margin", c.min_flip_margin < 1e29 ? c.min_flip_margin : -1.0);
+    return j;
+}
+
+Generator::Generator(Engine& e) : E_(e), sp_{e.o.temp, e.o.top_p, e.o.min_p}, seed_(e.o.seed), sampler_(sp_, e.o.seed) {}
+
+Generator::~Generator() = default;
+
+void Generator::set_sampling(const SamplerParams& sp, uint64_t seed) {
+    sp_ = sp;
+    seed_ = seed;
+    sampler_ = Sampler(sp, seed);
+}
+
+int32_t Generator::start(const std::vector<int32_t>& prompt) {
+    Engine& E = E_;
+    NemoModel& m = *E.m;
+    E.phase("prefill");
+    E.st.prompt_tokens = int64_t(prompt.size());
+    const Clock::time_point t0 = Clock::now();
+    size_t reuse = 0;
+    int32_t first;
+    last_path_ = 's';
+    if (E.spec == "auto") {
+        asess_ = std::make_unique<AutoSession>(m, 0, sp_, seed_ ^ 0x9E3779B97F4A7C15ull, seed_ + 1,
+                                               E.spec_depth, E.o.lookup_ngram, E.o.lookup_min_ngram, 64,
+                                               E.o.mtp2_thresh, E.o.mtp2_q2_thresh);
+        seq_ = asess_->start(prompt, sampler_);
+        first = seq_.back();
+        E.mtp_last = MtpStats{};
+    } else if (E.spec == "mtp") {
+        sess_ = std::make_unique<MtpSession>(m, 0, sp_, seed_ ^ 0x9E3779B97F4A7C15ull);
+        MtpSession* s = sess_.get();
+        phased_ = std::make_unique<PhasedSession>(*sess_, [s] { return s->reforwards(); }, E);
+        dec_ = std::make_unique<MtpDecoder>(*phased_, m.vocab(), seed_ + 1, E.spec_depth);
+        seq_ = sess_->start(prompt, sampler_);
+        first = seq_.back();
+        E.mtp_last = MtpStats{};
+    } else if (E.spec == "lookup") {
+        lsess_ = std::make_unique<LookupSession>(m, 0, sp_, E.o.lookup_ngram, E.o.lookup_min_ngram);
+        LookupSession* s = lsess_.get();
+        phased_ = std::make_unique<PhasedSession>(*lsess_, [s] { return s->reforwards(); }, E);
+        dec_ = std::make_unique<MtpDecoder>(*phased_, m.vocab(), seed_ + 1, E.spec_depth);
+        seq_ = lsess_->start(prompt, sampler_);
+        first = seq_.back();
+        E.mtp_last = MtpStats{};
+    } else {
+        last_path_ = 'a';
+        while (reuse < E.cached.size() && reuse < prompt.size() && E.cached[reuse] == prompt[reuse]) ++reuse;
+        if (reuse < E.cached.size() || reuse == prompt.size()) {   // not a strict extension: start over
+            const size_t L = E.snap.ids.size();
+            if (E.prefix_rollback && E.snap.valid && L > 0 && prompt.size() >= L && E.cached.size() >= L && m.pos(0) >= int64_t(L) &&
+                std::equal(E.snap.ids.begin(), E.snap.ids.end(), prompt.begin())) {
+                // serve, path B: roll back to the snapshot taken right after the previous prefill.
+                E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(reuse))
+                                                     .str("action", "rollback").i64("to", int64_t(L)));
+                m.truncate(0, int64_t(L));
+                m.restore_gdp(0);
+                E.cached.resize(L);
+                reuse = L;
+                last_path_ = 'b';
+            } else {
+                if (!E.cached.empty())
+                    E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(reuse))
+                                                         .str("action", "reset"));
+                reuse = 0;
+                m.reset(0);
+                E.cached.clear();
+                E.snap.valid = false;
+                last_path_ = 'c';
+            }
+        } else if (reuse == 0) {
+            last_path_ = 'c';
+        }
+        const std::vector<int32_t> rest(prompt.begin() + std::ptrdiff_t(reuse), prompt.end());
+        if (rest.empty()) {   // path B, identical prompt (regenerate): the snapshot's logits
+            const std::vector<float>& lg = E.snap.logits;
+            first = logits_tap(E, lg, sp_, sampler_.sample(lg.data(), m.vocab()));
+        } else {
+            const std::vector<float>& lg = m.prefill(rest, 0);
+            lm_head_check(E, lg, sp_);
+            first = logits_tap(E, lg, sp_, sampler_.sample(lg.data(), m.vocab()));
+            if (E.prefix_rollback) {   // serve: the rollback point for the next request
+                m.snapshot_gdp(0);
+                E.snap.ids = prompt;
+                E.snap.logits = lg;
+                E.snap.valid = true;
+            }
+        }
+        E.cached = prompt;
+        next_ = first;
+    }
+    const double us = us_since(t0);
+    const int64_t fwd_tok = int64_t(prompt.size() - reuse);
+    last_reuse_ = reuse;
+    last_prefill_us_ = us;
+    E.st.prefill_us += us;
+    E.st.prefilled += fwd_tok;
+    E.st.reused += int64_t(reuse);
+    if (E.st.ttft_us < 0) E.st.ttft_us = us;
+    E.st.peak_kv = std::max(E.st.peak_kv, E.kv_bytes());
+    sample_mem(E);
+    E.log.emit(Level::Info, "phase",
+               Json().str("name", "prefill").i64("tokens", fwd_tok).i64("reused", int64_t(reuse)).i64("us", int64_t(us))
+                   .num("tok_s", us > 0 ? double(fwd_tok) / (us / 1e6) : 0.0).i64("first_token", first)
+                   .u64("kv_bytes", E.kv_bytes()).raw("arena", arena_json(E.arena_stats())));
+    E.arena_last = E.arena_stats();
+    E.log.flush();
+    E.phase("decode");
+    return first;
+}
+
+// One decode step: forwards the pending token(s) and returns the newly emitted ones
+// (1 without MTP, 1..depth+1 with).
+std::vector<int32_t> Generator::step() {
+    Engine& E = E_;
+    NemoModel& m = *E.m;
+    E.phase("decode");
+    const uint64_t fwd0 = E.tr->fwd() + 1;
+    const Clock::time_point t0 = Clock::now();
+    std::vector<int32_t> out;
+    if (E.spec == "auto") {
+        const size_t before = seq_.size();
+        asess_->step(seq_, sampler_);
+        out.assign(seq_.begin() + std::ptrdiff_t(before), seq_.end());
+    } else if (E.mtp_on) {
+        const size_t before = seq_.size();
+        dec_->step(seq_);
+        out.assign(seq_.begin() + std::ptrdiff_t(before), seq_.end());
+    } else {
+        const std::vector<float>& lg = m.decode_step(0, next_);
+        lm_head_check(E, lg, sp_);
+        E.cached.push_back(next_);
+        next_ = logits_tap(E, lg, sp_, sampler_.sample(lg.data(), m.vocab()));
+        out.push_back(next_);
+    }
+    const double us = us_since(t0);
+    E.phase("decode");
+    const uint64_t fwd1 = E.tr->fwd();
+    Stats& s = E.st;
+    s.decode_us += us;
+    ++s.steps;
+    const double per = us / double(out.size());
+    // slow-step detector on RAW step time vs the running median of the last 32 steps. Not
+    // per token: with MTP a step's cost is ~constant while it emits 1..4 tokens, so a
+    // per-token criterion would flag low-acceptance steps instead of stalls.
+    if (s.step_us.size() >= 8) {
+        const size_t k = std::min<size_t>(32, s.step_us.size());
+        std::vector<double> w(s.step_us.end() - std::ptrdiff_t(k), s.step_us.end());
+        std::nth_element(w.begin(), w.begin() + std::ptrdiff_t(k / 2), w.end());
+        const double med = w[k / 2];
+        if (us > E.o.stall_factor * med) {
+            ++s.slow_steps;
+            if (s.slow_steps <= 20)
+                E.log.warn("slow step", Json().i64("step", s.steps).num("us", us).num("median_us", med)
+                                            .num("factor", us / med).i64("emitted", int64_t(out.size()))
+                                            .u64("fwd0", fwd0).u64("fwd1", fwd1));
+            else if (s.slow_steps == 21)
+                E.log.warn("further slow-step warnings suppressed (see token events)");
+        }
+    }
+    s.step_us_per_tok.push_back(per);
+    s.step_us.push_back(us);
+    // ---- token event ------------------------------------------------------------------
+    const ArenaStats a = E.arena_stats();
+    const ArenaStats& la = E.arena_last;
+    Json aj;
+    aj.u64("hits", a.hits - la.hits).u64("misses", a.misses - la.misses)
+        .u64("pf_issued", a.prefetch_issued - la.prefetch_issued).u64("pf_hits", a.prefetch_hits - la.prefetch_hits)
+        .u64("evict", a.evictions - la.evictions).u64("read_bytes", a.bytes_read - la.bytes_read)
+        .u64("wait_us", a.wait_us - la.wait_us).u64("wait_pf_us", a.wait_prefetch_us - la.wait_prefetch_us)
+        .u64("wasted", a.prefetch_wasted - la.prefetch_wasted)
+        .u64("used_bytes", E.arena_used());
+    E.arena_last = a;
+    Json mj;
+    if (E.mtp_on) {
+        const MtpStats& ms = E.spec == "auto" ? asess_->stats() : dec_->stats();
+        const MtpStats& lm = E.mtp_last;
+        mj.u64("drafted", ms.drafted - lm.drafted).u64("accepted", ms.accepted - lm.accepted)
+            .u64("rejected", (ms.drafted - ms.accepted) - (lm.drafted - lm.accepted));
+        accumulate_mtp(ms, lm);
+        E.mtp_last = ms;
+        if (E.spec == "auto") {
+            const AutoSession::StepInfo& si = asess_->last_step();
+            mj.str("src", std::string(1, si.src)).num("q1", si.q1).num("q2", si.q2);
+            for (int i = 0; i < 3; ++i) {
+                const double now = asess_->phase_us(i);
+                E.mtp_phase_us[i] += now - auto_phase_last_[i];
+                auto_phase_last_[i] = now;
+            }
+            E.mtp_reforwards = asess_->rollbacks();
+            E.auto_stats = asess_->auto_stats();
+        }
+    } else {
+        mj.u64("drafted", 0).u64("accepted", 0).u64("rejected", 0);
+    }
+    const uint64_t kvb = E.kv_bytes();
+    const diag::ProcMem pm = diag::proc_mem();
+    s.peak_kv = std::max(s.peak_kv, kvb);
+    s.peak_rss = std::max(s.peak_rss, pm.rss);
+    s.peak_fp = std::max(s.peak_fp, pm.footprint);
+    s.peak_arena_used = std::max(s.peak_arena_used, E.arena_used());
+    if (!E.log.enabled(E.token_level)) {   // serve: token events at debug (nothing to build)
+        E.log.flush();
+        return out;
+    }
+    Json j;
+    j.i64("step", s.steps).str("phase", "decode").i64("pos", m.pos(0)).i64("emitted", int64_t(out.size())).ints("ids", out)
+        .i64("us", int64_t(us)).num("us_per_tok", per).u64("fwd0", fwd0).u64("fwd1", fwd1).obj("arena", aj)
+        .u64("hits_total", a.hits).u64("misses_total", a.misses).obj("mtp", mj).u64("kv_bytes", kvb)
+        .u64("gdp_bytes", E.gdp_bytes()).u64("rss", pm.rss).u64("footprint", pm.footprint);
+    E.log.emit(E.token_level, "token", j);
+    E.log.flush();
+    return out;
+}
+
+void Generator::accumulate_mtp(const MtpStats& now, const MtpStats& last) {
+    MtpStats& t = E_.mtp_total;
+    t.steps += now.steps - last.steps;
+    t.drafted += now.drafted - last.drafted;
+    t.accepted += now.accepted - last.accepted;
+    t.emitted += now.emitted - last.emitted;
+    t.all_accept_steps += now.all_accept_steps - last.all_accept_steps;
+    t.zero_accept_steps += now.zero_accept_steps - last.zero_accept_steps;
+    t.empty_steps += now.empty_steps - last.empty_steps;
+    for (int i = 0; i < kMaxDraft; ++i) {
+        t.drafted_at[i] += now.drafted_at[i] - last.drafted_at[i];
+        t.accepted_at[i] += now.accepted_at[i] - last.accepted_at[i];
+    }
+    for (int i = 0; i <= kMaxDraft; ++i) t.accept_len_hist[i] += now.accept_len_hist[i] - last.accept_len_hist[i];
+}
+
+// Bytes to show for one generated token (control specials hidden, [THINK] etc. shown).
+std::string token_text(const Engine& E, int32_t id) {
+    if (!E.tok || id < 0 || uint32_t(id) >= E.tok->vocab_size()) return "<" + std::to_string(id) + ">";
+    if (E.tok->is_control(uint32_t(id))) return "";
+    return E.tok->token_bytes(uint32_t(id));
+}
+
+void print_stats(Engine& E, std::FILE* f) {
+    Json s = summary_json(E);
+    E.log.emit(Level::Info, "stats", s);
+    const Stats& st = E.st;
+    const ArenaStats a = E.arena_stats();
+    const uint64_t acc = a.hits + a.misses;
+    const diag::LayerTotals& lt = E.tr->totals();
+    double tot = 0;
+    for (double u : lt.us) tot += u;
+    std::fprintf(f, "[stats] prompt %lld tok (reused %lld) | generated %lld tok in %lld steps | prefill %.1f tok/s | decode %.2f tok/s\n",
+                 (long long)st.prompt_tokens, (long long)st.reused, (long long)st.generated, (long long)st.steps,
+                 st.prefill_us > 0 ? double(st.prefilled) / (st.prefill_us / 1e6) : 0.0,
+                 st.decode_us > 0 ? double(std::max<int64_t>(0, st.generated - st.turns)) / (st.decode_us / 1e6) : 0.0);
+    std::fprintf(f, "[stats] ms/step p50 %.2f p99 %.2f max %.2f\n", pct(st.step_us, 50) / 1e3, pct(st.step_us, 99) / 1e3,
+                 st.step_us.empty() ? 0.0 : *std::max_element(st.step_us.begin(), st.step_us.end()) / 1e3);
+    std::fprintf(f, "[stats] ms/token p50 %.2f p95 %.2f p99 %.2f | slow steps %lld | arena hit %.1f%% (%llu/%llu), evictions %llu, read %.1f MB\n",
+                 pct(st.step_us_per_tok, 50) / 1e3, pct(st.step_us_per_tok, 95) / 1e3, pct(st.step_us_per_tok, 99) / 1e3,
+                 (long long)st.slow_steps, acc ? 100.0 * double(a.hits) / double(acc) : 0.0, (unsigned long long)a.hits,
+                 (unsigned long long)acc, (unsigned long long)a.evictions, double(a.bytes_read) / 1e6);
+    std::fprintf(f, "[stats] MTP %s: acceptance %.3f, %.2f tok/step | KV %.2f MB | RSS %.1f MB (peak %.1f MB)\n",
+                 E.spec == "lookup" ? "lookup" : E.spec == "auto" ? "auto" : E.mtp_on ? "on" : "off",
+                 E.mtp_total.acceptance_rate(), E.mtp_total.tokens_per_step(),
+                 double(E.kv_bytes()) / 1e6, double(diag::proc_mem().rss) / 1e6, double(st.peak_rss) / 1e6);
+    if (E.mtp_on && E.mtp_total.steps) {
+        const double n = double(E.mtp_total.steps);
+        std::fprintf(f, "[stats] MTP step: draft %.1f ms, verify %.1f ms, commit %.1f ms (per step) | partial-accept rollbacks (GDP replay) %llu/%llu steps"
+                        " | steps without a draft %llu | acceptance at depth",
+                     E.mtp_phase_us[0] / n / 1e3, E.mtp_phase_us[1] / n / 1e3, E.mtp_phase_us[2] / n / 1e3,
+                     (unsigned long long)E.mtp_reforwards, (unsigned long long)E.mtp_total.steps,
+                     (unsigned long long)E.mtp_total.empty_steps);
+        for (int i = 0; i < std::max(3, E.spec_depth); ++i) std::fprintf(f, " %.3f", E.mtp_total.acceptance_at(i));
+        std::fprintf(f, "\n");
+    }
+    if (E.o.lm_head_check) {
+        const Stats::LmCheck& c = st.lmc;
+        std::fprintf(f, "[stats] lm-head check (int8 vs bf16, %lld readouts): argmax agree %lld/%lld | logits rel-L2 mean %.2e max %.2e, "
+                        "max |d| %.3g | sampling TV mean %.2e max %.2e\n",
+                     (long long)c.n, (long long)c.argmax_agree, (long long)c.n, c.n ? c.sum_l2 / double(c.n) : 0.0, c.max_l2, c.max_abs,
+                     c.n ? c.sum_tv / double(c.n) : 0.0, c.max_tv);
+    }
+    if (E.m) {
+        const DenseQuantInfo& dq = E.m->dense_quant_info();
+        std::fprintf(f, "[stats] dense %s: %d tensors int8 (%.2f GB bf16 -> %.2f GB), quantized in %.0f ms | %d wide | GPU-visible dense.bin %.2f GB (%s)\n",
+                     E.o.dense.c_str(), dq.tensors, double(dq.bf16_bytes) / 1e9, double(dq.i8_bytes) / 1e9, dq.quant_us / 1e3,
+                     dq.wide_tensors, double(dq.gpu_bytes) / 1e9,
+                     dq.gpu_ranges < 0 ? "whole mapping" : (std::to_string(dq.gpu_ranges) + " ranges").c_str());
+    }
+    if (E.lref) {
+        const Stats::LmCheck& c = st.lrc;
+        std::fprintf(f, "[stats] logits vs ref (%lld readouts, teacher-forced): argmax agree %lld/%lld | logits rel-L2 mean %.2e median %.2e max %.2e, "
+                        "max |d| %.3g | sampling TV mean %.2e max %.2e | min flip margin %.3g\n",
+                     (long long)c.n, (long long)c.argmax_agree, (long long)c.n, c.n ? c.sum_l2 / double(c.n) : 0.0, c.median_l2(), c.max_l2,
+                     c.max_abs, c.n ? c.sum_tv / double(c.n) : 0.0, c.max_tv, c.min_flip_margin < 1e29 ? c.min_flip_margin : -1.0);
+    }
+    if (const DenseCheck* dc = E.m ? E.m->dense_check() : nullptr) {
+        for (int k = 0; k < int(DenseClass::kN); ++k) {
+            const DenseClassStats& c = dc->cls[k];
+            if (!c.tensors && !c.x_calls) continue;
+            if (!c.tensors) {   // not quantized at load (FP8 / skipped): input range only
+                std::fprintf(f, "[dense-check] %-10s not int8 | input max |x| %.3g (%llu calls)\n", dense_class_name(DenseClass(k)),
+                             c.x_amax, (unsigned long long)c.x_calls);
+                continue;
+            }
+            std::fprintf(f, "[dense-check] %-10s %3d tensors %6.1f M params | weight rel-L2 %.2e | output rel-L2 mean %.2e max %.2e"
+                            " max |d| %.3g (%llu calls, %llu rows) | input max |x| %.3g\n",
+                         dense_class_name(DenseClass(k)), c.tensors, double(c.params) / 1e6, c.w_rel_l2(), c.mean_rel(), c.max_rel,
+                         c.max_abs, (unsigned long long)c.calls, (unsigned long long)c.rows, c.x_amax);
+        }
+    }
+    if (tot > 0) {
+        std::fprintf(f, "[stats] layer time:");
+        for (int k = 0; k < 6; ++k)
+            if (lt.calls[k])
+                std::fprintf(f, " %s %.1f%% (%.0f us/call)", layer_kind_name(LayerKind(k)), 100.0 * lt.us[k] / tot,
+                             lt.us[k] / double(lt.calls[k]));
+        std::fprintf(f, "\n");
+    }
+    std::fflush(f);
+}
+
+void write_summary(Engine& E) {
+    const Json s = E.has_frozen_summary ? E.frozen_summary : summary_json(E);
+    E.log.emit(Level::Info, "summary", s);
+    E.log.flush();
+    if (!E.o.summary_file.empty()) {
+        if (std::FILE* f = std::fopen(E.o.summary_file.c_str(), "w")) {
+            std::fprintf(f, "%s\n", s.text().c_str());
+            std::fclose(f);
+        }
+    }
+    std::fflush(stdout);
+    std::printf("%s\n", s.text().c_str());
+    std::fflush(stdout);
+}
+
+bool save_snapshot(Engine& E, const char* trigger) {
+    if (!E.m) return false;
+    const bool ok = E.m->save_arena_snapshot();
+    const ArenaWarmInfo& wi = E.m->warm_start_info();
+    E.log.emit(Level::Info, "arena_warm_save",
+               Json().b("ok", ok).str("trigger", trigger).str("path", wi.path)
+                   .u64("entries", wi.saved_entries).num("us", wi.save_us).str("error", wi.save_error));
+    if (!ok)
+        E.log.warn("arena warm-start snapshot save failed",
+                   Json().str("path", wi.path).str("error", wi.save_error));
+    E.log.flush();
+    return ok;
+}
+
+bool unload(Engine& E, bool save) {
+    bool ok = true;
+    if (save && E.m && E.o.arena_warm && E.o.arena_warm_save) ok = save_snapshot(E, "unload");
+    sample_mem(E);
+    E.cached.clear();
+    E.snap = Engine::Snapshot{};
+    const Clock::time_point td = Clock::now();
+    E.m.reset();
+    E.ws.reset();
+    E.tr.reset();
+    E.model_phases_emitted = 0;
+    E.log.emit(Level::Info, "unload", Json().num("ms", us_since(td) / 1e3));
+    E.log.flush();
+    return ok;
+}
+
+int finish(Engine& E) {
+    sample_mem(E);
+    if (std::string(E.status) == "ok" && E.o.arena_warm && E.o.arena_warm_save && E.m) save_snapshot(E, "exit");
+    if (E.ws) {
+        const auto dm = E.ws->mapping("dense");
+        const auto xm = E.ws->mapping("experts");
+        const Clock::time_point tr_ev = Clock::now();
+        E.log.emit(Level::Info, "residency",
+                   Json().num("dense_resident_frac_start", E.init_dense_res).num("dense_resident_frac_end", resident_frac(dm.first, dm.second))
+                       .num("experts_resident_frac_start", E.init_experts_res)
+                       .num("experts_resident_frac_end", resident_frac(xm.first, xm.second))
+                       .i64("dense_warm_threads", E.o.warm_threads)
+                       .num("dense_warm_us", E.m ? E.m->dense_warm_us() : -1.0)
+                       .num("dense_warm_wait_us", E.m ? E.m->dense_warm_wait_us() : 0.0));
+        if (E.log.enabled(Level::Debug))
+            E.log.emit(Level::Debug, "load_phase",
+                       Json().str("phase", "residency_event_exit").num("at_ms", us_since(E.t_start) / 1e3)
+                           .num("ms", us_since(tr_ev) / 1e3));
+    }
+    // Freeze the summary (wall + model-dependent fields) before the explicit teardown: same
+    // wall_ms semantics as before (summary covers everything up to the exit diagnostics, not
+    // destructor time), while the timed teardown can be logged (debug) before the closing
+    // summary line.
+    E.wall_us_frozen = us_since(E.t_start);
+    E.frozen_summary = summary_json(E);
+    E.has_frozen_summary = true;
+    {
+        const Clock::time_point td = Clock::now();
+        E.m.reset();
+        const double model_ms = us_since(td) / 1e3;
+        E.ws.reset();
+        E.tok.reset();
+        E.tmpl.reset();
+        E.tr.reset();
+        if (E.log.enabled(Level::Debug))
+            E.log.emit(Level::Debug, "load_phase",
+                       Json().str("phase", "teardown").num("at_ms", us_since(E.t_start) / 1e3).num("ms", us_since(td) / 1e3)
+                           .num("model_ms", model_ms));
+    }
+    write_summary(E);
+    return E.exit_code;
+}
+
+}  // namespace app
+}  // namespace nemo

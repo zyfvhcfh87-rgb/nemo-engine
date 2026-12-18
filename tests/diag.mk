@@ -11,9 +11,13 @@ DIAG_GIT := $(shell git -C $(DIAG_ROOT) rev-parse --short HEAD 2>/dev/null || ec
 DIAG_CORE = src/core/weights.cpp src/core/router.cpp src/core/arena.cpp src/core/kvcache.cpp \
             src/core/sampler.cpp src/core/mtp.cpp src/core/cpu_ops.cpp src/core/schedule.cpp \
             src/core/model.cpp src/core/backend_cpu.cpp src/core/chat_template.cpp \
-            src/tokenizer/nemo_tokenizer.cpp src/diag/log.cpp src/diag/tracer.cpp src/main.cpp
+            src/tokenizer/nemo_tokenizer.cpp src/diag/log.cpp src/diag/tracer.cpp \
+            src/app/engine_host.cpp $(SERVE_CORE) src/main.cpp
+# nemo serve (docs/design-gui-app.md P1): HTTP core, JSON, SSE, OpenAI + admin APIs.
+SERVE_CORE = src/server/serve.cpp
 DIAG_SRC = $(addprefix $(DIAG_ROOT)/,$(DIAG_CORE)) $(DIAG_ROOT)/src/core/backend_metal.mm
-DIAG_HDR = $(wildcard $(DIAG_ROOT)/src/core/*.hpp $(DIAG_ROOT)/src/diag/*.hpp $(DIAG_ROOT)/src/tokenizer/*.hpp)
+DIAG_HDR = $(wildcard $(DIAG_ROOT)/src/core/*.hpp $(DIAG_ROOT)/src/diag/*.hpp $(DIAG_ROOT)/src/tokenizer/*.hpp \
+                      $(DIAG_ROOT)/src/app/*.hpp $(DIAG_ROOT)/src/server/*.hpp)
 # -ffp-contract=off: same CPU rounding as the orchestrator / metal suites.
 # NEMO_SOURCE_ROOT: default kernel source root for the Metal backend (--kernels-dir overrides).
 DIAG_FLAGS = -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Werror -ffp-contract=off -pthread -fobjc-arc \

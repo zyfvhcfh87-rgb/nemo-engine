@@ -195,6 +195,8 @@ enum class DenseClass : uint8_t {
 };
 const char* dense_class_name(DenseClass c);         // "gdp_qkv", "gdp_gate", ...
 
+struct LoadPhase;   // below (load-phase timing)
+
 struct EngineConfig {
     int n_slots = 1;                   // sequences (each also gets a GDP snapshot slot)
     int64_t capacity = 4096;             // tokens per slot (KV / indexer reservation)
@@ -239,6 +241,10 @@ struct EngineConfig {
     std::function<std::unique_ptr<Backend>()> backend_factory;
     bool profile = false;                // per-op-class wall time (NemoModel::profile())
     ForwardObserver* observer = nullptr; // diagnostics hook (not owned; must outlive the model)
+    // Optional: told about every load_phases() entry as it is appended (constructor marks, and
+    // first_fwd_prep at the first forward), on the thread that appends it. Pure observation
+    // (nemo serve pushes live load progress to /admin/events).
+    std::function<void(const LoadPhase&)> load_phase_cb;
     // Lm-head readout (lm-head round, REPORT-lmhead.md). Bf16: the weight as stored, read
     // by the vectorized readout kernel on Metal (fp32 reassociation of the plain kernel).
     // Int8: quantized at load to int8 codes + one f32 scale per (row, lm_head_group
