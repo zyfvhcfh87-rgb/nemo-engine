@@ -1346,11 +1346,16 @@ void print_stats(Engine& E, std::FILE* f) {
     if (const DenseCheck* dc = E.m ? E.m->dense_check() : nullptr) {
         for (int k = 0; k < int(DenseClass::kN); ++k) {
             const DenseClassStats& c = dc->cls[k];
-            if (!c.tensors) continue;
+            if (!c.tensors && !c.x_calls) continue;
+            if (!c.tensors) {   // not quantized at load (FP8 / skipped): input range only
+                std::fprintf(f, "[dense-check] %-10s not int8 | input max |x| %.3g (%llu calls)\n", dense_class_name(DenseClass(k)),
+                             c.x_amax, (unsigned long long)c.x_calls);
+                continue;
+            }
             std::fprintf(f, "[dense-check] %-10s %3d tensors %6.1f M params | weight rel-L2 %.2e | output rel-L2 mean %.2e max %.2e"
-                            " max |d| %.3g (%llu calls, %llu rows)\n",
+                            " max |d| %.3g (%llu calls, %llu rows) | input max |x| %.3g\n",
                          dense_class_name(DenseClass(k)), c.tensors, double(c.params) / 1e6, c.w_rel_l2(), c.mean_rel(), c.max_rel,
-                         c.max_abs, (unsigned long long)c.calls, (unsigned long long)c.rows);
+                         c.max_abs, (unsigned long long)c.calls, (unsigned long long)c.rows, c.x_amax);
         }
     }
     if (tot > 0) {

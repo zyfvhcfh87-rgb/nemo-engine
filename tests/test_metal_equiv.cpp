@@ -1902,6 +1902,14 @@ static void test_dense_model() {
 //     on the tensor units (kernels/backend/mma_kernels.metal)
 // =====================================================================================
 static void test_dense_mma() {
+    // Registered pages must outlive the backends (a region's no-copy buffer keeps the mapping it
+    // was made from; a later mmap at an overlapping address would resolve to the stale buffer):
+    // `keep` is declared first, so it is destroyed last.
+    std::vector<std::unique_ptr<Pages>> keep;
+    auto pages = [&keep](size_t bytes) -> Pages& {
+        keep.push_back(std::make_unique<Pages>(bytes));
+        return *keep.back();
+    };
     BackendOptions off = metal_opts();
     off.mma_dense_min = 0;
     auto mma = make_backend(BackendKind::Metal, metal_opts()), tb = make_backend(BackendKind::Metal, off);
@@ -1944,7 +1952,8 @@ static void test_dense_mma() {
     int det = 0, indep = 0, ncase = 0;
     for (const Case& cs : cases) {
         const int R = cs.R, C = cs.C;
-        Pages wp(size_t(R) * C), qp(size_t(R) * size_t(C / 32) * 4), xp(size_t(129) * C * 4), bp(size_t(R) * C * 2);
+        Pages &wp = pages(size_t(R) * C), &qp = pages(size_t(R) * size_t(C / 32) * 4), &xp = pages(size_t(129) * C * 4),
+              &bp = pages(size_t(R) * C * 2);
         for (Pages* pg : {&wp, &qp, &xp, &bp})
             for (Backend* b : {mma.get(), tb.get()}) b->register_region(pg->p, pg->n);
         float* X = reinterpret_cast<float*>(xp.p);
@@ -1958,7 +1967,7 @@ static void test_dense_mma() {
         ref::quantize_i8_rows(bp.p, R, C, Gp, reinterpret_cast<int8_t*>(wp.p), sc);
         const ref::DenseW Wi{wp.p, ref::WDType::I8, R, C, sc, R, C / Gp, true};
         // fp8 (1, 32) blocks / per-row / one per-tensor scale, codes from the same random weights
-        Pages fp(size_t(R) * C), fs(size_t(R) * size_t(C / 32) * 4);
+        Pages &fp = pages(size_t(R) * C), &fs = pages(size_t(R) * size_t(C / 32) * 4);
         for (Pages* pg : {&fp, &fs})
             for (Backend* b : {mma.get(), tb.get()}) b->register_region(pg->p, pg->n);
         float* fsc = reinterpret_cast<float*>(fs.p);
@@ -2000,7 +2009,7 @@ static void test_dense_mma() {
     // routing: n < 16, an unaligned X, BF16 and non-wide FP8 never take the route (bitwise the TB path)
     {
         const int R = 136, C = 256;
-        Pages wp(size_t(R) * C), qp(size_t(R) * 8 * 4), xp(size_t(65) * C * 4);
+        Pages &wp = pages(size_t(R) * C), &qp = pages(size_t(R) * 8 * 4), &xp = pages(size_t(65) * C * 4);
         for (Pages* pg : {&wp, &qp, &xp})
             for (Backend* b : {mma.get(), tb.get()}) b->register_region(pg->p, pg->n);
         for (size_t i = 0; i < size_t(R) * C; ++i) wp.p[i] = uint8_t(G() > 0 ? 0x30 : 0xb4);

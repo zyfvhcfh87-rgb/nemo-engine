@@ -417,8 +417,15 @@ const char* dense_class_name(DenseClass c) {
 // EngineConfig::dense_check: after a quantized matmul, run the BF16 original on the same
 // input (staged output: synchronous) and compare per token row.
 void DenseCheck::observe(Backend& be, const TRef& W, const float* X, int n, const float* Y) {
-    if (!W.exact || W.cls < 0 || n <= 0) return;
-    be.flush();   // Y (workspace) is host-visible from here
+    if (W.cls < 0 || n <= 0) return;
+    be.flush();   // X, Y (workspace) are host-visible from here
+    {   // input range of every dense class (the tensor-unit route rounds x to fp16: |x| < 65504)
+        DenseClassStats& c = cls[size_t(W.cls)];
+        const size_t nx = size_t(n) * size_t(W.cols());
+        for (size_t i = 0; i < nx; ++i) c.x_amax = std::max(c.x_amax, double(std::fabs(X[i])));
+        ++c.x_calls;
+    }
+    if (!W.exact) return;
     const size_t R = size_t(W.rows()), N = size_t(n);
     ref.assign(N * R, 0.f);
     ref::DenseW e;
@@ -506,6 +513,7 @@ void NemoModel::prepare_dense() {
     auto al = [](size_t b) { return (b + 255) / 256 * 256; };
     for_each_dense([&](TRef& t, DenseClass c) {
         t.cls = int8_t(c);
+        t.check = dq_check_.get();   // every class: input range; quantized ones also the BF16 comparison
         if (cfg_.dense_wide) { t.wide = true; ++dq_info_.wide_tensors; }
         if (cfg_.dense_quant != DenseQuant::Int8 || skip[size_t(c)] || t.dt != "BF16") return;
         const int R = t.rows(), C = t.cols(), G = cfg_.dense_quant_group > 0 ? std::gcd(cfg_.dense_quant_group, C) : 0;

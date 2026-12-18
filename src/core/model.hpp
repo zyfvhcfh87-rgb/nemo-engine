@@ -367,6 +367,8 @@ struct DenseClassStats {
     uint64_t calls = 0, rows = 0;        // matmul calls / token rows compared
     double sum_rel = 0, max_rel = 0;     // per-token-row output rel-L2: sum / max
     double max_abs = 0;                  // max |y_q - y_exact|
+    double x_amax = 0;                   // max |x| over every input row (all classes; prefill-mma: fp16 headroom)
+    uint64_t x_calls = 0;
     double w_rel_l2() const { return w_ref2 > 0 ? std::sqrt(w_err2 / w_ref2) : 0.0; }
     double mean_rel() const { return rows ? sum_rel / double(rows) : 0.0; }
 };
