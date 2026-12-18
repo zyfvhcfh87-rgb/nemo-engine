@@ -123,7 +123,8 @@ public:
             load(root + "/kernels/dsa/dsa_kernels.metal",
                  {"dsa_kv_append", "dsa_indexer_k_append", "dsa_indexer_scores_q1", "dsa_indexer_scores_q8", "dsa_topk",
                   "dsa_sparse_mqa_mma"});
-            load(root + "/kernels/mxfp4/mxfp4_kernels.metal", {"mxfp4_matvec_f32", "mxfp4_matvec_f32_batched", "mxfp4_matvec_f32_grouped"});
+            load(root + "/kernels/mxfp4/mxfp4_kernels.metal", {"mxfp4_matvec_f32", "mxfp4_matvec_f32_batched", "mxfp4_matvec_f32_grouped",
+                                                               "mxfp4_matvec_f32_grouped_t2", "mxfp4_matvec_f32_grouped_t4"});
             load(root + "/kernels/backend/backend_kernels.metal",
                  {"dense_matvec_bf16", "dense_matvec_f32", "dense_matvec_fp8", "dense_matvec_bf16_wide_t1",
                   "dense_matvec_bf16_wide_t8", "dense_matvec_i8_wide_t1", "dense_matvec_i8_wide_t8", "ffn_act",
@@ -477,9 +478,13 @@ public:
                 xy1[i] = CallXY{bs[i].x.off / 4, h.off / 4 + i * H};
                 xy2[i] = CallXY{h.off / 4 + i * H, bs[i].y.off / 4};
             }
+            // Smallest tile >= the largest group (verify forwards: groups of 1-3 calls).
+            const size_t tile = max_group <= 2 ? 2 : max_group <= 4 ? 4 : kGroupTile;
+            const char* gk = tile == 2 ? "mxfp4_matvec_f32_grouped_t2" : tile == 4 ? "mxfp4_matvec_f32_grouped_t4"
+                                                                                 : "mxfp4_matvec_f32_grouped";
             for (size_t i = 0; i < NC;) {
                 size_t j = i + 1;
-                while (j < NC && j - i < kGroupTile && calls[j].span == calls[i].span) ++j;
+                while (j < NC && j - i < tile && calls[j].span == calls[i].span) ++j;
                 const Bound& b = bs[i];
                 g1.push_back(GroupTile{b.w1.off, b.w1s.off, uint32_t(i), uint32_t(j - i)});
                 g2.push_back(GroupTile{b.w2.off, b.w2s.off, uint32_t(i), uint32_t(j - i)});
@@ -491,10 +496,10 @@ public:
             const Arg W{bs[0].w1.buf, 0}, X{bs[0].x.buf, 0}, Y{bs[0].y.buf, 0}, Hb{h.buf, 0};
             const GroupedMatvecParams q1{p1.N, p1.K, u32(int64_t(NT))}, q2{p2.N, p2.K, u32(int64_t(NT))};
             c.run([&](id<MTLComputeCommandEncoder> e) {
-                dispatch(e, "mxfp4_matvec_f32_grouped", {W, X, Hb, t1, c1}, &q1, sizeof q1, MTLSizeMake((H + NSG - 1) / NSG, NT, 1),
+                dispatch(e, gk, {W, X, Hb, t1, c1}, &q1, sizeof q1, MTLSizeMake((H + NSG - 1) / NSG, NT, 1),
                          MTLSizeMake(32 * NSG, 1, 1));
                 dispatch(e, "ffn_act", {h}, &pa, sizeof pa, MTLSizeMake((NC * H + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
-                dispatch(e, "mxfp4_matvec_f32_grouped", {W, Hb, Y, t2, c2}, &q2, sizeof q2, MTLSizeMake((L + NSG - 1) / NSG, NT, 1),
+                dispatch(e, gk, {W, Hb, Y, t2, c2}, &q2, sizeof q2, MTLSizeMake((L + NSG - 1) / NSG, NT, 1),
                          MTLSizeMake(32 * NSG, 1, 1));
             });
             return;

@@ -176,44 +176,54 @@ struct GroupedMatvecParams { uint N; uint K; uint n_tiles; };
 struct GroupTile { ulong w; ulong s; uint c0; uint n; };   // calls [c0, c0 + n) of the xy table
 struct CallXY { ulong x; ulong y; };                         // element offsets into X / Y
 
-kernel void mxfp4_matvec_f32_grouped(device const uchar*      W     [[buffer(0)]],
-                                     device const float*      X     [[buffer(1)]],
-                                     device float*            Y     [[buffer(2)]],
-                                     device const GroupTile*  tiles [[buffer(3)]],
-                                     device const CallXY*     xy    [[buffer(4)]],
-                                     constant GroupedMatvecParams& p [[buffer(5)]],
-                                     uint2 tgid [[threadgroup_position_in_grid]],
-                                     uint sgid [[simdgroup_index_in_threadgroup]],
-                                     uint nsg  [[simdgroups_per_threadgroup]],
-                                     uint lane [[thread_index_in_simdgroup]])
-{
+// Small-tile instances (spec-decode round): a verify forward's union has mostly 1-call and a
+// few 2-3-call experts; the 8-wide tile then spends its time on predicated dead accumulators
+// (verify n = 3: experts 8.7 ms vs 2.6 ms at n = 1). TILE 2 / 4 run the identical per-call
+// arithmetic with fewer accumulators -- bitwise the same y. The host picks the smallest
+// tile >= the largest group.
+template <uint TILE>
+inline void grouped_rows(device const uchar* W, device const float* X, device float* Y, device const GroupTile* tiles,
+                         device const CallXY* xy, constant GroupedMatvecParams& p, uint2 tgid, uint sgid, uint nsg,
+                         uint lane) {
     const uint row = tgid.x * nsg + sgid;
     if (row >= p.N || tgid.y >= p.n_tiles) return;  // uniform across the SIMD-group
     const GroupTile t = tiles[tgid.y];
-    const uint nt = min(t.n, uint(MXFP4_GROUP_TILE));
+    const uint nt = min(t.n, TILE);
 
     const uint words_per_row  = p.K / 8u;
     const uint blocks_per_row = p.K / 32u;
     device const uint*  wrow = reinterpret_cast<device const uint*>(W + t.w) + row * words_per_row;
     device const uchar* srow = W + t.s + row * blocks_per_row;
 
-    device const float* x[MXFP4_GROUP_TILE];
-    float acc[MXFP4_GROUP_TILE];
-    for (uint j = 0; j < MXFP4_GROUP_TILE; ++j) {
+    device const float* x[TILE];
+    float acc[TILE];
+    for (uint j = 0; j < TILE; ++j) {
         x[j] = X + xy[t.c0 + min(j, nt - 1u)].x;
         acc[j] = 0.0f;
     }
     for (uint wi = lane; wi < words_per_row; wi += 32u) {
         const float scale = e8m0_to_float(srow[wi >> 2]);
         const uint word = wrow[wi];
-        for (uint j = 0; j < MXFP4_GROUP_TILE; ++j) {
+        for (uint j = 0; j < TILE; ++j) {
             if (j < nt) acc[j] += scale * dot_word<float>(word, wi, x[j]);
         }
     }
-    for (uint j = 0; j < MXFP4_GROUP_TILE; ++j) {
+    for (uint j = 0; j < TILE; ++j) {
         if (j < nt) {
             const float v = simd_sum(acc[j]);
             if (lane == 0) Y[xy[t.c0 + j].y + row] = v;
         }
     }
 }
+
+#define GROUPED_KERNEL(NAME, TILE)                                                                        \
+    kernel void NAME(device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],           \
+                     device float* Y [[buffer(2)]], device const GroupTile* tiles [[buffer(3)]],         \
+                     device const CallXY* xy [[buffer(4)]], constant GroupedMatvecParams& p [[buffer(5)]], \
+                     uint2 tgid [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]], \
+                     uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {  \
+        grouped_rows<TILE>(W, X, Y, tiles, xy, p, tgid, sgid, nsg, lane);                                \
+    }
+GROUPED_KERNEL(mxfp4_matvec_f32_grouped, MXFP4_GROUP_TILE)
+GROUPED_KERNEL(mxfp4_matvec_f32_grouped_t2, 2)
+GROUPED_KERNEL(mxfp4_matvec_f32_grouped_t4, 4)

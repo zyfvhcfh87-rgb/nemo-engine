@@ -797,10 +797,15 @@ static void test_prefill_batching() {
         es.hidden = H; es.latent = L; es.clamp = 16.f;
         es.w1 = 0; es.w1s = uint64_t(H * L / 2); es.w2 = 2048; es.w2s = es.w2 + uint64_t(L * H / 2);
         const size_t span = 4096;
-        const std::vector<int> group = {1, 3, 8, 9, 17, 2};
+        // {1,2,2,1}: tile 2; {1,3,4,2}: tile 4 (verify-sized unions); the last crosses the 8-tile.
+        const int kMaxE = 6, kMaxNC = 40;
+        Pages arena(span * kMaxE), xs(size_t(kMaxNC) * L * 4), ys(size_t(kMaxNC) * L * 4 * 2);
+        for (Backend* b : {mt.get(), mp.get()})
+            for (Pages* pp : {&arena, &xs, &ys}) b->register_region(pp->p, pp->n);
+        for (const std::vector<int>& group : std::vector<std::vector<int>>{{1, 2, 2, 1}, {1, 3, 4, 2}, {1, 3, 8, 9, 17, 2}}) {
         int NC = 0;
         for (int g : group) NC += g;
-        Pages arena(span * group.size()), xs(size_t(NC) * L * 4), ys(size_t(NC) * L * 4 * 2);
+        CHECK(NC <= kMaxNC && int(group.size()) <= kMaxE);
         Rng r(11);
         for (size_t i = 0; i < arena.n; ++i) arena.p[i] = uint8_t(r.next());
         for (size_t e = 0; e < group.size(); ++e) {
@@ -810,8 +815,6 @@ static void test_prefill_batching() {
         }
         const std::vector<float> x = G.vec(size_t(NC) * L);
         std::memcpy(xs.p, x.data(), x.size() * 4);
-        for (Backend* b : {mt.get(), mp.get()})
-            for (Pages* pp : {&arena, &xs, &ys}) b->register_region(pp->p, pp->n);
         float* y1 = reinterpret_cast<float*>(ys.p);
         float* y2 = y1 + size_t(NC) * L;
         std::vector<ExpertCall> c1, c2, cc;
@@ -833,8 +836,12 @@ static void test_prefill_batching() {
         const bool bit = same_bits(y1, y2, size_t(NC) * L * 4);
         const Err e = cmp(y1, yc.data(), yc.size());
         CHECK(bit && e.max_rel < kTolOp && d1.dispatches - d0.dispatches == 3);
-        std::printf("    grouped experts: %d calls in %zu experts (groups 1..17, tile 8) -> 3 dispatches; == batched per-call "
-                    "kernel bitwise %s; vs cpu %.1e\n", NC, group.size(), bit ? "yes" : "NO", e.max_rel);
+        int mg = 0;
+        for (int g : group) mg = std::max(mg, g);
+        std::printf("    grouped experts: %d calls in %zu experts (max group %d, tile %d) -> 3 dispatches; == batched per-call "
+                    "kernel bitwise %s; vs cpu %.1e\n", NC, group.size(), mg, mg <= 2 ? 2 : mg <= 4 ? 4 : 8, bit ? "yes" : "NO",
+                    e.max_rel);
+        }
     }
     // ---- (c) model: arena waves (tiny arena, async IO) == big arena == waves off == kernels off --
     {
