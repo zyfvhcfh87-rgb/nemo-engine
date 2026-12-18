@@ -91,6 +91,15 @@ struct ModelView: View {
                 }
                 FieldIssues(keys: ["model.chunk"])
                 Toggle("Warm start (restore the arena snapshot at load)", isOn: $model.config.model.warmStart)
+                Picker("Conversation slots", selection: $model.config.model.slots) {
+                    Text("1").tag(1)
+                    Text("2").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 320)
+                Text("2 slots: two conversations keep their prompt cache (e.g. an agent's side requests no longer evict the main conversation). Each slot reserves a full KV window, so 2 slots are offered up to a 256K context.")
+                    .font(.caption).foregroundStyle(.secondary)
+                FieldIssues(keys: ["model.slots"])
             }
 
             Section("Idle") {
@@ -102,13 +111,24 @@ struct ModelView: View {
                     Text("Load immediately (eager)").tag(LoadOnStart.eager)
                     Text("Wait for the first request / Load (lazy)").tag(LoadOnStart.lazy)
                 }
-                Toggle("Unload early under critical memory pressure", isOn: $model.config.idle.onMemoryPressure)
-                Text("The idle timer runs in the server (P4); this server build reports idle.timer = \"\(model.status?.idle?.timer ?? "?")\". The first request after an unload pays a full prefill — heavy agent users should pick 30–60 min.")
+                Toggle("Unload early under critical memory pressure (the app does this; never mid-generation)",
+                       isOn: $model.config.idle.onMemoryPressure)
+                Text(idleNote)
                     .font(.caption).foregroundStyle(.secondary)
                 FieldIssues(keys: ["idle.minutes"])
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var idleNote: String {
+        var s = "The first request after an unload pays a full prefill — heavy agent users should pick 30–60 min."
+        if let idle = model.status?.idle, !idle.timerImplemented {
+            s = "This server build does not run the idle timer (idle.timer \"\(idle.timer ?? "absent")\"); the minutes and autoload apply with a P4 server. " + s
+        } else if let line = model.idleSummary() {
+            s = "Now: \(line). " + s
+        }
+        return s
     }
 
     private var arenaAuto: Binding<Bool> {
@@ -130,7 +150,7 @@ struct MemoryTable: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let rows = model.estimator.presetTable(arena: model.config.model.arenaMB)
+        let rows = model.estimator.presetTable(arena: model.config.model.arenaMB, slots: max(1, min(2, model.config.model.slots)))
         Grid(alignment: .trailing, horizontalSpacing: 14, verticalSpacing: 4) {
             GridRow {
                 Text("Preset").gridColumnAlignment(.leading)

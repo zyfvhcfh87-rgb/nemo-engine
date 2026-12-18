@@ -22,6 +22,8 @@ public enum MemoryConstants {
     public static let arenaAmberMB = 16384
     /// Cold prefill rate used for the "full window" lower bound (~3 ms/token from 512-token runs).
     public static let prefillMsPerToken = 3.15
+    /// design §5.4.9: `model.slots = 2` is offered up to a 256K context (each slot reserves a full window).
+    public static let twoSlotMaxCtx = 262_144
 }
 
 public struct ContextPreset: Sendable, Hashable, Identifiable {
@@ -56,6 +58,8 @@ public struct MemoryEstimate: Sendable, Equatable {
     public let arenaIsAuto: Bool
     /// dense + arena + KV + GDP: what the engine's guards count.
     public let plannedSetBytes: Int64
+    /// `model.slots`: KV and GDP state are reserved once per slot.
+    public let slots: Int
     public let coldPrefillSeconds: Double
     public let level: MemoryLevel
 
@@ -92,7 +96,9 @@ public struct MemoryEstimator: Sendable {
         return Int(clamped) * 1024
     }
 
-    public func estimate(ctx: Int, arena: ArenaSetting) -> MemoryEstimate {
+    /// `slots` multiplies the KV + GDP reservation (each slot holds a full window). The auto arena keeps the
+    /// server's rule, which counts one window.
+    public func estimate(ctx: Int, arena: ArenaSetting, slots: Int = 1) -> MemoryEstimate {
         let isAuto: Bool
         let arenaMB: Int
         switch arena {
@@ -104,8 +110,10 @@ public struct MemoryEstimator: Sendable {
             arenaMB = m
         }
         let arenaBytes = Int64(arenaMB) << 20
-        let kv = kvReserved(ctx: ctx)
-        let planned = denseBytes + arenaBytes + kv + MemoryConstants.gdpBytes
+        let n = Int64(max(1, slots))
+        let kv = kvReserved(ctx: ctx) * n
+        let gdp = MemoryConstants.gdpBytes * n
+        let planned = denseBytes + arenaBytes + kv + gdp
         let level: MemoryLevel
         if !isAuto && Double(planned) > MemoryConstants.guardFraction * Double(ramBytes) {
             level = .red
@@ -115,14 +123,14 @@ public struct MemoryEstimator: Sendable {
             level = .ok
         }
         return MemoryEstimate(
-            ctx: ctx, ramBytes: ramBytes, denseBytes: denseBytes, kvReservedBytes: kv, gdpBytes: MemoryConstants.gdpBytes,
-            arenaBytes: arenaBytes, arenaIsAuto: isAuto, plannedSetBytes: planned,
+            ctx: ctx, ramBytes: ramBytes, denseBytes: denseBytes, kvReservedBytes: kv, gdpBytes: gdp,
+            arenaBytes: arenaBytes, arenaIsAuto: isAuto, plannedSetBytes: planned, slots: Int(n),
             coldPrefillSeconds: Double(ctx) * MemoryConstants.prefillMsPerToken / 1000.0, level: level)
     }
 
     /// One row per context preset (the live table in the Model tab).
-    public func presetTable(arena: ArenaSetting = .auto) -> [(preset: ContextPreset, estimate: MemoryEstimate)] {
-        ContextPreset.all.map { ($0, estimate(ctx: $0.tokens, arena: arena)) }
+    public func presetTable(arena: ArenaSetting = .auto, slots: Int = 1) -> [(preset: ContextPreset, estimate: MemoryEstimate)] {
+        ContextPreset.all.map { ($0, estimate(ctx: $0.tokens, arena: arena, slots: slots)) }
     }
 }
 
@@ -139,8 +147,10 @@ public enum Format {
         if m < 10 { return String(format: "~%.1f min", m) }
         return "~\(Int(m.rounded())) min"
     }
+    /// "12:40"; from one hour on "1:02:03" (idle.minutes goes up to 720).
     public static func countdown(_ seconds: Double) -> String {
         let s = max(0, Int(seconds.rounded()))
+        if s >= 3600 { return String(format: "%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60) }
         return String(format: "%d:%02d", s / 60, s % 60)
     }
     public static func percent(_ f: Double, digits: Int = 1) -> String { String(format: "%.\(digits)f %%", f * 100) }

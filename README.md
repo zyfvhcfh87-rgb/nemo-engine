@@ -43,8 +43,9 @@ Defaults: Metal, 1M-token context, `127.0.0.1:6366`, API key off (`NEMO_API_KEY`
   pi, omp and Claude Code, `curl` examples, timeouts, troubleshooting.
 - [docs/serve-api.md](docs/serve-api.md): endpoint, field, error and config reference.
 
-On `main` today: `/v1/models`, `/v1/chat/completions` (text, streaming, reasoning), `/v1/completions`, `/health`,
-`/admin/*`. Tool calling and the Anthropic `/v1/messages` API land with P2; auto-idle unload with P4.
+Served since P1: `/v1/models`, `/v1/chat/completions` (text, streaming, reasoning), `/v1/completions`, `/health`,
+`/admin/*`. P2 adds tool calling on both APIs and the Anthropic `/v1/messages` API; P4 adds auto-idle unload and
+load-on-request. [docs/client-wiring.md](docs/client-wiring.md#what-works-today) says what a build without them does.
 
 ## Vision
 
@@ -58,19 +59,33 @@ raw little-endian f32 `[tokens, dim]` to `--out`; its last stdout line gives `wi
 `tokens` and `dim`. Limits: one image per session (`/reset` drops it), `--spec off` only, and `nemo serve` is
 text-only (image content parts get 400). See [REPORT-vision.md](REPORT-vision.md).
 
-## GUI (lands with P3)
+## GUI
 
-A menu-bar app that starts, stops and supervises `nemo serve`, edits its settings and shows per-client wiring
-snippets. Not on `main` yet; per the design:
+`NemoEngine.app` is a menu-bar app that starts, stops and supervises `nemo serve`, edits its settings and shows
+per-client wiring snippets (P3). P4 adds the idle-unload countdown, unloading under memory pressure, 1 or 2
+conversation slots and adoption of an orphaned server. macOS 15, Swift 6 toolchain (Xcode or the command line tools).
 
 ```sh
-scripts/build_gui.sh            # builds build/nemo, the SwiftPM app in gui/, and assembles the bundle
-open build/NemoEngine.app
+scripts/build_gui.sh            # builds build/nemo + the SwiftPM app in gui/, assembles and ad-hoc signs build/NemoEngine.app
+open build/NemoEngine.app       # menu-bar glyph, no Dock icon; "Open Window" opens the main window
+scripts/build_gui.sh --check    # the build, then `swift test` and the headless smoke (synthetic models only)
 ```
 
-Settings are stored in `~/Library/Application Support/NemoEngine/config.json` (the same file
-`nemo serve --config` reads); the API key lives in the Keychain. Updates in v1 are source-checkout only:
-`git pull --ff-only`, rebuild, relaunch. Design: [docs/design-gui-app.md](docs/design-gui-app.md) §1, §6, §11.
+With the default settings the app starts the server and loads the model from `model.weights_dir` at launch
+(Model ▸ Idle ▸ **On start** = lazy waits for the first request, or for **Load**).
+
+- **Settings** live in `~/Library/Application Support/NemoEngine/config.json`, the same file the app passes to
+  `nemo serve --config`. The API key lives in the Keychain, never in that file.
+- **server.lock.** A P4 server writes `~/Library/Application Support/NemoEngine/server.lock` (pid, port, admin
+  token; mode 0600) and holds it while it runs. If the app dies and leaves its server running, the next launch (or
+  **Server ▸ Scan for Orphaned Server**) shows *"A NemoEngine server is already running (pid N, port P)"* with
+  **Adopt** (the app then manages it as its own, and Quit stops it) and **Stop it**. A lock whose process is gone
+  is removed. The app does not start a second server while one is running.
+- **Updates** in v1 are source-checkout only: `git pull --ff-only`, `scripts/build_gui.sh`, relaunch. In-app updates
+  from the source checkout are P5 (issue #11).
+
+Design: [docs/design-gui-app.md](docs/design-gui-app.md) §1, §6, §11. Reports: [REPORT-gui.md](REPORT-gui.md) (P3),
+[REPORT-p4-gui.md](REPORT-p4-gui.md) (P4, GUI side).
 
 ## Design & reports
 
@@ -81,6 +96,7 @@ Settings are stored in `~/Library/Application Support/NemoEngine/config.json` (t
 | [docs/serve-api.md](docs/serve-api.md) | HTTP API reference |
 | [docs/design-notes.md](docs/design-notes.md) | memory budget, streaming policy, integration order |
 | [REPORT-serve.md](REPORT-serve.md) | `nemo serve` P0 + P1: file map, conformance to the design, test evidence, gaps |
+| [REPORT-gui.md](REPORT-gui.md), [REPORT-p4-gui.md](REPORT-p4-gui.md) | `NemoEngine.app` P3 and P4 (GUI side): file map, contracts, test evidence, the parent's manual pass |
 | [REPORT-vision.md](REPORT-vision.md) | vision encoder: pipeline, preprocessing fidelity, timings, gaps |
 | [REPORT-diag.md](REPORT-diag.md), [REPORT-startup.md](REPORT-startup.md), [REPORT-warm-start.md](REPORT-warm-start.md) | CLI + JSONL log schema; load time; warm-start arena snapshot |
 | [REPORT-densewide.md](REPORT-densewide.md) and the other `REPORT-*.md` | one report per engine branch: kernels (`REPORT.md` = MXFP4), attention (`-dsa`, `-gdp`), router / arena, MTP and speculative decode, prefill, tokenizer, orchestrator |

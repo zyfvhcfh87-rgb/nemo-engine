@@ -63,6 +63,13 @@ final class AdminClientTests: XCTestCase {
             #"{"needs_reload":["model.advanced.io_threads","model.advanced.stall_factor","model.respect_dev_lock"],"needs_restart":[]}"#.utf8))
         XCTAssertEqual(adv.engineReloadKeys, ["model.advanced.io_threads"])
         XCTAssertEqual(adv.engineRestartKeys, ["model.advanced.stall_factor"])
+        // a P4 server reads every advanced key and respect_dev_lock: all of them are reload, as the server says
+        let p4 = ServerCapabilities(p4: true)
+        XCTAssertEqual(adv.engineReloadKeys(p4), ["model.advanced.io_threads", "model.advanced.stall_factor", "model.respect_dev_lock"])
+        XCTAssertEqual(adv.engineRestartKeys(p4), [])
+        XCTAssertEqual(ok.engineRestartKeys(p4), ["network.port", "app.log_level"], "GUI-only app.* keys: no restart on P4 either")
+        XCTAssertEqual(ConfigTiers.reload(["model.slots"], caps: p4), ["model.slots"])
+        XCTAssertEqual(ConfigTiers.reload(["model.slots"]), ["model.slots"], "slots is a reload key on any server")
         let bad = try JSONDecoder().decode(ConfigPutResult.self, from: Data(
             #"{"applied":[],"needs_reload":[],"needs_restart":[],"errors":[{"key":"model.ctx","message":"must be in 2048..1048576"}]}"#.utf8))
         XCTAssertEqual(bad.errors, [.init(key: "model.ctx", message: "must be in 2048..1048576")])

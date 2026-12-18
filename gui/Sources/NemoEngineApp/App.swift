@@ -44,6 +44,8 @@ struct NemoEngineApp: App {
                 Divider()
                 Button("Load Model") { model.load() }.disabled(!canLoad)
                 Button("Unload Model") { model.unload() }.disabled(!model.phase.isModelLoaded)
+                Divider()
+                Button("Scan for Orphaned Server") { Task { await model.scanForOrphan(userInitiated: true) } }
             }
         }
     }

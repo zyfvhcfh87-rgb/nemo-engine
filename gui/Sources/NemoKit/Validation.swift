@@ -125,14 +125,20 @@ public enum Validator {
             err("model.arena_mb", "Arena must be auto or 8 192–24 576 MiB", fix: "Use auto")
         }
         range("model.chunk", m.chunk, 16...256, "Prefill chunk")
-        if m.slots != 1 { err("model.slots", "Only 1 slot is supported (2 slots land in P4)", fix: "Use 1") }
+        if !(1...2).contains(m.slots) {
+            err("model.slots", "Slots must be 1 or 2", fix: "Use 1")
+        } else if m.slots == 2 && m.ctx > MemoryConstants.twoSlotMaxCtx {
+            // design §5.4.9: each slot reserves a full KV window, so 2 slots are offered up to 256K
+            err("model.slots", "2 slots are offered up to a 256K context (each slot reserves a full KV window)",
+                fix: "Use 1 slot")
+        }
         if m.aliases.count > 32 { err("model.aliases", "At most 32 aliases") }
         if m.aliases.contains(where: { $0.isEmpty }) { err("model.aliases", "Aliases must not be empty") }
         if m.spec != .off {
             warn("model.spec", "Speculative modes disable the prompt cache (every request re-prefills)")
         }
         if (2048...1_048_576).contains(m.ctx) {
-            let est = MemoryEstimator(ramBytes: x.ramBytes).estimate(ctx: m.ctx, arena: m.arenaMB)
+            let est = MemoryEstimator(ramBytes: x.ramBytes).estimate(ctx: m.ctx, arena: m.arenaMB, slots: max(1, min(2, m.slots)))
             switch est.level {
             case .red:
                 warn("model.arena_mb",

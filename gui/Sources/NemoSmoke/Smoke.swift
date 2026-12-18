@@ -59,7 +59,7 @@ final class Checks: @unchecked Sendable {
 let C = Checks()
 func CHECK(_ ok: Bool, _ what: @autoclosure () -> String) { C.check(ok, what()) }
 
-/// Consumes a ServerProcess' events into the §1 state machine (what AppModel does).
+/// Consumes a server handle's events (own child or adopted) into the §1 state machine (what AppModel does).
 final class Watch: @unchecked Sendable {
     private let lock = NSLock()
     private(set) var machine = ServerMachine()
@@ -68,7 +68,7 @@ final class Watch: @unchecked Sendable {
     private var task: Task<Void, Never>?
     private var adminTask: Task<Void, Never>?
 
-    init(_ p: ServerProcess) {
+    init(_ p: any ServerHandle) {
         lock.withLock { machine.apply(.startRequested) }
         task = Task.detached { [weak self] in
             for await e in p.events { self?.feed(.process(e), raw: e) }
@@ -139,7 +139,13 @@ struct Smoke {
         try store.save(ConfigDocument(config: c))
         let log = dir.appendingPathComponent("engine.jsonl")
         let argv = try EngineArgs.build(c, configPath: store.url.path, kernelsDir: kernelsDir, logFile: log.path, extra: extra)
-        let env = EngineArgs.environment(adminToken: token, apiKey: nil)
+        var env = EngineArgs.environment(adminToken: token, apiKey: nil)
+        // a P4 server keeps server.lock under ~/Library/Application Support/NemoEngine and takes the dev lock
+        // ~/nemo-engine/.realrun.lockdir while loaded: give each smoke server its own HOME so it never touches
+        // the user's (or a running app's) files, nor another case's lock
+        let home = dir.appendingPathComponent("home")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        env["HOME"] = home.path
         let p = ServerProcess(executable: engine ?? URL(fileURLWithPath: a.nemo), arguments: argv, environment: env)
         let w = Watch(p)
         try p.start()
@@ -167,7 +173,39 @@ struct Smoke {
         CHECK(s.model?.ctx == 2048, "status ctx from config.json (\(String(describing: s.model?.ctx)))")
         CHECK(s.model?.backend == "cpu", "status backend cpu")
         CHECK(s.listen?.port == port, "status listen.port")
-        CHECK(s.idle?.minutes == 15 && s.idle?.unloadAt == nil, "status idle block (timer \(s.idle?.timer ?? "nil"))")
+        // P1–P3: no timer, unload_at null. P4: a ready, idle model has unload_at ≈ now + 15 min (unix seconds).
+        let caps = ServerCapabilities(status: s)
+        print("    server capabilities: p4=\(caps.p4) (idle.timer \(s.idle?.timer ?? "nil"), dev_lock \(s.devLock == nil ? "absent" : "present"))")
+        CHECK(s.idle?.minutes == 15, "status idle.minutes (\(String(describing: s.idle?.minutes)))")
+        if caps.p4 {
+            let r = IdleDisplay.remaining(unloadAt: s.idle?.unloadAt, phase: .ready, now: Date())
+            CHECK(r.map { $0 > 14 * 60 && $0 <= 15 * 60 + 5 } == true, "P4: idle.unload_at ≈ now + 15 min (\(String(describing: r)))")
+            CHECK(StatusText.line(phase: .ready, idle: s.idle, autoload: true, now: Date()).hasPrefix("Ready · unloads in 1"),
+                  "P4: menu line shows the countdown")
+            // contract 2: the server's own server.lock (under the HOME the smoke gave it)
+            let lockURL = URL(fileURLWithPath: a.scratch)
+                .appendingPathComponent("lifecycle/home/Library/Application Support/NemoEngine/server.lock")
+            let own = ServerLock(url: lockURL)
+            if case .parsed(let info, _) = own.read() {
+                CHECK(info.pid == p.pid && info.port == port && info.adminToken == token,
+                      "P4: server.lock carries this server's pid / port / admin token (pid \(info.pid), port \(info.port))")
+                let mode = (try? FileManager.default.attributesOfItem(atPath: lockURL.path)[.posixPermissions] as? Int) ?? -1
+                CHECK(mode == 0o600, "P4: server.lock mode 0600 (\(String(mode, radix: 8)))")
+                CHECK(own.isHeld() == true, "P4: server.lock is flock-held while the server runs")
+                let v = await own.scan(ownPids: Set([p.pid].compactMap { $0 }))
+                if case .none = v {} else { CHECK(false, "P4: the app's own server is no orphan (\(v))") }
+                let other = await own.scan()
+                CHECK(other.orphan?.adoptable == true, "P4: seen from a fresh app, the live server is adoptable (\(other))")
+            } else {
+                CHECK(false, "P4: server.lock under $HOME/Library/Application Support/NemoEngine (\(own.read()))")
+            }
+            if let d = s.devLock {
+                CHECK(d.held == true, "P4: dev lock held while loaded (respect_dev_lock default on) (\(d))")
+            }
+        } else {
+            CHECK(s.idle?.unloadAt == nil && StatusText.line(phase: .ready, idle: s.idle, autoload: true, now: Date()) == "Ready",
+                  "pre-P4: no countdown (timer \(s.idle?.timer ?? "nil"))")
+        }
         CHECK(s.memory?.hwMemsize ?? 0 > 0, "status memory.hw_memsize")
         CHECK(s.build?.isEmpty == false, "status build id")
         w.follow(client)
@@ -183,7 +221,11 @@ struct Smoke {
         let models = await client.testModels()
         CHECK(models.ok && models.message.contains("nemochonk-nano"), "/v1/models (\(models.message))")
         let msgs = await client.testMessages()
-        CHECK(!msgs.ok && msgs.httpStatus == 404, "/v1/messages is P2: 404 handled (\(msgs.httpStatus))")
+        if msgs.httpStatus == 404 {
+            CHECK(msgs.message.contains("P2"), "/v1/messages without P2: 404 explained (\(msgs.message))")
+        } else {
+            CHECK(msgs.ok, "/v1/messages with P2: 1-token answer (\(msgs.httpStatus) \(msgs.message))")
+        }
         let s2 = try await client.status()
         CHECK(s2.totals?.requests ?? 0 >= 1, "totals.requests counts the chat")
 
@@ -206,6 +248,18 @@ struct Smoke {
         let t2 = await client.testChat()
         CHECK(t2.ok, "chat after reload (\(t2.message))")
 
+        // the GUI writes "" for the path knobs it leaves at the engine default; a server that reads them (P4)
+        // must keep the default for "" — a reload after such a PUT still loads (tekken "" would break the tokenizer)
+        r = try await client.putConfig(["model": ["advanced": ["tekken": "", "kernels_dir": "", "arena_warm_file": ""]]])
+        CHECK(r.errors.isEmpty, "PUT empty path knobs accepted (\(r.errors))")
+        try await client.unload()
+        CHECK(await w.wait("unloaded (paths)", { if case .unloaded = $0.phase { return true }; return false }), "unload after the path PUT")
+        try await client.load()
+        CHECK(await w.wait("ready (paths)", { $0.phase == .ready || $0.isError }) && w.phase == .ready,
+              "reload with empty path knobs → ready (\(w.phase))")
+        let t3 = await client.testChat()
+        CHECK(t3.ok, "chat after the path reload (\(t3.message))")
+
         // the GUI's full documents (no reload after these): live, reload-tier and invalid
         var live = c
         live.gen.temperature = 0.7
@@ -218,14 +272,20 @@ struct Smoke {
         CHECK(r.needsReload.contains("model.ctx"), "PUT full doc: model.ctx needs reload (\(r.needsReload))")
         CHECK(!r.needsRestart.contains("gen.temperature"), "live keys are not restart keys")
         var knob = reload
-        knob.model.advanced.stallFactor += 1   // an argv-flag knob the server does not read
-        knob.model.respectDevLock.toggle()     // stored only
+        knob.model.advanced.stallFactor += 1   // pre-P4: an argv-flag knob the server does not read
+        knob.model.respectDevLock.toggle()     // pre-P4: stored only
         r = try await client.putConfig(ConfigDocument(config: knob).json)
-        CHECK(r.needsReload.contains("model.advanced.stall_factor") && r.engineRestartKeys.contains("model.advanced.stall_factor")
-              && !r.engineReloadKeys.contains("model.advanced.stall_factor"),
-              "flag-only knob: server says reload, GUI shows restart (\(r.needsReload) → \(r.engineRestartKeys))")
-        CHECK(!r.engineReloadKeys.contains("model.respect_dev_lock") && !r.engineRestartKeys.contains("model.respect_dev_lock"),
-              "stored-only key: no pending tier (\(r.engineReloadKeys))")
+        if caps.p4 {
+            CHECK(r.engineReloadKeys(caps).contains("model.advanced.stall_factor") && r.engineRestartKeys(caps).isEmpty,
+                  "P4: every advanced knob is reload tier (\(r.needsReload))")
+            CHECK(r.engineReloadKeys(caps).contains("model.respect_dev_lock"), "P4: respect_dev_lock is a reload key")
+        } else {
+            CHECK(r.needsReload.contains("model.advanced.stall_factor") && r.engineRestartKeys(caps).contains("model.advanced.stall_factor")
+                  && !r.engineReloadKeys(caps).contains("model.advanced.stall_factor"),
+                  "flag-only knob: server says reload, GUI shows restart (\(r.needsReload) → \(r.engineRestartKeys(caps)))")
+            CHECK(!r.engineReloadKeys(caps).contains("model.respect_dev_lock") && !r.engineRestartKeys(caps).contains("model.respect_dev_lock"),
+                  "stored-only key: no pending tier (\(r.engineReloadKeys(caps)))")
+        }
         var bad = knob
         bad.gen.topP = 0
         r = try await client.putConfig(ConfigDocument(config: bad).json)
@@ -363,7 +423,95 @@ struct Smoke {
         try? fm.removeItem(at: model)
     }
 
-    // ---- 6. the assembled bundle: resolve Helpers/nemo + Resources kernels, serve the metal synthetic model
+    // ---- 6. orphan adoption: a running server found through a server.lock (written here as the P4 server
+    // writes it, so this runs on any server build), adopted like the app does (AdoptedServer + the lock's admin
+    // token), driven through unload / memory-pressure unload / load, stopped as Quit stops it; stale and
+    // "Stop it" paths on the real process table.
+    func orphanAdopt() async throws {
+        let (p, w, _) = try spawn("orphan", config(weights: a.model))
+        defer { _ = p.signal(SIGKILL) }
+        guard await w.wait("ready", { $0.phase == .ready || $0.isError }), let port = w.listen?.port, let pid = p.pid else { return }
+        let dir = URL(fileURLWithPath: a.scratch).appendingPathComponent("orphan")
+        let lockURL = dir.appendingPathComponent("server.lock")
+        func writeLock(_ info: ServerLockInfo) throws { try info.json.compactData.write(to: lockURL, options: .atomic) }
+        let info = ServerLockInfo(pid: pid, host: "127.0.0.1", port: port, startedAt: Date(), version: "smoke", adminToken: token)
+        try writeLock(info)
+        let lock = ServerLock(url: lockURL)
+
+        // the scan: alive + adoptable; our own child is not an orphan; a wrong token is not adoptable
+        let v = await lock.scan()
+        guard case .alive(let o) = v else { return CHECK(false, "scan finds the running server (\(v))") }
+        CHECK(o.adoptable && o.pid == pid && o.port == port && o.state == "ready", "orphan: adoptable, pid/port from the lock (\(o))")
+        CHECK(FileManager.default.fileExists(atPath: lockURL.path), "a live server's lock is kept")
+        let own = await lock.scan(ownPids: [pid])
+        CHECK(own == .none, "the app's own server is not an orphan (\(own))")
+        var wrong = info
+        wrong.adminToken = "not-the-token"
+        try writeLock(wrong)
+        let wv = await lock.scan()
+        CHECK(wv.orphan?.adoptable == false && wv.orphan?.note?.contains("401") == true, "wrong admin token: Stop it only (\(wv))")
+        try writeLock(info)
+
+        // adopt: the machine sees spawned + listening, then follows /admin/* with the lock's token
+        let adopted = AdoptedServer(info: info, lockURL: lockURL)
+        let aw = Watch(adopted)
+        adopted.start()
+        CHECK(await aw.wait("adopted listening", timeout: 5, { $0.listen?.port == port && $0.processAlive }), "adopted: listening from the lock")
+        let client = AdminClient(port: info.port, adminToken: info.adminToken!)
+        aw.follow(client)
+        CHECK(await aw.wait("adopted ready", timeout: 10, { $0.phase == .ready }), "adopted: ready from /admin/events (\(aw.phase))")
+        let t = await client.testChat()
+        CHECK(t.ok, "chat through the adopted server (\(t.message))")
+
+        // memory pressure (critical) while idle → the policy unloads; never while a request is active
+        var st = try await client.status()
+        aw.apply(.status(st))
+        let busyAction = MemoryPressurePolicy.decide(level: .critical, enabled: true, phase: .busy(BusyInfo()), processAlive: true,
+                                                     status: st, lastUnloadRequest: nil, now: Date())
+        CHECK(busyAction == .later("a generation is running"), "memory pressure mid-generation: kept, re-checked at ready (\(busyAction))")
+        let action = MemoryPressurePolicy.decide(level: .critical, enabled: true, phase: aw.phase, processAlive: aw.processAlive,
+                                                 status: st, lastUnloadRequest: nil, now: Date())
+        CHECK(action == .unload, "critical pressure on an idle ready model → unload (\(action))")
+        if action == .unload { try await client.unload(force: false) }
+        CHECK(await aw.wait("unloaded (pressure)", timeout: 10, { if case .unloaded = $0.phase { return true }; return false }),
+              "memory-pressure unload → unloaded (\(aw.phase))")
+        st = try await client.status()
+        CHECK(st.model?.loaded == false, "status: model unloaded")
+        CHECK(StatusText.line(phase: aw.phase, idle: st.idle, autoload: true, unloadCause: .memoryPressure, now: Date())
+              == "Idle — model unloaded under memory pressure (loads on next request)", "status line names the cause")
+        try await client.load()
+        CHECK(await aw.wait("adopted reload", timeout: 30, { $0.phase == .ready }), "load on the adopted server → ready")
+
+        // Quit stops an adopted server: SIGTERM → graceful exit 0 → machine stopped
+        aw.apply(.stopRequested)
+        let x = await adopted.terminate(grace: 10)
+        aw.stopFollowing()
+        CHECK(x.kind == .ok, "adopted server stopped gracefully (\(x))")
+        CHECK(await aw.wait("adopted stopped", timeout: 5, { $0.phase == .stopped && !$0.processAlive }), "machine stopped")
+        let px = await p.waitForExit()
+        CHECK(px.kind == .ok && px.summary?.status == "ok", "the server's own exit: 0 with summary (\(px))")
+        // the P1–P3 server does not remove the lock: now stale (dead pid) → removed by the scan
+        let after = await lock.scan()
+        if case .stale = after {} else { CHECK(false, "the lock of a gone server is stale (\(after))") }
+        CHECK(!FileManager.default.fileExists(atPath: lockURL.path), "stale lock removed")
+
+        // "Stop it" on a second orphan (without adopting)
+        let (p2, w2, _) = try spawn("orphan-stop", config(weights: a.model), extra: ["--port", "0", "--arena-mb", "1", "--load-on-start", "lazy"])
+        defer { _ = p2.signal(SIGKILL) }
+        guard await w2.wait("unloaded", { $0.phase == .unloaded(reason: "startup") }), let port2 = w2.listen?.port, let pid2 = p2.pid else { return }
+        try writeLock(ServerLockInfo(pid: pid2, port: port2, adminToken: token))
+        let v2 = await lock.scan()
+        CHECK(v2.orphan?.state == "unloaded", "second orphan found, unloaded (\(v2))")
+        try await AdminClient(port: port2, adminToken: token).shutdown()
+        let stopped = await OrphanStopper.stop(pid: pid2, signalFirst: false, grace: 10)
+        CHECK(stopped, "Stop it: POST /admin/shutdown, then the pid is gone")
+        let x2 = await p2.waitForExit()
+        CHECK(x2.kind == .ok, "stopped orphan exited 0 (\(x2))")
+        let v3 = await lock.scan()
+        if case .stale = v3 {} else { CHECK(false, "its lock is stale afterwards (\(v3))") }
+    }
+
+    // ---- 7. the assembled bundle: resolve Helpers/nemo + Resources kernels, serve the metal synthetic model
     func bundle(app: String, metalModel: String) async throws {
         let b = URL(fileURLWithPath: app)
         let info = NSDictionary(contentsOf: b.appendingPathComponent("Contents/Info.plist")) as? [String: Any] ?? [:]
@@ -404,7 +552,7 @@ struct SmokeMain {
         let t0 = Date()
         var cases: [(String, () async throws -> Void)] = [
             ("lifecycle", s.lifecycle), ("lazy+admin-shutdown", s.lazyAndAdminShutdown), ("port-busy", s.portBusy),
-            ("missing-weights", s.missingWeights), ("load-failed+retry", s.loadFailedRetry),
+            ("missing-weights", s.missingWeights), ("load-failed+retry", s.loadFailedRetry), ("orphan-adopt", s.orphanAdopt),
         ]
         if let app = args.app, let mm = args.metalModel {
             cases.append(("bundle", { try await s.bundle(app: app, metalModel: mm) }))
