@@ -13,7 +13,7 @@ DIAG_CORE = src/core/weights.cpp src/core/router.cpp src/core/arena.cpp src/core
             src/core/model.cpp src/core/backend_cpu.cpp src/core/chat_template.cpp \
             src/core/vision.cpp src/core/image_io.cpp \
             src/tokenizer/nemo_tokenizer.cpp src/diag/log.cpp src/diag/tracer.cpp \
-            src/app/engine_host.cpp $(SERVE_CORE) src/main.cpp
+            src/app/engine_host.cpp src/app/eval.cpp $(SERVE_CORE) src/main.cpp
 # nemo serve (docs/design-gui-app.md P1): HTTP core, JSON, SSE, OpenAI + admin APIs.
 SERVE_CORE = src/server/json.cpp src/server/http.cpp src/server/sse.cpp src/server/textstream.cpp \
              src/server/api_openai.cpp src/server/config.cpp src/server/session.cpp src/server/core.cpp \

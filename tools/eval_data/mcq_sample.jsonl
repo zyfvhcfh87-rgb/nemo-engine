@@ -1,0 +1,12 @@
+{"question": "What is the capital city of France?", "choices": ["Berlin", "Madrid", "Paris", "Rome"], "answer": 2}
+{"question": "How many days are there in a leap year?", "choices": ["364", "365", "366", "367"], "answer": "C"}
+{"question": "Which planet is closest to the Sun?", "choices": ["Mercury", "Venus", "Earth", "Mars"], "answer": 0}
+{"question": "What is the chemical symbol for gold?", "choices": ["Ag", "Au", "Gd", "Go"], "answer": "B"}
+{"question": "At sea level, at what temperature in degrees Celsius does pure water boil?", "choices": ["0", "50", "100", "212"], "answer": 2}
+{"question": "Which gas do plants absorb from the air for photosynthesis?", "choices": ["Oxygen", "Nitrogen", "Helium", "Carbon dioxide"], "answer": 3}
+{"question": "Who wrote the play Romeo and Juliet?", "choices": ["Charles Dickens", "William Shakespeare", "Jane Austen", "Mark Twain"], "answer": 1}
+{"question": "What is 7 multiplied by 8?", "choices": ["54", "56", "58", "64"], "answer": "B"}
+{"question": "Which is the largest ocean on Earth?", "choices": ["Atlantic Ocean", "Indian Ocean", "Arctic Ocean", "Pacific Ocean"], "answer": "D"}
+{"question": "How many sides does a hexagon have?", "choices": ["Five", "Six", "Seven", "Eight"], "answer": 1}
+{"question": "What is the largest planet in our solar system?", "choices": ["Jupiter", "Saturn", "Earth", "Neptune"], "answer": 0}
+{"question": "In which continent is Egypt located?", "choices": ["Asia", "Europe", "South America", "Africa"], "answer": 3}

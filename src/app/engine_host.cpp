@@ -53,7 +53,10 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
     else if (a == "--kernel-events") o.kernel_events = val();
     else if (a == "--summary-file") o.summary_file = val();
     else if (a == "--chunk") o.chunk = int(to_i64(a, val()));
-    else if (a == "--ctx") o.ctx = to_i64(a, val());
+    else if (a == "--ctx") {
+        o.ctx = to_i64(a, val());
+        o.ctx_set = true;
+    }
     else if (a == "--arena-mb") o.arena_mb = to_i64(a, val());
     else if (a == "--io-threads") o.io_threads = int(to_i64(a, val()));
     else if (a == "--no-prefetch") o.prefetch = false;
@@ -106,6 +109,34 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
     return true;
 }
 
+// nemo eval (src/app/eval.hpp): exactly one mode, mode-specific flags only with their mode,
+// window bounds. --ctx: when given it must hold a window; when not, eval sizes it to the run.
+static void validate_eval_opts(Opts& o) {
+    auto seen = [&](const char* f) { return std::find(o.eval_flags.begin(), o.eval_flags.end(), f) != o.eval_flags.end(); };
+    const bool ppl = seen("--corpus"), mcq = seen("--mcq");
+    if (ppl && mcq) throw UsageError("--corpus and --mcq are exclusive (one eval mode per run)");
+    if (!ppl && !mcq) throw UsageError("eval needs --corpus FILE (perplexity) or --mcq FILE.jsonl (multiple choice)");
+    o.eval_mode = ppl ? "ppl" : "mcq";
+    static const char* const kPpl[] = {"--ctx-len", "--stride", "--max-windows"};
+    static const char* const kMcq[] = {"--n-shot", "--max-items", "--mcq-format", "--mcq-reuse"};
+    for (const char* f : kPpl)
+        if (mcq && seen(f)) throw UsageError(std::string(f) + " is a --corpus (perplexity) option");
+    for (const char* f : kMcq)
+        if (ppl && seen(f)) throw UsageError(std::string(f) + " is an --mcq (multiple choice) option");
+    if (o.ctx_len < 2) throw UsageError("--ctx-len must be >= 2 (BOS + at least one token)");
+    if (seen("--stride") && (o.stride < 1 || o.stride > o.ctx_len))
+        throw UsageError("--stride must be 1..--ctx-len (" + std::to_string(o.ctx_len) + "); omit it for disjoint windows");
+    if (o.max_windows < 0) throw UsageError("--max-windows must be >= 0 (0 = all)");
+    if (o.max_items < 0) throw UsageError("--max-items must be >= 0 (0 = all)");
+    if (o.n_shot < 0) throw UsageError("--n-shot must be >= 0");
+    if (o.mcq_format != "cloze" && o.mcq_format != "letters") throw UsageError("--mcq-format must be cloze or letters");
+    if (ppl && o.ctx_set && o.ctx < o.ctx_len)
+        throw UsageError("--ctx-len " + std::to_string(o.ctx_len) + " exceeds --ctx " + std::to_string(o.ctx) +
+                         " (the KV capacity): raise --ctx or omit it (eval sizes it to --ctx-len)");
+    if ((!o.spec.empty() && o.spec != "off") || o.mtp != "off")
+        throw UsageError("eval is teacher-forced: no speculative decoding (--spec / --mtp must be off)");
+}
+
 void validate_opts(Opts& o) {
     if (o.weights_dir.empty()) throw UsageError("--weights-dir is required");
     if (o.backend != "cpu" && o.backend != "metal") throw UsageError("--backend must be cpu or metal");
@@ -135,8 +166,11 @@ void validate_opts(Opts& o) {
     if (o.cmd == "bench" && (o.tokens <= 0 || o.prompt <= 0)) throw UsageError("--tokens and --prompt must be > 0");
     if (o.cmd == "chat" && o.max_tokens <= 0) throw UsageError("--max-tokens must be > 0");
     if (o.cmd == "vision" && (o.image.empty() || o.out.empty())) throw UsageError("vision needs --image and --out");
-    if (o.cmd == "bench" && !o.image.empty()) throw UsageError("--image is a chat / vision option");
-    if (o.cmd != "vision" && (!o.out.empty() || o.json)) throw UsageError("--out / --json are vision options");
+    if ((o.cmd == "bench" || o.cmd == "eval") && !o.image.empty()) throw UsageError("--image is a chat / vision option");
+    if (o.cmd != "vision" && !o.out.empty()) throw UsageError("--out is a vision option");
+    if (o.cmd != "vision" && o.cmd != "eval" && o.json) throw UsageError("--json is a vision / eval option");
+    if (o.cmd != "eval" && !o.eval_flags.empty()) throw UsageError(o.eval_flags.front() + " is an eval option");
+    if (o.cmd == "eval") validate_eval_opts(o);
     // The speculative sessions prefill token ids only (no embedding overrides): an image
     // conversation decodes plainly.
     if (o.cmd == "chat" && !o.image.empty() && ((!o.spec.empty() && o.spec != "off") || o.mtp != "off"))
@@ -388,6 +422,32 @@ Json summary_json(Engine& E) {
             .str("out", E.o.out).str("backend", E.o.backend).str("weights_dir", E.o.weights_dir).str("log_file", E.o.log_file)
             .obj("vision", vision_json(E));
         j.u64("peak_rss", s.peak_rss).u64("peak_footprint", s.peak_fp);
+        j.u64("warnings", E.log.n_warn()).u64("errors", E.log.n_error());
+        j.num("wall_ms", (E.wall_us_frozen >= 0 ? E.wall_us_frozen : us_since(E.t_start)) / 1e3);
+        return j;
+    }
+    if (E.o.cmd == "eval") {
+        // nemo eval (src/app/eval.cpp): the run's inputs + metrics at the top level, then the
+        // engine configuration a quality gate compares (quantization / kernel flags).
+        const Opts& o = E.o;
+        j.merge(E.eval_out);
+        j.str("backend", o.backend).str("weights_dir", o.weights_dir)
+            .str("tekken", o.tekken.empty() ? o.weights_dir + "/tekken.json" : o.tekken).str("log_file", o.log_file);
+        Json c;
+        c.str("dense", o.dense).str("dense_skip", o.dense_skip).str("lm_head", o.lm_head).i64("mma_dense", o.mma_dense)
+            .b("mma_xs", o.mma_xs).b("dense_wide", o.dense_wide).str("sw_dense", o.sw_dense).b("tiled_dense", o.tile_dense)
+            .i64("chunk", o.chunk).i64("ctx", o.ctx);
+        j.obj("config", c);
+        if (E.m) {
+            const DenseQuantInfo& dq = E.m->dense_quant_info();
+            Json dj;
+            dj.i64("int8_tensors", dq.tensors).u64("bf16_bytes", dq.bf16_bytes).u64("int8_bytes", dq.i8_bytes)
+                .i64("wide_tensors", dq.wide_tensors).num("quant_ms", dq.quant_us / 1e3);
+            j.obj("dense_quant", dj).str("lm_head_dtype", E.m->lm_head_weight().dt);
+        }
+        Json pk;
+        pk.u64("rss", s.peak_rss).u64("footprint", s.peak_fp);
+        j.num("load_ms", E.load_ms).raw("arena", arena_json(E.arena_stats())).obj("peak", pk);
         j.u64("warnings", E.log.n_warn()).u64("errors", E.log.n_error());
         j.num("wall_ms", (E.wall_us_frozen >= 0 ? E.wall_us_frozen : us_since(E.t_start)) / 1e3);
         return j;

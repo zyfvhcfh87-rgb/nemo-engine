@@ -52,6 +52,12 @@
 //   unload      info   serve               ms (model + weight store teardown)
 //   shutdown    info   serve               trigger (signal|admin)
 //   (serve: per-step token events are debug; prompt text is never logged)
+//   eval        info   eval (start)        mode (ppl|mcq), corpus | mcq, corpus_bytes, corpus_tokens, ctx_len,
+//                                          stride, windows | format, n_shot, reuse, items, items_total; chunk
+//   eval_window info   eval (ppl)          w, begin, end, score_from (targets [begin,end), scored from
+//                                          score_from), input, scored, nll_sum, ppl, top1, ms, tok_s
+//   eval_item   info   eval (mcq)          i, line, answer, pred, pred_norm, correct, tie, nll[] (per choice),
+//                                          tokens[] (continuation tokens), ctx_tokens, forwarded, ms
 //   load_phase  debug  main (startup timing) phase, at_ms (from load() start), ms (phase wall),
 //                                           teardown adds model_ms; emitted only with --log-level debug
 //   warn        warn   anywhere            msg, ctx{..}
@@ -88,6 +94,11 @@ public:
     Json& raw(const char* k, const std::string& json);   // pre-serialized value
     Json& obj(const char* k, const Json& o) { return raw(k, o.text()); }
     Json& ints(const char* k, const std::vector<int32_t>& v);
+    // Appends o's fields after this object's (the caller keeps keys unique).
+    Json& merge(const Json& o) {
+        if (!o.body_.empty()) body_ += (body_.empty() ? "" : ",") + o.body_;
+        return *this;
+    }
     bool empty() const { return body_.empty(); }
     std::string text() const { return "{" + body_ + "}"; }
     const std::string& body() const { return body_; }
