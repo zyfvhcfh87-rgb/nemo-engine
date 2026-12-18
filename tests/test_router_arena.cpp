@@ -927,6 +927,8 @@ static void test_arena_demote_unused() {
     b.fetch(1, 1);                              // evicts (5,3), never used
     CHECK(b.stats().prefetch_wasted == 1);
     std::printf("       demote on: LRU end = (5,1) -> evicted first; off: (1,0) evicted, (5,1) kept\n");
+}
+
 // ---- wave fetch (prefill expert-union batching) ------------------------------------------
 static void test_arena_wave_parallel() {
     // ONE wave: every miss is submitted before anything waits. With a gated reader nothing
