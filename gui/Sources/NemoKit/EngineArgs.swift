@@ -2,10 +2,10 @@ import Foundation
 
 /// config → argv for `nemo serve` (design §6 "Process management"): `serve --config <path>`
 /// carries every setting the server reads from the document; flags are used only for what the
-/// document cannot express (the kernel root of the bundle, the log file) plus the Advanced engine
-/// knobs that differ from the engine default (`advancedFlags`; since P4 the server also reads every
-/// model.advanced.* key from the document and applies it at the next load, so these flags only
-/// set the same values at startup). Precedence on the server is flags > config file > defaults.
+/// document cannot express (the kernel root of the bundle, the log file) and, for P1–P3 servers, the
+/// Advanced engine knobs beyond model.advanced.{io_threads,prefetch,prefetch_depth,prefetch_width,dense_skip}.
+/// Precedence on the server is flags > config file > defaults, so a flag is only emitted when it
+/// differs from the engine default — the document stays the single source of truth for the rest.
 ///
 /// Secrets never go on argv: the API key travels in env NEMO_API_KEY, the admin token in env
 /// NEMO_ADMIN_TOKEN (`validate` rejects `--api-key`).
@@ -17,7 +17,7 @@ public enum EngineArgs {
         "--reasoning-history": true, "--reasoning-expose": true, "--sampling-policy": true,
         "--accept-any-model": true, "--alias": true, "--cors-origin": true, "--load-on-start": true,
         "--idle-min": true, "--autoload": true, "--arena-mb": true,
-        // P4
+        // P4 (server side): the GUI writes model.slots / model.respect_dev_lock to config.json instead
         "--slots": true, "--respect-dev-lock": true, "--dev-lock-dir": true, "--lock-file": true,
     ]
 
@@ -43,14 +43,28 @@ public enum EngineArgs {
     /// Never on argv (design §8: secrets by environment only).
     public static let forbiddenFlags: Set<String> = ["--api-key"]
 
-    /// `model.advanced.*` keys the server does not read from config.json (a change would need a process
-    /// restart, not a model reload). Empty since P4: config.cpp reads every Advanced key (the server itself
-    /// reports `model.advanced.tekken` as restart tier).
-    public static let flagOnlyConfigKeys: Set<String> = []
+    /// Every `model.advanced.*` key of design §4 "Advanced (collapsed, all reload)", in document order. The
+    /// GUI writes exactly these (P4 contract: the server reads all of them, reload tier).
+    public static let advancedConfigKeys: [String] = [
+        "io_threads", "prefetch", "prefetch_depth", "prefetch_width", "dense_skip", "dense_warm_threads",
+        "resident_at_load", "sw_dense", "mma_dense", "mma_xs", "spec_depth", "lookup_ngram", "lookup_min_ngram",
+        "mtp2_thresh", "mtp2_q2_thresh", "arena_warm_file", "arena_warm_interval", "kernels_dir", "tekken", "stall_factor",
+    ].map { "model.advanced." + $0 }
 
-    /// `model.*` keys the GUI stores that nothing reads. Empty since P4 (`model.respect_dev_lock` and
-    /// `model.slots` are read and applied at the next load).
-    public static let storedOnlyConfigKeys: Set<String> = []
+    /// P1–P3 servers (src/server/config.cpp before P4) read only io_threads, prefetch, prefetch_depth,
+    /// prefetch_width and dense_skip from `model.advanced`. The other knobs reach such a server only as argv
+    /// flags (`advancedFlags`), so there a change needs a process restart. A P4 server reads them all
+    /// (`ServerCapabilities.p4`), and `ConfigTiers` then ignores this set; delete it with `advancedFlags` once
+    /// pre-P4 servers no longer matter.
+    public static let legacyFlagOnlyConfigKeys: Set<String> = Set([
+        "dense_warm_threads", "resident_at_load", "sw_dense", "mma_dense", "mma_xs", "spec_depth", "lookup_ngram",
+        "lookup_min_ngram", "mtp2_thresh", "mtp2_q2_thresh", "arena_warm_file", "arena_warm_interval", "kernels_dir",
+        "tekken", "stall_factor",
+    ].map { "model.advanced." + $0 })
+
+    /// `model.*` keys a P1–P3 server ignores (no reload or restart applies them there). A P4 server acts on
+    /// `model.respect_dev_lock` (it takes the dev real-run lock while loaded).
+    public static let legacyStoredOnlyConfigKeys: Set<String> = ["model.respect_dev_lock"]
 
     public struct Error: Swift.Error, Equatable, CustomStringConvertible {
         public let message: String
@@ -76,8 +90,9 @@ public enum EngineArgs {
         return argv
     }
 
-    /// Advanced knobs that are flags only, emitted when they differ from the engine default
-    /// (src/app/engine_host.hpp `Opts`).
+    /// The knobs of `legacyFlagOnlyConfigKeys` as flags, emitted when they differ from the engine default
+    /// (src/app/engine_host.hpp `Opts`). A P4 server also reads them from config.json; the flag carries the
+    /// same value at start (flags > config), and a later `PUT /admin/config` overrides it for the next load.
     public static func advancedFlags(_ c: NemoConfig, home: String = NSHomeDirectory()) -> [String] {
         let a = c.model.advanced
         let d = NemoConfig.Advanced()

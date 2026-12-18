@@ -5,17 +5,21 @@ Field-level API reference: [serve-api.md](serve-api.md). Design: [design-gui-app
 
 ## What works today
 
-| Piece | State |
-|---|---|
-| `nemo serve`: OpenAI `/v1/models`, `/v1/chat/completions` (text, streaming, reasoning), `/v1/completions`, `/health`, `/admin/*` | **on `main`** |
-| Tool calling on both APIs | **lands with P2.** Today a request with a non-empty `tools` array gets `400 tools_not_supported` |
-| Anthropic `/v1/messages` and `/v1/messages/count_tokens` | **lands with P2.** Today both answer `404` |
-| GUI app (`NemoEngine.app`), which starts the server and writes `config.json` for you | **lands with P3** |
-| Auto-idle unload and load-on-request | **P4.** Today the model stays loaded until you unload it or stop the server |
+| Piece | Phase | Without that phase |
+|---|---|---|
+| `nemo serve`: OpenAI `/v1/models`, `/v1/chat/completions` (text, streaming, reasoning), `/v1/completions`, `/health`, `/admin/*` | P1 | — |
+| Tool calling on both APIs (OpenAI `tools` / `tool_calls`, Anthropic `tool_use` / `tool_result`) | P2 | a non-empty `tools` array gets `400 tools_not_supported` |
+| Anthropic `/v1/messages` and `/v1/messages/count_tokens` | P2 | both answer `404` |
+| GUI app (`NemoEngine.app`), which starts the server and writes `config.json` for you: `scripts/build_gui.sh`, then `open build/NemoEngine.app` (see the [README](../README.md#gui)) | P3 | — |
+| Auto-idle unload (`--idle-min`, `idle.minutes`) and load-on-request (`--autoload`, `idle.autoload`) | P4 (server) | the model stays loaded until you unload it or stop the server; requests while unloaded get `503 model_not_loaded` |
+| In the app: idle countdown, unload under memory pressure, 2 conversation slots, adopting an orphaned server (`server.lock`) | P4 (app + server) | no countdown; a P1–P3 server rejects 2 slots and writes no `server.lock` |
+| Updating from the source checkout inside the app | P5 (issue #11) | `git pull --ff-only`, `scripts/build_gui.sh`, relaunch |
+
+`GET /admin/status` tells a P4 server apart: its `idle.timer` is not `"not_implemented"`.
 
 The consequence for agents: Hermes, OpenCode, pi, omp and Claude Code all send `tools` on every request, so they
-only work once P2 is merged. Until then they get the 400 above. `curl`, scripts and chat UIs that send no tools
-work on `main` now. The agent snippets below are written from the design (§7) and need a smoke run after P2.
+need a build with P2; without it they get the 400 above. `curl`, scripts and chat UIs that send no tools work with
+P1. The agent snippets below follow the design (§7); their check against the real model is a manual run.
 
 ## Placeholders
 
@@ -76,8 +80,8 @@ shows up in the process list. Binding to anything other than loopback (`--host 0
 **Admin token.** `/admin/*` is enabled only when `NEMO_ADMIN_TOKEN` is set, and every admin request must carry
 `x-nemo-admin: <admin-token>`. Without the variable, admin answers `403 admin_disabled`.
 
-**Config file.** The GUI (P3) keeps its settings in `~/Library/Application Support/NemoEngine/config.json`. The
-server reads a config file only when you pass it:
+**Config file.** The GUI keeps its settings in `~/Library/Application Support/NemoEngine/config.json` and starts
+the server with `--config` pointing at it. A server you start by hand reads a config file only when you pass it:
 
 ```sh
 build/nemo serve --config ~/Library/Application\ Support/NemoEngine/config.json
@@ -106,7 +110,7 @@ warm-start snapshot is saved, exit code 0.
 | OpenCode | OpenAI chat | yes | set `chunkTimeout` high and `timeout: false` for long prefills |
 | pi / omp | OpenAI chat (`openai-completions`) | yes | pi needs a dummy `apiKey`; omp accepts `auth: none` |
 | Claude Code | Anthropic messages | yes | best-effort; needs P2 (`/v1/messages` + tools) |
-| `curl`, scripts, chat UIs | either | no | OpenAI side works on `main` today |
+| `curl`, scripts, chat UIs | either | no | the OpenAI side works with P1; Anthropic needs P2 |
 
 All base URLs must use `127.0.0.1` or `localhost`: on a loopback bind the server rejects any other `Host` header
 with `403 forbidden_host`.
@@ -189,9 +193,9 @@ modelRoles:
   default: nemo/nemochonk-nano
 ```
 
-### Claude Code — shell function (lands with P2, best-effort)
+### Claude Code — shell function (needs P2, best-effort)
 
-Claude Code speaks the Anthropic Messages API and depends on tool calling, both of which arrive with P2. Anthropic
+Claude Code speaks the Anthropic Messages API and depends on tool calling, both of which come with P2. Anthropic
 documents routing Claude Code to non-Claude models through a gateway as unsupported, so treat this as "works when
 the model cooperates".
 
@@ -273,7 +277,7 @@ curl -s http://127.0.0.1:<port>/v1/models -H 'authorization: Bearer <token>'
 curl -s http://127.0.0.1:<port>/health
 ```
 
-### Anthropic messages — lands with P2
+### Anthropic messages (P2)
 
 ```bash
 # non-streaming
@@ -366,12 +370,15 @@ gets its headers and `: queued N` keep-alives immediately. Past that the server 
 | `401 invalid_api_key` | API key is on and the client sent none or the wrong one | send `Authorization: Bearer <token>` or `x-api-key: <token>` |
 | `401 invalid_admin_token` / `403 admin_disabled` | wrong `x-nemo-admin`, or the server was started without `NEMO_ADMIN_TOKEN` | restart with the variable set and send the same value |
 | `400 context_length_exceeded` | prompt is larger than the server's window | lower the client's context setting to at most `--ctx`, or restart with a larger `--ctx` |
-| `400 tools_not_supported` | the client sent `tools`; tool calling lands with P2 | use a build that includes P2 |
+| `400 tools_not_supported` | the client sent `tools` to a build without P2, or legacy `functions` / `function_call` | use a build that includes P2; send `tools` instead of `functions` |
+| `400 tool_choice_not_supported` | `tool_choice` `required` / a named function (OpenAI) or `any` / `tool` (Anthropic); there is no constrained decoding | use `auto` |
 | `400 unsupported_content` | image, audio or file content part | text only over HTTP; images work in `nemo chat --image` |
-| `404` on `/v1/messages` | Anthropic API lands with P2 | use a build that includes P2 |
+| `404` on `/v1/messages` | a build without P2 | use a build that includes P2 |
 | `404 model_not_found` | server runs with `--accept-any-model off` and the name is not known | use `nemochonk-nano` |
-| `503 model_not_loaded` | model is unloaded (lazy start, `/admin/unload`, or a failed load) | `POST /admin/load`; if `/health` says `error`, read `model.error` in `/admin/status` |
-| `429 rate_limit_exceeded` (Anthropic API: `529 overloaded_error`, P2) | queue full | retry after `retry-after` seconds; fewer parallel agents, or a larger `--queue` |
+| `503 model_not_loaded` | model is unloaded (lazy start, `/admin/unload`, idle unload, or a failed load) and load-on-request is off or unavailable (P4 `idle.autoload`) | `POST /admin/load` (or the app's **Load**); if `/health` says `error`, read `model.error` in `/admin/status` |
+| The app says *"A NemoEngine server is already running (pid N, port P)"* | an earlier app instance died and left its server running (P4 `server.lock`) | **Adopt** it, or **Stop it**. *Cannot adopt* means the lock's admin token was refused or the pid does not match: stop it, or `kill <pid>` |
+| The app refuses to start the server: another process listens on the port | a server you started by hand, or another program | stop it (`lsof -nP -iTCP:<port> -sTCP:LISTEN` shows the owner), or change the port in the app |
+| `429 rate_limit_exceeded` (Anthropic API, P2: `529 overloaded_error`) | queue full | retry after `retry-after` seconds; fewer parallel agents, or a larger `--queue` |
 | Stream stalls, then the client times out | client idle timeout shorter than the keep-alive interval, or a proxy buffering SSE | connect directly; raise the client's chunk / idle timeout |
 | Every turn is slow to start | prefix cache is being lost | check `cached_tokens`; look for side requests, `--spec` not `off`, or a per-request system prompt change (Claude Code: `CLAUDE_CODE_ATTRIBUTION_HEADER=0`) |
 

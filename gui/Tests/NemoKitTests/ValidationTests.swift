@@ -121,7 +121,7 @@ final class ValidationTests: XCTestCase {
         c.gen.maxTokensDefault = 0
         c.idle.minutes = 721
         c.model.chunk = 8
-        c.model.slots = 2
+        c.model.slots = 3
         c.network.queueDepth = 17
         c.network.maxBodyMB = 0
         c.app.logRetentionDays = 0
@@ -135,6 +135,33 @@ final class ValidationTests: XCTestCase {
         XCTAssertEqual(keys(Validator.validate(d, context: ctx()), .warning), ["gen.max_tokens_default"])
         d.model.spec = .lookup
         XCTAssertTrue(keys(Validator.validate(d, context: ctx()), .warning).contains("model.spec"))
+    }
+
+    /// P4 `model.slots`: 1 or 2; 2 only up to a 256K context (design §5.4.9); KV + GDP reserved per slot.
+    func testSlots() {
+        var c = base()
+        c.model.ctx = 262_144
+        c.model.slots = 2
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), [], "2 slots at 256K are fine")
+        c.model.ctx = 524_288
+        let big = Validator.validate(c, context: ctx())
+        XCTAssertEqual(keys(big), ["model.slots"])
+        XCTAssertEqual(big.first?.fix, "Use 1 slot")
+        XCTAssertTrue(big.first?.message.contains("256K") == true)
+        c.model.slots = 0
+        XCTAssertEqual(Validator.validate(c, context: ctx()).first { $0.key == "model.slots" }?.message, "Slots must be 1 or 2")
+        c.model.slots = 1
+        c.model.ctx = 1_048_576
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), [])
+        let e = MemoryEstimator.reference
+        let one = e.estimate(ctx: 262_144, arena: .auto)
+        let two = e.estimate(ctx: 262_144, arena: .auto, slots: 2)
+        XCTAssertEqual(two.kvReservedBytes, 2 * one.kvReservedBytes)
+        XCTAssertEqual(two.gdpBytes, 2 * one.gdpBytes)
+        XCTAssertEqual(two.arenaMB, one.arenaMB, "the auto arena keeps the server's one-window rule")
+        XCTAssertEqual(two.plannedSetBytes - one.plannedSetBytes, one.kvReservedBytes + one.gdpBytes)
+        XCTAssertEqual(two.slots, 2)
+        XCTAssertEqual(e.presetTable(slots: 2)[3].estimate.kvReservedBytes, two.kvReservedBytes)
     }
 
     func testAdvancedPaths() {

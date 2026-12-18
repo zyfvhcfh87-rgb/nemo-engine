@@ -103,7 +103,28 @@ final class EngineArgsTests: XCTestCase {
         XCTAssertEqual(EngineArgs.number(0.35), "0.35")
     }
 
-    /// `flagOnlyConfigKeys` = the Advanced keys the GUI writes that config.cpp does not read; each one has an argv flag.
+    /// The GUI writes exactly the 20 `model.advanced.*` keys of design §4 "Advanced" (the P4 contract's names),
+    /// and nothing else under `model.advanced`.
+    func testAdvancedKeysAreTheDesignTable() throws {
+        guard case .object(let adv)? = NemoConfig().toJSON()["model"]?["advanced"] else { return XCTFail("advanced") }
+        XCTAssertEqual(adv.keys.map { "model.advanced." + $0 }, EngineArgs.advancedConfigKeys)
+        // design §4: "**Advanced (collapsed, all reload):** `--io-threads` (4) · `--no-prefetch` · …" → key names
+        let design = try Repo.text("docs/design-gui-app.md")
+        let start = try XCTUnwrap(design.range(of: "**Advanced (collapsed, all reload):**"))
+        let end = try XCTUnwrap(design.range(of: "**Not exposed**", range: start.upperBound..<design.endIndex))
+        let para = String(design[start.upperBound..<end.lowerBound])
+        let re = try NSRegularExpression(pattern: #"`--([a-z0-9-]+)`"#)
+        let ns = para as NSString
+        let keys = re.matches(in: para, range: NSRange(location: 0, length: ns.length)).map { m -> String in
+            let flag = ns.substring(with: m.range(at: 1))
+            return "model.advanced." + (flag == "no-prefetch" ? "prefetch" : flag.replacingOccurrences(of: "-", with: "_"))
+        }
+        XCTAssertEqual(keys, EngineArgs.advancedConfigKeys)
+    }
+
+    /// Against the server parser on this tree: a P4 parser reads every advanced key (then the legacy set is inert
+    /// via `ServerCapabilities`); a P1–P3 parser reads five, and `legacyFlagOnlyConfigKeys` must be exactly the
+    /// rest, each with an argv flag.
     func testFlagOnlyKeysMatchTheServer() throws {
         let src = try Repo.text("src/server/config.cpp")
         let re = try NSRegularExpression(pattern: #"d\.field\(adv, "model\.advanced", "([a-z0-9_]+)""#)
@@ -112,10 +133,17 @@ final class EngineArgsTests: XCTestCase {
             "model.advanced." + ns.substring(with: $0.range(at: 1))
         })
         XCTAssertGreaterThanOrEqual(serverRead.count, 5)
-        guard case .object(let adv)? = NemoConfig().toJSON()["model"]?["advanced"] else { return XCTFail("advanced") }
-        let written = Set(adv.keys.map { "model.advanced." + $0 })
-        XCTAssertEqual(EngineArgs.flagOnlyConfigKeys, written.subtracting(serverRead))
-        XCTAssertTrue(EngineArgs.flagOnlyConfigKeys.isDisjoint(with: serverRead))
+        let written = Set(EngineArgs.advancedConfigKeys)
+        XCTAssertTrue(serverRead.isSubset(of: written), "the server reads advanced keys the GUI does not write: \(serverRead.subtracting(written))")
+        if serverRead == written {
+            // P4 parser: everything is reload tier on such a server
+            let all = Array(written).sorted()
+            XCTAssertEqual(ConfigTiers.reload(all, caps: ServerCapabilities(p4: true)), all)
+            XCTAssertEqual(ConfigTiers.restart(needsRestart: [], needsReload: all, caps: ServerCapabilities(p4: true)), [])
+        } else {
+            XCTAssertEqual(EngineArgs.legacyFlagOnlyConfigKeys, written.subtracting(serverRead))
+        }
+        XCTAssertTrue(EngineArgs.legacyFlagOnlyConfigKeys.isSubset(of: written))
         // every flag-only knob changed from its default reaches argv
         var c = NemoConfig()
         c.model.advanced.denseWarmThreads += 1; c.model.advanced.residentAtLoad.toggle(); c.model.advanced.mmaXs.toggle()
@@ -125,7 +153,7 @@ final class EngineArgsTests: XCTestCase {
         c.model.advanced.stallFactor += 1; c.model.advanced.mmaDense = c.model.advanced.mmaDense == 0 ? 1 : 0
         c.model.advanced.swDense = c.model.advanced.swDense == .off ? .multi : .off
         let argv = try EngineArgs.build(c, configPath: "/c.json")
-        for k in EngineArgs.flagOnlyConfigKeys {
+        for k in EngineArgs.legacyFlagOnlyConfigKeys {
             let flag = "--" + k.dropFirst("model.advanced.".count).replacingOccurrences(of: "_", with: "-")
             XCTAssertTrue(argv.contains(flag), "\(k) → \(flag) missing from \(argv)")
         }

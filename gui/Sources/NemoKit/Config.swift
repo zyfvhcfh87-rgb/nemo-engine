@@ -4,13 +4,13 @@ import Foundation
 // Unknown keys are preserved (ConfigDocument keeps the raw tree and overlays the typed values);
 // secrets never live here (API key: Keychain → env NEMO_API_KEY).
 //
-// Server reality check (src/server/config.cpp `apply_config_doc`): the server reads
+// Server reality check (src/server/config.cpp `apply_config_doc`): a P1–P3 server reads
 // network.{host,port,api_key_enabled,cors_origins,max_body_mb,queue_depth},
-// model.{weights_dir,backend,ctx,arena_mb,dense,lm_head,spec,chunk,warm_start,slots,aliases,
+// model.{weights_dir,backend,ctx,arena_mb,dense,lm_head,spec,chunk,warm_start,slots (= 1),aliases,
 // accept_any_model_name,advanced.{io_threads,prefetch,prefetch_depth,prefetch_width,dense_skip}},
-// gen.*, reasoning.{default,policy,expose,history}, idle.*, app.log_level. Everything else here is
-// GUI-side (app.*, tools.*), or an engine knob that EngineArgs passes as a flag
-// (model.advanced.* beyond the five above), or stored for a later phase (model.respect_dev_lock).
+// gen.*, reasoning.{default,policy,expose,history}, idle.*, app.log_level. A P4 server (contract) also
+// reads the other model.advanced.* knobs, model.respect_dev_lock and model.slots 1–2. Everything else
+// here is GUI-side (app.*, tools.*, idle.on_memory_pressure: the app watches memory pressure).
 
 public enum Backend: String, CaseIterable, Sendable, Codable { case metal, cpu }
 public enum Quant: String, CaseIterable, Sendable, Codable { case int8, bf16 }
@@ -70,18 +70,20 @@ public struct NemoConfig: Sendable, Equatable {
         public var spec: SpecMode = .off
         public var chunk = 64
         public var warmStart = true
+        /// 1–2 (P4): with 2, two conversations keep their prompt cache; each slot reserves a full KV window.
         public var slots = 1
         public var aliases = ["mistral-5-nano", "nemo"]
         public var acceptAnyModelName = true
-        /// §10.5: take the dev real-run lock while loaded. Stored only — the server side is P4.
+        /// §10.5: the server takes the dev real-run lock (`~/nemo-engine/.realrun.lockdir`) while a model is
+        /// loaded (P4 servers; older ones ignore the key).
         public var respectDevLock = true
         public var advanced = Advanced()
         public init() {}
     }
 
-    /// Advanced engine knobs (§4 "Advanced (collapsed, all reload)"). The first five are config
-    /// keys the server reads; the rest are passed as flags by EngineArgs when they differ from the
-    /// engine default. Empty strings mean "engine default".
+    /// Advanced engine knobs (§4 "Advanced (collapsed, all reload)"), all written to config.json under
+    /// `model.advanced` (a P4 server reads every one; a P1–P3 server only the first five, so EngineArgs also
+    /// passes the rest as flags when they differ from the engine default). Empty strings mean "engine default".
     public struct Advanced: Sendable, Equatable {
         public var ioThreads = 4
         public var prefetch = true

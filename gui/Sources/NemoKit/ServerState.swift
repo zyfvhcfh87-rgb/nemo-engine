@@ -103,14 +103,24 @@ public enum ServerPhase: Sendable, Equatable {
         }
     }
 
-    /// Menu-bar status line (design §1 table).
-    public var statusLine: String {
+    public var isUnloadedOrUnloading: Bool {
+        switch self {
+        case .unloaded, .unloading: return true
+        default: return false
+        }
+    }
+
+    /// Menu-bar status line (design §1 table), with `idle.autoload` on.
+    public var statusLine: String { statusLine(autoload: true) }
+
+    /// Menu-bar status line; `autoload` picks "(loads on next request)" or "(manual load)" while unloaded.
+    public func statusLine(autoload: Bool) -> String {
         switch self {
         case .stopped: return "Server stopped"
         case .starting: return "Starting…"
         case .unloaded(let r):
-            let why = r == "idle" ? " after idle" : r == "manual" ? "" : ""
-            return "Idle — model unloaded\(why) (loads on next request)"
+            let why = r == "idle" ? " after idle" : ""
+            return "Idle — model unloaded\(why) (\(IdleDisplay.autoloadLabel(autoload)))"
         case .loading(let p): return p.map { "Loading: \(LoadPhases.label($0))" } ?? "Loading…"
         case .ready: return "Ready"
         case .busy(let b): return b.line

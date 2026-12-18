@@ -66,12 +66,27 @@ struct DashboardView: View {
     var body: some View {
         Form {
             Section {
+                OrphanBanner()
                 StateLine()
                 if case .error(let f) = model.phase {
                     Text(verbatim: f.message).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 ServerActions()
                 PendingBanner()
+                if let a = model.adoptedInfo {
+                    LabeledContent("Adopted server") {
+                        Text(verbatim: "pid \(a.pid)" + (a.version.map { " · \($0)" } ?? "")
+                             + (a.startedAt.map { " · started \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""))
+                    }
+                }
+                if let idle = model.idleSummary() {
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        LabeledContent("Idle unload", value: model.idleSummary(now: ctx.date) ?? idle)
+                    }
+                }
+                if let d = model.devLockLine {
+                    LabeledContent("Dev real-run lock", value: d)
+                }
                 if let e = model.configLoadError {
                     Label { Text(verbatim: e) } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
                 }
@@ -136,6 +151,11 @@ struct DashboardView: View {
                     }
                 }
                 if let e = model.engine { LabeledContent("Engine", value: "\(e.url.path) (\(e.source.rawValue))") }
+                HStack {
+                    Spacer()
+                    Button("Scan for orphaned server") { Task { await model.scanForOrphan(userInitiated: true) } }
+                        .help("Look for a server left running by an earlier app instance (server.lock)")
+                }
             }
         }
         .formStyle(.grouped)

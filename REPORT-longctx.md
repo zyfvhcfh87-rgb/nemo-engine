@@ -321,3 +321,20 @@ TSan report appeared in any log.
   - the 1M smoke completed: ok, 2.52 GB KV + indexer reserved, RSS 0.15 GB.
 
   Without weights the script refuses (exit 2).
+
+## 8. Parent real-weight run (2026-12-18, Metal, this Mac) — `tools/longctx_bench.sh --weights-dir ~/nemo-engine/weights`
+
+Full tables: `build/longctx_bench/results.md`. Headlines:
+
+| prompt | prefill ms (tok/s) | decode tok/s (step p50) | KV+indexer reserved | footprint | verdict |
+|---|---|---|---|---|---|
+| 4096 | 11521 (355.5) | 48.89 (20.2 ms) | 0.02 GB | 31.2 GB | ok |
+| 8192 | 22554 (363.2) | 48.89 (20.4 ms) | 0.04 GB | 31.2 GB | ok |
+| 32768 | 88841 (368.8) | 48.45 (20.6 ms) | 0.17 GB | 31.3 GB | ok |
+| 131072 | 365497 (358.6) | 45.24 (22.0 ms) | 0.69 GB | 31.5 GB | ok |
+
+- Prefill ~360 tok/s linear to 128K (6.1 min); memory accounting matches (footprint flat ~31.2–31.5 GB, arena not clamped).
+- **Long-context decode costs ~+7 ms/step** (20.2–22.0 ms vs 13.2 ms short-context p50): the predicted 8 × ~0.8 ms sparse-MQA cost at `nsplit=1`. Flat 4K→128K. Next lever: enable/split the existing MQA split-K merge kernel (not changed in this round).
+- **idx_k check:** control 1K bitwise; 4K/8K/32K argmax 63/64, 63/64, 64/64; TV mean 1.79e-3, 2.81e-3, 2.45e-3 (all < 3e-3) → **decision: keep idx_k int8 as the engine CLI default.** Server/GUI `advanced.dense_skip = "router,idx_k"` still recommended (costs ~10 µs/step, bitwise below 2049 tokens).
+- **Needle retrieval:** 8K and 32K both retrieve `4729` (greedy, temp 0). The script's 24-token cap cut the 32K reply mid-`[THINK]` and scored "no"; re-run with `--max-tokens 96` answers `4729` (chunk-invariant hash for chunk 64 == chunk 48 at both lengths). Suggestion: bump the needle max_tokens in the script to ≥ 64.
+- 1M smoke: not run in this pass (already verified earlier: `--ctx 1048576` allocates and runs; planned 45.0 GB).
