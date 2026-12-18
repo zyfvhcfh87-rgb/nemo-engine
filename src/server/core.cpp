@@ -402,13 +402,13 @@ void Core::on_job_end(Job& j) {
     const JobResult& r = j.result();
     const JobSpec& s = j.spec;
     diag::Json ev;
-    ev.str("id", s.request_id).str("api", s.api == Api::Chat ? "openai.chat" : "openai.completions").str("model", s.model)
+    ev.str("id", s.request_id).str("api", api_name(s.api)).str("model", s.model)
         .b("stream", s.stream).i64("prompt_tokens", r.usage.prompt).i64("cached_tokens", r.usage.cached)
         .i64("generated", r.usage.completion).i64("reasoning_tokens", r.usage.reasoning)
         .str("path", std::string(1, r.path)).num("queue_ms", r.queue_ms).num("ttft_ms", r.ttft_ms)
         .num("prefill_ms", r.prefill_ms).num("prefill_tok_s", r.prefill_tok_s).num("decode_tok_s", r.decode_tok_s)
         .num("total_ms", r.total_ms).num("host_us", r.host_us).b("spliced", s.spliced).b("substituted", s.substituted)
-        .str("finish", r.ok ? r.finish : r.cancelled ? "cancelled" : "error");
+        .i64("tool_calls", r.tool_calls).str("finish", r.ok ? r.finish : r.cancelled ? "cancelled" : "error");
     if (!r.ok) ev.str("error", r.error.message);
     E_.log.emit(Level::Info, "request", ev);
     Value d = Value::object();
@@ -499,7 +499,7 @@ void Core::engine_main() {
         {
             Value d = Value::object();
             d.set("id", job->spec.request_id);
-            d.set("api", job->spec.api == Api::Chat ? "openai.chat" : "openai.completions");
+            d.set("api", api_name(job->spec.api));
             d.set("model", job->spec.model);
             d.set("stream", job->spec.stream);
             d.set("prompt_tokens", int64_t(job->spec.prompt.size()));
@@ -620,7 +620,7 @@ Value Core::status_json() const {
         const Job& j = *active_;
         Value r = Value::object();
         r.set("id", j.spec.request_id);
-        r.set("api", j.spec.api == Api::Chat ? "openai.chat" : "openai.completions");
+        r.set("api", api_name(j.spec.api));
         r.set("phase", phase_name(j.phase.load()));
         r.set("prompt_tokens", int64_t(j.spec.prompt.size()));
         r.set("prefill_pos", j.prefill_pos.load());

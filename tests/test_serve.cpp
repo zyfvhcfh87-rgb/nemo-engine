@@ -1,4 +1,4 @@
-// `nemo serve` unit tests (docs/design-gui-app.md P1). SYNTHETIC data only: the engine tests
+// `nemo serve` unit tests (docs/design-gui-app.md P1 + P2). SYNTHETIC data only: the engine tests
 // write a random mini-model + tekken.json (tests/orch_synth.hpp) under the scratch dir and
 // never open weights/**, ~/Downloads/** or the real tekken.json / params.json / manifest.json.
 //
@@ -12,8 +12,13 @@
 //   engine      prefix reuse B bitwise (rollback + prefill logits == fresh prefill logits),
 //               Generator paths a / b / c, Session: usage, stop strings, cancel (decode and
 //               prefill), regenerate == cold run, output channel cap
+//   P2          pyjson (json.loads / json.dumps forms), tool goldens (OpenAI + Anthropic requests ->
+//               template == mistral-common renders, tests/tool_goldens.hpp from tests/tool_oracle.py),
+//               Anthropic mapper / errors / responses / SSE event sequences, the tool-call state
+//               machine (+ malformed JSON), OpenAI tool_calls deltas, splice with tools, Session
+//               multi-turn tool conversations on reuse path A
 //
-// usage: test_serve <scratch dir>     (tests/run_serve.sh passes build/serve)
+// usage: test_serve <scratch dir> [test name ...]     (tests/run_serve.sh passes build/serve/<tag>/unit)
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -33,14 +38,17 @@
 #include "core/mtp.hpp"
 #include "core/weights.hpp"
 #include "orch_synth.hpp"
+#include "server/api_anthropic.hpp"
 #include "server/api_openai.hpp"
 #include "server/config.hpp"
 #include "server/http.hpp"
 #include "server/json.hpp"
+#include "server/pyjson.hpp"
 #include "server/session.hpp"
 #include "server/sse.hpp"
 #include "server/textstream.hpp"
 #include "tokenizer/nemo_tokenizer.hpp"
+#include "tool_goldens.hpp"
 
 using namespace nemo;
 using namespace nemo::server;
@@ -337,10 +345,12 @@ static std::vector<int32_t> enc(const NemoTokenizer& tok, const std::string& s) 
     for (uint32_t t : tok.encode(s)) out.push_back(int32_t(t));
     return out;
 }
-static std::vector<int32_t> plain(const chat::ChatTemplate& t, const std::vector<chat::Message>& m, const std::string& effort = "high") {
+static std::vector<int32_t> plain(const chat::ChatTemplate& t, const std::vector<chat::Message>& m, const std::string& effort = "high",
+                                  const std::string& tools_json = "") {
     chat::Request r;
     r.messages = m;
     r.reasoning_effort = effort;
+    r.tools_json = tools_json;
     const chat::Encoded e = t.encode(r, true);
     return std::vector<int32_t>(e.ids.begin(), e.ids.end());
 }
@@ -543,10 +553,11 @@ static void test_openai() {
         const char* code;
     };
     const Bad bads[] = {
-        {R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f"}}]})", 400, "tools_not_supported"},
+        // P2: tools / tool_calls / tool messages are accepted (see test_openai_tools); legacy functions stay 400
+        {R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f"}}]})", 0, ""},
         {R"({"messages":[{"role":"user","content":"x"}],"functions":[{"name":"f"}]})", 400, "tools_not_supported"},
-        {R"({"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":"r"}]})", 400, "tools_not_supported"},
-        {R"({"messages":[{"role":"tool","tool_call_id":"c","content":"r"}]})", 400, "tools_not_supported"},
+        {R"({"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":"r"}]})", 0, ""},
+        {R"({"messages":[{"role":"tool","tool_call_id":"c","content":"r"}]})", 400, "invalid_tool_message"},
         {R"({"messages":[{"role":"user","content":"x"}],"n":2})", 400, "n_not_supported"},
         {R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:,"}}]}]})", 400, "unsupported_content"},
         {R"({"messages":[]})", 400, ""},
@@ -1310,9 +1321,1210 @@ static void test_generator_overrides() {
     CHECK(E.cached.empty() && E.cached_emb.empty() && !E.snap.valid);
 }
 
+// =====================================================================================
+// P2: tool calling + the Anthropic Messages API
+// =====================================================================================
+// The tools of tests/tool_oracle.py (READ_FILE, GREP, NOARGS) in OpenAI and Anthropic form.
+static const std::string kReadFileOA =
+    R"({"type":"function","function":{"name":"read_file","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path to read"}},"required":["path"]}}})";
+static const std::string kGrepOA =
+    R"({"function":{"parameters":{"required":["pattern"],"type":"object","properties":{"pattern":{"type":"string"},"max":{"type":"number","default":1.0,"maximum":1e+16},"flags":{"type":"array","items":{"enum":["i","m"]}}}},"strict":true,"name":"grep","description":"Grep \u2014 fast\nsearch"},"type":"function"})";
+static const std::string kNowOA = R"({"type":"function","function":{"name":"now"}})";
+static const std::string kReadFileA =
+    R"({"name":"read_file","description":"Read a file","input_schema":{"type":"object","properties":{"path":{"type":"string","description":"Path to read"}},"required":["path"]}})";
+static const std::string kGrepA =
+    R"({"name":"grep","description":"Grep \u2014 fast\nsearch","cache_control":{"type":"ephemeral"},"input_schema":{"required":["pattern"],"type":"object","properties":{"pattern":{"type":"string"},"max":{"type":"number","default":1.0,"maximum":1e+16},"flags":{"type":"array","items":{"enum":["i","m"]}}}}})";
+static const std::string kNowA = R"({"name":"now","input_schema":{}})";
+
+static const char* golden_render(const char* name) {
+    for (const ToolGolden& g : kToolGoldens)
+        if (std::strcmp(g.name, name) == 0) return g.render;
+    return "<no such golden>";
+}
+
+static std::string render_of(const chat::ChatTemplate& t, const std::vector<chat::Message>& msgs, const std::string& effort,
+                             const std::string& tools_json, const std::string& schema = "") {
+    chat::Request r;
+    r.messages = msgs;
+    r.reasoning_effort = effort;
+    r.tools_json = tools_json;
+    r.json_schema = schema;
+    try {
+        return t.render(t.encode(r, true).ids);
+    } catch (const std::exception& e) {
+        return std::string("EXCEPTION: ") + e.what();
+    }
+}
+
+static bool has_item(const std::vector<std::string>& v, const std::string& k) { return std::find(v.begin(), v.end(), k) != v.end(); }
+
+// ---- pyjson: Python json.loads / json.dumps forms ----------------------------------------
+static void test_pyjson() {
+    Value v;
+    // integers beyond int64 keep every digit (Python int), in both parsers
+    CHECK(json::parse_python("123456789012345678901234", &v) && v.type() == Value::Type::Double);
+    CHECK_STR(v.big_int_literal(), "123456789012345678901234");
+    CHECK_STR(json::dump_python(v), "123456789012345678901234");
+    CHECK(json::parse("[-98765432109876543210,9223372036854775807,-9223372036854775808]", &v));
+    CHECK_STR(json::dump_python(v), "[-98765432109876543210, 9223372036854775807, -9223372036854775808]");
+    CHECK(json::parse("1.5", &v) && v.big_int_literal().empty());
+    // float forms: Python repr
+    const char* nums[][2] = {{"1E2", "100.0"}, {"-0.0", "-0.0"}, {"-0", "0"},   {"1e-7", "1e-07"},  {"0.1", "0.1"},
+                             {"1.5e300", "1.5e+300"}, {"2.50", "2.5"}, {"1e16", "1e+16"}, {"10", "10"}, {"1.0", "1.0"}};
+    for (auto& n : nums) {
+        CHECK(json::parse_python(n[0], &v));
+        CHECK_STR(json::dump_python(v), n[1]);
+    }
+    // json.loads extras: NaN / Infinity literals, overflow to infinity
+    const char* lits[][2] = {{"NaN", "NaN"}, {"Infinity", "Infinity"}, {"-Infinity", "-Infinity"}, {"1e400", "Infinity"},
+                             {"-1e400", "-Infinity"}, {"[NaN, -Infinity]", "[NaN, -Infinity]"}};
+    for (auto& l : lits) {
+        CHECK(json::parse_python(l[0], &v));
+        CHECK_STR(json::dump_python(v), l[1]);
+    }
+    CHECK(!json::parse("NaN", &v) && !json::parse("-Infinity", &v) && !json::parse("[Infinity]", &v));   // strict: still rejected
+    CHECK(!json::parse_python("nan", &v) && !json::parse_python("+Infinity", &v) && !json::parse_python("Inf", &v));
+    // CPython's int digit limit (4300)
+    CHECK(json::parse_python(std::string(4300, '7'), &v));
+    CHECK(!json::parse_python(std::string(4301, '7'), &v));
+    CHECK(json::parse_python("1" + std::string(5000, '0') + ".5", &v));   // a float: no digit limit (-> inf)
+    // duplicate keys collapse like a dict: first position, last value (nested too)
+    CHECK(json::parse_python(R"({"a":1,"b":{"x":1,"x":[2]},"a":{"y":true}})", &v));
+    CHECK_STR(json::dump_python(v), R"({"a": {"y": true}, "b": {"x": [2]}})");
+    // escapes: \t \" \\ and other C0 as \u00XX; U+2028 and non-ASCII raw (ensure_ascii=False)
+    CHECK_STR(json::dump_python(Value(std::string("\t\x01\xE2\x80\xA8\"/\\\xC3\xA9"))), "\"\\t\\u0001\xE2\x80\xA8\\\"/\\\\\xC3\xA9\"");
+
+    // tool-call arguments (MC _normalize_json_content + _parse_json_content)
+    CHECK_STR(py_arguments(std::string_view("")), "{}");
+    CHECK_STR(py_arguments(std::string_view("{}")), "{}");
+    CHECK_STR(py_arguments(std::string_view(R"({"path":"a.txt","n":[1,2.0]})")), R"({"path": "a.txt", "n": [1, 2.0]})");
+    CHECK_STR(py_arguments(std::string_view(" [1,2] ")), "[1, 2]");
+    CHECK_STR(py_arguments(std::string_view("\"s\"")), "\"s\"");
+    CHECK_STR(py_arguments(std::string_view("not json")), "\"not json\"");      // stays a string, dumped as one
+    CHECK_STR(py_arguments(std::string_view("  ")), "\"  \"");
+    CHECK_STR(py_arguments(std::string_view("{\"a\":1} x")), "\"{\\\"a\\\":1} x\"");
+    CHECK_STR(py_arguments(std::string_view("{\"a\":NaN}")), "{\"a\": NaN}");
+    CHECK_STR(py_arguments(Value()), "{}");
+    CHECK_STR(py_arguments(P(R"({"b":1,"a":{"c":null}})")), R"({"b": 1, "a": {"c": null}})");
+    CHECK_STR(py_arguments(Value(std::string("{\"a\":1}"))), "{\"a\": 1}");   // an OpenAI arguments string
+    CHECK_STR(py_arguments(Value(std::string(""))), "{}");
+    std::string out = "keep";
+    CHECK(!py_canonical("{bad", &out) && out == "keep");
+    CHECK(py_canonical(" {\"x\" : -0.0} ", &out) && out == "{\"x\": -0.0}");
+
+    // the [AVAILABLE_TOOLS] payload (golden from the oracle)
+    CHECK_STR(py_tools_json({}), "");
+    std::vector<ToolDef> three(3);
+    three[0].name = "read_file";
+    three[0].description = "Read a file";
+    three[0].parameters = P(R"({"type":"object","properties":{"path":{"type":"string","description":"Path to read"}},"required":["path"]})");
+    three[1].name = "grep";
+    three[1].description = "Grep \xE2\x80\x94 fast\nsearch";
+    three[1].parameters = P(R"({"required":["pattern"],"type":"object","properties":{"pattern":{"type":"string"},"max":{"type":"number","default":1.0,"maximum":1e+16},"flags":{"type":"array","items":{"enum":["i","m"]}}}})");
+    three[2].name = "now";   // description / parameters absent -> "" / {}
+    CHECK_STR(py_tools_json(three), kToolsJsonThree);
+    // ... and the same list through both request mappers
+    GenDefaults d;
+    ChatPlan cp;
+    ApiError e;
+    CHECK(parse_chat_request(P(R"({"messages":[{"role":"user","content":"x"}],"tools":[)" + kReadFileOA + "," + kGrepOA + "," + kNowOA + "]}"),
+                             d, &cp, &e));
+    CHECK_STR(cp.tools_json, kToolsJsonThree);
+    CHECK_EQ(cp.n_tools, 3);
+    CHECK(has_item(cp.ignored, "strict"));
+    MessagesPlan mp;
+    CHECK(parse_messages_request(P(R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"tools":[)" + kReadFileA + "," + kGrepA + "," +
+                                   kNowA + R"(,{"type":"web_search_20250305","name":"web_search","max_uses":5}]})"),
+                                 d, false, &mp, &e));
+    CHECK_STR(mp.tools_json, kToolsJsonThree);
+    CHECK_EQ(mp.n_tools, 3);
+    CHECK(has_item(mp.ignored, "tools:web_search_20250305") && has_item(mp.ignored, "cache_control"));
+}
+
+// ---- golden renders: OpenAI + Anthropic requests -> template == mistral-common -------------
+static void test_tool_goldens() {
+    NemoTokenizer tok(model_dir() + "/tekken.json");
+    chat::TemplateConfig tc;
+    tc.default_reasoning_effort = "high";
+    tc.allowed_reasoning_efforts = {"low", "high", "max"};
+    chat::ChatTemplate tmpl(tok, tc);
+    GenDefaults d;
+    int n = 0;
+    for (const ToolGolden& g : kToolGoldens) {
+        ChatPlan p;
+        ApiError e;
+        const bool ok = parse_chat_request(P(g.request), d, &p, &e);
+        CHECK(ok);
+        if (!ok) {
+            std::fprintf(stderr, "      %s: %s\n", g.name, e.message.c_str());
+            continue;
+        }
+        const std::string got = render_of(tmpl, p.messages, p.effort, p.tools_json, p.json_schema);
+        CHECK_STR(got, g.render);
+        if (got != g.render) std::fprintf(stderr, "      (golden %s)\n", g.name);
+        // the server's prompt builder (no record) renders the same ids
+        const PromptBuild b = build_chat_prompt(tmpl, tok, p.messages, p.effort, p.json_schema, true, TurnRecord{}, p.tools_json);
+        CHECK_STR(tmpl.render(std::vector<uint32_t>(b.ids.begin(), b.ids.end())), g.render);
+        ++n;
+    }
+    CHECK_EQ(n, int(sizeof kToolGoldens / sizeof kToolGoldens[0]));
+    CHECK_EQ(n, 12);
+
+    // the same conversations as Anthropic requests -> the same renders
+    struct AG {
+        const char* golden;
+        std::string body;
+    };
+    const AG ags[] = {
+        {"tools_simple", R"({"max_tokens":8,"thinking":{"type":"adaptive"},"tools":[)" + kReadFileA + R"(],"messages":[{"role":"user","content":"hi"}]})"},
+        {"tools_two", R"({"max_tokens":8,"output_config":{"effort":"high"},"tools":[)" + kGrepA + "," + kNowA +
+                          R"(],"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]})"},
+        {"tools_system", R"({"max_tokens":8,"thinking":{"type":"enabled","budget_tokens":10000},"system":[{"type":"text","text":"You are terse."}],"tools":[)" +
+                             kReadFileA + R"(],"messages":[{"role":"user","content":"hi"}]})"},
+        {"tool_call", R"({"max_tokens":8,"thinking":{"type":"enabled","budget_tokens":8000},"tools":[)" + kReadFileA + R"(],"messages":[
+            {"role":"user","content":"read a.txt"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"toolu_01","name":"read_file","input":{"path":"a.txt"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","content":"hello world"}]}]})"},
+        {"tool_result_text_parts", R"({"max_tokens":8,"thinking":{"type":"adaptive"},"tools":[)" + kReadFileA + R"(],"messages":[
+            {"role":"user","content":"read"},
+            {"role":"assistant","content":[{"type":"text","text":"Reading."},{"type":"tool_use","id":"t1","name":"read_file","input":{"path":"b"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"part1"},{"type":"text","text":"part2"}]}]}]})"},
+        {"multi_turn", R"({"max_tokens":8,"output_config":{"effort":"medium"},"system":"S","tools":[)" + kReadFileA + R"(],"messages":[
+            {"role":"user","content":"read a"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"read_file","input":{"path":"a"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"A"}]},
+            {"role":"assistant","content":"It says A."},
+            {"role":"user","content":"now b"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"c2","name":"read_file","input":{"path":"b"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"c2","content":[{"type":"text","text":"B"}]}]}]})"},
+        {"parallel_calls", R"({"max_tokens":8,"thinking":{"type":"adaptive"},"tools":[)" + kReadFileA + "," + kGrepA + R"(],"messages":[
+            {"role":"user","content":"both"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"read_file","input":{"path":"a"}},
+                                           {"type":"tool_use","id":"c2","name":"grep","input":{"pattern":"x","max":2.50,"flags":["i"],"u":"\u00e9\u00e9"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"c2","content":"G"},{"type":"tool_result","tool_use_id":"c1","content":"R"}]}]})"},
+        {"think_then_call", R"({"max_tokens":8,"thinking":{"type":"enabled","budget_tokens":1024},"tools":[)" + kNowA + R"(],"messages":[
+            {"role":"user","content":"q"},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":"nemo:1:msg_x"},{"type":"tool_use","id":"c1","name":"now","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"12:00"}]}]})"},
+        {"tools_two_users", R"({"max_tokens":8,"thinking":{"type":"adaptive"},"tools":[)" + kNowA + R"(],"messages":[
+            {"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}]})"},
+        {"think_text_calls_prefix", R"({"max_tokens":8,"thinking":{"type":"adaptive"},"tools":[)" + kNowA + R"(],"messages":[
+            {"role":"user","content":"go"},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"s"},{"type":"text","text":"Let me check."},
+                                           {"type":"tool_use","id":"c1","name":"now","input":{}},{"type":"tool_use","id":"c2","name":"now","input":{"z":0}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"1"},{"type":"tool_result","tool_use_id":"c2","content":"2"}]},
+            {"role":"assistant","content":"Done: "}]})"},
+    };
+    for (const AG& a : ags) {
+        for (bool count : {false, true}) {
+            MessagesPlan p;
+            ApiError e;
+            const bool ok = parse_messages_request(P(a.body), d, count, &p, &e);
+            CHECK(ok);
+            if (!ok) {
+                std::fprintf(stderr, "      anthropic %s: %s\n", a.golden, e.message.c_str());
+                continue;
+            }
+            const std::string got = render_of(tmpl, p.messages, p.effort, p.tools_json, p.json_schema);
+            CHECK_STR(got, golden_render(a.golden));
+            if (got != golden_render(a.golden)) std::fprintf(stderr, "      (anthropic golden %s)\n", a.golden);
+        }
+    }
+}
+
+// ---- Anthropic request mapping -------------------------------------------------------------
+static ApiError msg_err(const std::string& body, bool count = false) {
+    MessagesPlan p;
+    ApiError e;
+    e.status = 0;
+    if (parse_messages_request(P(body), GenDefaults{}, count, &p, &e)) e.status = 0;
+    return e;
+}
+
+static void test_anthropic() {
+    GenDefaults d;
+    MessagesPlan p;
+    ApiError e;
+    CHECK(parse_messages_request(P(R"({"model":"claude-sonnet-4-5","max_tokens":1024,"stream":true,
+        "system":[{"type":"text","text":"A","cache_control":{"type":"ephemeral"}},{"type":"text","text":"B"}],
+        "messages":[{"role":"user","content":[{"type":"text","text":"u1"},{"type":"text","text":"u2"}]},
+                    {"role":"assistant","content":[{"type":"thinking","thinking":"why","signature":"nemo:1:msg_x"},
+                                                   {"type":"redacted_thinking","data":"zzz"},{"type":"text","text":"R"}]},
+                    {"role":"system","content":"mid"},
+                    {"role":"user","content":"q"}],
+        "temperature":0.5,"top_p":0.9,"top_k":40,"stop_sequences":["END","\n\nHuman:"],"metadata":{"user_id":"u"},
+        "thinking":{"type":"enabled","budget_tokens":2048},"service_tier":"auto"})"),
+                                 d, false, &p, &e));
+    CHECK_STR(p.model, "claude-sonnet-4-5");
+    CHECK(p.stream && p.thinking);
+    CHECK_EQ(p.messages.size(), size_t(5));
+    if (p.messages.size() == 5) {
+        CHECK(p.messages[0].role == chat::Role::System && p.messages[0].content.size() == 1 && p.messages[0].content[0].text == "A\n\nB");
+        CHECK(p.messages[1].role == chat::Role::User && p.messages[1].content.size() == 2 && p.messages[1].content[1].text == "u2");
+        CHECK(p.messages[2].role == chat::Role::Assistant && p.messages[2].content.size() == 2 &&
+              p.messages[2].content[0].kind == chat::Chunk::Kind::Think && p.messages[2].content[0].text == "why" &&
+              p.messages[2].content[1].text == "R" && !p.messages[2].prefix);
+        CHECK(p.messages[3].role == chat::Role::System && p.messages[3].content[0].text == "mid");   // kept in place
+        CHECK(p.messages[4].role == chat::Role::User && p.messages[4].content[0].text == "q");
+    }
+    CHECK_STR(p.effort, "low");   // budget 2048 < 4096
+    CHECK_EQ(p.s.max_tokens, int64_t(1024));
+    CHECK(std::fabs(p.s.sp.temperature - 0.5f) < 1e-7f && std::fabs(p.s.sp.top_p - 0.9f) < 1e-7f);
+    CHECK(p.s.stop.size() == 2 && p.s.stop[1] == "\n\nHuman:");
+    CHECK(has_item(p.ignored, "top_k") && has_item(p.ignored, "metadata") && has_item(p.ignored, "cache_control") &&
+          has_item(p.ignored, "service_tier"));
+    CHECK(p.tools_json.empty() && p.n_tools == 0 && p.json_schema.empty());
+    // defaults; a trailing assistant message is a prefix; string content
+    CHECK(parse_messages_request(P(R"({"max_tokens":3,"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"The answer is"}]})"),
+                                 d, false, &p, &e));
+    CHECK(p.messages.back().prefix && !p.stream && !p.thinking && p.ignored.empty());
+    CHECK(std::fabs(p.s.sp.temperature - 1.0f) < 1e-7f && p.s.stop.empty());
+    // output_config.format json_schema -> the template's json_schema
+    CHECK(parse_messages_request(P(R"({"max_tokens":3,"messages":[{"role":"user","content":"x"}],
+        "output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"a":{"type":"integer"}}}}}})"),
+                                 d, false, &p, &e));
+    CHECK_STR(p.json_schema, "{\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"integer\"}}}");
+    // effort: output_config.effort > thinking budget > adaptive / enabled (default) > absent / disabled (low)
+    struct EF {
+        const char* extra;
+        const char* effort;
+        bool thinking;
+    };
+    const EF efs[] = {
+        {"", "low", false},
+        {R"(,"thinking":{"type":"disabled"})", "low", false},
+        {R"(,"thinking":{"type":"enabled","budget_tokens":1024})", "low", true},
+        {R"(,"thinking":{"type":"enabled","budget_tokens":4095})", "low", true},
+        {R"(,"thinking":{"type":"enabled","budget_tokens":4096})", "high", true},
+        {R"(,"thinking":{"type":"enabled","budget_tokens":31999})", "high", true},
+        {R"(,"thinking":{"type":"enabled","budget_tokens":32000})", "max", true},
+        {R"(,"thinking":{"type":"enabled"})", "max", true},    // reasoning.default (max below)
+        {R"(,"thinking":{"type":"adaptive"})", "max", true},
+        {R"(,"thinking":{"type":"adaptive"},"output_config":{"effort":"low"})", "low", true},
+        {R"(,"output_config":{"effort":"medium"})", "high", false},
+        {R"(,"output_config":{"effort":"high"})", "high", false},
+        {R"(,"output_config":{"effort":"xhigh"})", "max", false},
+        {R"(,"output_config":{"effort":"max"},"thinking":{"type":"enabled","budget_tokens":1024})", "max", true},
+        {R"(,"output_config":{"effort":"low"},"thinking":{"type":"disabled"})", "low", false},
+    };
+    GenDefaults dmax;
+    dmax.effort = "max";
+    for (const EF& f : efs) {
+        const bool ok = parse_messages_request(P(std::string(R"({"max_tokens":3,"messages":[{"role":"user","content":"x"}])") + f.extra + "}"),
+                                               dmax, false, &p, &e);
+        CHECK(ok);
+        CHECK_STR(p.effort, f.effort);
+        CHECK(p.thinking == f.thinking);
+        if (!ok || p.effort != f.effort) std::fprintf(stderr, "      effort case: %s\n", f.extra);
+    }
+    // reasoning.policy = force: the client's level is ignored and listed
+    {
+        GenDefaults fe;
+        fe.force_effort = true;
+        fe.effort = "max";
+        CHECK(parse_messages_request(P(R"({"max_tokens":3,"messages":[{"role":"user","content":"x"}],"output_config":{"effort":"low"}})"), fe, false, &p, &e));
+        CHECK(p.effort == "max" && has_item(p.ignored, "output_config.effort"));
+        CHECK(parse_messages_request(P(R"({"max_tokens":3,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"enabled","budget_tokens":1024}})"), fe, false, &p, &e));
+        CHECK(p.effort == "max" && has_item(p.ignored, "thinking.budget_tokens") && p.thinking);
+        CHECK(parse_messages_request(P(R"({"max_tokens":3,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"disabled"}})"), fe, false, &p, &e));
+        CHECK(p.effort == "max" && has_item(p.ignored, "thinking"));
+        CHECK(parse_messages_request(P(R"({"max_tokens":3,"messages":[{"role":"user","content":"x"}]})"), fe, false, &p, &e));
+        CHECK(p.effort == "max" && p.ignored.empty());   // thinking absent is not a client choice
+        GenDefaults fs;
+        fs.force_sampling = true;
+        fs.temperature = 0.2;
+        CHECK(parse_messages_request(P(R"({"max_tokens":3,"messages":[{"role":"user","content":"x"}],"temperature":1.5,"top_p":0.5})"), fs, false, &p, &e));
+        CHECK(std::fabs(p.s.sp.temperature - 0.2f) < 1e-7f && has_item(p.ignored, "temperature") && has_item(p.ignored, "top_p"));
+    }
+    // tools, tool_use / tool_result, is_error, server-tool blocks
+    CHECK(parse_messages_request(P(R"({"max_tokens":5,"tools":[)" + kReadFileA + R"(,{"type":"bash_20250124","name":"bash"}],
+        "tool_choice":{"type":"auto","disable_parallel_tool_use":true},
+        "messages":[{"role":"user","content":"read"},
+                    {"role":"assistant","content":[{"type":"text","text":"ok"},
+                        {"type":"server_tool_use","id":"srv","name":"web_search","input":{}},
+                        {"type":"web_search_tool_result","tool_use_id":"srv","content":[]},
+                        {"type":"tool_use","id":"toolu_1","name":"read_file","input":{"path":"a","n":1.0}}]},
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"boom","is_error":true},
+                                              {"type":"text","text":"and?"}]}]})"),
+                                 d, false, &p, &e));
+    CHECK_EQ(p.n_tools, 1);
+    CHECK(has_item(p.ignored, "tools:bash_20250124") && has_item(p.ignored, "tool_choice.disable_parallel_tool_use"));
+    CHECK_EQ(p.messages.size(), size_t(4));
+    if (p.messages.size() == 4) {
+        const chat::Message& a = p.messages[1];
+        CHECK(a.role == chat::Role::Assistant && a.content.size() == 1 && a.content[0].text == "ok" && a.tool_calls.size() == 1);
+        if (a.tool_calls.size() == 1) {
+            CHECK_STR(a.tool_calls[0].id, "toolu_1");
+            CHECK_STR(a.tool_calls[0].name, "read_file");
+            CHECK_STR(a.tool_calls[0].arguments_json, "{\"path\": \"a\", \"n\": 1.0}");
+        }
+        CHECK(p.messages[2].role == chat::Role::Tool && p.messages[2].tool_call_id == "toolu_1" &&
+              p.messages[2].content.size() == 1 && p.messages[2].content[0].text == "Error: boom");
+        CHECK(p.messages[3].role == chat::Role::User && p.messages[3].content[0].text == "and?");   // after the results
+    }
+    // is_error without content; a tool_use without input -> {}
+    CHECK(parse_messages_request(P(R"({"max_tokens":5,"messages":[{"role":"user","content":"x"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"t","name":"now"}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","is_error":true}]}]})"), d, false, &p, &e));
+    CHECK(p.messages.size() == 3 && p.messages[1].tool_calls.size() == 1 && p.messages[1].tool_calls[0].arguments_json == "{}" &&
+          p.messages[2].content.size() == 1 && p.messages[2].content[0].text == "Error: ");
+    // tool_choice none drops the tools; without tools tool_choice is ignored (listed)
+    CHECK(parse_messages_request(P(R"({"max_tokens":5,"tools":[)" + kNowA + R"(],"tool_choice":{"type":"none"},"messages":[{"role":"user","content":"x"}]})"), d, false, &p, &e));
+    CHECK(p.tools_json.empty() && p.n_tools == 0);
+    CHECK(parse_messages_request(P(R"({"max_tokens":5,"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"x"}]})"), d, false, &p, &e));
+    CHECK(has_item(p.ignored, "tool_choice"));
+    // count_tokens: max_tokens not required, sampling not read
+    CHECK(parse_messages_request(P(R"({"messages":[{"role":"user","content":"x"}],"temperature":9})"), d, true, &p, &e));
+    // errors
+    struct Bad {
+        std::string body;
+        int status;
+        const char* code;
+    };
+    const Bad bads[] = {
+        {R"({"messages":[{"role":"user","content":"x"}]})", 400, ""},
+        {R"({"max_tokens":0,"messages":[{"role":"user","content":"x"}]})", 400, ""},
+        {R"({"max_tokens":1.5,"messages":[{"role":"user","content":"x"}]})", 400, ""},
+        {R"({"max_tokens":5,"messages":[]})", 400, ""},
+        {R"({"max_tokens":5})", 400, ""},
+        {R"({"max_tokens":5,"messages":[{"role":"system","content":"s"}]})", 400, ""},
+        {R"({"max_tokens":5,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}]})", 400, "unsupported_content"},
+        {R"({"max_tokens":5,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","data":"d"}}]}]})", 400, "unsupported_content"},
+        {R"({"max_tokens":5,"messages":[{"role":"user","content":"x"},{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"f","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"image","source":{}}]}]}]})", 400, "unsupported_content"},
+        {R"({"max_tokens":5,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"r"}]}]})", 400, "invalid_tool_message"},
+        {R"({"max_tokens":5,"tools":[)" + kNowA + R"(],"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"x"}]})", 400, "tool_choice_not_supported"},
+        {R"({"max_tokens":5,"tools":[)" + kNowA + R"(],"tool_choice":{"type":"tool","name":"now"},"messages":[{"role":"user","content":"x"}]})", 400, "tool_choice_not_supported"},
+        {R"({"max_tokens":5,"tools":[)" + kNowA + R"(],"tool_choice":"auto","messages":[{"role":"user","content":"x"}]})", 400, ""},
+        {R"({"max_tokens":5,"tools":[{"name":"f"}],"messages":[{"role":"user","content":"x"}]})", 400, ""},
+        {R"({"max_tokens":5,"tools":[{"input_schema":{}}],"messages":[{"role":"user","content":"x"}]})", 400, ""},
+        {R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"temperature":2.5})", 400, ""},
+        {R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"top_p":0})", 400, ""},
+        {R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"stop_sequences":"END"})", 400, ""},
+        {R"({"max_tokens":5,"messages":[{"role":"tool","content":"x"}]})", 400, ""},
+        {R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"on"}})", 400, ""},
+        {R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"output_config":{"effort":"none"}})", 400, ""},
+        {R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"stream":"yes"})", 400, ""},
+        {R"({"max_tokens":5,"messages":[{"role":"user","content":[{"type":"video"}]}]})", 400, ""},
+        {R"({"max_tokens":5,"messages":[{"role":"user","content":"x"},{"role":"assistant","content":[{"type":"tool_use","name":"f","input":{}}]}]})", 400, ""},
+    };
+    for (const Bad& b : bads) {
+        const ApiError er = msg_err(b.body);
+        CHECK_EQ(er.status, b.status);
+        if (er.status != b.status) std::fprintf(stderr, "      body: %s\n", b.body.c_str());
+        if (*b.code) CHECK_STR(er.code, b.code);
+        CHECK(!er.message.empty() || er.status == 0);
+    }
+    CHECK_STR(msg_err(R"({"messages":[{"role":"user","content":"x"}]})").message, "max_tokens: Field required");
+    CHECK_EQ(msg_err(R"({"messages":[{"role":"user","content":"x"}]})", true).status, 0);   // count_tokens
+
+    // error shapes
+    const int st[] = {400, 401, 403, 404, 413, 429, 500, 503, 529};
+    const char* ty[] = {"invalid_request_error", "authentication_error", "permission_error", "not_found_error", "request_too_large",
+                        "rate_limit_error", "api_error", "api_error", "overloaded_error"};
+    for (size_t i = 0; i < 9; ++i) CHECK_STR(anthropic_error_type(st[i]), ty[i]);
+    CHECK_STR(json::dump(anthropic_error(api_error(400, "max_tokens: Field required"), "req_1")),
+              R"({"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: Field required"},"request_id":"req_1"})");
+    CHECK_STR(json::dump(anthropic_error(api_error(529, "Overloaded"), "req_2")),
+              R"({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},"request_id":"req_2"})");
+    CHECK_STR(prompt_too_long_message(140000, 131061), "prompt is too long: 140000 tokens > 131061 maximum");
+    CHECK_STR(anthropic_stop_reason("stop", ""), "end_turn");
+    CHECK_STR(anthropic_stop_reason("length", ""), "max_tokens");
+    CHECK_STR(anthropic_stop_reason("stop", "END"), "stop_sequence");
+    CHECK_STR(anthropic_stop_reason("tool_calls", ""), "tool_use");
+    CHECK_STR(thinking_signature("msg_1"), "nemo:1:msg_1");
+}
+
+// ---- Anthropic non-streaming response ------------------------------------------------------
+static OutputStream::Block blk(OutputStream::Block::Kind k, const std::string& text, const std::string& name = "", const std::string& args = "") {
+    OutputStream::Block b;
+    b.kind = k;
+    b.text = text;
+    b.name = name;
+    b.args = args;
+    return b;
+}
+
+static void test_anthropic_response() {
+    using K = OutputStream::Block::Kind;
+    Usage u;
+    u.prompt = 10;
+    u.completion = 5;
+    u.cached = 3;
+    CHECK_STR(json::dump(anthropic_usage_json(u)),
+              R"({"input_tokens":7,"cache_creation_input_tokens":0,"cache_read_input_tokens":3,"output_tokens":5})");
+    Value v;
+    ApiError e;
+    // text only: the §5.2 shape
+    CHECK(messages_response_json("msg_1", "m", {blk(K::Text, "Hi")}, true, "stop", "", u, &v, &e));
+    CHECK_STR(json::dump(v),
+              R"({"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"Hi"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":7,"cache_creation_input_tokens":0,"cache_read_input_tokens":3,"output_tokens":5}})");
+    // thinking + whitespace-only text (dropped) + a tool call + text
+    const std::vector<OutputStream::Block> bl = {blk(K::Reasoning, "why"), blk(K::Text, "\n\n"), blk(K::Tool, "", "read_file", "{\"path\": \"a\"}"),
+                                                 blk(K::Text, "done"), blk(K::Tool, "", "now", "{}")};
+    CHECK(messages_response_json("msg_2", "m", bl, true, "tool_calls", "", u, &v, &e));
+    const Value* c = v.find("content");
+    CHECK(c && c->items().size() == 4);
+    if (c && c->items().size() == 4) {
+        CHECK_STR(json::dump(c->items()[0]), R"({"type":"thinking","thinking":"why","signature":"nemo:1:msg_2"})");
+        const Value& t1 = c->items()[1];
+        const std::string id1 = t1.find("id")->as_string(), id2 = c->items()[3].find("id")->as_string();
+        CHECK(id1.size() == 30 && id1.rfind("toolu_", 0) == 0 && id1 != id2);
+        Value t1c = t1;
+        t1c.set("id", "X");
+        CHECK_STR(json::dump(t1c), R"({"type":"tool_use","id":"X","name":"read_file","input":{"path":"a"}})");
+        CHECK_STR(json::dump(c->items()[2]), R"({"type":"text","text":"done"})");
+        CHECK_STR(json::dump(*c->items()[3].find("input")), "{}");
+    }
+    CHECK_STR(v.find("stop_reason")->as_string(), "tool_use");
+    // thinking not requested: no thinking block
+    CHECK(messages_response_json("msg_3", "m", bl, false, "tool_calls", "", u, &v, &e));
+    CHECK(v.find("content")->items().size() == 3 && v.find("content")->items()[0].find("type")->as_string() == "tool_use");
+    // hidden reasoning does not split text (as in the stream); a whitespace-only block after shown thinking is dropped
+    const std::vector<OutputStream::Block> split = {blk(K::Text, "abc"), blk(K::Reasoning, "r"), blk(K::Text, "  ")};
+    CHECK(messages_response_json("msg_7", "m", split, false, "stop", "", u, &v, &e));
+    CHECK_STR(json::dump(*v.find("content")), R"([{"type":"text","text":"abc  "}])");
+    CHECK(messages_response_json("msg_7", "m", split, true, "stop", "", u, &v, &e));
+    CHECK_STR(json::dump(*v.find("content")), R"([{"type":"text","text":"abc"},{"type":"thinking","thinking":"r","signature":"nemo:1:msg_7"}])");
+    // stop sequence; length; empty output
+    CHECK(messages_response_json("msg_4", "m", {blk(K::Text, "a")}, false, "stop", "END", u, &v, &e));
+    CHECK(v.find("stop_reason")->as_string() == "stop_sequence" && v.find("stop_sequence")->as_string() == "END");
+    CHECK(messages_response_json("msg_5", "m", {}, false, "length", "", u, &v, &e));
+    CHECK(v.find("content")->items().empty() && v.find("stop_reason")->as_string() == "max_tokens");
+    // invalid tool arguments: 500 api_error (the client retries)
+    for (const char* bad : {"{\"path\":", "[1]", "\"s\"", "{\"a\":NaN}", "not json"}) {
+        e = ApiError{};
+        CHECK(!messages_response_json("msg_6", "m", {blk(K::Text, "x"), blk(K::Tool, "", "f", bad)}, false, "tool_calls", "", u, &v, &e));
+        CHECK(e.status == 500 && e.code == "invalid_tool_arguments" && anthropic_error_type(e.status) == "api_error");
+    }
+}
+
+// ---- scripted generation: a fake vocabulary through OutputStream ----------------------------
+// Script tokens: "<TC>" [TOOL_CALLS], "<ARGS>" [ARGS], "<THINK>", "</THINK>"; anything else is
+// one text token with exactly those bytes. One Delta per token (as the engine's flush_step).
+struct ScriptRun {
+    std::vector<OutputStream::Delta> deltas;
+    std::vector<OutputStream::Block> blocks;
+    int calls = 0;
+    bool stopped = false;
+    std::string content, reasoning, stop;
+};
+
+static ScriptRun run_script(const std::vector<std::string>& script, bool tools, std::vector<std::string> stops = {}) {
+    std::vector<std::string> words;
+    std::vector<int32_t> ids;
+    for (const std::string& s : script) {
+        if (s == "<TC>") ids.push_back(9);
+        else if (s == "<ARGS>") ids.push_back(32);
+        else if (s == "<THINK>") ids.push_back(34);
+        else if (s == "</THINK>") ids.push_back(35);
+        else {
+            words.push_back(s);
+            ids.push_back(int32_t(1000 + words.size() - 1));
+        }
+    }
+    auto bytes = [&words](int32_t id) -> std::string {
+        if (id >= 1000) return words[size_t(id - 1000)];
+        switch (id) {
+            case 9: return "[TOOL_CALLS]";
+            case 32: return "[ARGS]";
+            case 34: return "[THINK]";
+            case 35: return "[/THINK]";
+        }
+        return "";
+    };
+    auto is_ctl = [](int32_t id) { return id < 1000 && id != 34 && id != 35; };
+    SpecialIds sid;
+    sid.think = 34;
+    sid.end_think = 35;
+    sid.eos = 2;
+    if (tools) {
+        sid.tool_calls = 9;
+        sid.args = 32;
+    }
+    OutputStream os(OutputStream::Mode::Chat, sid, bytes, is_ctl, std::move(stops));
+    ScriptRun r;
+    for (int32_t id : ids) {
+        const bool stop = os.feed(id);
+        OutputStream::Delta d = os.take();
+        if (!d.empty()) r.deltas.push_back(std::move(d));
+        if (stop) break;
+    }
+    os.finish();
+    OutputStream::Delta d = os.take();
+    if (!d.empty()) r.deltas.push_back(std::move(d));
+    r.blocks = os.blocks();
+    r.calls = os.tool_calls();
+    r.stopped = os.stopped();
+    r.content = os.content();
+    r.reasoning = os.reasoning();
+    r.stop = os.stop_matched();
+    return r;
+}
+
+static std::string blocks_str(const std::vector<OutputStream::Block>& bl) {
+    std::string s;
+    for (const auto& b : bl) {
+        if (!s.empty()) s += " | ";
+        if (b.kind == OutputStream::Block::Kind::Reasoning) s += "R:" + b.text;
+        else if (b.kind == OutputStream::Block::Kind::Text) s += "T:" + b.text;
+        else s += "C:" + b.name + "(" + b.args + ")";
+    }
+    return s;
+}
+
+static void test_tool_stream() {
+    using PK = OutputStream::Piece::Kind;
+    // text, then one call whose arguments arrive in pieces
+    {
+        const ScriptRun r = run_script({"Let me check.", "<TC>", "read_", "file", "<ARGS>", "{\"path\": ", "\"a.txt\"}"}, true);
+        CHECK_STR(blocks_str(r.blocks), "T:Let me check. | C:read_file({\"path\": \"a.txt\"})");
+        CHECK_EQ(r.calls, 1);
+        CHECK_STR(r.content, "Let me check.");
+        std::string kinds, args;
+        for (const auto& d : r.deltas)
+            for (const auto& p : d.seq) {
+                kinds += p.kind == PK::Content ? "c" : p.kind == PK::ToolStart ? "S" : p.kind == PK::ToolArgs ? "a" : p.kind == PK::ToolEnd ? "E" : "r";
+                if (p.kind == PK::ToolArgs) args += p.text;
+                if (p.kind == PK::ToolStart) CHECK(p.text == "read_file" && p.tool == 0);
+            }
+        CHECK_STR(kinds, "cSaaE");   // the name is held until [ARGS]; the end comes with the end of generation
+        CHECK_STR(args, "{\"path\": \"a.txt\"}");
+    }
+    // two calls; no [ARGS] -> "{}"; empty arguments -> "{}"
+    CHECK_STR(blocks_str(run_script({"<TC>", "now", "<ARGS>", "{}", "<TC>", "now", "<ARGS>", "{\"z\": 0}"}, true).blocks),
+              "C:now({}) | C:now({\"z\": 0})");
+    CHECK_STR(blocks_str(run_script({"<TC>", "now"}, true).blocks), "C:now({})");
+    CHECK_STR(blocks_str(run_script({"<TC>", "now", "<ARGS>", " "}, true).blocks), "C:now( {})");
+    CHECK_STR(blocks_str(run_script({"<TC>", "now", "<ARGS>", "<TC>", "f", "<ARGS>", "[1,", "2]"}, true).blocks), "C:now({}) | C:f([1,2])");
+    // after a balanced value: whitespace dropped, other text is content again (leading whitespace trimmed)
+    CHECK_STR(blocks_str(run_script({"<TC>", "a", "<ARGS>", "{\"x\":\"}{\"}", "\n\n"}, true).blocks), "C:a({\"x\":\"}{\"})");
+    CHECK_STR(blocks_str(run_script({"<TC>", "a", "<ARGS>", "{\"x\":1}", " then", "<TC>", "b", "<ARGS>", "[1]"}, true).blocks),
+              "C:a({\"x\":1}) | T:then | C:b([1])");
+    CHECK_STR(blocks_str(run_script({"<TC>", "a", "<ARGS>", "{\"x\":1} more"}, true).blocks), "C:a({\"x\":1}) | T:more");
+    CHECK_STR(blocks_str(run_script({"<TC>", "a", "<ARGS>", "\"s\\\"}\"", "x"}, true).blocks), "C:a(\"s\\\"}\") | T:x");
+    // a bare scalar runs to the end
+    CHECK_STR(blocks_str(run_script({"<TC>", "a", "<ARGS>", "42", " x"}, true).blocks), "C:a(42 x)");
+    // malformed / truncated arguments stream through unchanged
+    CHECK_STR(blocks_str(run_script({"<TC>", "f", "<ARGS>", "{\"a\":"}, true).blocks), "C:f({\"a\":)");
+    // reasoning, then a call ([TOOL_CALLS] closes an unterminated reasoning run); [THINK] ends a call
+    CHECK_STR(blocks_str(run_script({"<THINK>", "plan", "</THINK>", "<TC>", "f", "<ARGS>", "{}"}, true).blocks), "R:plan | C:f({})");
+    CHECK_STR(blocks_str(run_script({"<THINK>", "plan", "<TC>", "f", "<ARGS>", "{}"}, true).blocks), "R:plan | C:f({})");
+    CHECK_STR(blocks_str(run_script({"<TC>", "f", "<ARGS>", "{\"a\"", "<THINK>", "hm", "</THINK>", "ok"}, true).blocks), "C:f({\"a\") | R:hm | T:ok");
+    // UTF-8 split across tokens inside a name and the arguments
+    CHECK_STR(blocks_str(run_script({"<TC>", "caf\xC3", "\xA9", "<ARGS>", "{\"u\":\"\xE2\x82", "\xAC\"}"}, true).blocks),
+              "C:caf\xC3\xA9({\"u\":\"\xE2\x82\xAC\"})");
+    // stop strings apply to content only, not to the arguments
+    {
+        const ScriptRun r = run_script({"<TC>", "f", "<ARGS>", "{\"q\":\"STOP\"}", "STOP", "x"}, true, {"STOP"});
+        CHECK_STR(blocks_str(r.blocks), "C:f({\"q\":\"STOP\"})");
+        CHECK(r.stopped && r.stop == "STOP");
+    }
+    // tools off (request without tools): P1 behaviour, the specials are hidden control tokens
+    {
+        const ScriptRun r = run_script({"<TC>", "now", "<ARGS>", "{}"}, false);
+        CHECK_STR(blocks_str(r.blocks), "T:now{}");
+        CHECK_EQ(r.calls, 0);
+    }
+    // JsonEnd alone
+    {
+        JsonEnd j;
+        CHECK_EQ(j.feed("  {\"a\":[1,{\"b\":\"]}\\\"\"}]}x"), size_t(24));
+        CHECK(j.done() && j.started());
+        JsonEnd k;
+        CHECK_EQ(k.feed("{\"a\""), size_t(4));
+        CHECK(!k.done());
+        CHECK_EQ(k.feed(":1}  "), size_t(3));
+        CHECK(k.done());
+        JsonEnd s;
+        CHECK_EQ(s.feed("123 "), size_t(4));
+        CHECK(!s.done() && s.started());
+    }
+}
+
+// ---- Anthropic SSE ---------------------------------------------------------------------
+struct Ev {
+    std::string type;
+    Value data;
+};
+
+static std::vector<Ev> parse_events(const std::string& s) {
+    std::vector<Ev> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        const size_t e = s.find("\n\n", i);
+        if (e == std::string::npos) {
+            out.push_back({"<torn>", Value()});
+            break;
+        }
+        const std::string fr = s.substr(i, e - i);
+        i = e + 2;
+        Ev ev;
+        const size_t nl = fr.find('\n');
+        if (fr.rfind("event: ", 0) == 0 && nl != std::string::npos && fr.compare(nl + 1, 6, "data: ") == 0 &&
+            fr.find('\n', nl + 1) == std::string::npos) {
+            ev.type = fr.substr(7, nl - 7);
+            if (!json::parse(fr.substr(nl + 7), &ev.data)) ev.type += "<bad json>";
+            else if (!ev.data.find("type") || ev.data.find("type")->as_string() != ev.type) ev.type += "<type mismatch>";
+        } else {
+            ev.type = "<bad frame>";
+        }
+        out.push_back(std::move(ev));
+    }
+    return out;
+}
+
+// "ms p start:text text_delta stop md:end_turn end"
+static std::string ev_seq(const std::vector<Ev>& evs) {
+    std::string s;
+    for (const Ev& e : evs) {
+        if (!s.empty()) s += " ";
+        if (e.type == "message_start") s += "ms";
+        else if (e.type == "ping") s += "p";
+        else if (e.type == "content_block_start") s += "start:" + e.data.find("content_block")->find("type")->as_string();
+        else if (e.type == "content_block_delta") s += e.data.find("delta")->find("type")->as_string();
+        else if (e.type == "content_block_stop") s += "stop";
+        else if (e.type == "message_delta") s += "md:" + e.data.find("delta")->find("stop_reason")->as_string();
+        else if (e.type == "message_stop") s += "end";
+        else s += e.type;
+    }
+    return s;
+}
+
+// The blocks as a client assembles them (index order checked): "text:Hello", "tool_use:f:{...}", ...
+static std::vector<std::string> ev_blocks(const std::vector<Ev>& evs, std::vector<std::string>* ids = nullptr) {
+    std::vector<std::string> b;
+    int open = -1;
+    for (const Ev& e : evs) {
+        if (e.type == "content_block_start") {
+            const int idx = int(e.data.find("index")->as_int());
+            if (idx != int(b.size()) || open != -1) b.push_back("<index/order error>");
+            open = idx;
+            const Value& cb = *e.data.find("content_block");
+            const std::string t = cb.find("type")->as_string();
+            if (t == "tool_use") {
+                b.push_back("tool_use:" + cb.find("name")->as_string() + ":");
+                if (ids) ids->push_back(cb.find("id")->as_string());
+                if (json::dump(*cb.find("input")) != "{}") b.back() += "<input not {}>";
+            } else {
+                b.push_back(t + ":");
+                const Value* init = cb.find(t == "text" ? "text" : "thinking");
+                if (!init || init->as_string() != "") b.back() += "<initial not empty>";
+            }
+        } else if (e.type == "content_block_delta") {
+            const int idx = int(e.data.find("index")->as_int());
+            if (idx != open || idx < 0 || idx >= int(b.size())) {
+                b.push_back("<delta outside its block>");
+                continue;
+            }
+            const Value& dl = *e.data.find("delta");
+            const std::string t = dl.find("type")->as_string();
+            if (t == "text_delta") b[size_t(idx)] += dl.find("text")->as_string();
+            else if (t == "thinking_delta") b[size_t(idx)] += dl.find("thinking")->as_string();
+            else if (t == "input_json_delta") b[size_t(idx)] += dl.find("partial_json")->as_string();
+            else if (t == "signature_delta") b[size_t(idx)] += "|sig=" + dl.find("signature")->as_string();
+        } else if (e.type == "content_block_stop") {
+            if (int(e.data.find("index")->as_int()) != open) b.push_back("<stop of a closed block>");
+            open = -1;
+        }
+    }
+    if (open != -1) b.push_back("<block left open>");
+    return b;
+}
+
+static std::string join(const std::vector<std::string>& v) {
+    std::string s;
+    for (const auto& x : v) s += (s.empty() ? "" : " | ") + x;
+    return s;
+}
+
+static std::string sse_of(const ScriptRun& r, bool thinking, const std::string& finish, const std::string& stop_seq = "",
+                          std::vector<std::string>* ids = nullptr) {
+    MessagesSse f("msg_t", "m", thinking);
+    std::string s = f.start(10);
+    for (const auto& d : r.deltas) s += f.delta(d);
+    Usage u;
+    u.prompt = 10;
+    u.cached = 4;
+    u.completion = 7;
+    s += f.finish(anthropic_stop_reason(finish, stop_seq), stop_seq, u);
+    if (ids) *ids = f.tool_ids();
+    return s;
+}
+
+static void test_messages_sse() {
+    // framing + message_start / message_delta payloads
+    {
+        const ScriptRun r = run_script({"Hel", "lo"}, true);
+        const std::vector<Ev> evs = parse_events(sse_of(r, true, "stop"));
+        CHECK_STR(ev_seq(evs), "ms p start:text text_delta text_delta stop md:end_turn end");
+        CHECK_STR(join(ev_blocks(evs)), "text:Hello");
+        CHECK_STR(json::dump(evs[0].data),
+                  R"({"type":"message_start","message":{"id":"msg_t","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}})");
+        CHECK_STR(json::dump(evs[evs.size() - 2].data),
+                  R"({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":6,"cache_creation_input_tokens":0,"cache_read_input_tokens":4,"output_tokens":7}})");
+        CHECK_STR(json::dump(evs.back().data), R"({"type":"message_stop"})");
+        CHECK_STR(json::dump(evs[2].data), R"({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})");
+        CHECK_STR(json::dump(evs[3].data), R"({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}})");
+        CHECK_STR(MessagesSse::ping(), "event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        CHECK_STR(MessagesSse::error(api_error(529, "Overloaded"), "req_1"),
+                  "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"},\"request_id\":\"req_1\"}\n\n");
+    }
+    // thinking + text: the signature closes the thinking block
+    {
+        const ScriptRun r = run_script({"<THINK>", "pl", "an", "</THINK>", "Answer"}, true);
+        std::vector<Ev> evs = parse_events(sse_of(r, true, "stop"));
+        CHECK_STR(ev_seq(evs), "ms p start:thinking thinking_delta thinking_delta signature_delta stop start:text text_delta stop md:end_turn end");
+        CHECK_STR(join(ev_blocks(evs)), "thinking:plan|sig=nemo:1:msg_t | text:Answer");
+        CHECK_STR(json::dump(evs[2].data), R"({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}})");
+        // thinking not requested (or reasoning.expose = hidden): no thinking block
+        evs = parse_events(sse_of(r, false, "stop"));
+        CHECK_STR(ev_seq(evs), "ms p start:text text_delta stop md:end_turn end");
+        CHECK_STR(join(ev_blocks(evs)), "text:Answer");
+    }
+    // text then one tool call
+    {
+        const ScriptRun r = run_script({"Let me check.", "<TC>", "read_file", "<ARGS>", "{\"path\": ", "\"a.txt\"}"}, true);
+        std::vector<std::string> ids;
+        const std::vector<Ev> evs = parse_events(sse_of(r, true, "tool_calls", "", &ids));
+        CHECK_STR(ev_seq(evs), "ms p start:text text_delta stop start:tool_use input_json_delta input_json_delta stop md:tool_use end");
+        std::vector<std::string> bids;
+        CHECK_STR(join(ev_blocks(evs, &bids)), "text:Let me check. | tool_use:read_file:{\"path\": \"a.txt\"}");
+        CHECK(bids.size() == 1 && bids[0].size() == 30 && bids[0].rfind("toolu_", 0) == 0 && ids == bids);
+    }
+    // whitespace before a call: no text block
+    {
+        const ScriptRun r = run_script({"\n\n", "<TC>", "now", "<ARGS>", "{}"}, true);
+        const std::vector<Ev> evs = parse_events(sse_of(r, true, "tool_calls"));
+        CHECK_STR(ev_seq(evs), "ms p start:tool_use input_json_delta stop md:tool_use end");
+        CHECK_STR(join(ev_blocks(evs)), "tool_use:now:{}");
+        // ... but leading whitespace before real text is kept
+        const ScriptRun t = run_script({"\n\n", "Hi"}, true);
+        CHECK_STR(join(ev_blocks(parse_events(sse_of(t, true, "stop")))), "text:\n\nHi");
+    }
+    // thinking, two calls: consecutive indices, distinct ids
+    {
+        const ScriptRun r = run_script({"<THINK>", "t", "</THINK>", "<TC>", "now", "<ARGS>", "{}", "<TC>", "now", "<ARGS>", "{\"z\": 0}"}, true);
+        std::vector<std::string> ids;
+        const std::vector<Ev> evs = parse_events(sse_of(r, true, "tool_calls", "", &ids));
+        CHECK_STR(join(ev_blocks(evs)), "thinking:t|sig=nemo:1:msg_t | tool_use:now:{} | tool_use:now:{\"z\": 0}");
+        CHECK(ids.size() == 2 && ids[0] != ids[1]);
+    }
+    // text between calls; a call without [ARGS]
+    {
+        const ScriptRun r = run_script({"<TC>", "a", "<ARGS>", "{\"x\":1}", " then", "<TC>", "b"}, true);
+        const std::vector<Ev> evs = parse_events(sse_of(r, true, "tool_calls"));
+        CHECK_STR(join(ev_blocks(evs)), "tool_use:a:{\"x\":1} | text:then | tool_use:b:{}");
+    }
+    // malformed arguments: streamed through as they are (non-streaming -> 500, above)
+    {
+        const ScriptRun r = run_script({"<TC>", "f", "<ARGS>", "{\"a\":"}, true);
+        const std::vector<Ev> evs = parse_events(sse_of(r, true, "tool_calls"));
+        CHECK_STR(join(ev_blocks(evs)), "tool_use:f:{\"a\":");
+        CHECK_STR(ev_seq(evs), "ms p start:tool_use input_json_delta stop md:tool_use end");
+    }
+    // stop sequence
+    {
+        const ScriptRun r = run_script({"abc", "ST", "OP", "x"}, true, {"STOP"});
+        CHECK(r.stopped);
+        const std::vector<Ev> evs = parse_events(sse_of(r, true, "stop", r.stop));
+        CHECK_STR(ev_seq(evs), "ms p start:text text_delta stop md:stop_sequence end");
+        CHECK_STR(json::dump(*evs[evs.size() - 2].data.find("delta")), R"({"stop_reason":"stop_sequence","stop_sequence":"STOP"})");
+        CHECK_STR(join(ev_blocks(evs)), "text:abc");
+    }
+    // nothing generated: no content block at all
+    {
+        ScriptRun r;
+        CHECK_STR(ev_seq(parse_events(sse_of(r, true, "length"))), "ms p md:max_tokens end");
+    }
+}
+
+// ---- OpenAI tool calls ---------------------------------------------------------------------
+static ApiError chat_err2(const std::string& body) {
+    ChatPlan p;
+    ApiError e;
+    e.status = 0;
+    if (parse_chat_request(P(body), GenDefaults{}, &p, &e)) e.status = 0;
+    return e;
+}
+
+static void test_openai_tools() {
+    GenDefaults d;
+    ChatPlan p;
+    ApiError e;
+    // request mapping: tools, tool_choice auto, assistant tool_calls (string / object / null arguments), tool messages
+    CHECK(parse_chat_request(P(R"({"messages":[{"role":"user","content":"x"},
+        {"role":"assistant","content":null,"tool_calls":[
+            {"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}},
+            {"id":"c2","type":"function","function":{"name":"now","arguments":{"b":1,"a":[true]}}},
+            {"id":"c3","type":"function","function":{"name":"now","arguments":null}}]},
+        {"role":"tool","tool_call_id":"c1","content":"A"},
+        {"role":"tool","tool_call_id":"c2","content":[{"type":"text","text":"B1"},{"type":"text","text":"B2"}]},
+        {"role":"tool","tool_call_id":"c3","content":""}],
+        "tools":[)" + kReadFileOA + "," + kNowOA + R"(],"tool_choice":"auto","parallel_tool_calls":true})"),
+                             d, &p, &e));
+    CHECK_EQ(p.n_tools, 2);
+    CHECK_EQ(p.messages.size(), size_t(5));
+    if (p.messages.size() == 5) {
+        const chat::Message& a = p.messages[1];
+        CHECK(a.role == chat::Role::Assistant && a.content.empty() && a.tool_calls.size() == 3);
+        if (a.tool_calls.size() == 3) {
+            CHECK(a.tool_calls[0].id == "c1" && a.tool_calls[0].name == "read_file" && a.tool_calls[0].arguments_json == "{\"path\": \"a\"}");
+            CHECK_STR(a.tool_calls[1].arguments_json, "{\"b\": 1, \"a\": [true]}");
+            CHECK_STR(a.tool_calls[2].arguments_json, "{}");
+        }
+        CHECK(p.messages[2].role == chat::Role::Tool && p.messages[2].tool_call_id == "c1" && p.messages[2].content[0].text == "A");
+        CHECK(p.messages[3].content.size() == 2 && p.messages[3].content[1].text == "B2");
+    }
+    CHECK(has_item(p.ignored, "parallel_tool_calls") && !has_item(p.ignored, "tool_choice"));
+    // tool_choice none drops the tools; an object tool_choice / required -> 400
+    CHECK(parse_chat_request(P(R"({"messages":[{"role":"user","content":"x"}],"tools":[)" + kNowOA + R"(],"tool_choice":"none"})"), d, &p, &e));
+    CHECK(p.tools_json.empty() && p.n_tools == 0);
+    struct Bad {
+        std::string body;
+        const char* code;
+    };
+    const Bad bads[] = {
+        {R"({"messages":[{"role":"user","content":"x"}],"tools":[)" + kNowOA + R"(],"tool_choice":"required"})", "tool_choice_not_supported"},
+        {R"({"messages":[{"role":"user","content":"x"}],"tools":[)" + kNowOA + R"(],"tool_choice":{"type":"function","function":{"name":"now"}}})", "tool_choice_not_supported"},
+        {R"({"messages":[{"role":"user","content":"x"}],"tools":[)" + kNowOA + R"(],"tool_choice":{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[]}}})", "tool_choice_not_supported"},
+        {R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"web_search"}]})", "unsupported_tool_type"},
+        {R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"custom","custom":{"name":"x"}}]})", "unsupported_tool_type"},
+        {R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"description":"no name"}}]})", ""},
+        {R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f","parameters":[1]}}]})", ""},
+        {R"({"messages":[{"role":"user","content":"x"}],"tools":{"a":1}})", ""},
+        {R"({"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"","function_call":{"name":"f","arguments":"{}"}}]})", "tools_not_supported"},
+        {R"({"messages":[{"role":"user","content":"x"},{"role":"function","name":"f","content":"r"}]})", "tools_not_supported"},
+        {R"({"messages":[{"role":"user","content":"x"},{"role":"tool","tool_call_id":"c","content":"r"}]})", "invalid_tool_message"},
+        {R"({"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","content":"r"}]})", ""},
+        {R"({"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"","tool_calls":[{"type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":"r"}]})", ""},
+        {R"({"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"","tool_calls":[{"id":"c","type":"function","function":{"arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":"r"}]})", ""},
+        {R"({"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":[{"type":"image_url","image_url":{"url":"data:,"}}]}]})", "unsupported_content"},
+    };
+    for (const Bad& b : bads) {
+        const ApiError er = chat_err2(b.body);
+        CHECK_EQ(er.status, 400);
+        if (er.status != 400) std::fprintf(stderr, "      body: %s\n", b.body.c_str());
+        if (*b.code) CHECK_STR(er.code, b.code);
+    }
+    // ids: unique, prefixed
+    {
+        std::vector<std::string> used;
+        for (int i = 0; i < 200; ++i) new_tool_id("call_", 9, &used);
+        std::vector<std::string> s = used;
+        std::sort(s.begin(), s.end());
+        CHECK(std::unique(s.begin(), s.end()) == s.end() && used.size() == 200);
+        CHECK(used[0].size() == 14 && used[0].rfind("call_", 0) == 0);
+    }
+    // non-streaming response
+    using K = OutputStream::Block::Kind;
+    const std::vector<ToolCallOut> calls = openai_tool_calls({blk(K::Text, "x"), blk(K::Tool, "", "f", "{\"a\": 1}"), blk(K::Tool, "", "g", "{}")});
+    CHECK(calls.size() == 2 && calls[0].name == "f" && calls[0].arguments == "{\"a\": 1}" && calls[0].id != calls[1].id &&
+          calls[0].id.rfind("call_", 0) == 0 && calls[0].id.size() == 14);
+    Usage u;
+    u.prompt = 4;
+    u.completion = 2;
+    const std::vector<ToolCallOut> one = {{"call_1", "f", "{\"a\": 1}"}};
+    CHECK_STR(json::dump(chat_completion_json("c", 1, "m", "", "", "tool_calls", u, one)),
+              R"({"id":"c","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{\"a\": 1}"}}]},"logprobs":null,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}})");
+    CHECK(json::dump(chat_completion_json("c", 1, "m", "Sure.", "", "tool_calls", u, one)).find(R"("content":"Sure.","tool_calls")") != std::string::npos);
+    CHECK(json::dump(chat_completion_json("c", 1, "m", "Hi", "", "stop", u)).find("tool_calls") == std::string::npos);
+    // streaming deltas: the first frame of a call carries id / type / name, later frames argument fragments
+    {
+        const ScriptRun r = run_script({"<THINK>", "t", "</THINK>", "Let me check.", "<TC>", "read_file", "<ARGS>", "{\"path\": ",
+                                        "\"a\"}", "<TC>", "now", "<ARGS>", "{}"}, true);
+        ChatSseState st;
+        std::string all;
+        for (const auto& dl : r.deltas) all += chat_delta_sse("c", 1, "m", "separate", dl, &st);
+        CHECK_EQ(st.tool_ids.size(), size_t(2));
+        std::string reasoning, content;
+        std::vector<std::string> ids, names, args;
+        int frames = 0;
+        size_t i = 0;
+        bool first_tool_frame_checked = false;
+        while (i < all.size()) {
+            const size_t e2 = all.find("\n\n", i);
+            if (e2 == std::string::npos) break;
+            const std::string fr = all.substr(i, e2 - i);
+            i = e2 + 2;
+            ++frames;
+            CHECK(fr.rfind("data: ", 0) == 0);
+            Value v;
+            CHECK(json::parse(fr.substr(6), &v));
+            const Value& dl = *v.find("choices")->items()[0].find("delta");
+            if (const Value* x = dl.find("reasoning_content")) reasoning += x->as_string();
+            if (const Value* x = dl.find("content")) content += x->as_string();
+            if (const Value* tc = dl.find("tool_calls")) {
+                for (const Value& t : tc->items()) {
+                    const size_t idx = size_t(t.find("index")->as_int());
+                    if (idx >= ids.size()) {
+                        CHECK(idx == ids.size() && t.find("id") && t.find("type") && t.find("function")->find("name"));
+                        ids.push_back(t.find("id")->as_string());
+                        names.push_back(t.find("function")->find("name")->as_string());
+                        args.push_back(t.find("function")->find("arguments")->as_string());
+                        if (!first_tool_frame_checked) {
+                            Value tt = t;
+                            tt.set("id", "X");
+                            CHECK_STR(json::dump(tt), R"({"index":0,"id":"X","type":"function","function":{"name":"read_file","arguments":""}})");
+                            first_tool_frame_checked = true;
+                        }
+                    } else {
+                        CHECK(!t.find("id") && !t.find("function")->find("name"));
+                        args[idx] += t.find("function")->find("arguments")->as_string();
+                    }
+                }
+            }
+        }
+        CHECK(frames >= 6);
+        CHECK_STR(reasoning, "t");
+        CHECK_STR(content, "Let me check.");
+        CHECK(ids.size() == 2 && ids == st.tool_ids && ids[0] != ids[1]);
+        CHECK(names.size() == 2 && names[0] == "read_file" && names[1] == "now");
+        CHECK(args.size() == 2 && args[0] == "{\"path\": \"a\"}" && args[1] == "{}");
+    }
+}
+
+// ---- splice with tools: the server's own tool-call ids stay in the prompt (reuse path A) -----
+static void test_splice_tools() {
+    NemoTokenizer tok(model_dir() + "/tekken.json");
+    chat::TemplateConfig tc;
+    tc.default_reasoning_effort = "high";
+    tc.allowed_reasoning_efforts = {"low", "high", "max"};
+    chat::ChatTemplate tmpl(tok, tc);
+    const SpecialIds sid = special_ids(tok);
+    CHECK(sid.tool_calls == 9 && sid.args == 32);
+    const int32_t eos = sid.eos;
+    GenDefaults d;
+    ApiError e;
+    // turn 1 (OpenAI): user + tools
+    ChatPlan p1;
+    CHECK(parse_chat_request(P(R"({"messages":[{"role":"user","content":"read a.txt"}],"tools":[)" + kReadFileOA + "]}"), d, &p1, &e));
+    const PromptBuild b1 = build_chat_prompt(tmpl, tok, p1.messages, p1.effort, "", true, TurnRecord{}, p1.tools_json);
+    CHECK(!b1.spliced && !b1.substituted);
+    // what the server sampled: [THINK]plan[/THINK][TOOL_CALLS]read_file[ARGS]{"path":"a.txt"} -- note the
+    // model's own JSON spacing, which differs from the client's json.dumps echo
+    std::vector<int32_t> g1 = {sid.think};
+    g1 = cat(g1, enc(tok, "plan"));
+    g1.push_back(sid.end_think);
+    g1.push_back(sid.tool_calls);
+    g1 = cat(g1, enc(tok, "read_file"));
+    g1.push_back(sid.args);
+    g1 = cat(g1, enc(tok, "{\"path\":\"a.txt\"}"));
+    TurnRecord r1;
+    r1.valid = true;
+    r1.msgs = p1.messages;
+    r1.effort = p1.effort;
+    r1.tools_json = p1.tools_json;
+    r1.prompt = b1.ids;
+    r1.gen = g1;
+    r1.has_think = true;
+    r1.reasoning = "plan";
+    r1.content = "";
+    {
+        chat::ToolCall c;
+        c.name = "read_file";
+        c.arguments_json = py_arguments(std::string_view("{\"path\":\"a.txt\"}"));
+        r1.tool_calls.push_back(c);
+    }
+    const std::vector<int32_t> head = cat(b1.ids, g1);
+    // turn 2 (OpenAI): the client echoes the call (its own id, arguments as returned) + the result
+    const std::string t2 = R"({"messages":[{"role":"user","content":"read a.txt"},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"call_abc","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]},
+        {"role":"tool","tool_call_id":"call_abc","content":"hello"}],"tools":[)" + kReadFileOA + "]}";
+    ChatPlan p2;
+    CHECK(parse_chat_request(P(t2), d, &p2, &e));
+    const PromptBuild b2 = build_chat_prompt(tmpl, tok, p2.messages, p2.effort, "", true, r1, p2.tools_json);
+    CHECK(b2.spliced && b2.substituted);
+    CHECK(starts_with(b2.ids, head));                        // strict extension of prompt + sampled ids: path A
+    CHECK(b2.ids.size() > head.size() && b2.ids[head.size()] == eos);
+    {
+        const std::vector<int32_t> plain2 = plain(tmpl, p2.messages, p2.effort, p2.tools_json);   // the rest is the template's own rendering
+        size_t k = b1.ids.size();
+        while (k < plain2.size() && plain2[k] != eos) ++k;
+        CHECK(b2.ids == cat(head, std::vector<int32_t>(plain2.begin() + std::ptrdiff_t(k), plain2.end())));
+        CHECK(!starts_with(plain2, head));   // the client's view alone would have broken the prefix
+    }
+    // the same turn as an Anthropic request (thinking echoed unchanged, tool_use input object)
+    {
+        MessagesPlan m2;
+        CHECK(parse_messages_request(P(R"({"max_tokens":9,"thinking":{"type":"adaptive"},"tools":[)" + kReadFileA + R"(],"messages":[
+            {"role":"user","content":"read a.txt"},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"plan","signature":"nemo:1:msg_1"},
+                                           {"type":"tool_use","id":"toolu_x","name":"read_file","input":{"path":"a.txt"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_x","content":"hello"}]}]})"),
+                                     d, false, &m2, &e));
+        TurnRecord ra = r1;   // a turn the Anthropic API recorded (same tools / settings)
+        ra.msgs = m2.messages;
+        ra.msgs.resize(1);
+        ra.tools_json = m2.tools_json;
+        ra.effort = m2.effort;
+        const PromptBuild bA = build_chat_prompt(tmpl, tok, m2.messages, m2.effort, "", true, ra, m2.tools_json);
+        CHECK(bA.spliced);
+        CHECK(starts_with(bA.ids, head));
+        // reasoning echoed as several thinking blocks (several [THINK] runs): compared concatenated
+        std::vector<chat::Message> ms = m2.messages;
+        ms[1].content = {chat::Chunk::think("pl"), chat::Chunk::think("an")};
+        CHECK(build_chat_prompt(tmpl, tok, ms, m2.effort, "", true, ra, m2.tools_json).spliced);
+        ms[1].content = {chat::Chunk::think("plan!")};   // edited reasoning: the client's, honoured
+        const PromptBuild bE = build_chat_prompt(tmpl, tok, ms, m2.effort, "", true, ra, m2.tools_json);
+        CHECK(!bE.spliced && !bE.substituted);
+    }
+    // turn 3 chains: the model answered the result with text, the client sends it back + a new question
+    std::vector<int32_t> g2 = enc(tok, "It says hello.");
+    TurnRecord r2;
+    r2.valid = true;
+    r2.msgs = p2.messages;
+    r2.effort = p2.effort;
+    r2.tools_json = p2.tools_json;
+    r2.prompt = b2.ids;
+    r2.gen = g2;
+    r2.content = "It says hello.";
+    const std::string t3 = t2.substr(0, t2.find(R"(],"tools")")) +
+                           R"(,{"role":"assistant","content":"It says hello."},{"role":"user","content":"thanks"}],"tools":[)" + kReadFileOA + "]}";
+    ChatPlan p3;
+    CHECK(parse_chat_request(P(t3), d, &p3, &e));
+    const PromptBuild b3 = build_chat_prompt(tmpl, tok, p3.messages, p3.effort, "", true, r2, p3.tools_json);
+    CHECK(b3.substituted);
+    CHECK(starts_with(b3.ids, cat(b2.ids, g2)));
+    CHECK(std::search(b3.ids.begin(), b3.ids.end(), g1.begin(), g1.end()) != b3.ids.end());   // turn 1's ids still there
+
+    // negatives: any mismatch -> the plain encoding
+    auto plain_of = [&](const std::string& body, const TurnRecord& r) {
+        ChatPlan p;
+        ApiError er;
+        if (!parse_chat_request(P(body), d, &p, &er)) return false;
+        const PromptBuild b = build_chat_prompt(tmpl, tok, p.messages, p.effort, "", true, r, p.tools_json);
+        return !b.spliced && !b.substituted && b.ids == plain(tmpl, p.messages, p.effort, p.tools_json);
+    };
+    auto replace = [](std::string s, const std::string& a, const std::string& b) {
+        const size_t i = s.find(a);
+        if (i != std::string::npos) s.replace(i, a.size(), b);
+        return s;
+    };
+    CHECK(plain_of(replace(t2, R"(\"a.txt\"})", R"(\"b.txt\"})"), r1));                       // other arguments
+    CHECK(plain_of(replace(t2, R"("name":"read_file","arguments")", R"("name":"read","arguments")"), r1));   // other name
+    CHECK(plain_of(replace(t2, R"("content":null,"tool_calls")", R"("content":"Sure.","tool_calls")"), r1));   // other text
+    CHECK(plain_of(t2.substr(0, t2.rfind("]}")) + "," + kNowOA + "]}", r1));                 // other tool list
+    {
+        TurnRecord r = r1;
+        r.tool_calls.push_back(r.tool_calls[0]);                                                // the model made two calls
+        CHECK(plain_of(t2, r));
+        r = r1;
+        r.tool_calls.clear();
+        CHECK(plain_of(t2, r));
+    }
+    // the client echoes the arguments re-serialized (key order kept): still the same call
+    {
+        ChatPlan p;
+        CHECK(parse_chat_request(P(replace(t2, R"("arguments":"{\"path\":\"a.txt\"}")", R"("arguments":{"path":"a.txt"})")), d, &p, &e));
+        CHECK(build_chat_prompt(tmpl, tok, p.messages, p.effort, "", true, r1, p.tools_json).spliced);
+    }
+}
+
+// ---- engine level: tool requests through Session, multi-turn reuse path A -------------------
+static void test_session_tools() {
+    app::Engine E;
+    init_engine(E, 512);
+    Session S(E);
+    const NemoTokenizer& tok = *E.tok;
+    chat::TemplateConfig tc;
+    tc.default_reasoning_effort = "high";
+    tc.allowed_reasoning_efforts = {"low", "high", "max"};
+    chat::ChatTemplate tmpl(tok, tc);
+    GenDefaults d;
+    ApiError e;
+    auto job_for = [&](Api api, const std::vector<chat::Message>& msgs, const std::string& effort, const std::string& tools_json,
+                       const PromptBuild& b) {
+        auto j = mkjob(b.ids, 16, api);
+        j->spec.record_turn = true;
+        j->spec.msgs = msgs;
+        j->spec.effort = effort;
+        j->spec.tools_json = tools_json;
+        j->spec.tools = !tools_json.empty();
+        return j;
+    };
+    // OpenAI: turn 1 with tools; the record carries the tools and the turn's calls
+    ChatPlan p1;
+    CHECK(parse_chat_request(P(R"({"messages":[{"role":"user","content":"read a.txt"}],"tools":[)" + kReadFileOA + "]}"), d, &p1, &e));
+    const PromptBuild b1 = build_chat_prompt(tmpl, tok, p1.messages, p1.effort, "", true, S.record(), p1.tools_json);
+    CHECK(std::find(b1.ids.begin(), b1.ids.end(), 5) != b1.ids.end());   // [AVAILABLE_TOOLS]
+    auto j1 = job_for(Api::Chat, p1.messages, p1.effort, p1.tools_json, b1);
+    S.run(*j1);
+    const JobResult r1 = j1->result();
+    CHECK(r1.ok);
+    const TurnRecord rec1 = S.record();
+    CHECK(rec1.valid && rec1.tools_json == p1.tools_json && int(rec1.tool_calls.size()) == r1.tool_calls);
+    CHECK(r1.finish != "tool_calls" || r1.tool_calls > 0);
+    std::fprintf(stderr, "    (turn 1: %d tool calls, %zu blocks, finish %s)\n", r1.tool_calls, r1.blocks.size(), r1.finish.c_str());
+    // turn 2: echo the response as an OpenAI client does (content + tool_calls, no reasoning) + results
+    Value msg = *chat_completion_json("c1", 1, "m", r1.content, "", r1.finish, r1.usage, openai_tool_calls(r1.blocks))
+                     .find("choices")->items()[0].find("message");
+    std::string body = R"({"messages":[{"role":"user","content":"read a.txt"},)" + json::dump(msg);
+    if (const Value* tcs = msg.find("tool_calls")) {
+        for (const Value& t : tcs->items()) body += R"(,{"role":"tool","tool_call_id":)" + json::dump(*t.find("id")) + R"(,"content":"result"})";
+    } else {
+        body += R"(,{"role":"user","content":"more"})";
+    }
+    body += R"(],"tools":[)" + kReadFileOA + "]}";
+    ChatPlan p2;
+    CHECK(parse_chat_request(P(body), d, &p2, &e));
+    const PromptBuild b2 = build_chat_prompt(tmpl, tok, p2.messages, p2.effort, "", true, S.record(), p2.tools_json);
+    const bool echoable = !r1.content.empty() || r1.tool_calls > 0;   // an empty reply is dropped by the mapper
+    if (echoable) {
+        CHECK(b2.spliced || b2.substituted);
+        CHECK(starts_with(b2.ids, cat(rec1.prompt, rec1.gen)));
+        auto j2 = job_for(Api::Chat, p2.messages, p2.effort, p2.tools_json, b2);
+        S.run(*j2);
+        CHECK(j2->result().ok && j2->result().path == 'a');
+        CHECK_EQ(j2->result().usage.cached, int64_t(rec1.prompt.size() + rec1.gen.size() - 1));
+    } else {
+        std::fprintf(stderr, "    (turn-1 reply empty: OpenAI echo check skipped)\n");
+    }
+    // Anthropic: two turns with thinking blocks echoed back
+    S.clear_record();
+    MessagesPlan m1;
+    const std::string a1 = R"({"max_tokens":16,"thinking":{"type":"adaptive"},"tools":[)" + kReadFileA + R"(],"messages":[{"role":"user","content":"read b.txt please"}]})";
+    CHECK(parse_messages_request(P(a1), d, false, &m1, &e));
+    const PromptBuild c1 = build_chat_prompt(tmpl, tok, m1.messages, m1.effort, "", true, S.record(), m1.tools_json);
+    auto k1 = job_for(Api::Messages, m1.messages, m1.effort, m1.tools_json, c1);
+    S.run(*k1);
+    const JobResult q1 = k1->result();
+    CHECK(q1.ok);
+    Value resp;
+    ApiError re;
+    if (messages_response_json("msg_1", "m", q1.blocks, true, q1.finish, q1.stop_sequence, q1.usage, &resp, &re) &&
+        !resp.find("content")->items().empty()) {
+        std::string ab = R"({"max_tokens":16,"thinking":{"type":"adaptive"},"tools":[)" + kReadFileA +
+                         R"(],"messages":[{"role":"user","content":"read b.txt please"},{"role":"assistant","content":)" +
+                         json::dump(*resp.find("content")) + "},";
+        std::string results;
+        for (const Value& b : resp.find("content")->items())
+            if (b.find("type")->as_string() == "tool_use")
+                results += std::string(results.empty() ? "" : ",") + R"({"type":"tool_result","tool_use_id":)" + json::dump(*b.find("id")) + R"(,"content":"ok"})";
+        ab += results.empty() ? R"({"role":"user","content":"more"}]})" : R"({"role":"user","content":[)" + results + "]}]}";
+        MessagesPlan m2;
+        CHECK(parse_messages_request(P(ab), d, false, &m2, &e));
+        const TurnRecord rq = S.record();
+        const PromptBuild c2 = build_chat_prompt(tmpl, tok, m2.messages, m2.effort, "", true, rq, m2.tools_json);
+        CHECK(c2.spliced || c2.substituted);
+        CHECK(starts_with(c2.ids, cat(rq.prompt, rq.gen)));
+        auto k2 = job_for(Api::Messages, m2.messages, m2.effort, m2.tools_json, c2);
+        S.run(*k2);
+        CHECK(k2->result().ok && k2->result().path == 'a');
+    } else {
+        std::fprintf(stderr, "    (anthropic turn 1 not echoable: %s)\n", re.message.c_str());
+    }
+    // a request without tools never parses tool calls (P1 behaviour), even if the model emits them
+    {
+        auto j = mkjob(cat({1}, ids_range(21, 20)), 24, Api::Chat);
+        S.run(*j);
+        CHECK(j->result().ok && j->result().tool_calls == 0 && j->result().finish != "tool_calls");
+    }
+}
+
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: test_serve <scratch dir>\n");
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: test_serve <scratch dir> [test name ...]\n");
         return 2;
     }
     g_dir = argv[1];
@@ -1331,9 +2543,19 @@ int main(int argc, char** argv) {
         {"http", test_http},       {"reuse_b_bitwise", test_reuse_b_bitwise},
         {"session", test_session}, {"prefill_cancel", test_prefill_cancel},
         {"generator_overrides", test_generator_overrides},
+        // P2: tools + Anthropic
+        {"pyjson", test_pyjson},   {"tool_goldens", test_tool_goldens}, {"anthropic", test_anthropic},
+        {"anthropic_response", test_anthropic_response}, {"tool_stream", test_tool_stream},
+        {"messages_sse", test_messages_sse}, {"openai_tools", test_openai_tools}, {"splice_tools", test_splice_tools},
+        {"session_tools", test_session_tools},
     };
     int failed_tests = 0;
+    int ran = 0;
     for (const T& t : tests) {
+        bool selected = argc == 2;
+        for (int a = 2; a < argc; ++a) selected = selected || std::strcmp(argv[a], t.name) == 0;
+        if (!selected) continue;
+        ++ran;
         const int before = g_failed;
         const auto t0 = std::chrono::steady_clock::now();
         try {
@@ -1346,6 +2568,6 @@ int main(int argc, char** argv) {
         std::printf("%-18s %s (%.0f ms)\n", t.name, g_failed == before ? "ok" : "FAILED", ms);
         if (g_failed != before) ++failed_tests;
     }
-    std::printf("test_serve: %d tests, %d checks, %d failed\n", int(sizeof tests / sizeof tests[0]), g_checks, g_failed);
+    std::printf("test_serve: %d tests, %d checks, %d failed\n", ran, g_checks, g_failed);
     return failed_tests ? 1 : 0;
 }

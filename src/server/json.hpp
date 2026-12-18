@@ -9,8 +9,13 @@
 // Serialize: dump() is compact (",", ":"), raw UTF-8 out (ensure_ascii = false), invalid
 // UTF-8 inside strings replaced by U+FFFD so the output is always valid JSON. dump_python()
 // is Python's json.dumps(v, ensure_ascii=False) layout (", " / ": ", repr floats) -- the
-// form the chat template expects for json_schema (P1: prompt-level only; the P2 tool
-// canonicalizer pins this against mistral-common goldens).
+// form the chat template expects for json_schema, tools and tool-call arguments (pinned
+// against mistral-common goldens: tests/test_serve.cpp test_pyjson / test_tool_goldens).
+// It renders a value the way Python would after json.loads: duplicate object keys collapse
+// like a dict (first position, last value) and an integer literal outside int64 (a Python
+// int) is written back digit for digit (the parser keeps its literal next to the double).
+// parse_python() is Python's json.loads: strict JSON plus the NaN / Infinity / -Infinity
+// literals and numbers that overflow a double (-> +-Infinity), as Python accepts them.
 #pragma once
 #include <cstdint>
 #include <string>
@@ -50,6 +55,10 @@ public:
     // An integral value: Int, or a Double with no fractional part inside the int64 range.
     bool is_integral() const;
 
+    // The literal of an integer outside int64 (kept by the parser for dump_python), else "".
+    const std::string& big_int_literal() const { return t_ == Type::Double ? s_ : kEmpty(); }
+    static Value big_int(double d, std::string literal) { Value v(d); v.s_ = std::move(literal); return v; }
+
     bool as_bool() const { return b_; }
     int64_t as_int() const;          // Int, or an integral Double
     double as_number() const { return t_ == Type::Int ? double(i_) : d_; }
@@ -74,6 +83,7 @@ public:
     bool operator!=(const Value& o) const { return !(*this == o); }
 
 private:
+    static const std::string& kEmpty() { static const std::string e; return e; }
     Type t_ = Type::Null;
     bool b_ = false;
     int64_t i_ = 0;
@@ -85,6 +95,8 @@ private:
 
 // Returns false with *err = "<message> at offset N" on malformed input.
 bool parse(std::string_view text, Value* out, std::string* err = nullptr, int max_depth = 64);
+// Python json.loads acceptance (see above); used for tool-call arguments.
+bool parse_python(std::string_view text, Value* out, std::string* err = nullptr, int max_depth = 64);
 
 std::string dump(const Value& v);
 std::string dump_python(const Value& v);

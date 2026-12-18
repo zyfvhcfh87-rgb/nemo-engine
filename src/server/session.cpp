@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "server/pyjson.hpp"
+
 namespace nemo {
 namespace server {
 
@@ -10,6 +12,15 @@ namespace {
 std::atomic<std::atomic<int>*> g_active_cancel{nullptr};
 double ms_between(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
 }  // namespace
+
+const char* api_name(Api a) {
+    switch (a) {
+        case Api::Chat: return "openai.chat";
+        case Api::Completion: return "openai.completions";
+        case Api::Messages: return "anthropic.messages";
+    }
+    return "?";
+}
 
 bool Session::stop_predicate() {
     std::atomic<int>* c = g_active_cancel.load();
@@ -36,23 +47,29 @@ SpecialIds special_ids(const NemoTokenizer& tok) {
     if (tok.special_id("[THINK]", &v)) s.think = int32_t(v);
     if (tok.special_id("[/THINK]", &v)) s.end_think = int32_t(v);
     s.eos = int32_t(tok.eos_id());
+    if (tok.special_id("[TOOL_CALLS]", &v)) s.tool_calls = int32_t(v);
+    if (tok.special_id("[ARGS]", &v)) s.args = int32_t(v);
     return s;
 }
 
 PromptBuild build_chat_prompt(const chat::ChatTemplate& tmpl, const NemoTokenizer& tok, const std::vector<chat::Message>& msgs,
-                              const std::string& effort, const std::string& json_schema, bool splice, const TurnRecord& rec) {
+                              const std::string& effort, const std::string& json_schema, bool splice, const TurnRecord& rec,
+                              const std::string& tools_json) {
     PromptBuild pb;
     auto encode = [&](std::vector<chat::Message> m) {
         chat::Request r;
         r.messages = std::move(m);
         r.reasoning_effort = effort;
         r.json_schema = json_schema;
+        r.tools_json = tools_json;
         const chat::Encoded e = tmpl.encode(r, true);
         return std::vector<int32_t>(e.ids.begin(), e.ids.end());
     };
     pb.ids = encode(msgs);   // also validates the request (throws std::invalid_argument)
     if (!splice) return pb;
-    const int k = match_last_turn(msgs, effort, json_schema, rec);
+    // Tools sit in the first user message ([AVAILABLE_TOOLS], V13+), so encode(head) is a prefix of
+    // encode(msgs) with tools too; splice_ids verifies that on the ids and falls back otherwise.
+    const int k = match_last_turn(msgs, effort, json_schema, rec, tools_json);
     if (k < 0) return pb;
     std::vector<int32_t> head;
     try {
@@ -72,7 +89,7 @@ PromptBuild build_chat_prompt(const chat::ChatTemplate& tmpl, const NemoTokenize
 void Job::push(OutputStream::Delta d) {
     if (!spec.stream || d.empty()) return;
     std::lock_guard<std::mutex> g(mu_);
-    bytes_ += d.reasoning.size() + d.content.size();
+    bytes_ += d.bytes();
     if (bytes_ > (size_t(1) << 20)) {   // the client stopped reading: give up on it
         request_cancel(kOverflow);
         return;
@@ -152,9 +169,10 @@ void Session::run(Job& job) {
     // max_tokens was clamped at admission; clamp again against the context actually loaded
     const int64_t max_tokens = std::max<int64_t>(1, std::min<int64_t>(s.max_tokens, E.o.ctx - int64_t(s.prompt.size()) - (kMaxDraft + 1)));
     const NemoTokenizer& tok = *E.tok;
-    const SpecialIds ids = special_ids(tok);
+    SpecialIds ids = special_ids(tok);
+    if (!s.tools) ids.tool_calls = ids.args = -1;   // no tools: [TOOL_CALLS] stays a hidden control token
     const int32_t V = int32_t(tok.vocab_size());
-    OutputStream os(s.api == Api::Chat ? OutputStream::Mode::Chat : OutputStream::Mode::Raw, ids,
+    OutputStream os(s.api == Api::Completion ? OutputStream::Mode::Raw : OutputStream::Mode::Chat, ids,
                     [&tok, V](int32_t id) { return id >= 0 && id < V ? tok.token_bytes(uint32_t(id)) : std::string(); },
                     [&tok, V](int32_t id) { return id >= 0 && id < V && tok.is_control(uint32_t(id)); }, s.stop);
     g_active_cancel.store(&job.cancel);
@@ -262,6 +280,9 @@ void Session::run(Job& job) {
     res.host_us = host_us;
     res.content = os.content();
     res.reasoning = os.reasoning();
+    res.blocks = os.blocks();
+    res.tool_calls = os.tool_calls();
+    if (os.stopped()) res.stop_sequence = os.stop_matched();
     res.usage.prompt = int64_t(s.prompt.size());
     res.usage.cached = int64_t(reuse);
     res.usage.completion = int64_t(gen.size());
@@ -287,6 +308,7 @@ void Session::run(Job& job) {
     }
     res.ok = true;
     res.finish = finish.empty() ? "length" : finish;
+    if (res.finish == "stop" && !os.stopped() && os.tool_calls() > 0) res.finish = "tool_calls";
     // Remember the turn for the reasoning splice -- not after a stop-string cut: the sampled ids
     // then carry text the client never received.
     if (s.record_turn && !os.stopped()) {
@@ -300,6 +322,14 @@ void Session::run(Job& job) {
         r.has_think = std::find(gen.begin(), gen.end(), ids.think) != gen.end();
         r.reasoning = os.reasoning();
         r.content = os.content();
+        r.tools_json = s.tools_json;
+        for (const OutputStream::Block& b : os.blocks())
+            if (b.kind == OutputStream::Block::Kind::Tool) {
+                chat::ToolCall tc;
+                tc.name = b.name;
+                tc.arguments_json = py_arguments(std::string_view(b.args));   // what the client echoes, canonical
+                r.tool_calls.push_back(std::move(tc));
+            }
         std::lock_guard<std::mutex> lk(rec_mu_);
         rec_ = std::move(r);
     } else if (s.record_turn) {

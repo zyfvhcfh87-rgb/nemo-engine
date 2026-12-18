@@ -10,7 +10,7 @@ include $(dir $(lastword $(MAKEFILE_LIST)))diag.mk
 SERVE_TEST_SRC = $(addprefix $(DIAG_ROOT)/,$(filter-out src/main.cpp,$(DIAG_CORE))) \
                  $(DIAG_ROOT)/src/core/backend_metal.mm $(DIAG_ROOT)/src/core/image_io.mm \
                  $(DIAG_ROOT)/tests/test_serve.cpp
-SERVE_TEST_HDR = $(DIAG_HDR) $(DIAG_ROOT)/tests/orch_synth.hpp
+SERVE_TEST_HDR = $(DIAG_HDR) $(DIAG_ROOT)/tests/orch_synth.hpp $(DIAG_ROOT)/tests/tool_goldens.hpp
 
 .PHONY: test-serve test-serve-bin test-serve-san-bin
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""End-to-end tests for `nemo serve` (docs/design-gui-app.md P1): the OpenAI-compatible API,
-the admin API, the HTTP layer and the process lifecycle.
+"""End-to-end tests for `nemo serve` (docs/design-gui-app.md P1 + P2): the OpenAI-compatible API,
+the Anthropic-compatible API (/v1/messages, /v1/messages/count_tokens), tool calling on both, the
+admin API, the HTTP layer and the process lifecycle.
 
 SYNTHETIC model only (written by build/diag_synth into the scratch dir); nothing here opens
 weights/** or ~/Downloads/**. Python stdlib only (urllib / http.client / socket).
@@ -169,6 +170,75 @@ def chat_body(text="hello world", **kw):
     return b
 
 
+def msg_body(text="hello world", **kw):
+    b = {"model": "claude-sonnet-4-5", "max_tokens": 12, "messages": [{"role": "user", "content": text}], "temperature": 0}
+    b.update(kw)
+    return b
+
+
+ANTH = {"anthropic-version": "2023-06-01", "anthropic-beta": "interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14"}
+READ = {"type": "function", "function": {"name": "read_file", "description": "Read a file",
+                                         "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
+                                                        "required": ["path"]}}}
+READ_A = {"name": "read_file", "description": "Read a file",
+          "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}
+
+
+def sse_events(body):
+    """(event, data) pairs of an Anthropic SSE body (data parsed as JSON)."""
+    evs = []
+    for block in body.decode("utf-8").split("\n\n"):
+        if not block.strip():
+            continue
+        ev, data = None, []
+        for l in block.split("\n"):
+            if l.startswith("event: "):
+                ev = l[7:]
+            elif l.startswith("data: "):
+                data.append(l[6:])
+        evs.append((ev, json.loads("\n".join(data)) if data else None))
+    return evs
+
+
+def stream_blocks(evs):
+    """Content blocks of an Anthropic stream as a client assembles them + whether nesting / indices are right."""
+    blocks, open_idx, ok = [], None, True
+    for e, d in evs:
+        if e == "content_block_start":
+            ok = ok and open_idx is None and d["index"] == len(blocks)
+            open_idx = d["index"]
+            blocks.append(dict(d["content_block"]))
+            if blocks[-1]["type"] == "tool_use":
+                blocks[-1]["partial"] = ""
+        elif e == "content_block_delta":
+            ok = ok and d["index"] == open_idx
+            b, dl = blocks[open_idx], d["delta"]
+            if dl["type"] == "text_delta":
+                b["text"] += dl["text"]
+            elif dl["type"] == "thinking_delta":
+                b["thinking"] += dl["thinking"]
+            elif dl["type"] == "signature_delta":
+                b["signature"] = dl["signature"]
+            elif dl["type"] == "input_json_delta":
+                b["partial"] += dl["partial_json"]
+        elif e == "content_block_stop":
+            ok = ok and d["index"] == open_idx
+            open_idx = None
+    return blocks, ok and open_idx is None
+
+
+def anth_error(j, h, etype, status_code, code):
+    """The Anthropic error shape with the response's request id."""
+    return (code == status_code and isinstance(j, dict) and j.get("type") == "error" and j["error"]["type"] == etype
+            and isinstance(j["error"].get("message"), str) and j.get("request_id") == h.get("x-request-id"))
+
+
+def request_event(S, rid):
+    code, _, lg = admin(S.port, "GET", "/admin/logs?tail=300")
+    evs = [l for l in lg["lines"] if l.get("ev") == "request" and l.get("id") == rid]
+    return evs[-1] if evs else None
+
+
 def raw_http(port, data, timeout=20, read_until_close=True):
     s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     s.sendall(data)
@@ -301,9 +371,11 @@ def t_errors(S):
           f"context overflow -> 400 context_length_exceeded ({code} {j})")
     tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
     code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body(tools=tools))
-    CHECK(code == 400 and j["error"]["code"] == "tools_not_supported", f"tools -> 400 ({code} {j})")
+    CHECK(code == 200, f"tools accepted (P2; was 400 tools_not_supported in P1) ({code} {j})")
     code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body(tools=[]))
     CHECK(code == 200, "empty tools list accepted")
+    code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body(functions=[{"name": "f"}]))
+    CHECK(code == 400 and j["error"]["code"] == "tools_not_supported", f"legacy functions -> 400 ({code} {j})")
     code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body(n=2))
     CHECK(code == 400 and j["error"]["code"] == "n_not_supported", f"n>1 -> 400 ({code})")
     code, _, j = jreq(S.port, "POST", "/v1/chat/completions", raw=b"{not json")
@@ -397,6 +469,210 @@ def t_reuse(S):
     admin(S.port, "PUT", "/admin/config", {"reasoning": {"history": "splice"}})
 
 
+def t_messages(S):
+    """POST /v1/messages (Anthropic, design §5.2): shapes, streaming events, count_tokens, errors."""
+    code, h, j = jreq(S.port, "POST", "/v1/messages?beta=true", msg_body(), headers=ANTH)
+    if not CHECK(code == 200, f"/v1/messages?beta=true 200 ({code} {j})"):
+        return
+    CHECK(set(j) == {"id", "type", "role", "model", "content", "stop_reason", "stop_sequence", "usage"},
+          f"exactly the §5.2 keys, no x_nemo ({sorted(j)})")
+    CHECK(j["type"] == "message" and j["role"] == "assistant" and j["model"] == "claude-sonnet-4-5"
+          and j["id"].startswith("msg_") and len(j["id"]) == 28, f"message envelope ({j['id']}, {j['model']})")
+    CHECK(j["stop_reason"] in ("end_turn", "max_tokens") and j["stop_sequence"] is None, f"stop_reason {j['stop_reason']}")
+    u = j["usage"]
+    CHECK(set(u) == {"input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"}
+          and u["cache_creation_input_tokens"] == 0 and 1 <= u["output_tokens"] <= 12, f"usage {u}")
+    CHECK(all(b["type"] == "text" and b["text"].strip() for b in j["content"]), "thinking not requested: non-empty text blocks only")
+    text = "".join(b["text"] for b in j["content"])
+    P = u["input_tokens"] + u["cache_read_input_tokens"]
+    # count_tokens: the same prompt, no max_tokens needed
+    cbody = {"messages": [{"role": "user", "content": "hello world"}], "model": "claude-sonnet-4-5"}
+    code, _, ct = jreq(S.port, "POST", "/v1/messages/count_tokens?beta=true", cbody, headers=ANTH)
+    CHECK(code == 200 and ct == {"input_tokens": P}, f"count_tokens {ct} == the request's prompt {P}")
+    # streaming: event order, nesting, the same text / usage as non-streaming (greedy)
+    code, h, body = req(S.port, "POST", "/v1/messages", msg_body(stream=True), headers=ANTH)
+    CHECK(code == 200 and h.get("content-type", "").startswith("text/event-stream") and h.get("transfer-encoding") == "chunked",
+          f"stream 200 SSE ({code})")
+    evs = sse_events(body)
+    names = [e for e, _ in evs]
+    CHECK(names[:2] == ["message_start", "ping"] and names[-2:] == ["message_delta", "message_stop"], f"event order {names}")
+    CHECK(all(d is not None and d["type"] == e for e, d in evs), "every frame: event: <type> + data.type == type")
+    ms = evs[0][1]["message"]
+    CHECK(ms["content"] == [] and ms["stop_reason"] is None and ms["usage"]["output_tokens"] == 0
+          and ms["usage"]["input_tokens"] == P and ms["id"].startswith("msg_"), f"message_start {ms}")
+    blocks, nested = stream_blocks(evs)
+    CHECK(nested, "content blocks: start / delta / stop nested, indices consecutive")
+    CHECK("".join(b.get("text", "") for b in blocks) == text, "streamed text == non-streamed text (greedy)")
+    md = evs[-2][1]
+    CHECK(md["delta"]["stop_reason"] == j["stop_reason"] and md["delta"]["stop_sequence"] is None
+          and md["usage"]["output_tokens"] == u["output_tokens"]
+          and md["usage"]["input_tokens"] + md["usage"]["cache_read_input_tokens"] == P, f"message_delta {md}")
+    # thinking enabled: blocks in the same order streamed and not; signatures nemo:1:<msg id>
+    tb = msg_body("think about foxes", max_tokens=16, thinking={"type": "enabled", "budget_tokens": 2048})
+    code, _, jt = jreq(S.port, "POST", "/v1/messages", tb)
+    code2, _, bt = req(S.port, "POST", "/v1/messages", dict(tb, stream=True))
+    if CHECK(code == 200 and code2 == 200, f"thinking requests ({code} {code2})"):
+        sevs = sse_events(bt)
+        sblocks, nested = stream_blocks(sevs)
+        CHECK(nested and [b["type"] for b in sblocks] == [b["type"] for b in jt["content"]],
+              f"thinking: block types streamed {[b['type'] for b in sblocks]} == non-streamed {[b['type'] for b in jt['content']]}")
+        CHECK(all(b["signature"] == "nemo:1:" + jt["id"] for b in jt["content"] if b["type"] == "thinking"), "thinking signature nemo:1:<id>")
+        sid = sevs[0][1]["message"]["id"]
+        CHECK(all(b["signature"] == "nemo:1:" + sid for b in sblocks if b["type"] == "thinking"), "streamed signature_delta nemo:1:<id>")
+        CHECK([b.get("thinking", b.get("text")) for b in sblocks] == [b.get("thinking", b.get("text")) for b in jt["content"]],
+              "thinking: streamed block texts == non-streamed")
+        print(f"    thinking request: blocks {[b['type'] for b in jt['content']]}")
+    # a Claude Code shaped request: system blocks + cache_control, server tools, metadata, adaptive thinking, effort
+    cc = {"model": "claude-opus-4-1-20250805", "max_tokens": 12, "stream": True, "temperature": 1,
+          "system": [{"type": "text", "text": "CC", "cache_control": {"type": "ephemeral"}}, {"type": "text", "text": "env"}],
+          "messages": [{"role": "user", "content": [{"type": "text", "text": "<r>x</r>"},
+                                                    {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]},
+                       {"role": "system", "content": "mid"},
+                       {"role": "user", "content": "go"}],
+          "tools": [{"name": "Read", "input_schema": {"type": "object", "properties": {"p": {"type": "string"}},
+                                                      "additionalProperties": False}},
+                    {"type": "web_search_20250305", "name": "web_search", "max_uses": 5}],
+          "tool_choice": {"type": "auto"}, "metadata": {"user_id": "user_x"}, "thinking": {"type": "adaptive"},
+          "output_config": {"effort": "medium"}, "context_management": {"edits": [{"type": "clear_thinking_20251015"}]}}
+    code, h, body = req(S.port, "POST", "/v1/messages?beta=true", cc, headers=ANTH)
+    CHECK(code == 200 and sse_events(body)[-1][0] == "message_stop", f"Claude Code shaped request streams ({code} {body[:300]!r})")
+    ign = h.get("x-nemo-ignored", "")
+    CHECK(all(k in ign for k in ("metadata", "cache_control", "tools:web_search_20250305", "context_management")),
+          f"x-nemo-ignored lists the dropped fields ({ign!r})")
+    code, _, c1 = jreq(S.port, "POST", "/v1/messages/count_tokens", {k: cc[k] for k in ("system", "messages", "tools", "model")})
+    code, _, c0 = jreq(S.port, "POST", "/v1/messages/count_tokens", {k: cc[k] for k in ("system", "messages", "model")})
+    CHECK(c1["input_tokens"] > c0["input_tokens"] > 0, f"count_tokens counts the tools ({c1} > {c0})")
+    # count_tokens == the OpenAI prompt of the same conversation (same template, same effort)
+    code, _, ct = jreq(S.port, "POST", "/v1/messages/count_tokens",
+                       {"system": "S", "tools": [READ_A], "messages": [{"role": "user", "content": "read a.txt"}]})
+    code2, _, jo = jreq(S.port, "POST", "/v1/chat/completions",
+                        {"messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "read a.txt"}],
+                         "tools": [READ], "reasoning_effort": "low", "max_tokens": 1, "return_token_ids": True})
+    CHECK(code == 200 and code2 == 200 and ct["input_tokens"] == len(jo["prompt_token_ids"]),
+          f"count_tokens {ct} == OpenAI prompt length {len(jo.get('prompt_token_ids', []))}")
+    # errors: the Anthropic shape, request_id == x-request-id
+    code, h, j = jreq(S.port, "POST", "/v1/messages", {"messages": [{"role": "user", "content": "x"}]})
+    CHECK(anth_error(j, h, "invalid_request_error", 400, code) and j["error"]["message"] == "max_tokens: Field required",
+          f"missing max_tokens -> 400 ({code} {j})")
+    for bad, what in (({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}, "image"),
+                      ({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "d"}}, "document")):
+        code, h, j = jreq(S.port, "POST", "/v1/messages", msg_body(messages=[{"role": "user", "content": [bad]}]))
+        CHECK(anth_error(j, h, "invalid_request_error", 400, code), f"{what} block -> 400 ({code} {j})")
+    code, h, j = jreq(S.port, "POST", "/v1/messages", raw=b"{nope")
+    CHECK(anth_error(j, h, "invalid_request_error", 400, code), f"bad JSON -> 400 Anthropic shape ({code} {j})")
+    code, h, j = jreq(S.port, "GET", "/v1/messages")
+    CHECK(anth_error(j, h, "invalid_request_error", 405, code), f"GET /v1/messages -> 405 Anthropic shape ({code} {j})")
+    code, h, j = jreq(S.port, "POST", "/v1/messages/batches", msg_body())
+    CHECK(anth_error(j, h, "not_found_error", 404, code), f"/v1/messages/batches -> 404 not_found_error ({code} {j})")
+    # context overflow: the wording Claude Code compacts on, N == count_tokens
+    big = "word " * 400
+    code, _, cbig = jreq(S.port, "POST", "/v1/messages/count_tokens", {"messages": [{"role": "user", "content": big}]})
+    code, h, j = jreq(S.port, "POST", "/v1/messages", msg_body(big))
+    CHECK(anth_error(j, h, "invalid_request_error", 400, code)
+          and j["error"]["message"] == f"prompt is too long: {cbig['input_tokens']} tokens > 246 maximum",
+          f"overflow -> 400 'prompt is too long: N tokens > M maximum' ({j})")
+    # stop_sequences: a stop taken from the greedy text
+    code, _, j = jreq(S.port, "POST", "/v1/messages", msg_body("the quick brown fox", max_tokens=30))
+    T = "".join(b["text"] for b in j["content"])
+    stop = next((T[i:i + 2] for i in range(1, len(T) - 2) if T[i:i + 2].isascii() and T[i:i + 2].strip()), None)
+    if stop:
+        code, _, j2 = jreq(S.port, "POST", "/v1/messages", msg_body("the quick brown fox", max_tokens=30, stop_sequences=[stop]))
+        T2 = "".join(b["text"] for b in j2["content"])
+        CHECK(j2["stop_reason"] == "stop_sequence" and j2["stop_sequence"] == stop and T2.strip() == T[:T.index(stop)].strip(),
+              f"stop_sequences -> stop_reason stop_sequence ({j2['stop_reason']} {j2['stop_sequence']!r})")
+    else:
+        print("    (stop_sequences check skipped: no ASCII pair in the synthetic text)")
+
+
+def t_tools(S):
+    """Tool calling on both APIs: tools in the prompt, tool_choice 400s, tool history, multi-turn path a."""
+    code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body(tools=[READ], return_token_ids=True))
+    if not CHECK(code == 200, f"OpenAI tools accepted ({code} {j})"):
+        return
+    ids = j["prompt_token_ids"]
+    CHECK(5 in ids and 6 in ids and ids.index(5) < ids.index(6), "[AVAILABLE_TOOLS] ... [/AVAILABLE_TOOLS] in the prompt")
+    m = j["choices"][0]["message"]
+    CHECK(j["choices"][0]["finish_reason"] in ("stop", "length", "tool_calls"), "finish_reason")
+    for c in m.get("tool_calls") or []:
+        CHECK(c["id"].startswith("call_") and c["type"] == "function" and isinstance(c["function"]["arguments"], str), f"tool_call {c}")
+    code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body(tools=[READ], tool_choice="none", return_token_ids=True))
+    CHECK(code == 200 and 5 not in j["prompt_token_ids"], "tool_choice none: no tools in the prompt")
+    for tc in ("required", {"type": "function", "function": {"name": "read_file"}}):
+        code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body(tools=[READ], tool_choice=tc))
+        CHECK(code == 400 and j["error"]["code"] == "tool_choice_not_supported" and j["error"]["param"] == "tool_choice",
+              f"OpenAI tool_choice {tc} -> 400 tool_choice_not_supported ({code} {j})")
+    code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body(tools=[{"type": "web_search"}]))
+    CHECK(code == 400 and j["error"]["code"] == "unsupported_tool_type", f"non-function tool -> 400 ({code} {j})")
+    code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body(messages=[{"role": "tool", "tool_call_id": "c", "content": "r"}]))
+    CHECK(code == 400 and j["error"]["code"] == "invalid_tool_message", f"orphan tool message -> 400 ({code} {j})")
+    for tc in ({"type": "any"}, {"type": "tool", "name": "read_file"}):
+        code, h, j = jreq(S.port, "POST", "/v1/messages", msg_body(tools=[READ_A], tool_choice=tc))
+        CHECK(anth_error(j, h, "invalid_request_error", 400, code) and "tool_choice" in j["error"]["message"],
+              f"Anthropic tool_choice {tc['type']} -> 400 ({code} {j})")
+    code, _, j = jreq(S.port, "POST", "/v1/messages", msg_body(tools=[READ_A], tool_choice={"type": "auto"}))
+    CHECK(code == 200 and j["stop_reason"] in ("end_turn", "max_tokens", "tool_use"), f"Anthropic tools accepted ({code})")
+    for b in j.get("content", []):
+        if b["type"] == "tool_use":
+            CHECK(b["id"].startswith("toolu_") and isinstance(b["input"], dict), f"tool_use block {b}")
+
+    # multi-turn tool conversations keep reuse path a (OpenAI): tool history + the reply echoed each turn
+    msgs = [{"role": "user", "content": "read a.txt"},
+            {"role": "assistant", "content": None,
+             "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"a.txt\"}"}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "hello from a.txt"}]
+    prev, turns = None, 0
+    for turn in range(3):
+        code, _, j = jreq(S.port, "POST", "/v1/chat/completions",
+                          {"messages": msgs, "tools": [READ], "temperature": 0, "max_tokens": 8, "return_token_ids": True})
+        if not CHECK(code == 200, f"tool turn {turn} ({code} {j})"):
+            return
+        pids = j["prompt_token_ids"]
+        CHECK(all(t in pids for t in (5, 9, 32, 7)), "tool history in the prompt ([AVAILABLE_TOOLS] [TOOL_CALLS] [ARGS] [TOOL_RESULTS])")
+        if prev is not None:
+            CHECK(j["x_nemo"]["prefix_path"] == "a", f"tool turn {turn}: path a (got {j['x_nemo']['prefix_path']})")
+            CHECK(pids[:len(prev)] == prev, f"tool turn {turn}: prompt = previous prompt + sampled ids")
+            turns += 1
+        m = j["choices"][0]["message"]
+        if not m.get("content") and not m.get("tool_calls"):
+            print("    (tool chain stopped: empty synthetic reply)")
+            break
+        prev = pids + j["choices"][0]["token_ids"]
+        echo = {"role": "assistant", "content": m.get("content")}
+        if m.get("tool_calls"):
+            echo["tool_calls"] = m["tool_calls"]
+            msgs = msgs + [echo] + [{"role": "tool", "tool_call_id": c["id"], "content": "result"} for c in m["tool_calls"]]
+        else:
+            msgs = msgs + [echo, {"role": "user", "content": f"now file {turn}"}]
+    CHECK(turns >= 1, f"at least one OpenAI tool turn checked for path a ({turns})")
+    # ... and on the Anthropic API (thinking blocks echoed back, tool_use / tool_result history)
+    amsgs = [{"role": "user", "content": "read b.txt"},
+             {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01", "name": "read_file", "input": {"path": "b.txt"}}]},
+             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01", "content": "hello from b.txt"}]}]
+    prevP, turns = None, 0
+    for turn in range(3):
+        code, h, j = jreq(S.port, "POST", "/v1/messages",
+                          {"messages": amsgs, "tools": [READ_A], "max_tokens": 8, "temperature": 0, "thinking": {"type": "adaptive"}})
+        if not CHECK(code == 200, f"anthropic tool turn {turn} ({code} {j})"):
+            return
+        ev = request_event(S, h["x-request-id"])
+        u = j["usage"]
+        if prevP is not None:
+            CHECK(ev and ev["path"] == "a" and ev["api"] == "anthropic.messages", f"anthropic tool turn {turn}: path a ({ev})")
+            CHECK(u["cache_read_input_tokens"] >= prevP - 1, f"anthropic tool turn {turn}: cache_read {u['cache_read_input_tokens']} >= {prevP - 1}")
+            turns += 1
+        if not j["content"]:
+            print("    (anthropic tool chain stopped: empty synthetic reply)")
+            break
+        prevP = u["input_tokens"] + u["cache_read_input_tokens"] + u["output_tokens"]
+        amsgs = amsgs + [{"role": "assistant", "content": j["content"]}]
+        uses = [b for b in j["content"] if b["type"] == "tool_use"]
+        if uses:
+            amsgs.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": b["id"], "content": "ok"} for b in uses]})
+        else:
+            amsgs.append({"role": "user", "content": f"and file {turn}?"})
+    CHECK(turns >= 1, f"at least one Anthropic tool turn checked for path a ({turns})")
+
+
 def t_auth():
     S = Server("auth", env={"NEMO_API_KEY": "sk-test-1"})
     try:
@@ -410,6 +686,16 @@ def t_auth():
         CHECK(code == 200, "x-api-key -> 200")
         code, _, _ = jreq(S.port, "GET", "/health")
         CHECK(code == 200, "/health needs no key")
+        # Anthropic API: x-api-key (the Anthropic SDK default) or Bearer (ANTHROPIC_AUTH_TOKEN)
+        code, h, j = jreq(S.port, "POST", "/v1/messages", msg_body(max_tokens=2))
+        CHECK(anth_error(j, h, "authentication_error", 401, code), f"/v1/messages without a key -> 401 Anthropic shape ({code} {j})")
+        code, _, _ = jreq(S.port, "POST", "/v1/messages", msg_body(max_tokens=2), headers={"x-api-key": "sk-test-1", **ANTH})
+        CHECK(code == 200, "/v1/messages with x-api-key -> 200")
+        code, _, _ = jreq(S.port, "POST", "/v1/messages", msg_body(max_tokens=2), headers={"authorization": "Bearer sk-test-1"})
+        CHECK(code == 200, "/v1/messages with Bearer -> 200")
+        code, _, _ = jreq(S.port, "POST", "/v1/messages/count_tokens", {"messages": [{"role": "user", "content": "x"}]},
+                          headers={"x-api-key": "sk-wrong"})
+        CHECK(code == 401, "count_tokens with a wrong key -> 401")
         code, _, st = admin(S.port, "GET", "/admin/status")
         CHECK(code == 200 and "sk-test-1" not in json.dumps(st), "the key never appears in /admin/status")
         code, _, cfg = admin(S.port, "GET", "/admin/config")
@@ -605,6 +891,11 @@ def t_lifecycle():
         code, h, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body())
         CHECK(code == 429 and j["error"]["code"] == "rate_limit_exceeded" and h.get("retry-after") == "5",
               f"queue full -> 429 rate_limit_exceeded ({code} {j})")
+        code, h, j = jreq(S.port, "POST", "/v1/messages", msg_body())
+        CHECK(anth_error(j, h, "overloaded_error", 529, code) and h.get("x-should-retry") == "true"
+              and 0 < int(h.get("retry-after", "0")) <= 60, f"queue full -> 529 overloaded_error on /v1/messages ({code} {j} {h})")
+        code, _, ct = jreq(S.port, "POST", "/v1/messages/count_tokens", {"messages": [{"role": "user", "content": "x"}]})
+        CHECK(code == 200 and ct["input_tokens"] > 0, "count_tokens is not queued (answers while busy / queue full)")
         admin(S.port, "PUT", "/admin/config", {"network": {"queue_depth": 4}})
         # a queued streaming request gets its headers + keep-alive comments immediately
         b = Streamer(S.port, {"messages": [{"role": "user", "content": "queued"}], "temperature": 0, "max_tokens": 3,
@@ -650,6 +941,9 @@ def t_lifecycle():
               f"unloaded -> 503 model_not_loaded ({code})")
         code, _, j = jreq(S.port, "GET", "/v1/models")
         CHECK(code == 200, "/v1/models while unloaded")
+        code, h, j = jreq(S.port, "POST", "/v1/messages", msg_body())
+        CHECK(anth_error(j, h, "api_error", 503, code) and h.get("x-should-retry") == "true" and h.get("retry-after") == "5",
+              f"unloaded -> 503 on /v1/messages, Anthropic shape + retry headers ({code} {j})")
         code, _, r = admin(S.port, "POST", "/admin/unload")
         CHECK(code == 200, "unload when unloaded -> 200")
         code, _, r = admin(S.port, "POST", "/admin/load")
@@ -728,6 +1022,12 @@ def t_lazy_and_cli():
         CHECK(st["reason"] == "startup" and not st["model"]["loaded"], f"lazy: unloaded at startup ({st['reason']})")
         code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body())
         CHECK(code == 503, "lazy: 503 before load")
+        code, _, ct = jreq(S.port, "POST", "/v1/messages/count_tokens",
+                           {"model": "claude-sonnet-4-5", "tools": [READ_A], "messages": [{"role": "user", "content": "hello"}]})
+        CHECK(code == 200 and ct["input_tokens"] > 0, f"count_tokens while unloaded ({code} {ct})")
+        time.sleep(0.2)
+        code, _, st = admin(S.port, "GET", "/admin/status")
+        CHECK(st["state"] == "unloaded" and not st["model"]["loaded"], f"count_tokens never triggers a load ({st['state']})")
         code, _, _ = admin(S.port, "POST", "/admin/load")
         S.wait_state("ready")
         code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body())
@@ -748,7 +1048,8 @@ def t_lazy_and_cli():
     last = json.loads(p.stdout.strip().splitlines()[-1])
     CHECK(p.returncode == 2 and last["status"] == "usage_error" and last["exit_code"] == 2, f"bad --port -> exit 2 ({p.returncode})")
     p = subprocess.run([ARGS.nemo, "serve", "--help"], capture_output=True, text=True, env=env_base(), timeout=60)
-    CHECK(p.returncode == 0 and "--reasoning-history" in p.stdout and "--port" in p.stdout, "serve --help")
+    CHECK(p.returncode == 0 and "--reasoning-history" in p.stdout and "--port" in p.stdout and "/v1/messages" in p.stdout
+          and "count_tokens" in p.stdout and "tool_choice" in p.stdout, "serve --help (incl. the Anthropic API + tools)")
     p = subprocess.run([ARGS.nemo, "serve", "--weights-dir", ARGS.model, "--host", "0.0.0.0"], capture_output=True, text=True,
                        env=env_base(), timeout=60)
     CHECK(p.returncode == 2 and "API key" in p.stderr, f"LAN bind without an API key -> exit 2 ({p.returncode})")
@@ -813,7 +1114,7 @@ def main():
     os.makedirs(ARGS.scratch, exist_ok=True)
     t0 = time.time()
     S = Server("main")
-    shared = [t_basic, t_chat, t_stream, t_parity, t_errors, t_stop, t_reuse, t_admin, t_http_raw]
+    shared = [t_basic, t_chat, t_stream, t_parity, t_errors, t_stop, t_reuse, t_messages, t_tools, t_admin, t_http_raw]
     alone = [t_auth, t_guards, t_lifecycle, t_lazy_and_cli, t_port_in_use, t_sigterm]
     failed_tests = 0
     try:

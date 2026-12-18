@@ -10,15 +10,24 @@
 //                               (json_schema -> template json_schema, json_object -> {"type": "object"};
 //                               prompt-level only, NOT enforced), n (> 1 -> 400),
 //                               return_token_ids (extension, vLLM-style: prompt_token_ids + token_ids).
-//                               P1: non-empty tools / functions, assistant tool_calls and tool messages
-//                               -> 400 tools_not_supported; image / audio / file parts -> 400
-//                               unsupported_content. Empty assistant messages are dropped; a trailing
-//                               assistant message is a prefix (continue_final_message).
+//                               tools (P2): [{type: function, function: {name, description, parameters,
+//                               strict}}] -> the Mistral tool list (pyjson.hpp; strict is not enforced and
+//                               listed as ignored); other tool types -> 400 unsupported_tool_type.
+//                               tool_choice: auto honoured, none drops the tools, required / a named
+//                               function / allowed_tools -> 400 tool_choice_not_supported (no constrained
+//                               decoding); without tools it is ignored (listed). Assistant tool_calls
+//                               ({id, function: {name, arguments}}) -> ToolCall with the arguments in
+//                               json.dumps form; tool messages (tool_call_id, text content) must follow an
+//                               assistant tool-call message or another tool message (else 400
+//                               invalid_tool_message). Legacy functions / function_call / role function
+//                               -> 400 tools_not_supported. Image / audio / file parts -> 400
+//                               unsupported_content. Empty assistant messages (no text, no calls) are
+//                               dropped; a trailing assistant message is a prefix (continue_final_message).
 //   POST /v1/completions        prompt (string | [string] | [ids] | [[ids]]: one prompt), same sampling /
 //                               stop / stream fields; echo, suffix, best_of > 1, n > 1 -> 400.
 // Accepted and ignored (listed in the x-nemo-ignored header): top_k, frequency_penalty,
 // presence_penalty, repetition_penalty, logit_bias, logprobs, top_logprobs, user, metadata, store,
-// cache_control, service_tier, context_management, parallel_tool_calls, tool_choice (no tools); with
+// cache_control, service_tier, context_management, parallel_tool_calls, tool_choice (no tools), strict; with
 // gen.sampling_policy = force also the client's sampling fields, with reasoning.policy = force the
 // client's reasoning_effort. Other unknown fields are ignored silently.
 #pragma once
@@ -26,9 +35,12 @@
 #include <string>
 #include <vector>
 
+#include <functional>
+
 #include "core/chat_template.hpp"
 #include "core/sampler.hpp"
 #include "server/json.hpp"
+#include "server/textstream.hpp"
 
 namespace nemo {
 namespace server {
@@ -74,6 +86,8 @@ struct ChatPlan {
     std::vector<chat::Message> messages;
     std::string effort;             // low | high | max
     std::string json_schema;        // Python json.dumps form, "" if none
+    std::string tools_json;         // [AVAILABLE_TOOLS] payload, "" if none (no tools / tool_choice none)
+    int n_tools = 0;
     SamplingPlan s;
     std::vector<std::string> ignored;
 };
@@ -96,14 +110,35 @@ struct Usage {
 json::Value chat_usage_json(const Usage& u);
 json::Value completion_usage_json(const Usage& u);
 
+struct ToolCallOut {
+    std::string id, name, arguments;   // arguments: the model's raw text (a JSON string for OpenAI)
+};
+// Tool-call ids: OpenAI call_<9 alnum>, Anthropic toolu_<24 alnum>; unique within *used.
+std::string new_tool_id(const char* prefix, size_t n, std::vector<std::string>* used);
+// The tool calls of a finished turn (blocks of kind Tool) with fresh call_ ids.
+std::vector<ToolCallOut> openai_tool_calls(const std::vector<OutputStream::Block>& blocks);
+
 // Non-streaming chat completion. reasoning: added as message.reasoning_content when non-empty.
+// calls: message.tool_calls (content null when it is empty).
 json::Value chat_completion_json(const std::string& id, int64_t created, const std::string& model, const std::string& content,
-                                 const std::string& reasoning, const std::string& finish, const Usage& u);
+                                 const std::string& reasoning, const std::string& finish, const Usage& u,
+                                 const std::vector<ToolCallOut>& calls = {});
 // One streaming chunk: choices[0] = {index, delta, finish_reason (null when finish == "")}.
 json::Value chat_chunk_json(const std::string& id, int64_t created, const std::string& model, json::Value delta,
                             const std::string& finish);
 // The final usage chunk (stream_options.include_usage): choices [] + usage.
 json::Value chat_usage_chunk_json(const std::string& id, int64_t created, const std::string& model, const Usage& u);
+
+// SSE data frames for one delta of a chat stream: reasoning (per reasoning.expose: separate ->
+// reasoning_content, inline -> <think>..</think> in content, hidden -> dropped), content, then
+// tool calls: the first frame of call i carries {index, id, type, function: {name, arguments: ""}},
+// later frames {index, function: {arguments: fragment}}.
+struct ChatSseState {
+    bool in_think = false;               // inline exposure: inside <think>
+    std::vector<std::string> tool_ids;   // call ids so far (index = position)
+};
+std::string chat_delta_sse(const std::string& id, int64_t created, const std::string& model, const std::string& expose,
+                           const OutputStream::Delta& d, ChatSseState* st);
 json::Value text_completion_json(const std::string& id, int64_t created, const std::string& model, const std::string& text,
                                  const std::string& finish, const Usage& u);
 json::Value text_chunk_json(const std::string& id, int64_t created, const std::string& model, const std::string& text,
