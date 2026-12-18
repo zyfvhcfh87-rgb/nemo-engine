@@ -227,6 +227,59 @@ inline void fp8_wide_row(device const uint4* W, device const float* S, device co
 WIDE_KERNELS(1)
 WIDE_KERNELS(8)
 
+// ---- grouped wide matvecs (dense-wide round, REPORT-densewide.md) ----------------------
+// Several projections of the SAME X in one dispatch (GDP q/k/v/beta/decay/z, DSA q/k/v +
+// indexer k/weights, MoE router gate(s) + latent down). In a serial encoder every dispatch
+// pays ~3-5 us of launch, ramp-up and drain on the M5 Max -- more than the whole runtime
+// of the small gates and a quarter of a 3072 x 3072 int8 matvec -- while the wide kernels
+// themselves already stream at the load-only ceiling. Entry e owns grid.x threadgroups
+// [tg0, tg0 + ceil(rows / NSG)); each simdgroup runs the unchanged {i8,fp8,bf16}_wide_row
+// on its row, so every output is bitwise the single-matrix dispatch's.
+// W / scale / Y live in up to GROUP_SLOTS bound buffers (slot index + byte offset per entry).
+#define GROUP_MAX 8
+#define GROUP_SLOTS 6
+struct GroupEntry {
+    DenseParams p;   // rows, cols, n, s_rows, s_cols of this matrix
+    uint dt;         // 0 int8, 1 fp8 e4m3, 2 bf16
+    uint tg0;        // first threadgroup (grid.x) of this entry
+    uint slots;      // W slot | scale slot << 4 | Y slot << 8
+    ulong w, s, y;   // byte offsets of W / scale / Y in their slots
+};
+struct GroupParams { uint n_entries; uint pad0, pad1, pad2; GroupEntry e[GROUP_MAX]; };
+
+inline device uchar* group_slot(uint i, device uchar* b0, device uchar* b1, device uchar* b2, device uchar* b3,
+                                device uchar* b4, device uchar* b5) {
+    return i == 0 ? b0 : i == 1 ? b1 : i == 2 ? b2 : i == 3 ? b3 : i == 4 ? b4 : b5;
+}
+
+#define GROUP_KERNEL(TB)                                                                                            \
+    kernel void dense_group_wide_t##TB(device uchar* b0 [[buffer(0)]], device uchar* b1 [[buffer(1)]],              \
+                                       device uchar* b2 [[buffer(2)]], device uchar* b3 [[buffer(3)]],              \
+                                       device uchar* b4 [[buffer(4)]], device uchar* b5 [[buffer(5)]],              \
+                                       device const float4* X [[buffer(6)]], constant GroupParams& g [[buffer(7)]], \
+                                       uint2 tg [[threadgroup_position_in_grid]],                                   \
+                                       uint sg [[simdgroup_index_in_threadgroup]],                                  \
+                                       uint nsg [[simdgroups_per_threadgroup]],                                     \
+                                       uint lane [[thread_index_in_simdgroup]]) {                                   \
+        uint e = 0;                                                                                                 \
+        while (e + 1 < g.n_entries && tg.x >= g.e[e + 1].tg0) ++e;                                                  \
+        constant GroupEntry& E = g.e[e];                                                                            \
+        const uint row = (tg.x - E.tg0) * nsg + sg, t0 = tg.y * TB;                                                 \
+        if (row >= E.p.rows || t0 >= E.p.n) return;                                                                 \
+        device uchar* wb = group_slot(E.slots & 15u, b0, b1, b2, b3, b4, b5) + E.w;                                 \
+        device uchar* sb = group_slot((E.slots >> 4) & 15u, b0, b1, b2, b3, b4, b5) + E.s;                          \
+        device float* Y = reinterpret_cast<device float*>(group_slot((E.slots >> 8) & 15u, b0, b1, b2, b3, b4, b5) + E.y); \
+        device const float* S = reinterpret_cast<device const float*>(sb);                                          \
+        if (E.dt == 0u)                                                                                             \
+            i8_wide_row<TB>(reinterpret_cast<device const uint4*>(wb), S, X, Y, E.p, row, t0, lane);                \
+        else if (E.dt == 1u)                                                                                        \
+            fp8_wide_row<TB>(reinterpret_cast<device const uint4*>(wb), S, X, Y, E.p, row, t0, lane);               \
+        else                                                                                                        \
+            bf16_wide_row<TB>(reinterpret_cast<device const uint2*>(wb), X, Y, E.p, row, t0, lane);                 \
+    }
+GROUP_KERNEL(1)
+GROUP_KERNEL(8)
+
 struct ActParams { uint n; float c; };
 
 kernel void ffn_act(device float* h [[buffer(0)]], constant ActParams& p [[buffer(1)]],

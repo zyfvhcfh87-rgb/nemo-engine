@@ -100,6 +100,9 @@ public:
     BatchStats batch_stats() const override { return in_->batch_stats(); }
 
     void matmul(const ref::DenseW& W, const float* X, int n, float* Y) override;
+    // One "matmul_group" event: r = total rows, c = cols, k = weights, r0 = first weight's rows,
+    // wb = weight + scale bytes.
+    void matmul_group(const ref::DenseW* const* Ws, float* const* Ys, int k, const float* X, int n) override;
     void gdp_mixer(const ref::GdpDims& d, const ref::GdpParams& p, int n, const GdpProj& in, ref::GdpState st,
                    float* y) override;
     void dsa_kv_append(const ref::DsaDims& d, int n, const float* k, const float* v, uint8_t* k_rows, uint8_t* v_rows,
@@ -129,10 +132,12 @@ private:
         uint64_t seq, fwd;
         const char *phase, *kind, *name;
         int id, n, r, c;
+        int k = 0, r0 = -1;   // matmul_group only (+ weight / scale bytes read)
+        int64_t wb = -1;
     };
     // Run `op` on the inner backend and account it under `name` (n tokens / calls; r, c for matmul).
     template <class F>
-    void timed(const char* name, int n, F&& op, int r = -1, int c = -1);
+    void timed(const char* name, int n, F&& op, int r = -1, int c = -1, int k = 0, int r0 = -1, int64_t wb = -1);
     void drain();
     void emit(const Meta& m, double us, bool gpu);
     std::unique_ptr<Backend> in_;

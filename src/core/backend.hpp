@@ -40,6 +40,7 @@
 //   matmul         X [n, cols] -> Y [n, rows]; W per ref::DenseW (BF16 | F32 | FP8+scale |
 //                  I8+scale, the load-time int8 lm head); DenseW::wide selects the Metal
 //                  readout-class kernel (vectorized loads, several tokens per pass)
+//   matmul_group   k weights sharing X: Ys[i] [n, Ws[i].rows] (one dispatch on Metal)
 //   gdp_mixer      projected rows q [n, H*DK], k [n, H*NH*DK], v [n, H*NH*DV] (native h n d),
 //                  b [n, H*NH], a [n, H], z [n, H*DV] -> y [n, H*DV] (pre-wo); advances st
 //   dsa_kv_append  k, v [n, HD] -> n plane rows at k_rows / v_rows (kvcache.hpp contract)
@@ -155,6 +156,15 @@ public:
     virtual int expert_batch() const { return 1; }
 
     virtual void matmul(const ref::DenseW& W, const float* X, int n, float* Y) = 0;
+    // k projections of ONE input (dense-wide round): Ys[i][n, Ws[i].rows] = X Ws[i]^T, all
+    // Ws[i] with the same cols. Bitwise equal to matmul(*Ws[i], X, n, Ys[i]) for i = 0..k-1
+    // (outputs must not alias X or each other). Default: exactly that loop. Metal: one
+    // dispatch for the whole group when every weight takes the wide route (each output row
+    // computed by the same per-row code), else the loop -- each extra serial dispatch costs
+    // ~3-5 us of launch / ramp / drain on the M5 Max (REPORT-densewide.md).
+    virtual void matmul_group(const ref::DenseW* const* Ws, float* const* Ys, int k, const float* X, int n) {
+        for (int i = 0; i < k; ++i) matmul(*Ws[i], X, n, Ys[i]);
+    }
     virtual void gdp_mixer(const ref::GdpDims& d, const ref::GdpParams& p, int n, const GdpProj& in,
                            ref::GdpState st, float* y) = 0;
     virtual void dsa_kv_append(const ref::DsaDims& d, int n, const float* k, const float* v, uint8_t* k_rows,

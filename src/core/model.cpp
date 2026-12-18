@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <numeric>
 #include <map>
 #include <mutex>
@@ -1253,6 +1254,33 @@ void mm(Backend& be, const TRef& W, const float* X, int n, float* Y) {
     if (W.check) W.check->observe(be, W, X, n, Y);
 }
 
+// Several projections of the SAME input X (dense-wide round): Backend::matmul_group, one
+// dispatch on Metal, bitwise the mm() sequence in list order. Null TRefs are skipped.
+struct MmOut { const TRef* w; float* y; };
+void mm_group(Backend& be, std::initializer_list<MmOut> outs, const float* X, int n) {
+    constexpr int kMax = 8;
+    ref::DenseW dw[kMax];
+    const ref::DenseW* ws[kMax];
+    float* ys[kMax];
+    const MmOut* os[kMax];
+    int k = 0;
+    for (const MmOut& o : outs) {
+        if (!o.w || !*o.w) continue;
+        if (k == kMax) throw std::logic_error("mm_group: too many projections");
+        dw[k] = o.w->dense();
+        ws[k] = &dw[k];
+        ys[k] = o.y;
+        os[k] = &o;
+        ++k;
+    }
+    if (k == 1)
+        be.matmul(*ws[0], X, n, ys[0]);
+    else if (k > 1)
+        be.matmul_group(ws, ys, k, X, n);
+    for (int i = 0; i < k; ++i)
+        if (os[i]->w->check) os[i]->w->check->observe(be, *os[i]->w, X, n, os[i]->y);
+}
+
 // RAII wall timer into OpProfile and/or the ForwardObserver (no-op when both are off).
 // On a deferred backend this is the HOST time to issue the layer (plus any wait inside it),
 // not GPU time -- device time per op comes from the backend's op timing (kernel events).
@@ -1330,19 +1358,20 @@ void dsa_mixer(Backend& be, DsaBufs& B, const DsaW& w, const ref::DsaDims& d, fl
                int kv_layer, IndexerCache* ic, int ic_layer, int slot, int64_t p0, int n, const float* x_in, int D,
                float* out) {
     const size_t rb = kv.row_bytes();
-    mm(be, w.wq, x_in, n, B.q);
-    mm(be, w.wk, x_in, n, B.k);
-    mm(be, w.wv, x_in, n, B.v);
+    // q / k / v and the indexer's k / head-weight projections all read x_in: one group
+    // (weights_proj reads the block input, not q_input_norm (S6); its output is used only by
+    // the top-k below, so issuing it first changes nothing).
+    mm_group(be, {{&w.wq, B.q}, {&w.wk, B.k}, {&w.wv, B.v}, {w.has_indexer ? &w.iwk : nullptr, B.kraw},
+                  {w.has_indexer ? &w.iwp : nullptr, B.wi}},
+             x_in, n);
     KVSpan span = kv.reserve(kv_layer, slot, n);
     be.dsa_kv_append(d, n, B.k, B.v, span.k, span.v, rb, 448.f * kv_floor);
     if (w.has_indexer) {
         if (!ic) throw std::logic_error("dsa_mixer: indexer block without an indexer cache");
-        mm(be, w.iwk, x_in, n, B.kraw);
         IndexerSpan is = ic->reserve(ic_layer, slot, n);
         be.dsa_indexer_k_append(d, n, B.kraw, w.ik_norm_w.data(), w.ik_norm_b.data(), ln_eps, is.key, is.scale);
         be.layer_norm(n, D, x_in, w.iq_norm_w.data(), w.iq_norm_b.data(), ln_eps, B.qn);
         mm(be, w.iwq_b, B.qn, n, B.qi);
-        mm(be, w.iwp, x_in, n, B.wi);   // weights_proj reads the block input, not q_input_norm (S6)
         const IndexerView iv = ic->view(ic_layer, slot, {0, p0 + n});
         be.dsa_indexer_topk(d, n, p0, B.qi, B.wi, iv.key, iv.scale, B.idx);   // all n x topk written (-1 padded)
         B.idx_n = n;
@@ -1400,10 +1429,11 @@ const NemoModel::MoeW* NemoModel::next_moe(int block_index, int skip) const {
 uint64_t NemoModel::moe_issue(const MoeW& w, const MoeW* next, const MoeW* next2, int n, const float* sc, MoeBufs& b) {
     // The BF16 gate through matmul: on CPU ref::matvec == router::router_logits (same f32
     // multiply-add sequence), so the CPU golden is unchanged.
-    mm(*be_, w.gate, sc, n, b.rl);
-    if (next) mm(*be_, next->gate, sc, n, b.pl);     // lookahead: N+1's router on N's shortcut input
-    if (next2) mm(*be_, next2->gate, sc, n, b.pl2);  // depth 2: N+2's router on the same input
-    mm(*be_, w.down, sc, n, b.lat);
+    // One group on the shortcut input: this router, the lookahead routers (N+1's on N's
+    // shortcut input; depth 2: N+2's too) and the latent down projection.
+    mm_group(*be_, {{&w.gate, b.rl}, {next ? &next->gate : nullptr, b.pl}, {next2 ? &next2->gate : nullptr, b.pl2},
+                    {&w.down, b.lat}},
+             sc, n);
     return be_->submit();
 }
 
@@ -1714,12 +1744,10 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
                     pj = GdpProj{cq, ck, cv, cb, ca, cz};
                     cap_.blocks.push_back({bi, pj});
                 }
-                mm(*be_, w.gdp.wq, x_in, n, const_cast<float*>(pj.q));
-                mm(*be_, w.gdp.wk, x_in, n, const_cast<float*>(pj.k));
-                mm(*be_, w.gdp.wv, x_in, n, const_cast<float*>(pj.v));
-                mm(*be_, w.gdp.w_beta, x_in, n, const_cast<float*>(pj.b));
-                mm(*be_, w.gdp.w_decay, x_in, n, const_cast<float*>(pj.a));
-                mm(*be_, w.gdp.wo_gate, x_in, n, const_cast<float*>(pj.z));
+                mm_group(*be_, {{&w.gdp.wq, const_cast<float*>(pj.q)}, {&w.gdp.wk, const_cast<float*>(pj.k)},
+                                 {&w.gdp.wv, const_cast<float*>(pj.v)}, {&w.gdp.w_beta, const_cast<float*>(pj.b)},
+                                 {&w.gdp.w_decay, const_cast<float*>(pj.a)}, {&w.gdp.wo_gate, const_cast<float*>(pj.z)}},
+                         x_in, n);
                 const ref::GdpState st{gdp_->S(slot, b.gdp_slot), gdp_->conv_q(slot, b.gdp_slot), gdp_->conv_k(slot, b.gdp_slot),
                                        gdp_->conv_v(slot, b.gdp_slot)};
                 be_->gdp_mixer(g, w.gdp.gp, n, pj, st, gy);

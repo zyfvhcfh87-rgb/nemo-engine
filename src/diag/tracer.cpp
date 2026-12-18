@@ -93,13 +93,14 @@ void TimedBackend::emit(const Meta& m, double us, bool gpu) {
     j.u64("fwd", m.fwd).str("phase", m.phase).i64("id", m.id).str("kind", m.kind).str("name", m.name).i64("n", m.n)
         .i64("us", rnd(us)).str("clock", gpu ? "gpu" : "host");
     if (m.r >= 0) j.i64("r", m.r).i64("c", m.c);
+    if (m.k > 0) j.i64("k", m.k).i64("r0", m.r0).i64("wb", m.wb);
     log_.emit(Level::Debug, "kernel", j);
 }
 
 template <class F>
-void TimedBackend::timed(const char* name, int n, F&& op, int r, int c) {
+void TimedBackend::timed(const char* name, int n, F&& op, int r, int c, int k, int r0, int64_t wb) {
     if (!on_) return op();
-    const Meta m{0, tr_.fwd(), tr_.phase(), tr_.cur_kind(), name, tr_.cur_layer(), n, r, c};
+    const Meta m{0, tr_.fwd(), tr_.phase(), tr_.cur_kind(), name, tr_.cur_layer(), n, r, c, k, r0, wb};
     if (!dev_) {
         const Clock::time_point t0 = Clock::now();
         op();
@@ -135,6 +136,20 @@ void TimedBackend::matmul(const ref::DenseW& W, const float* X, int n, float* Y)
     const char* nm = W.dt == ref::WDType::BF16 ? "matmul_bf16" : W.dt == ref::WDType::F32 ? "matmul_f32"
                    : W.dt == ref::WDType::I8 ? "matmul_i8" : "matmul_fp8";
     timed(nm, n, [&] { in_->matmul(W, X, n, Y); }, W.rows, W.cols);
+}
+
+void TimedBackend::matmul_group(const ref::DenseW* const* Ws, float* const* Ys, int k, const float* X, int n) {
+    int rows = 0;
+    int64_t wb = 0;
+    for (int i = 0; i < k; ++i) {
+        const ref::DenseW& W = *Ws[i];
+        const int64_t es = W.dt == ref::WDType::BF16 ? 2 : W.dt == ref::WDType::F32 ? 4 : 1;
+        const bool scaled = W.dt == ref::WDType::I8 || W.dt == ref::WDType::F8E4M3;
+        rows += W.rows;
+        wb += int64_t(W.rows) * W.cols * es + (scaled ? int64_t(W.s_rows) * W.s_cols * 4 : 0);
+    }
+    timed("matmul_group", n, [&] { in_->matmul_group(Ws, Ys, k, X, n); }, rows, k > 0 ? Ws[0]->cols : 0, k,
+          k > 0 ? Ws[0]->rows : -1, wb);
 }
 
 void TimedBackend::gdp_mixer(const ref::GdpDims& d, const ref::GdpParams& p, int n, const GdpProj& in,

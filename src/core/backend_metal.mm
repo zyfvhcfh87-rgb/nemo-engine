@@ -79,6 +79,10 @@ struct MatvecCall { uint64_t w, s, x, y; };
 struct GroupedMatvecParams { uint32_t N, K, n_tiles; };
 struct GroupTile { uint64_t w, s; uint32_t c0, n; };   // == mxfp4_kernels.metal GroupTile (24 B)
 struct CallXY { uint64_t x, y; };
+constexpr uint32_t kGroupMax = 8, kGroupSlots = 6;     // == backend_kernels.metal GROUP_MAX / GROUP_SLOTS
+struct GroupEntry { DenseParams p; uint32_t dt, tg0, slots; uint64_t w, s, y; };
+struct GroupParams { uint32_t n_entries, pad0, pad1, pad2; GroupEntry e[kGroupMax]; };
+static_assert(sizeof(GroupEntry) == 56 && sizeof(GroupParams) == 464, "GroupParams must match backend_kernels.metal");
 constexpr uint32_t kGroupTile = 8;                     // == MXFP4_GROUP_TILE
 constexpr uint32_t kBatchRows = 2;                     // == MXFP4_BATCH_ROWS (wide batched kernel rows/simdgroup)
 constexpr uint32_t kDenseTile = 8;                     // == backend_kernels.metal DENSE_TILE
@@ -133,7 +137,7 @@ public:
                   "dense_matvec_fp8_wide_t1", "dense_matvec_fp8_wide_t8", "ffn_act", "dense_matmul_bf16_t",
                   "dense_matmul_f32_t", "dense_matmul_fp8_t", "dense_matmul_i8_t", "dense_matmul_bf16_sw1r1",
                   "dense_matmul_bf16_sw2r1", "dense_matmul_bf16_sw4r1", "dense_matmul_fp8_sw1r2", "dense_matmul_fp8_sw2r2",
-                  "dense_matmul_fp8_sw4r2"});
+                  "dense_matmul_fp8_sw4r2", "dense_group_wide_t1", "dense_group_wide_t8"});
             load(root + "/kernels/backend/glue_kernels.metal",
                  {"wide_read_norm", "wide_write", "rmsnorm_rows", "layer_norm_rows", "vec_add", "moe_combine", "vec_copy16"});
             if ([dev_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
@@ -295,10 +299,7 @@ public:
         // kDenseTile tokens; bitwise the per-token kernel. n == 1 (decode): the per-token kernel.
         // The wide kernels' TB = 8 pass is bitwise their TB = 1 pass (test_metal_equiv), so
         // chunked prefill == token-by-token holds on every route.
-        const bool al16 = w.off % 16 == 0 && x.off % 16 == 0;
-        const bool wide = (i8 && al16) ||
-                          (W.wide && f8 && W.cols % 16 == 0 && (W.cols / W.s_cols) % 16 == 0 && al16) ||
-                          (W.wide && W.dt == ref::WDType::BF16 && W.cols % 4 == 0 && w.off % 8 == 0 && x.off % 16 == 0);
+        const bool wide = wide_kind(W, w.off, x.off) >= 0;
         const char* k = nullptr;
         uint32_t NSG = 4, gy = 0, TB = 1;
         if (wide) {
@@ -337,6 +338,100 @@ public:
         }
         c.run([&](id<MTLComputeCommandEncoder> e) {
             dispatch(e, k, {w, sc, x, y}, &p, sizeof p, MTLSizeMake((p.rows + NSG - 1) / NSG, gy, 1), MTLSizeMake(32 * NSG, 1, 1));
+        });
+    }
+
+    // matmul()'s wide route for W read at byte offset `woff` with X at `xoff`: the grouped
+    // kernel's dtype index (0 int8, 1 fp8, 2 bf16), or -1 when matmul() takes another kernel.
+    static int wide_kind(const ref::DenseW& W, NSUInteger woff, NSUInteger xoff) {
+        const bool al16 = woff % 16 == 0 && xoff % 16 == 0;
+        if (W.dt == ref::WDType::I8) return al16 ? 0 : -1;
+        if (W.dt == ref::WDType::F8E4M3)
+            return W.wide && W.cols % 16 == 0 && (W.cols / W.s_cols) % 16 == 0 && al16 ? 1 : -1;
+        if (W.dt == ref::WDType::BF16) return W.wide && W.cols % 4 == 0 && woff % 8 == 0 && xoff % 16 == 0 ? 2 : -1;
+        return -1;
+    }
+    // Byte offset a pointer will be bound at: its registered region's, else 0 (staged:
+    // scratch offsets are 256-aligned, so alignment checks on 0 are exact).
+    NSUInteger bound_off(const void* p, size_t bytes, bool input) const {
+        Arg a{nil, 0};
+        if (resolve_in(regions_, p, bytes, a) || (input && resolve_in(consts_, p, bytes, a))) return a.off;
+        return 0;
+    }
+
+    // Dense-wide round: the whole group in ONE dispatch (dense_group_wide_t{1,8}) when every
+    // weight takes matmul()'s wide route with this X (same kernels per row: bitwise the
+    // per-matrix dispatches); anything else -- or more than kGroupMax weights -- falls back
+    // to one matmul() per weight. W / scale / Y buffers are bound in up to kGroupSlots slots;
+    // more distinct buffers than that: the same wide kernels, one dispatch per weight.
+    void matmul_group(const ref::DenseW* const* Ws, float* const* Ys, int k, const float* X, int n) override {
+        if (k <= 1 || n <= 0 || k > int(kGroupMax) || !X) return Backend::matmul_group(Ws, Ys, k, X, n);
+        const int cols = Ws[0]->cols;
+        const NSUInteger xoff = bound_off(X, size_t(n) * size_t(cols) * 4, true);
+        for (int i = 0; i < k; ++i) {
+            const ref::DenseW& W = *Ws[i];
+            const bool scaled = W.dt == ref::WDType::I8 || W.dt == ref::WDType::F8E4M3;
+            if (W.cols != cols || !W.p || !Ys[i] || W.rows <= 0 ||
+                (scaled && (!W.scale || W.s_rows <= 0 || W.s_cols <= 0 || W.rows % W.s_rows || W.cols % W.s_cols)) ||
+                (W.dt == ref::WDType::I8 && (W.cols % 16 || (W.cols / W.s_cols) % 16)))
+                return Backend::matmul_group(Ws, Ys, k, X, n);
+            const size_t es = W.dt == ref::WDType::BF16 ? 2 : 1;
+            if (wide_kind(W, bound_off(W.p, size_t(W.rows) * size_t(W.cols) * es, true), xoff) < 0)
+                return Backend::matmul_group(Ws, Ys, k, X, n);
+        }
+        ++seq_;
+        Call c(*this);
+        const Arg x = c.in(X, size_t(n) * size_t(cols) * 4);
+        constexpr uint32_t NSG = 8;   // == matmul()'s wide grid
+        const uint32_t TB = n > 1 ? 8 : 1;
+        GroupParams gp{};
+        gp.n_entries = uint32_t(k);
+        struct One { Arg w, sc, y; DenseParams p; int kind; };
+        std::vector<One> ones;
+        std::vector<id<MTLBuffer>> slots;
+        auto slot_of = [&](id<MTLBuffer> b) {
+            for (size_t j = 0; j < slots.size(); ++j)
+                if (slots[j] == b) return uint32_t(j);
+            slots.push_back(b);
+            return uint32_t(slots.size() - 1);
+        };
+        uint32_t tg = 0;
+        for (int i = 0; i < k; ++i) {
+            const ref::DenseW& W = *Ws[i];
+            const bool scaled = W.dt == ref::WDType::I8 || W.dt == ref::WDType::F8E4M3;
+            const size_t es = W.dt == ref::WDType::BF16 ? 2 : 1;
+            One o;
+            o.w = c.in(W.p, size_t(W.rows) * size_t(W.cols) * es);
+            o.sc = scaled ? c.in(W.scale, size_t(W.s_rows) * size_t(W.s_cols) * 4) : x;
+            o.y = c.out(Ys[i], size_t(n) * size_t(W.rows) * 4);
+            o.p = DenseParams{u32(W.rows), u32(W.cols), u32(n), u32(scaled ? W.s_rows : 0), u32(scaled ? W.s_cols : 0)};
+            o.kind = wide_kind(W, o.w.off, x.off);
+            if (o.kind < 0) fail("matmul_group: wide route changed after binding");
+            GroupEntry& e = gp.e[i];
+            e.p = o.p;
+            e.dt = uint32_t(o.kind);
+            e.tg0 = tg;
+            tg += (o.p.rows + NSG - 1) / NSG;
+            e.slots = slot_of(o.w.buf) | slot_of(scaled ? o.sc.buf : o.w.buf) << 4 | slot_of(o.y.buf) << 8;   // bf16: no scale
+            e.w = o.w.off;
+            e.s = scaled ? o.sc.off : o.w.off;
+            e.y = o.y.off;
+            ones.push_back(o);
+        }
+        const uint32_t gy = (uint32_t(n) + TB - 1) / TB;
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            if (slots.size() <= kGroupSlots) {
+                Arg b[kGroupSlots];
+                for (size_t j = 0; j < kGroupSlots; ++j) b[j] = Arg{slots[j < slots.size() ? j : 0], 0};
+                dispatch(e, TB == 1 ? "dense_group_wide_t1" : "dense_group_wide_t8", {b[0], b[1], b[2], b[3], b[4], b[5], x},
+                         &gp, sizeof gp, MTLSizeMake(tg, gy, 1), MTLSizeMake(32 * NSG, 1, 1));
+                return;
+            }
+            static const char* const kT1[] = {"dense_matvec_i8_wide_t1", "dense_matvec_fp8_wide_t1", "dense_matvec_bf16_wide_t1"};
+            static const char* const kT8[] = {"dense_matvec_i8_wide_t8", "dense_matvec_fp8_wide_t8", "dense_matvec_bf16_wide_t8"};
+            for (const One& o : ones)
+                dispatch(e, (TB == 1 ? kT1 : kT8)[o.kind], {o.w, o.sc, x, o.y}, &o.p, sizeof o.p,
+                         MTLSizeMake((o.p.rows + NSG - 1) / NSG, gy, 1), MTLSizeMake(32 * NSG, 1, 1));
         });
     }
 
