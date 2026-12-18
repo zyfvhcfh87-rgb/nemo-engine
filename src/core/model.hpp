@@ -437,6 +437,61 @@ private:
     std::unique_ptr<Backend> be_;
 };
 
+// The target side of a speculative step, shared by every drafter (MtpSession, LookupSession).
+// Protocol (seq = committed tokens, last not forwarded; pos(slot) == seq.size()-1):
+//   verify(seq, d): n == 0 -> one plain forward of seq.back() (no snapshot, nothing to roll back);
+//                   n >= 1 -> GDP snapshot (backend copy) + forward_verify [seq[L-1], d_1..d_n]
+//                   (keeps every GDP layer's projections) -> p_1..p_{n+1} (processed, SamplerParams).
+//   commit(r):      k accepted. k < n: rollback_verify(k+1) (restore the snapshot, replay only the GDP
+//                   recurrences over the k+1 kept inputs, truncate KV/indexer); else truncate (no-op).
+// hidden(): the verify forward's (n+1) * dim post-norm hiddens (MTP's commit_draft reads them).
+class SpecTarget {
+public:
+    SpecTarget(NemoModel& m, int slot, SamplerParams sp) : m_(m), slot_(slot), sp_(sp) {}
+    void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out);
+    void commit(const VerifyResult& r);
+    int64_t L() const { return L_; }                      // committed length at the last verify
+    const std::vector<float>& hidden() const { return hidden_; }
+    uint64_t rollbacks() const { return rollbacks_; }     // partial-accept GDP replays
+
+private:
+    NemoModel& m_;
+    int slot_;
+    SamplerParams sp_;
+    int64_t L_ = 0;
+    int n_drafted_ = 0;
+    uint64_t rollbacks_ = 0;
+    std::vector<int32_t> in_;
+    std::vector<float> lg_, hidden_;
+    std::vector<std::vector<float>> p_;
+    std::vector<double> scratch_;
+};
+
+// Prompt-lookup speculation over a NemoModel slot (no draft model): propose() copies the
+// continuation of the most recent earlier occurrence of seq's longest suffix n-gram
+// (lookup_draft), with one-hot q; target side = SpecTarget. A miss proposes 0 drafts and the
+// step is one plain forward, so the mode costs nothing when the text does not repeat.
+class LookupSession final : public SpecSession {
+public:
+    LookupSession(NemoModel& m, int slot, SamplerParams sp, int max_ngram = 3, int min_ngram = 2);
+    // Resets the slot, prefills the prompt, samples the first new token with `first`.
+    std::vector<int32_t> start(const std::vector<int32_t>& prompt, Sampler& first);
+    void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) override;
+    void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) override {
+        t_.verify(seq, d, p_out);
+    }
+    void commit(const std::vector<int32_t>& /*seq_after*/, const VerifyResult& r) override { t_.commit(r); }
+    uint64_t reforwards() const { return t_.rollbacks(); }
+
+private:
+    NemoModel& m_;
+    int slot_;
+    int max_ngram_, min_ngram_;
+    SpecTarget t_;
+    std::vector<std::vector<float>> q_;              // one-hot draft distributions
+    int32_t q_hot_[kMaxDraft] = {};                  // the hot index of each q_ row (-1: all zero)
+};
+
 // Which hidden the MTP head feeds to its NEXT depth step (draft-hidden-state chaining).
 // CONFIRMED (REPORT-mtp.md; fork github.com/mistral/Mistral5-NemoChonk-Preview @16916ca8):
 //   PostNorm (default): h'_j = mtp_norm(x_j + ffn_j), the vector the shared lm head reads.
@@ -483,7 +538,7 @@ public:
     // Role-half rollback hooks (commit() == commit_target(); commit_draft()).
     void commit_target(const std::vector<int32_t>& seq_after, const VerifyResult& r) override;
     void commit_draft(const std::vector<int32_t>& seq_after, const VerifyResult& r) override;
-    uint64_t reforwards() const { return reforwards_; }   // partial-accept GDP re-advances
+    uint64_t reforwards() const { return t_.rollbacks(); }   // partial-accept GDP re-advances
     MtpChain chain() const { return chain_; }
 
     // Teacher-forced draft quality over the first <= max_rows tokens of `prompt` (diagnostic:
@@ -510,13 +565,8 @@ private:
     SamplerParams sp_;
     Rng rng_;
     MtpChain chain_;
-    int64_t L_ = 0;                                  // committed length at verify time
-    int n_drafted_ = 0;
-    uint64_t reforwards_ = 0;
-    std::vector<int32_t> drafts_;                    // [seq[L-1], d_1..d_n]
+    SpecTarget t_;                                   // verify / commit_target
     std::vector<std::vector<float>> q_;              // draft distributions
-    std::vector<std::vector<float>> p_;              // target distributions
-    std::vector<float> verify_hidden_;               // (n+1) * dim
 };
 
 }  // namespace nemo

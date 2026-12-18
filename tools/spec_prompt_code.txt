@@ -1,0 +1,82 @@
+import json
+import os
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+
+@dataclass
+class Config:
+    name: str
+    path: str
+    retries: int = 3
+    timeout: float = 30.0
+    tags: List[str] = field(default_factory=list)
+
+
+class ConfigStore:
+    """Loads, validates and saves Config objects as JSON files in one directory."""
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+        self.cache: Dict[str, Config] = {}
+
+    def _file(self, name: str) -> str:
+        return os.path.join(self.root, name + ".json")
+
+    def load(self, name: str) -> Optional[Config]:
+        if name in self.cache:
+            return self.cache[name]
+        path = self._file(name)
+        if not os.path.exists(path):
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        config = Config(
+            name=data["name"],
+            path=data["path"],
+            retries=data.get("retries", 3),
+            timeout=data.get("timeout", 30.0),
+            tags=data.get("tags", []),
+        )
+        self.cache[name] = config
+        return config
+
+    def save(self, config: Config) -> None:
+        path = self._file(config.name)
+        data = {
+            "name": config.name,
+            "path": config.path,
+            "retries": config.retries,
+            "timeout": config.timeout,
+            "tags": config.tags,
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        self.cache[config.name] = config
+
+    def delete(self, name: str) -> bool:
+        path = self._file(name)
+        if not os.path.exists(path):
+            return False
+        os.remove(path)
+        self.cache.pop(name, None)
+        return True
+
+    def validate(self, config: Config) -> List[str]:
+        errors = []
+        if not config.name:
+            errors.append("name must not be empty")
+        if not config.path:
+            errors.append("path must not be empty")
+        if config.retries < 0:
+            errors.append("retries must be >= 0")
+        if config.timeout <= 0:
+            errors.append("timeout must be > 0")
+        return errors
+
+    def copy(self, name: str, new_name: str) -> Optional[Config]:
+        config = self.load(name)
+        if config is None:
+            return None
+        clone = Config(
+            name=new_name,

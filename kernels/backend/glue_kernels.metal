@@ -182,6 +182,13 @@ kernel void layer_norm_rows(device const float* x [[buffer(0)]], device const fl
     }
 }
 
+struct CopyParams { uint count; };   // 16-byte units
+
+kernel void vec_copy16(device const uint4* src [[buffer(0)]], device uint4* dst [[buffer(1)]],
+                       constant CopyParams& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < p.count) dst[i] = src[i];
+}
+
 kernel void vec_add(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]], device float* out [[buffer(2)]],
                     constant AddParams& p [[buffer(3)]], uint i [[thread_position_in_grid]]) {
     if (i < p.count) out[i] = a[i] + b[i];

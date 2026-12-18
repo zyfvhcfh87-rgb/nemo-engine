@@ -191,6 +191,10 @@ void TimedBackend::add(size_t count, const float* a, const float* b, float* out)
     timed("add", int(count), [&] { in_->add(count, a, b, out); });
 }
 
+void TimedBackend::copy(void* dst, const void* src, size_t bytes) {
+    timed("copy", int(std::min<size_t>(bytes, size_t(INT32_MAX))), [&] { in_->copy(dst, src, bytes); });
+}
+
 void TimedBackend::moe_combine(int n, int L, int n_calls, const int32_t* tok, const float* wt, const float* ys, float* r) {
     timed("moe_combine", n, [&] { in_->moe_combine(n, L, n_calls, tok, wt, ys, r); });
 }

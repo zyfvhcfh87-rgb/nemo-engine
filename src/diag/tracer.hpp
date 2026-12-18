@@ -120,6 +120,9 @@ public:
     void ffn_act(size_t count, float clamp, float* h) override;
     void add(size_t count, const float* a, const float* b, float* out) override;
     void moe_combine(int n, int L, int n_calls, const int32_t* tok, const float* wt, const float* ys, float* r) override;
+    void copy(void* dst, const void* src, size_t bytes) override;
+    int sw_dense_min() const override { return in_->sw_dense_min(); }
+    void set_sw_dense_min(int n) override { in_->set_sw_dense_min(n); }
 
 private:
     struct Meta {

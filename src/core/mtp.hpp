@@ -46,21 +46,30 @@
 
 namespace nemo {
 
-constexpr int kMtpDepth = 3;
+constexpr int kMtpDepth = 3;                   // the MTP head's native depth (params mtp.depth)
+constexpr int kMaxDraft = 8;                   // any drafter (MTP <= kMtpDepth; prompt lookup <= kMaxDraft)
 
 struct DraftProposal {
-    int n = 0;                                 // 0..kMtpDepth
-    int32_t tokens[kMtpDepth] = {};
-    const float* q[kMtpDepth] = {};            // processed draft distributions [V]
+    int n = 0;                                 // 0..kMaxDraft (0: a plain step through the verifier)
+    int32_t tokens[kMaxDraft] = {};
+    const float* q[kMaxDraft] = {};            // processed draft distributions [V] (one-hot for lookup)
 };
 
 struct VerifyResult {
     int n_drafted = 0;
     int n_accepted = 0;                        // k: accepted prefix of the drafts
     int n_tokens = 0;                          // k + 1 emitted tokens
-    int32_t tokens[kMtpDepth + 1] = {};        // d_1..d_k, then correction/bonus
+    int32_t tokens[kMaxDraft + 1] = {};        // d_1..d_k, then correction/bonus
     bool all_accepted = false;                 // k == n (bonus token emitted)
 };
+
+// Prompt-lookup (n-gram) drafting (spec-decode round, REPORT-spec-decode.md): no model. Find
+// the most recent earlier occurrence of the longest suffix n-gram of seq (n from max_ngram
+// down to min_ngram) and propose the tokens that followed it, up to max_n (never past the end
+// of seq). Returns the draft length (0: no match). The draft is a deterministic proposal: its
+// q is one-hot, so speculative_verify accepts d_i with probability p_i(d_i) and on rejection
+// samples p_i with d_i removed -- exact target-only sampling (greedy: accept iff argmax).
+int lookup_draft(const std::vector<int32_t>& seq, int max_n, int max_ngram, int min_ngram, int32_t* out);
 
 // Core decision. p[0..d.n] are the n+1 target distributions, d.q[0..d.n) the drafts'.
 // `residual` is reusable scratch of V floats.
@@ -74,9 +83,10 @@ struct MtpStats {
     uint64_t emitted = 0;                      // sum (k + 1)
     uint64_t all_accept_steps = 0;             // steps with k == n and n > 0
     uint64_t zero_accept_steps = 0;            // steps with k == 0 and n > 0
-    uint64_t drafted_at[kMtpDepth] = {};       // drafts examined at depth i
-    uint64_t accepted_at[kMtpDepth] = {};      // accepted at depth i
-    uint64_t accept_len_hist[kMtpDepth + 1] = {};  // histogram of k
+    uint64_t drafted_at[kMaxDraft] = {};       // drafts examined at depth i
+    uint64_t accepted_at[kMaxDraft] = {};      // accepted at depth i
+    uint64_t accept_len_hist[kMaxDraft + 1] = {};  // histogram of k
+    uint64_t empty_steps = 0;                  // steps with no draft (n == 0: a plain step)
 
     void add(const VerifyResult& r);
     double acceptance_rate() const { return drafted ? double(accepted) / double(drafted) : 0.0; }
@@ -147,6 +157,7 @@ private:
 
 class MtpDecoder {
 public:
+    // depth: max drafts per step, 0..kMaxDraft (the session may propose fewer, even 0).
     MtpDecoder(SpecSession& session, int vocab, uint64_t seed, int depth = kMtpDepth);
     // Convenience: drive two independent halves through an owned ComposedSession.
     MtpDecoder(DraftProvider& draft, TargetVerifier& target, int vocab, uint64_t seed,

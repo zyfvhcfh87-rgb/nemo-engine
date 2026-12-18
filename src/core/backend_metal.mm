@@ -86,6 +86,7 @@ struct WriteParams { uint32_t S, D, n; float w[kMaxS]; float r[kMaxS]; };
 struct RowParams { uint32_t D; float eps; uint32_t has_w; };
 struct AddParams { uint32_t count; };
 struct CombineParams { uint32_t n, L, n_calls; };
+struct CopyParams { uint32_t count; };
 
 [[noreturn]] void fail(const std::string& m, NSError* e = nil) {
     throw std::runtime_error("metal backend: " + m + (e ? std::string(": ") + e.localizedDescription.UTF8String : ""));
@@ -126,9 +127,11 @@ public:
             load(root + "/kernels/backend/backend_kernels.metal",
                  {"dense_matvec_bf16", "dense_matvec_f32", "dense_matvec_fp8", "dense_matvec_bf16_wide_t1",
                   "dense_matvec_bf16_wide_t8", "dense_matvec_i8_wide_t1", "dense_matvec_i8_wide_t8", "ffn_act",
-                  "dense_matmul_bf16_t", "dense_matmul_f32_t", "dense_matmul_fp8_t"});
+                  "dense_matmul_bf16_t", "dense_matmul_f32_t", "dense_matmul_fp8_t", "dense_matmul_bf16_sw1r1",
+                  "dense_matmul_bf16_sw2r1", "dense_matmul_bf16_sw4r1", "dense_matmul_fp8_sw1r2", "dense_matmul_fp8_sw2r2",
+                  "dense_matmul_fp8_sw4r2"});
             load(root + "/kernels/backend/glue_kernels.metal",
-                 {"wide_read_norm", "wide_write", "rmsnorm_rows", "layer_norm_rows", "vec_add", "moe_combine"});
+                 {"wide_read_norm", "wide_write", "rmsnorm_rows", "layer_norm_rows", "vec_add", "moe_combine", "vec_copy16"});
             if ([dev_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
                 for (id<MTLCounterSet> cs in dev_.counterSets)
                     if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) ts_set_ = cs;
@@ -293,6 +296,25 @@ public:
             k = i8 ? (TB == 1 ? "dense_matvec_i8_wide_t1" : "dense_matvec_i8_wide_t8")
                    : (TB == 1 ? "dense_matvec_bf16_wide_t1" : "dense_matvec_bf16_wide_t8");
             gy = (p.n + TB - 1) / TB;
+        } else if (opt_.sw_dense_min > 0 && n >= opt_.sw_dense_min && n <= BackendOptions::kSwDenseMaxN &&
+                   (W.dt == ref::WDType::BF16 || W.dt == ref::WDType::F8E4M3) && W.cols % 4 == 0 &&
+                   w.off % (W.dt == ref::WDType::BF16 ? 8 : 4) == 0) {
+            // Shuffle-wide kernels (spec-decode round): bitwise the per-token kernel, cost ~flat
+            // in n up to TB = 4 (probe: tools/dense_sw_probe.mm). BF16 one row per simdgroup,
+            // FP8 two (more bytes in flight per lane; probe-best). n > 4: ceil(n / 4) passes.
+            TB = n == 1 ? 1 : n == 2 ? 2 : 4;
+            const bool bf = W.dt == ref::WDType::BF16;
+            static const char* const kBf[] = {"dense_matmul_bf16_sw1r1", "dense_matmul_bf16_sw2r1", "dense_matmul_bf16_sw4r1"};
+            static const char* const kF8[] = {"dense_matmul_fp8_sw1r2", "dense_matmul_fp8_sw2r2", "dense_matmul_fp8_sw4r2"};
+            const int ti = TB == 1 ? 0 : TB == 2 ? 1 : 2;
+            k = bf ? kBf[ti] : kF8[ti];
+            const uint32_t R = bf ? 1 : 2;
+            gy = (p.n + TB - 1) / TB;
+            c.run([&](id<MTLComputeCommandEncoder> e) {
+                dispatch(e, k, {w, sc, x, y}, &p, sizeof p, MTLSizeMake((p.rows + NSG * R - 1) / (NSG * R), gy, 1),
+                         MTLSizeMake(32 * NSG, 1, 1));
+            });
+            return;
         } else {
             const bool tiled = opt_.tile_dense && n > 1;
             k = W.dt == ref::WDType::BF16 ? (tiled ? "dense_matmul_bf16_t" : "dense_matvec_bf16")
@@ -605,6 +627,24 @@ public:
             dispatch(e, "moe_combine", {ta, wa, ya, o}, &p, sizeof p, MTLSizeMake((LL + 63) / 64, N, 1), MTLSizeMake(64, 1, 1));
         });
     }
+
+    void copy(void* dst, const void* src, size_t bytes) override {
+        ++seq_;
+        if (!bytes) return;
+        Call c(*this);
+        const Arg s = c.in(src, bytes), d = c.out(dst, bytes);
+        if (bytes % 16 || s.off % 16 || d.off % 16) {   // not the GDP-slot shape: exact host copy, in order
+            flush();
+            std::memcpy(dst, src, bytes);
+            return;
+        }
+        const CopyParams p{u32(int64_t(bytes / 16))};
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            dispatch(e, "vec_copy16", {s, d}, &p, sizeof p, MTLSizeMake((bytes / 16 + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
+        });
+    }
+    int sw_dense_min() const override { return opt_.sw_dense_min; }
+    void set_sw_dense_min(int n) override { opt_.sw_dense_min = std::max(0, n); }
 
 private:
     struct Region { uintptr_t base; size_t len; id<MTLBuffer> buf; NSUInteger off = 0; bool resident = false; };

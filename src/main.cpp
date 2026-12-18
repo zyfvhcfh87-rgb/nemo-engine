@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -87,6 +88,8 @@ struct Opts {
     bool demote_unused = false;
     bool io_nocache = false;
     bool expert_waves = true, grouped_experts = true, tile_dense = true;   // prefill expert-union batching (ablation switches)
+    std::string sw_dense = "multi";       // metal: shuffle-wide dense kernels (bitwise the per-token kernel; REPORT-spec-decode.md)
+                                          // multi = forwards of 2..8 tokens (speculative verify) | all = also n = 1 decode | off
     int warm_threads = 8;                 // dense.bin prefault threads at load (0 = off)
     bool resident_at_load = true;         // metal: make the registered regions resident at load
     std::string lm_head = "int8";         // int8 (quantized at load; default since the lm-head round, REPORT-lmhead.md:
@@ -101,6 +104,9 @@ struct Opts {
     bool mtp_probe = false;               // bench: teacher-forced MTP draft quality A/B (diagnostic)
     std::string prompt_file;              // bench: tokenize this text as the prompt (else synthetic ids)
     int mtp_depth = kMtpDepth;            // drafts per MTP step (1..3)
+    std::string spec;                     // off | mtp | lookup ("" = from --mtp: on/auto -> mtp). Default off.
+    int spec_depth = 0;                   // max drafts per step (0: mtp -> --mtp-depth; lookup -> 3)
+    int lookup_ngram = 3, lookup_min_ngram = 2;   // prompt lookup: longest / shortest suffix n-gram matched
     // chat
     int max_tokens = 512;
     std::string system, reasoning_effort = "high";
@@ -134,6 +140,8 @@ const char* kUsage =
     "  --expert-waves on|off      metal: fetch a chunk's expert union as arena-bounded IO waves (default on)\n"
     "  --grouped-experts on|off   metal: one weight read per expert for all its tokens (default on)\n"
     "  --tiled-dense on|off       metal: dense projections read each weight once per 8 tokens (default on)\n"
+    "  --sw-dense off|multi|all   metal: shuffle-wide bf16/fp8 projections, bitwise the per-token kernel, ~flat cost\n"
+    "                             for 1..4 tokens; multi = 2..8-token forwards (verify; default), all = also decode\n"
     "  --lm-head int8|bf16        lm-head readout weights (default int8: per-128-column scales, quantized\n"
     "                             at load, ~half the readout time, logits ~1e-2 rel-L2 off; bf16 = exact)\n"
     "  --lm-head-check            with --lm-head int8: also run the bf16 head each step; report logit\n"
@@ -141,6 +149,10 @@ const char* kUsage =
     "  --mtp auto|on|off          MTP self-speculative decode (default off; on natural text ~56% depth-1\n"
     "                             acceptance, still slower than off on this engine -- REPORT-mtp.md)\n"
     "  --mtp-depth N              drafts per MTP step, 1..3 (default 3)\n"
+    "  --spec off|mtp|lookup      speculative decode (default off; --mtp on|auto == --spec mtp). lookup: drafts\n"
+    "                             copied from the context (prompt-lookup n-grams, no draft model)\n"
+    "  --spec-depth N             max drafts per step (mtp 1..3, default --mtp-depth; lookup 1..8, default 3)\n"
+    "  --lookup-ngram N           lookup: longest suffix n-gram matched (default 3); --lookup-min-ngram (default 2)\n"
     "  --temp T --top-p P --min-p M --seed S   sampling (defaults 1.0 / 1.0 / 0.005 / 1234)\n"
     "  --kernels-dir DIR          source root holding kernels/*/*.metal (metal)\n"
     "  --tekken PATH              tokenizer (default <weights-dir>/tekken.json)\n"
@@ -212,12 +224,17 @@ void parse_args(int argc, char** argv, Opts& o) {
             else if (a == "--expert-waves") o.expert_waves = on_off(a, val());
             else if (a == "--grouped-experts") o.grouped_experts = on_off(a, val());
             else if (a == "--tiled-dense") o.tile_dense = on_off(a, val());
+            else if (a == "--sw-dense") o.sw_dense = val();
             else if (a == "--lm-head") o.lm_head = val();
             else if (a == "--lm-head-check") o.lm_head_check = true;
             else if (a == "--mtp") o.mtp = val();
             else if (a == "--mtp-probe") o.mtp_probe = true;
             else if (a == "--prompt-file") o.prompt_file = val();
             else if (a == "--mtp-depth") o.mtp_depth = int(to_i64(a, val()));
+            else if (a == "--spec") o.spec = val();
+            else if (a == "--spec-depth") o.spec_depth = int(to_i64(a, val()));
+            else if (a == "--lookup-ngram") o.lookup_ngram = int(to_i64(a, val()));
+            else if (a == "--lookup-min-ngram") o.lookup_min_ngram = int(to_i64(a, val()));
             else if (a == "--temp") o.temp = float(to_f64(a, val()));
             else if (a == "--top-p") o.top_p = float(to_f64(a, val()));
             else if (a == "--min-p") o.min_p = float(to_f64(a, val()));
@@ -248,7 +265,12 @@ void parse_args(int argc, char** argv, Opts& o) {
         throw UsageError("--kernel-events must be auto, on or off");
     if (o.mtp != "auto" && o.mtp != "on" && o.mtp != "off") throw UsageError("--mtp must be auto, on or off");
     if (o.mtp_depth < 1 || o.mtp_depth > kMtpDepth) throw UsageError("--mtp-depth must be 1..3");
+    if (!o.spec.empty() && o.spec != "off" && o.spec != "mtp" && o.spec != "lookup") throw UsageError("--spec must be off, mtp or lookup");
+    if (o.spec_depth < 0 || o.spec_depth > kMaxDraft) throw UsageError("--spec-depth must be 1..8");
+    if (o.spec == "mtp" && o.spec_depth > kMtpDepth) throw UsageError("--spec mtp: --spec-depth must be 1..3");
+    if (o.lookup_min_ngram < 1 || o.lookup_ngram < o.lookup_min_ngram) throw UsageError("--lookup-ngram must be >= --lookup-min-ngram >= 1");
     if (o.lm_head != "bf16" && o.lm_head != "int8") throw UsageError("--lm-head must be bf16 or int8");
+    if (o.sw_dense != "off" && o.sw_dense != "multi" && o.sw_dense != "all") throw UsageError("--sw-dense must be off, multi or all");
     if (o.lm_head_check && o.lm_head != "int8") throw UsageError("--lm-head-check needs --lm-head int8");
     if (o.chunk <= 0 || o.ctx <= 0 || o.arena_mb <= 0 || o.io_threads < 0 || o.warm_threads < 0) throw UsageError("sizes must be positive");
     if (o.prefetch_depth < 1 || o.prefetch_depth > 2) throw UsageError("--prefetch-depth must be 1 or 2");
@@ -389,7 +411,9 @@ struct Engine {
     std::unique_ptr<NemoModel> m;
     std::unique_ptr<NemoTokenizer> tok;
     std::unique_ptr<chat::ChatTemplate> tmpl;
-    bool mtp_on = false;
+    bool mtp_on = false;             // speculative decoding on (any drafter; the stats keep the "mtp" name)
+    std::string spec = "off";        // off | mtp | lookup
+    int spec_depth = 0;
     Stats st;
     MtpStats mtp_total;
     ArenaStats arena_last{};
@@ -444,16 +468,16 @@ std::string arena_json(const ArenaStats& a) {
 std::string mtp_json(const Engine& E) {
     const MtpStats& s = E.mtp_total;
     Json j;
-    j.b("enabled", E.mtp_on).u64("steps", s.steps).u64("drafted", s.drafted).u64("accepted", s.accepted)
+    j.b("enabled", E.mtp_on).str("mode", E.spec).i64("depth", E.spec_depth).u64("steps", s.steps).u64("drafted", s.drafted).u64("accepted", s.accepted)
         .u64("rejected", s.drafted - s.accepted).num("acceptance", s.acceptance_rate())
         .num("tokens_per_step", s.tokens_per_step());
     std::string at = "[";
-    for (int i = 0; i < kMtpDepth; ++i) {
+    for (int i = 0; i < std::max(1, E.spec_depth); ++i) {
         char b[32];
         std::snprintf(b, sizeof b, "%s%.4f", i ? "," : "", s.acceptance_at(i));
         at += b;
     }
-    j.raw("acceptance_at_depth", at + "]");
+    j.raw("acceptance_at_depth", at + "]").u64("empty_steps", s.empty_steps);
     return j.text();
 }
 
@@ -529,6 +553,7 @@ void load(Engine& E) {
     cfg.resident_at_load = o.resident_at_load;
     cfg.backend_opts.group_experts = o.grouped_experts;
     cfg.backend_opts.tile_dense = o.tile_dense;
+    cfg.backend_opts.sw_dense_min = o.sw_dense == "off" ? 0 : o.sw_dense == "all" ? 1 : 2;
     cfg.lm_head = lm_head_of(o.lm_head);
     cfg.lm_head_check = o.lm_head_check;
     cfg.backend = o.backend == "metal" ? BackendKind::Metal : BackendKind::Cpu;
@@ -547,8 +572,10 @@ void load(Engine& E) {
         return std::make_unique<diag::TimedBackend>(make_backend(bk, bo), *lg, *tr, kev_on);
     };
     E.m = std::make_unique<NemoModel>(*E.ws, o.weights_dir, p, cfg);
-    E.mtp_on = o.mtp == "on" || (o.mtp == "auto" && E.m->has_mtp());
-    if (o.mtp == "on" && !E.m->has_mtp()) throw std::runtime_error("--mtp on but the model has no MTP head");
+    E.spec = !o.spec.empty() ? o.spec : (o.mtp == "on" || (o.mtp == "auto" && E.m->has_mtp())) ? "mtp" : "off";
+    E.mtp_on = E.spec != "off";
+    if (E.spec == "mtp" && !E.m->has_mtp()) throw std::runtime_error("--mtp on / --spec mtp but the model has no MTP head");
+    E.spec_depth = E.spec == "off" ? 0 : o.spec_depth > 0 ? o.spec_depth : E.spec == "mtp" ? o.mtp_depth : 3;
 
     // tokenizer: required for chat; optional for bench (keeps synthetic ids off the specials)
     const std::string tk = o.tekken.empty() ? o.weights_dir + "/tekken.json" : o.tekken;
@@ -580,7 +607,8 @@ void load(Engine& E) {
             .u64("slot_bytes", a.slot_bytes()).u64("expert_span_bytes", E.m->expert_layout().span)
             .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).i64("prefetch_depth", o.prefetch_depth).i64("prefetch_width", o.prefetch_width)
             .b("demand_request", o.demand_request).b("demote_unused_prefetch", o.demote_unused).b("reader_nocache", o.io_nocache)
-            .b("expert_waves", o.expert_waves).b("grouped_experts", o.grouped_experts).b("tiled_dense", o.tile_dense);
+            .b("expert_waves", o.expert_waves).b("grouped_experts", o.grouped_experts).b("tiled_dense", o.tile_dense)
+            .str("sw_dense", o.sw_dense);
     } else {
         ar.u64("budget_bytes", 0).u64("slots", 0);
     }
@@ -596,7 +624,8 @@ void load(Engine& E) {
         .i64("moe", sc.n_moe).i64("dense_ffn", sc.n_dense_ffn).i64("indexer", sc.n_indexer).str("pattern", sc.pattern)
         .i64("notes", int64_t(sc.notes.size()));
     Json mt;
-    mt.b("present", E.m->has_mtp()).i64("depth", p.mtp_depth).b("enabled", E.mtp_on);
+    mt.b("present", E.m->has_mtp()).i64("depth", p.mtp_depth).b("enabled", E.mtp_on).str("spec", E.spec)
+        .i64("spec_depth", E.spec_depth);
     Json pj;
     pj.i64("dim", p.dim).i64("vocab", p.vocab_size).i64("experts", p.n_experts).i64("top_k", p.top_k)
         .i64("expert_hidden", p.expert_hidden).i64("expert_latent", p.expert_latent);
@@ -647,7 +676,7 @@ void load(Engine& E) {
     if (E.has_arena() && E.m->arena().slot_count() < size_t(p.top_k) * 2)
         E.log.warn("arena holds fewer than 2 layers' worth of selected experts: expect constant misses",
                    Json().u64("slots", E.m->arena().slot_count()).i64("top_k", p.top_k));
-    if (o.cmd == "bench" && int64_t(o.prompt) + o.tokens + kMtpDepth + 1 > o.ctx)
+    if (o.cmd == "bench" && int64_t(o.prompt) + o.tokens + kMaxDraft + 1 > o.ctx)
         E.log.warn("--ctx is smaller than prompt + tokens: the run will hit the capacity limit",
                    Json().i64("ctx", o.ctx).i64("prompt", o.prompt).i64("tokens", o.tokens));
     sample_mem(E);
@@ -660,7 +689,7 @@ void load(Engine& E) {
 // Names the MtpDecoder's sub-calls for the tracer (draft | verify | commit).
 class PhasedSession final : public SpecSession {
 public:
-    PhasedSession(MtpSession& s, Engine& e) : s_(s), e_(e) {}
+    PhasedSession(SpecSession& s, std::function<uint64_t()> rollbacks, Engine& e) : s_(s), rb_(std::move(rollbacks)), e_(e) {}
     void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) override {
         e_.phase("draft");
         const Clock::time_point t0 = Clock::now();
@@ -676,15 +705,16 @@ public:
     void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override {
         e_.phase("commit");
         const Clock::time_point t0 = Clock::now();
-        const uint64_t rf = s_.reforwards();
+        const uint64_t rf = rb_();
         s_.commit(seq_after, r);
-        e_.mtp_reforwards += s_.reforwards() - rf;
+        e_.mtp_reforwards += rb_() - rf;
         e_.mtp_phase_us[2] += us_since(t0);
         e_.phase("decode");
     }
 
 private:
-    MtpSession& s_;
+    SpecSession& s_;
+    std::function<uint64_t()> rb_;
     Engine& e_;
 };
 
@@ -753,11 +783,20 @@ public:
         const Clock::time_point t0 = Clock::now();
         size_t reuse = 0;
         int32_t first;
-        if (E.mtp_on) {
+        if (E.spec == "mtp") {
             sess_ = std::make_unique<MtpSession>(m, 0, sp_, E.o.seed ^ 0x9E3779B97F4A7C15ull);
-            phased_ = std::make_unique<PhasedSession>(*sess_, E);
-            dec_ = std::make_unique<MtpDecoder>(*phased_, m.vocab(), E.o.seed + 1, E.o.mtp_depth);
+            MtpSession* s = sess_.get();
+            phased_ = std::make_unique<PhasedSession>(*sess_, [s] { return s->reforwards(); }, E);
+            dec_ = std::make_unique<MtpDecoder>(*phased_, m.vocab(), E.o.seed + 1, E.spec_depth);
             seq_ = sess_->start(prompt, sampler_);
+            first = seq_.back();
+            E.mtp_last = MtpStats{};
+        } else if (E.spec == "lookup") {
+            lsess_ = std::make_unique<LookupSession>(m, 0, sp_, E.o.lookup_ngram, E.o.lookup_min_ngram);
+            LookupSession* s = lsess_.get();
+            phased_ = std::make_unique<PhasedSession>(*lsess_, [s] { return s->reforwards(); }, E);
+            dec_ = std::make_unique<MtpDecoder>(*phased_, m.vocab(), E.o.seed + 1, E.spec_depth);
+            seq_ = lsess_->start(prompt, sampler_);
             first = seq_.back();
             E.mtp_last = MtpStats{};
         } else {
@@ -889,17 +928,19 @@ private:
         t.emitted += now.emitted - last.emitted;
         t.all_accept_steps += now.all_accept_steps - last.all_accept_steps;
         t.zero_accept_steps += now.zero_accept_steps - last.zero_accept_steps;
-        for (int i = 0; i < kMtpDepth; ++i) {
+        t.empty_steps += now.empty_steps - last.empty_steps;
+        for (int i = 0; i < kMaxDraft; ++i) {
             t.drafted_at[i] += now.drafted_at[i] - last.drafted_at[i];
             t.accepted_at[i] += now.accepted_at[i] - last.accepted_at[i];
         }
-        for (int i = 0; i <= kMtpDepth; ++i) t.accept_len_hist[i] += now.accept_len_hist[i] - last.accept_len_hist[i];
+        for (int i = 0; i <= kMaxDraft; ++i) t.accept_len_hist[i] += now.accept_len_hist[i] - last.accept_len_hist[i];
     }
 
     Engine& E_;
     SamplerParams sp_;
     Sampler sampler_;
     std::unique_ptr<MtpSession> sess_;
+    std::unique_ptr<LookupSession> lsess_;
     std::unique_ptr<PhasedSession> phased_;
     std::unique_ptr<MtpDecoder> dec_;
     std::vector<int32_t> seq_;
@@ -933,15 +974,17 @@ void print_stats(Engine& E, std::FILE* f) {
                  (long long)st.slow_steps, acc ? 100.0 * double(a.hits) / double(acc) : 0.0, (unsigned long long)a.hits,
                  (unsigned long long)acc, (unsigned long long)a.evictions, double(a.bytes_read) / 1e6);
     std::fprintf(f, "[stats] MTP %s: acceptance %.3f, %.2f tok/step | KV %.2f MB | RSS %.1f MB (peak %.1f MB)\n",
-                 E.mtp_on ? "on" : "off", E.mtp_total.acceptance_rate(), E.mtp_total.tokens_per_step(),
+                 E.spec == "lookup" ? "lookup" : E.mtp_on ? "on" : "off", E.mtp_total.acceptance_rate(), E.mtp_total.tokens_per_step(),
                  double(E.kv_bytes()) / 1e6, double(diag::proc_mem().rss) / 1e6, double(st.peak_rss) / 1e6);
     if (E.mtp_on && E.mtp_total.steps) {
         const double n = double(E.mtp_total.steps);
         std::fprintf(f, "[stats] MTP step: draft %.1f ms, verify %.1f ms, commit %.1f ms (per step) | partial-accept rollbacks (GDP replay) %llu/%llu steps"
-                        " | acceptance at depth %.3f %.3f %.3f\n",
+                        " | steps without a draft %llu | acceptance at depth",
                      E.mtp_phase_us[0] / n / 1e3, E.mtp_phase_us[1] / n / 1e3, E.mtp_phase_us[2] / n / 1e3,
-                     (unsigned long long)E.mtp_reforwards, (unsigned long long)E.mtp_total.steps, E.mtp_total.acceptance_at(0),
-                     E.mtp_total.acceptance_at(1), E.mtp_total.acceptance_at(2));
+                     (unsigned long long)E.mtp_reforwards, (unsigned long long)E.mtp_total.steps,
+                     (unsigned long long)E.mtp_total.empty_steps);
+        for (int i = 0; i < std::max(3, E.spec_depth); ++i) std::fprintf(f, " %.3f", E.mtp_total.acceptance_at(i));
+        std::fprintf(f, "\n");
     }
     if (E.o.lm_head_check) {
         const Stats::LmCheck& c = st.lmc;

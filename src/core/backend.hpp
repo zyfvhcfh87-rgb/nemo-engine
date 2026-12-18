@@ -78,6 +78,13 @@ struct BackendOptions {
                                  // (deferred NemoModel forwards use arena-bounded waves instead)
     bool group_experts = true;   // Metal: grouped MXFP4 kernel when an expert serves > 1 call (prefill)
     bool tile_dense = true;      // Metal: token-tiled dense projections when n > 1 (prefill / verify)
+    // Metal: shuffle-wide BF16/FP8 projections (dense_matmul_*_sw*, spec-decode round): bitwise the
+    // per-token kernel, one wide load per lane, flat cost for n = 1..4 tokens. Used for
+    // sw_dense_min <= n <= kSwDenseMaxN (larger n: the token-tiled kernel). 2 (default) = verify-sized
+    // forwards only (speculative verify, short prefill tails, MTP rows); 1 = also n = 1 decode
+    // (plain decode gets the faster kernel too -- same bits); 0 = off.
+    int sw_dense_min = 2;
+    static constexpr int kSwDenseMaxN = 8;
 };
 
 // Projected GDP inputs of n tokens (see layouts above).
@@ -170,6 +177,14 @@ public:
     virtual void ffn_act(size_t count, float clamp, float* h);
     virtual void add(size_t count, const float* a, const float* b, float* out);
     virtual void moe_combine(int n, int L, int n_calls, const int32_t* tok, const float* wt, const float* ys, float* r);
+    // dst[0..bytes) = src[0..bytes) (non-overlapping), ordered with the other ops: on a deferred
+    // backend it is queued like any op (GDP snapshot / restore for speculative verify without a
+    // host memcpy of the whole state). Default: wait for everything queued, then memcpy.
+    virtual void copy(void* dst, const void* src, size_t bytes);
+    // Metal shuffle-wide dense kernels (BackendOptions::sw_dense_min): read / override the
+    // smallest token count that uses them (0 = off). Default: no such kernels.
+    virtual int sw_dense_min() const { return 0; }
+    virtual void set_sw_dense_min(int /*n*/) {}
 };
 
 std::unique_ptr<Backend> make_cpu_backend();
