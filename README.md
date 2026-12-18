@@ -7,6 +7,87 @@ memory, cold routed experts streamed from NVMe with prefetch.
 
 Target hardware: Apple M5 Max, 64 GB unified memory, internal NVMe (~13-15 GB/s).
 
+## What's here
+
+- **The engine** (`src/core/`, `kernels/`): Metal and CPU backends, MXFP4 expert streaming with a 24 GiB hot-expert
+  arena, DSA + GDP attention, MTP / lookup speculative decode, the n4-v6 tokenizer and chat template, and the vision
+  encoder.
+- **The `nemo` CLI** (`make -f tests/diag.mk nemo` → `build/nemo`):
+
+  | Command | What it does |
+  |---|---|
+  | `nemo chat` | REPL: each stdin line is a user turn; `--image PATH` attaches one image |
+  | `nemo bench` | synthetic or file prompt, then N generated tokens; prints throughput |
+  | `nemo vision` | the image encoder alone: writes `[IMG]` embeddings as raw f32 plus a JSON summary line |
+  | `nemo serve` | local HTTP server: OpenAI-compatible API + admin API on one port |
+  | `nemo help`, `nemo serve --help` | every flag |
+
+  Every command ends stdout with one JSON summary line. Exit codes: 0 ok, 1 error, 2 usage, 130 interrupted,
+  128+N crash; `serve` adds 3 = port in use.
+- **Converter** (`converter/convert.py`): source safetensors shards → the native weight layout below.
+- **Tests**: the `tests/run_*.sh` suites (serve, diag, metal, orchestrator) build their own synthetic mini-models
+  and do not need the real weights.
+
+## Run the server
+
+```sh
+make -f tests/diag.mk nemo
+NEMO_ADMIN_TOKEN=$(uuidgen) build/nemo serve --weights-dir ~/nemo-engine/weights
+curl -s http://127.0.0.1:6366/v1/chat/completions -d '{"model":"nemochonk-nano","messages":[{"role":"user","content":"Hi"}]}'
+```
+
+Defaults: Metal, 1M-token context, `127.0.0.1:6366`, API key off (`NEMO_API_KEY` turns it on). OpenAI base URL
+`http://127.0.0.1:6366/v1`, model id `nemochonk-nano`.
+
+- [docs/client-wiring.md](docs/client-wiring.md): starting the server, config snippets for Hermes Agent, OpenCode,
+  pi, omp and Claude Code, `curl` examples, timeouts, troubleshooting.
+- [docs/serve-api.md](docs/serve-api.md): endpoint, field, error and config reference.
+
+On `main` today: `/v1/models`, `/v1/chat/completions` (text, streaming, reasoning), `/v1/completions`, `/health`,
+`/admin/*`. Tool calling and the Anthropic `/v1/messages` API land with P2; auto-idle unload with P4.
+
+## Vision
+
+```sh
+build/nemo chat --weights-dir weights --backend metal --image photo.png
+build/nemo vision --weights-dir weights --backend metal --image photo.png --out /tmp/emb.f32 --json
+```
+
+`chat --image` attaches the image to the first user message. `nemo vision` runs only the image tower and writes
+raw little-endian f32 `[tokens, dim]` to `--out`; its last stdout line gives `width_tokens`, `height_tokens`,
+`tokens` and `dim`. Limits: one image per session (`/reset` drops it), `--spec off` only, and `nemo serve` is
+text-only (image content parts get 400). See [REPORT-vision.md](REPORT-vision.md).
+
+## GUI (lands with P3)
+
+A menu-bar app that starts, stops and supervises `nemo serve`, edits its settings and shows per-client wiring
+snippets. Not on `main` yet; per the design:
+
+```sh
+scripts/build_gui.sh            # builds build/nemo, the SwiftPM app in gui/, and assembles the bundle
+open build/NemoEngine.app
+```
+
+Settings are stored in `~/Library/Application Support/NemoEngine/config.json` (the same file
+`nemo serve --config` reads); the API key lives in the Keychain. Updates in v1 are source-checkout only:
+`git pull --ff-only`, rebuild, relaunch. Design: [docs/design-gui-app.md](docs/design-gui-app.md) §1, §6, §11.
+
+## Design & reports
+
+| Document | What |
+|---|---|
+| [docs/design-gui-app.md](docs/design-gui-app.md) | GUI app + local API server design: process model, settings, HTTP API, client wiring, milestones P0–P5 |
+| [docs/client-wiring.md](docs/client-wiring.md) | how to start the server and connect each client |
+| [docs/serve-api.md](docs/serve-api.md) | HTTP API reference |
+| [docs/design-notes.md](docs/design-notes.md) | memory budget, streaming policy, integration order |
+| [REPORT-serve.md](REPORT-serve.md) | `nemo serve` P0 + P1: file map, conformance to the design, test evidence, gaps |
+| [REPORT-vision.md](REPORT-vision.md) | vision encoder: pipeline, preprocessing fidelity, timings, gaps |
+| [REPORT-diag.md](REPORT-diag.md), [REPORT-startup.md](REPORT-startup.md), [REPORT-warm-start.md](REPORT-warm-start.md) | CLI + JSONL log schema; load time; warm-start arena snapshot |
+| [REPORT-densewide.md](REPORT-densewide.md) and the other `REPORT-*.md` | one report per engine branch: kernels (`REPORT.md` = MXFP4), attention (`-dsa`, `-gdp`), router / arena, MTP and speculative decode, prefill, tokenizer, orchestrator |
+| `docs/decode-speed-round*.md` | decode-speed rounds [2](docs/decode-speed-round2-dense-int8.md), [3](docs/decode-speed-round3-spec-decode.md), [4](docs/decode-speed-round4-warmstart.md), [5](docs/decode-speed-round5-levers.md), [6](docs/decode-speed-round6-levers.md), [7](docs/decode-speed-round7-levers.md): what was merged and the measured gain each round |
+| [docs/live-run-2026-12-18.md](docs/live-run-2026-12-18.md), [docs/swarm-results-2026-12-18.md](docs/swarm-results-2026-12-18.md) | first real-weight run; first optimization round |
+| `docs/research/` | research notes behind individual levers |
+
 ## Model facts (from the released `params.json`)
 
 | Property | Value |
@@ -38,7 +119,7 @@ the converter only re-lays-out and indexes. Rationale: dense.bin stays fully
 resident (mmap), experts.bin is the streaming surface (arena + prefetch read
 whole-expert spans).
 
-## Usage
+## Converting weights
 
 ```bash
 # census of the source shards

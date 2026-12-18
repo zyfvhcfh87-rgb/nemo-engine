@@ -1,0 +1,485 @@
+# `nemo serve` — HTTP API reference
+
+Reference for the local API server. How to start it and wire clients: [client-wiring.md](client-wiring.md).
+Design: [design-gui-app.md](design-gui-app.md) §5. What P1 built and tested: [REPORT-serve.md](../REPORT-serve.md).
+
+**Status marks.** Unmarked sections describe `main` (P1) and were checked against the code in `src/server/` and a
+running server on the synthetic test model. Sections marked **P2** are written from the design and are not on
+`main` yet. **P4** marks behaviour whose settings are accepted today but have no effect.
+
+| Endpoint | Purpose | State |
+|---|---|---|
+| `GET /health` | liveness + state, no auth | main |
+| `HEAD /api/hello` | Claude Code warm-up probe, 200 | main |
+| `GET /v1/models`, `GET /v1/models/{id}` | model list | main |
+| `POST /v1/chat/completions` | OpenAI chat | main (tools: P2) |
+| `POST /v1/completions` | OpenAI raw-prompt completion | main |
+| `POST /v1/messages` | Anthropic messages | **P2** (404 today) |
+| `POST /v1/messages/count_tokens` | Anthropic token count | **P2** (404 today) |
+| `/admin/*` | status, events, config, lifecycle, logs | main |
+
+Embeddings, audio and `/v1/responses` are not served (404).
+
+## 1. Basics
+
+**Base URL.** `http://127.0.0.1:6366` (default port 6366, loopback only). OpenAI clients use
+`http://127.0.0.1:6366/v1`; Anthropic clients use the root without `/v1`. HTTP/1.1 only: no TLS, no HTTP/2.
+Keep-alive and pipelining are supported; request bodies may use `Content-Length` or chunked encoding;
+`Expect: 100-continue` is answered.
+
+**Bodies.** JSON, UTF-8. Unknown fields are ignored. Every response carries `x-request-id: req_<24 alnum>`, minted
+by the server (a client-sent id is not echoed).
+
+**Auth.**
+
+| Surface | Header | When |
+|---|---|---|
+| `/v1/*` | `Authorization: Bearer <key>` **or** `x-api-key: <key>` | only when a key is set (`NEMO_API_KEY` or `--api-key`). Off by default: any or no key is accepted |
+| `/admin/*` | `x-nemo-admin: <token>` | always. The token is the server's `NEMO_ADMIN_TOKEN`; if that is unset, admin is disabled (403 `admin_disabled`) |
+| `/health`, `/api/hello` | none | never gated |
+
+**Browser guard.** A request with an `Origin` header is rejected (403 `forbidden_origin`) unless the origin is
+listed in `network.cors_origins`; listed origins get `access-control-allow-origin` and a 204 preflight. On a
+loopback bind, a `Host` header that is not `127.0.0.1`, `localhost` or `[::1]` is rejected (403 `forbidden_host`).
+Admin always requires a loopback `Host`. `/health` is exempt from both checks. CLI and agent clients send no
+`Origin` and are unaffected.
+
+**Model names.** The canonical id is `nemochonk-nano`. Default aliases are `mistral-5-nano` and `nemo`
+(`model.aliases` / `--alias` replace that list). With `model.accept_any_model_name` on (the default), any string
+(`gpt-4o`, `claude-sonnet-4-5`, …) maps to the one model and is echoed back unchanged in the response. With it
+off, an unknown name gets 404 `model_not_found`. A missing `model` field means `nemochonk-nano`.
+
+**Ignored parameters.** These are accepted and have no effect; the response lists the ones a request used in an
+`x-nemo-ignored` header (comma-separated): `top_k`, `frequency_penalty`, `presence_penalty`,
+`repetition_penalty`, `logit_bias`, `logprobs`, `top_logprobs`, `user`, `metadata`, `store`, `cache_control`,
+`service_tier`, `context_management`, `parallel_tool_calls`, `tool_choice`. With `gen.sampling_policy = force`
+the client's `temperature`, `top_p`, `min_p` and `seed` join the list; with `reasoning.policy = force` so does
+`reasoning_effort`.
+
+**Concurrency.** One generation at a time. Up to `network.queue_depth` (4) more requests wait in FIFO order; past
+that the answer is 429. Requests that arrive while the model is loading are queued.
+
+## 2. `GET /health`
+
+```json
+{"status":"ok","state":"ready"}
+```
+
+`state` is one of `unloaded`, `loading`, `ready`, `busy`, `unloading`, `stopping`, `error`.
+
+## 3. `GET /v1/models`
+
+One shape that satisfies both OpenAI and Anthropic clients. One entry per id (canonical first, then aliases):
+
+```json
+{"object":"list","has_more":false,"first_id":"nemochonk-nano","last_id":"nemo","data":[
+ {"id":"nemochonk-nano","object":"model","type":"model","created":1797630022,"created_at":"2026-12-18T21:40:22Z",
+  "owned_by":"nemo-engine","display_name":"NemoChonk Nano 95B-A7B","context_window":1048576}, …]}
+```
+
+`context_window` is the loaded context (or the configured one while unloaded). `created` is the server start
+time. `GET /v1/models/{id}` returns one entry with the requested id. Both work while the model is unloaded.
+
+## 4. `POST /v1/chat/completions`
+
+### Request
+
+| Field | Handling |
+|---|---|
+| `model` | see Model names |
+| `messages[]` | required, non-empty. Roles: `system`, `developer` (= system), `user`, `assistant`. `content` is a string or an array of `{type:"text"}` parts (`input_text` / `output_text` also accepted). System messages in the middle of a conversation stay in place. An empty assistant message is dropped. A trailing assistant message is a prefix the model continues |
+| `messages[].reasoning_content` (or `reasoning`) | on assistant messages: the turn's reasoning, rendered as the template's think chunk |
+| `temperature` | 0–2, default `gen.temperature` (1.0). `0` = greedy |
+| `top_p` | (0, 1], default 1.0 |
+| `min_p` | [0, 1), default 0.005. Extension |
+| `seed` | integer. Else `gen.seed`, else random per request |
+| `max_tokens` / `max_completion_tokens` | either; integer ≥ 1; default `gen.max_tokens_default` (4096). Clamped to `ctx − prompt − 9` |
+| `stop` | string or up to 8 strings. Matched on the visible text by the server and never emitted. Does not apply to reasoning |
+| `reasoning_effort` (or `reasoning.effort`) | `none` / `minimal` / `low` → low; `medium` / `high` → high; `xhigh` / `max` → max. Default `reasoning.default` (high). Other values → 400. The model cannot turn thinking off |
+| `response_format` | `json_schema` → the schema goes into the prompt; `json_object` → schema `{"type": "object"}`; `text`. **Prompt-level only, not enforced**: there is no grammar-constrained sampling |
+| `stream` | boolean; SSE below |
+| `stream_options.include_usage` | adds a final usage chunk |
+| `return_token_ids` | extension (vLLM style): adds `prompt_token_ids` and `choices[0].token_ids` |
+| `n` | `> 1` → 400 `n_not_supported` |
+| `tools`, `functions`, assistant `tool_calls` / `function_call`, role `tool` / `function` | **P2.** Today: non-empty → 400 `tools_not_supported`. `tools: []` is accepted |
+| content parts `image_url`, `input_image`, `image`, `input_audio`, `audio`, `file`, `input_file` | 400 `unsupported_content` |
+
+A prompt with `prompt_tokens + 9 ≥ ctx` is rejected with 400 `context_length_exceeded` (`param: "messages"`).
+Nothing is truncated.
+
+**P2 additions (design §5.1):** `tools` in OpenAI function format; `tool_choice` `auto` honoured, `none` drops
+the tools, `required` / named → 400 (no constrained decoding); assistant `tool_calls` and `tool` messages in the
+history; `finish_reason: "tool_calls"`; streamed `delta.tool_calls` with server-made ids `call_<9 alnum>`.
+
+### Response (non-streaming)
+
+```json
+{"id":"chatcmpl-<24 alnum>","object":"chat.completion","created":1797630035,"model":"<as requested>",
+ "choices":[{"index":0,"message":{"role":"assistant","content":"…","reasoning_content":"…"},
+             "logprobs":null,"finish_reason":"stop"}],
+ "usage":{"prompt_tokens":34,"completion_tokens":12,"total_tokens":46,
+          "prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}},
+ "x_nemo":{"ttft_ms":37.4,"prefill_tok_s":908.8,"decode_tok_s":682.4,"queue_ms":0.03,"prefix_path":"c"}}
+```
+
+| Field | Meaning |
+|---|---|
+| `message.reasoning_content` | the model's `[THINK]…[/THINK]` text. Present only when non-empty. `reasoning.expose = inline` moves it into `content` as `<think>…</think>`; `hidden` drops it |
+| `finish_reason` | `stop` (end of sequence or a stop string), `length` (`max_tokens` or context full). `tool_calls`: P2 |
+| `usage.prompt_tokens` | encoded prompt length |
+| `usage.prompt_tokens_details.cached_tokens` | prefix reused from the KV cache |
+| `usage.completion_tokens` | sampled tokens including reasoning; the end-of-sequence token is not counted |
+| `usage.completion_tokens_details.reasoning_tokens` | the reasoning span, markers included |
+| `x_nemo.prefix_path` | `a` = prompt extended the cache, only the tail was prefilled; `b` = rolled back to the previous prompt, then prefilled the rest; `c` = cold, full prefill |
+
+### Streaming (SSE)
+
+`Content-Type: text/event-stream`, chunked. Each frame is `data: <json>` followed by a blank line. Order:
+
+```
+data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":…,"model":"…","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {…,"choices":[{"index":0,"delta":{"reasoning_content":"The user asks"},"logprobs":null,"finish_reason":null}]}
+
+data: {…,"choices":[{"index":0,"delta":{"content":"Hello"},"logprobs":null,"finish_reason":null}]}
+
+data: {…,"choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}]}
+
+data: {…,"choices":[],"usage":{…}}
+
+data: [DONE]
+```
+
+- The role chunk goes out with the response headers, before any queueing, loading or prefill.
+- One frame per decode step that produced visible text. Output is always valid UTF-8: a character split across
+  tokens is held until complete.
+- The usage chunk appears only with `stream_options.include_usage`, after the finish chunk.
+- **Keep-alives.** Whenever 5 s pass without a frame the server sends an SSE comment: `: queued N`, `: loading`,
+  `: prefill <done>/<total>` or `: generating <n>`. Clients must ignore comment lines (standard SSE).
+- **Mid-stream error.** `data: {"error":{…}}`, then the stream ends without `[DONE]`.
+- A client disconnect cancels the generation at the next step.
+
+## 5. `POST /v1/completions`
+
+Raw prompt, no chat template: the model sees BOS + the tokenized prompt.
+
+| Field | Handling |
+|---|---|
+| `prompt` | required. A string, an array with one string, an array of token ids, or an array with one array of ids. More than one prompt → 400 `n_not_supported`. Ids outside the vocabulary → 400 `invalid_prompt` |
+| `temperature`, `top_p`, `min_p`, `seed`, `max_tokens`, `stop`, `n`, `stream`, `stream_options`, `return_token_ids` | as chat |
+| `echo: true`, non-empty `suffix`, `best_of > 1` | 400 |
+
+Response: `{"id":"cmpl-…","object":"text_completion","created":…,"model":"…","choices":[{"index":0,"text":"…",
+"logprobs":null,"finish_reason":"length"}],"usage":{"prompt_tokens":…,"completion_tokens":…,"total_tokens":…,
+"prompt_tokens_details":{"cached_tokens":…}},"x_nemo":{…}}`. `text` is everything the model wrote, reasoning
+included. Streaming uses the same `text_completion` object per frame with `choices[0].text` deltas, then a frame
+with `finish_reason`, the optional usage frame and `data: [DONE]`.
+
+## 6. Anthropic-compatible API — P2
+
+Not on `main`. This section restates design §5.2; the P2 report is authoritative once it lands.
+
+### `POST /v1/messages`
+
+Query strings (`?beta=true`) and the `anthropic-version` / `anthropic-beta` headers are accepted and ignored.
+
+| Field | Handling |
+|---|---|
+| `model` | see Model names |
+| `max_tokens` | **required** (400 if missing); clamped to the remaining context |
+| `system` | string or text blocks → one system message (blocks joined with a blank line) |
+| `messages[]` | `user` / `assistant`, plus `system` entries in place. Content is a string or blocks: `text`; `thinking` (→ think chunk; `redacted_thinking` dropped); `tool_use`; `tool_result` (text parts joined; `is_error` prefixes `Error: `); `image` / `document` → 400. A trailing assistant message is a prefill |
+| `temperature`, `top_p`, `stop_sequences` | as the OpenAI side; `top_k` ignored |
+| `output_config.effort` | `low` → low; `medium` / `high` → high; `xhigh` / `max` → max |
+| `thinking` | without `effort`: `budget_tokens` < 4 096 → low, < 32 000 → high, else max. Absent or `disabled`: effort low and the thinking text is not returned (its tokens still count as output). `adaptive` without effort → `reasoning.default` |
+| `tools`, `tool_choice` | `{name, description, input_schema}`; `auto` honoured, `none` drops the tools, `any` / `tool` → 400. Server-side tools (`web_search_*` …) are dropped |
+| `stream` | SSE below |
+| `cache_control`, `context_management`, `metadata`, beta fields | accepted and ignored |
+
+Non-streaming response:
+
+```json
+{"id":"msg_…","type":"message","role":"assistant","model":"<as requested>",
+ "content":[{"type":"thinking","thinking":"…","signature":"nemo:1:<id>"},
+            {"type":"text","text":"…"},
+            {"type":"tool_use","id":"toolu_…","name":"…","input":{}}],
+ "stop_reason":"end_turn","stop_sequence":null,
+ "usage":{"input_tokens":25,"output_tokens":15,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}
+```
+
+`input_tokens` excludes the cached part, which is reported as `cache_read_input_tokens`. `stop_reason`:
+`end_turn`, `max_tokens` (also when the context is full), `stop_sequence` (with the matched string in
+`stop_sequence`), `tool_use`.
+
+Streaming: each frame is `event: <type>` / `data: <json>` / blank line, in this order:
+
+```
+message_start        {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"…","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":25,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}
+ping                 {"type":"ping"}                    also every 5 s during load / queue / prefill
+content_block_start  {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+content_block_delta  {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"…"}}
+content_block_delta  {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"nemo:1:<id>"}}
+content_block_stop   {"type":"content_block_stop","index":0}
+content_block_start  {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+content_block_delta  {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello"}}
+content_block_stop   {"type":"content_block_stop","index":1}
+content_block_start  {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_ab12","name":"read_file","input":{}}}
+content_block_delta  {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\": \"a.txt\"}"}}
+content_block_stop   {"type":"content_block_stop","index":2}
+message_delta        {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":15}}
+message_stop         {"type":"message_stop"}
+```
+
+Errors use the Anthropic shape, and mid-stream errors arrive as `event: error`:
+
+```json
+{"type":"error","error":{"type":"invalid_request_error","message":"…"},"request_id":"req_…"}
+```
+
+| Status | `error.type` |
+|---|---|
+| 400 | `invalid_request_error` (context overflow: message `prompt is too long: N tokens > M maximum`) |
+| 401 | `authentication_error` |
+| 404 | `not_found_error` |
+| 413 | `request_too_large` |
+| 429 | `rate_limit_error` |
+| 500 | `api_error` |
+| 529 | `overloaded_error` (queue full) |
+
+Retryable errors carry `retry-after: <integer ≤ 60>` and `x-should-retry: true`.
+
+### `POST /v1/messages/count_tokens`
+
+Same body as `/v1/messages` without `max_tokens`. Answers `{"input_tokens": N}` by rendering the chat template and
+counting. It needs only the tokenizer, so it works while the model is unloaded and never triggers a load.
+
+## 7. Errors (OpenAI shape, `main`)
+
+```json
+{"error":{"message":"…","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}
+```
+
+`param` and `code` are `null` when not applicable. Every 429 and 503 carries `retry-after: 5`.
+
+| Status | `type` | `code` | When |
+|---|---|---|---|
+| 400 | `invalid_request_error` | `invalid_json` | body is not a JSON object |
+| 400 | | `null` (see `param`) | a field has the wrong type or range |
+| 400 | | `invalid_messages` | the chat template rejected the message sequence |
+| 400 | | `context_length_exceeded` | prompt + 9 ≥ context |
+| 400 | | `tools_not_supported` | tools / tool calls / tool results (until P2) |
+| 400 | | `unsupported_content` | image, audio or file part |
+| 400 | | `n_not_supported` | `n > 1` or several prompts |
+| 400 | | `invalid_prompt` | completion token id out of range |
+| 400 | | `bad_request` | malformed HTTP. Also sent with 417, 501 and 505 for an unsupported `Expect`, transfer coding or HTTP version |
+| 401 | `authentication_error` | `invalid_api_key` | key set and missing / wrong |
+| 401 | `authentication_error` | `invalid_admin_token` | admin token missing / wrong |
+| 403 | `permission_error` | `forbidden_host` | `Host` is not loopback |
+| 403 | `permission_error` | `forbidden_origin` | `Origin` not in `cors_origins` |
+| 403 | `permission_error` | `admin_disabled` | `NEMO_ADMIN_TOKEN` not set |
+| 404 | `invalid_request_error` | `model_not_found` | unknown model with `accept_any_model_name` off |
+| 404 | `invalid_request_error` | `not_found` | unknown route |
+| 405 | `invalid_request_error` | `method_not_allowed` | wrong method |
+| 408 | `invalid_request_error` | `request_timeout` | request not complete after 30 s |
+| 413 | `invalid_request_error` | `request_too_large` | body over `max_body_mb` |
+| 431 | `invalid_request_error` | `headers_too_large` | request head over 64 KB |
+| 429 | `rate_limit_error` | `rate_limit_exceeded` | queue full |
+| 500 | `server_error` | `server_error` | generation failed / internal error |
+| 500 | `server_error` | `cancelled` | cancelled by `POST /admin/cancel` |
+| 503 | `server_error` | `model_not_loaded` | model unloaded, or load failed |
+| 503 | `server_error` | `cancelled` | cancelled by a forced unload or shutdown |
+| 503 | `server_error` | `server_shutting_down` | server is stopping |
+| 503 | `server_error` | `too_many_connections` | more than 64 open connections (`retry-after: 1`, no `x-request-id`) |
+
+A request cancelled while streaming gets the error as its last `data:` frame. A non-streaming request cancelled
+by an admin action gets the error status instead of a partial completion.
+
+## 8. Limits
+
+| Limit | Value | Over the limit |
+|---|---|---|
+| Request head (request line + headers) | 64 KB | 431 |
+| Request body | `network.max_body_mb`, default 64 MiB | 413 |
+| Open connections | 64 | 503 `too_many_connections` |
+| Queued requests behind the active one | `network.queue_depth`, default 4 (0 = accept only when idle) | 429 |
+| JSON nesting depth | 64 | 400 `invalid_json` |
+| Incomplete request | 30 s read timeout | 408 |
+| Idle keep-alive connection | 5 min | closed |
+| Active SSE stream | no timeout | — |
+| Per-request output buffer | 1 MB of unsent deltas; socket send timeout 10 s | the generation is cancelled |
+| `stop` strings | 8 | 400 |
+| Context | `prompt + 9 < ctx` | 400 `context_length_exceeded` |
+
+## 9. Admin API
+
+All under `/admin/*` on the same port, with `x-nemo-admin: <token>` and a loopback `Host`. Meant for the GUI;
+usable from `curl`.
+
+| Endpoint | Answer |
+|---|---|
+| `GET /admin/status` | the status document below |
+| `GET /admin/events` | SSE stream (below) |
+| `GET /admin/config` | the effective configuration in the `config.json` shape, without secrets |
+| `PUT /admin/config` | validates the document. 200 `{"applied":[…],"needs_reload":[…],"needs_restart":[…],"errors":[]}`; 400 with `errors:[{"key","message"}]` and nothing applied if any key is invalid |
+| `POST /admin/load` | 202 `{"status":"loading",…}`; 200 if already loaded; 409 while stopping |
+| `POST /admin/unload` | 202 `{"status":"unloading",…}`; 200 if not loaded; 409 while a request is active or queued, unless the body is `{"force":true}`, which cancels them |
+| `POST /admin/cancel` | 200 `{"cancelled":"req_…"}` or `{"cancelled":null}` |
+| `POST /admin/reset-cache` | 200 `{"status":"ok","message":"cache reset"}`; 409 when not loaded. Drops the KV / prefix cache |
+| `POST /admin/shutdown` | 202, then a graceful stop (exit 0) |
+| `GET /admin/logs?tail=N` | `{"lines":[…]}`: the last N (default 200, max 2000) log events as JSON objects, level info and above |
+
+**`PUT /admin/config`.** Send the keys to change; known keys that are absent keep their values. Changes are
+sorted by tier: `gen.*`, `reasoning.*`, `idle.*` and `network.{cors_origins,max_body_mb,queue_depth}` apply to
+the next request; `model.*` is reported in `needs_reload` and used by the next `/admin/load` after an unload;
+`network.{host,port,api_key_enabled}` and `app.*` are reported in `needs_restart`. The server does not write the
+file; persisting it is the GUI's job (P3).
+
+**Unload** saves the warm-start snapshot and really frees the model and weight mappings. The process keeps
+listening, and the tokenizer stays loaded. Generation requests then get 503 `model_not_loaded` until
+`/admin/load`. Loading on request and the idle timer are **P4**.
+
+### Status document
+
+```json
+{"state":"busy","reason":null,"pid":4242,"uptime_s":5121,"build":"d7028a0",
+ "listen":{"host":"127.0.0.1","port":6366},
+ "model":{"loaded":true,"id":"nemochonk-nano","ctx":1048576,"backend":"metal","spec":"off","load_ms":5830,
+          "warm":{"ok":true,"restored":7086},"error":null},
+ "memory":{"footprint":31200000000,"rss":41600000000,"dense":13660000000,"arena_capacity":20401094656,
+           "arena_used":20401094656,"arena_clamped":false,"kv_used":84300000,"kv_reserved":6228541440,
+           "hw_memsize":68719476736},
+ "cache":{"slot0_tokens":20480},
+ "idle":{"minutes":15,"unload_at":null,"timer":"not_implemented"},
+ "queue":{"depth":0,"max":4},
+ "request":{"id":"req_…","api":"openai.chat","phase":"generating","prompt_tokens":20480,"prefill_pos":20480,
+            "cached_tokens":20112,"generated":412,"tok_s":74.1},
+ "totals":{"requests":37,"generated_tokens":51234,"errors":0},
+ "config_pending":{"needs_reload":["model.ctx"],"needs_restart":[]}}
+```
+
+The numbers above are illustrative.
+
+| Field | Meaning |
+|---|---|
+| `state` | `unloaded`, `loading`, `ready`, `busy`, `unloading`, `stopping`, `error` |
+| `reason` | for `unloaded`: `startup` (lazy start) or `manual`; for `error`: `load_failed`; else `null` |
+| `build` | git commit the binary was built from |
+| `model.ctx`, `backend`, `spec` | loaded values, or the configured ones while unloaded |
+| `model.load_ms` | last load time; `null` while unloaded |
+| `model.warm` | whether the warm-start snapshot restored, and how many experts |
+| `model.error` | last load failure message, else `null` |
+| `memory.footprint`, `rss` | live process numbers, bytes |
+| `memory.dense`, `arena_*`, `kv_*` | engine snapshot taken after each state change and request, not during one |
+| `memory.arena_clamped` | the engine's memory guard reduced the arena below the request |
+| `cache.slot0_tokens` | tokens held in the KV cache |
+| `idle` | `timer` is `"not_implemented"` and `unload_at` is `null` until P4 |
+| `queue` | waiting requests and the limit |
+| `request` | the active request, live; `null` when idle. `phase`: `queued`, `prefill`, `generating`. `api`: `openai.chat`, `openai.completions` |
+| `totals` | since server start |
+| `config_pending` | keys changed by `PUT /admin/config` that still need a reload or restart |
+
+### `GET /admin/events`
+
+SSE with named events (`event: <name>` / `data: <json>`). The current `state` is sent first on connect; a
+`: ping` comment follows every 15 s of silence. A subscriber that falls more than 4096 frames behind is dropped.
+
+| Event | Data |
+|---|---|
+| `state` | `{"state","reason"}` |
+| `load_phase` | `{"phase","at_ms","ms"}`: one per load step |
+| `request_start` | `{"id","api","model","stream","prompt_tokens"}` |
+| `request_progress` | once a second while a request is active: `{"id","phase","prompt_tokens","prefill_pos","cached_tokens","generated","tok_s"}` |
+| `request_end` | `{"id","finish","prompt_tokens","cached_tokens","generated","ttft_ms","decode_tok_s","total_ms"}` plus `error` on failure. `finish`: `stop`, `length`, `cancelled`, `error` |
+| `warn` | a warn / error log line as JSON |
+| `log` | an info log line as JSON |
+
+Prompt text, headers and keys are never logged.
+
+## 10. Process lifecycle
+
+`nemo serve` prints one JSON line per lifecycle event on **stdout** and always ends with the exit summary line:
+
+```
+{"ev":"listening","host":"127.0.0.1","port":6366,"pid":4242}
+{"ev":"state","state":"loading"}
+{"ev":"state","state":"ready"}
+{"ev":"state","state":"stopping"}
+{"status":"ok","cmd":"serve","exit_code":0, …}
+```
+
+`state` lines are printed for `unloaded`, `loading`, `ready`, `unloading`, `stopping` and `error`. The
+per-request `ready` ↔ `busy` changes are not printed (follow `/admin/events` for those). With `--port 0` the
+chosen port is in the `listening` line. Warnings and errors go to stderr; `--log-file F` writes the full JSONL
+event log (`nemo-diag-v1`).
+
+| Exit code | Meaning |
+|---|---|
+| 0 | graceful stop: `SIGTERM`, `SIGINT` or `POST /admin/shutdown`. The active generation is cancelled with a terminal frame and the warm-start snapshot is saved |
+| 1 | error: weights dir or tokenizer unreadable, log file, bind failure other than port in use |
+| 2 | usage: unknown or bad flag, unreadable or invalid `--config`, non-loopback `--host` without an API key |
+| 3 | port in use (`EADDRINUSE`) |
+| 130 | a second signal during the stop |
+| 128+N | crash on signal N; the last line is `{"status":"crash","signal":N}` |
+
+A load failure does not exit: the server keeps listening in state `error` and `POST /admin/load` retries.
+
+Environment: `NEMO_API_KEY` (API key), `NEMO_ADMIN_TOKEN` (enables admin).
+
+## 11. `config.json`
+
+Read only with `--config PATH`; the GUI's file is `~/Library/Application Support/NemoEngine/config.json`.
+Precedence: flags > config file > defaults. Unknown keys and `tools.*` are ignored and preserved (returned by
+`GET /admin/config`). An invalid value is a usage error at startup (exit 2) and a 400 on `PUT /admin/config`.
+
+Tier: **live** = next request; **reload** = next model load; **restart** = server restart.
+
+| Key | Values | Default | Flag | Tier |
+|---|---|---|---|---|
+| `network.host` | string | `127.0.0.1` | `--host` | restart |
+| `network.port` | 1024–65535 | `6366` | `--port` (also `0` = any free port) | restart |
+| `network.api_key_enabled` | bool, informational: the key itself comes only from `NEMO_API_KEY` / `--api-key` | `false` | — | restart |
+| `network.cors_origins` | up to 64 strings | `[]` | `--cors-origin` (repeatable) | live |
+| `network.max_body_mb` | 1–512 | `64` | `--max-body-mb` | live |
+| `network.queue_depth` | 0–16 | `4` | `--queue` | live |
+| `model.weights_dir` | directory with `dense.bin`, `experts.bin`, `manifest.json`, `params.json`, `tekken.json`; `~` expands | required | `--weights-dir` | reload |
+| `model.backend` | `metal` \| `cpu` | `metal` | `--backend` | reload |
+| `model.ctx` | 2048–1048576 | `1048576` | `--ctx` | reload |
+| `model.arena_mb` | `"auto"` \| 8192–24576 | `"auto"` = min(24 GiB, 60 % RAM − dense − planned KV), floor 8 GiB | `--arena-mb` | reload |
+| `model.dense`, `model.lm_head` | `int8` \| `bf16` | `int8` | `--dense`, `--lm-head` | reload |
+| `model.spec` | `off` \| `auto` \| `mtp` \| `lookup`. Anything but `off` disables the prefix cache | `off` | `--spec` | reload |
+| `model.chunk` | 16–256 | `64` | `--chunk` | reload |
+| `model.warm_start` | bool | `true` | `--arena-warm on\|off` | reload |
+| `model.slots` | `1` only (2 slots: P4) | `1` | — | reload |
+| `model.aliases` | up to 32 strings | `["mistral-5-nano","nemo"]` | `--alias` (repeatable; replaces the list) | reload |
+| `model.accept_any_model_name` | bool | `true` | `--accept-any-model on\|off` | reload |
+| `model.advanced.io_threads` | 0–64 | `4` | `--io-threads` | reload |
+| `model.advanced.prefetch` | bool | `true` | `--no-prefetch` | reload |
+| `model.advanced.prefetch_depth` | 1–2 | `1` | `--prefetch-depth` | reload |
+| `model.advanced.prefetch_width` | 0–512 | `0` | `--prefetch-width` | reload |
+| `model.advanced.dense_skip` | class list | `router` | `--dense-skip` | reload |
+| `gen.temperature` | 0–2 | `1.0` | `--temp` | live |
+| `gen.top_p` | (0, 1] | `1.0` | `--top-p` | live |
+| `gen.min_p` | [0, 1) | `0.005` | `--min-p` | live |
+| `gen.seed` | `null` (random per request) \| integer ≥ 0 | `null` | `--seed` | live |
+| `gen.max_tokens_default` | 1–1048576 | `4096` | `--max-tokens` | live |
+| `gen.stop` | up to 8 strings, used when the request sends no `stop` | `[]` | — | live |
+| `gen.sampling_policy` | `client` (request values win) \| `force` (server values win) | `client` | `--sampling-policy` | live |
+| `reasoning.default` | `low` \| `high` \| `max` | `high` | `--reasoning-effort` | live |
+| `reasoning.policy` | `client` \| `force` | `client` | — | live |
+| `reasoning.expose` | `separate` (`reasoning_content`) \| `inline` (`<think>…</think>` in `content`) \| `hidden` | `separate` | `--reasoning-expose` | live |
+| `reasoning.history` | `splice` \| `verbatim` (below) | `splice` | `--reasoning-history` | live |
+| `idle.load_on_start` | `eager` (load at startup) \| `lazy` (wait for `/admin/load`) | `eager` | `--load-on-start` | live |
+| `idle.minutes` | 0–720. **P4: accepted, no effect** | `15` | `--idle-min` | live |
+| `idle.autoload` | bool. **P4: accepted, no effect** | `true` | `--autoload on\|off` | live |
+| `idle.on_memory_pressure` | bool. **P4: accepted, no effect** | — | — | live |
+| `app.log_level` | `warn` \| `info` \| `debug` | `info` | `--log-level` | restart |
+
+Other `app.*` keys belong to the GUI and are ignored by the server. Flags accept wider ranges than the file in a
+few places (`--queue` 0–64, `--max-body-mb` 1–4096, `--ctx` any positive value).
+
+**`reasoning.history = splice`.** Most clients send the assistant's previous answer back without its reasoning.
+Re-encoding that history would differ from what the model actually produced, so the prefix cache would miss and
+the whole conversation would be prefilled again. With `splice`, when a request is exactly the previous
+conversation plus the previous visible answer plus new messages, the server rebuilds the prompt from its own
+record of that turn (reasoning included), so the cache hits and only the new tail is prefilled. Reasoning the
+client does send is always honoured, and any mismatch falls back to the plain encoding. `verbatim` turns this off.
