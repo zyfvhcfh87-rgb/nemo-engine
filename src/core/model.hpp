@@ -147,6 +147,11 @@ struct EngineConfig {
     uint64_t arena_budget = 64ull << 20;
     int io_threads = 0;                  // 0: synchronous PreadReader; >0: ThreadedPreadReader
     bool prefetch = true;
+    int prefetch_depth = 1;
+    int prefetch_width = 0;              // experts predicted per token per lookahead layer (0: top_k)              // MoE layers of router lookahead (1: N+1; 2: also N+2)
+    bool demand_request = true;          // arena.request(): a layer's misses read in parallel, Demand priority
+    bool demote_unused_prefetch = false; // mispredicted prefetches -> LRU end at end of their layer
+    bool io_nocache = false;             // F_NOCACHE on experts.bin reads (bypass the page cache)
     bool strict_pattern = true;          // throw if manifest schedule != hybrid_layer_pattern
     bool record_events = false;          // arena event log (tests)
     BackendKind backend = BackendKind::Cpu;  // compute backend, chosen at construction
@@ -173,7 +178,7 @@ CacheDims make_cache_dims(const LayerSchedule& s, const ModelParams& p, bool wit
 
 // Arena access log, in call order (tests assert prefetch-before-fetch).
 struct ArenaEvent {
-    enum Kind : uint8_t { Prefetch, Fetch } kind;
+    enum Kind : uint8_t { Prefetch, Fetch, Request } kind;
     int layer;
     int expert;                          // -1 for a prefetch call (n = number of ids)
     int n;
@@ -307,9 +312,10 @@ private:
     // lookahead logits) and the down projection of the shortcut input, then submit -> ticket.
     // moe_finish: wait for that ticket, route on the host, prefetch, expert batches through
     // the arena, combine, latent norm, up projection, + shared (already computed) -> out.
-    uint64_t moe_issue(const MoeW& w, const MoeW* next, int n, const float* sc, MoeBufs& b);
-    void moe_finish(const MoeW& w, const MoeW* next, int n, uint64_t ticket, MoeBufs& b, float* out);
-    const MoeW* next_moe(int block_index) const;
+    uint64_t moe_issue(const MoeW& w, const MoeW* next, const MoeW* next2, int n, const float* sc, MoeBufs& b);
+    void moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, int n, uint64_t ticket, MoeBufs& b, float* out);
+    // The (skip+1)-th MoE block after block_index (nullptr if none or prefetch is off).
+    const MoeW* next_moe(int block_index, int skip = 0) const;
     // y = w2 act(w1 x); h: scratch [n, w1.rows]
     void dense_ffn(const TRef& w1, const TRef& w2, const float* x, int n, float* h, float* y);
     void embed(int32_t tok, float* out) const;

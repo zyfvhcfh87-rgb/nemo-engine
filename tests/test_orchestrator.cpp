@@ -638,6 +638,31 @@ static void test_arena_pipelining() {
     std::printf("    prefetch off: logits identical (prefetch is pure IO scheduling); misses %llu vs %llu with prefetch\n",
                 (unsigned long long)st3.misses, (unsigned long long)st.misses);
     (void)o3; (void)w3; (void)s2; (void)s3;
+
+    // Lever-4 IO policies are pure scheduling too: 2-layer lookahead, wider prediction,
+    // unused-prefetch demotion, async reader -> same logits; ordering invariant still holds.
+    EngineConfig pol = base;
+    pol.io_threads = 3;
+    pol.prefetch_depth = 2;
+    pol.prefetch_width = 16;
+    pol.demote_unused_prefetch = true;
+    std::vector<std::vector<float>> l_pol, l_nodr;
+    auto [st4, o4, w4, inv4, s4] = run(pol, l_pol, true);
+    same = l_sync.size() == l_pol.size();
+    for (size_t i = 0; same && i < l_sync.size(); ++i) same = same_bits(l_sync[i].data(), l_pol[i].data(), size_t(V));
+    CHECK(same && o4 == w4 && inv4.empty() && st4.exhausted == 0 && st4.io_errors == 0 && st4.demand_issued > 0);
+    EngineConfig nodr = base;
+    nodr.demand_request = false;
+    auto [st5, o5, w5, inv5, s5] = run(nodr, l_nodr, true);
+    same = l_sync.size() == l_nodr.size();
+    for (size_t i = 0; same && i < l_sync.size(); ++i) same = same_bits(l_sync[i].data(), l_nodr[i].data(), size_t(V));
+    CHECK(same && o5 == w5 && inv5.empty() && st5.demand_issued == 0);
+    std::printf("    depth 2 + width 16 + demote + async: logits bitwise == sync; issued %llu, hit %llu, wasted %llu, "
+                "demand %llu; no demand request: identical, misses %llu vs %llu\n",
+                (unsigned long long)st4.prefetch_issued, (unsigned long long)st4.prefetch_hits,
+                (unsigned long long)st4.prefetch_wasted, (unsigned long long)st4.demand_issued,
+                (unsigned long long)st5.misses, (unsigned long long)st.misses);
+    (void)s4; (void)s5;
 }
 
 // Oracle drafter: proposes the golden continuation (one-hot q), corrupting draft 2 on

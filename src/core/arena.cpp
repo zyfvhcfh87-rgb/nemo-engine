@@ -1,6 +1,8 @@
 #include "core/arena.hpp"
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -60,11 +62,26 @@ ThreadedPreadReader::~ThreadedPreadReader() {
 }
 
 void ThreadedPreadReader::read_async(uint64_t off, uint64_t n, uint8_t* dst, Done done) {
+    read_async_prio(off, n, dst, std::move(done), IoPrio::Demand);
+}
+
+void ThreadedPreadReader::read_async_prio(uint64_t off, uint64_t n, uint8_t* dst, Done done, IoPrio prio) {
     {
         std::lock_guard<std::mutex> lk(mu_);
-        q_.push_back(Job{off, n, dst, std::move(done)});
+        (prio == IoPrio::Demand ? q_ : pq_).push_back(Job{off, n, dst, std::move(done)});
     }
     cv_.notify_one();
+}
+
+bool ThreadedPreadReader::promote(const uint8_t* dst) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = pq_.begin(); it != pq_.end(); ++it)
+        if (it->dst == dst) {
+            q_.push_back(std::move(*it));
+            pq_.erase(it);
+            return true;
+        }
+    return false;
 }
 
 void ThreadedPreadReader::worker() {
@@ -72,10 +89,11 @@ void ThreadedPreadReader::worker() {
         Job j;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] { return stop_ || !q_.empty(); });
-            if (q_.empty()) return;  // stop_ and drained
-            j = std::move(q_.front());
-            q_.pop_front();
+            cv_.wait(lk, [&] { return stop_ || !q_.empty() || !pq_.empty(); });
+            std::deque<Job>& src = !q_.empty() ? q_ : pq_;
+            if (src.empty()) return;  // stop_ and drained
+            j = std::move(src.front());
+            src.pop_front();
         }
         bool ok = read(j.off, j.n, j.dst);
         j.done(ok);
@@ -141,6 +159,7 @@ int ExpertArena::claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard)
         s = victim_locked(gen_guard);
         if (s < 0) return -1;
         Slot& v = slots_[s];
+        note_evicted_locked(v);
         map_.erase(v.key);
         lru_.erase(v.lru);
         ++st_.evictions;
@@ -151,6 +170,7 @@ int ExpertArena::claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard)
     sl.pins = 0;
     sl.waiters = 0;
     sl.prefetched = false;
+    sl.requested = false;
     sl.gen = gen_guard;
     sl.nbytes = nbytes;
     lru_.push_front(s);
@@ -160,9 +180,13 @@ int ExpertArena::claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard)
     return s;
 }
 
-void ExpertArena::submit(int s, uint64_t key, const ExpertRange& r) {
+void ExpertArena::note_evicted_locked(const Slot& v) {
+    if (v.prefetched) ++st_.prefetch_wasted;
+}
+
+void ExpertArena::submit(int s, uint64_t key, const ExpertRange& r, IoPrio prio) {
     // Called WITHOUT the lock: the reader may complete inline.
-    reader_->read_async(r.off, r.n, slot_ptr(s), [this, s, key](bool ok) { complete(s, key, ok); });
+    reader_->read_async_prio(r.off, r.n, slot_ptr(s), [this, s, key](bool ok) { complete(s, key, ok); }, prio);
 }
 
 void ExpertArena::complete(int s, uint64_t key, bool ok) {
@@ -191,17 +215,33 @@ const uint8_t* ExpertArena::fetch(int layer, int expert, bool pin) {
     const uint64_t key = key_of(layer, expert);
     std::unique_lock<std::mutex> lk(mu_);
     int s;
+    bool late_prefetch = false;
     auto it = map_.find(key);
     if (it != map_.end()) {
         s = it->second;
         Slot& sl = slots_[s];
-        ++st_.hits;
+        if (sl.requested) {  // started by request() for this very use: a miss
+            ++st_.misses;
+            sl.requested = false;
+        } else {
+            ++st_.hits;
+        }
+        const bool queued_prefetch = sl.prefetched && sl.st == St::Loading;
+        late_prefetch = queued_prefetch;
         if (sl.prefetched) {
             ++st_.prefetch_hits;
             sl.prefetched = false;
         }
         touch_locked(s);
         ++sl.waiters;  // hold across a possible wait on Loading
+        if (queued_prefetch) {
+            // Needed now: if the prefetch read is still queued, move it ahead of other
+            // prefetches. Lock order is arena -> reader only; still, call it unlocked.
+            lk.unlock();
+            const bool p = reader_->promote(slot_ptr(s));
+            lk.lock();
+            if (p) ++st_.promoted;
+        }
     } else {
         ExpertRange r;
         if (!resolve_(layer, expert, &r) || r.n > slot_bytes_) return nullptr;
@@ -213,10 +253,17 @@ const uint8_t* ExpertArena::fetch(int layer, int expert, bool pin) {
         ++st_.misses;
         ++slots_[s].waiters;
         lk.unlock();
-        submit(s, key, r);
+        submit(s, key, r, IoPrio::Demand);
         lk.lock();
     }
-    cv_.wait(lk, [&] { return slots_[s].st != St::Loading; });
+    if (slots_[s].st == St::Loading) {
+        const auto t0 = std::chrono::steady_clock::now();
+        cv_.wait(lk, [&] { return slots_[s].st != St::Loading; });
+        const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        st_.wait_us += us;
+        if (late_prefetch) st_.wait_prefetch_us += us;
+        ++st_.wait_count;
+    }
     Slot& sl = slots_[s];
     --sl.waiters;
     if (sl.st == St::Failed) {
@@ -237,7 +284,12 @@ const uint8_t* ExpertArena::try_fetch(int layer, int expert) {
     if (it != map_.end()) {
         Slot& sl = slots_[it->second];
         if (sl.st != St::Ready) return nullptr;  // still loading
-        ++st_.hits;
+        if (sl.requested) {
+            ++st_.misses;
+            sl.requested = false;
+        } else {
+            ++st_.hits;
+        }
         if (sl.prefetched) {
             ++st_.prefetch_hits;
             sl.prefetched = false;
@@ -254,7 +306,7 @@ const uint8_t* ExpertArena::try_fetch(int layer, int expert) {
     }
     ++st_.misses;
     lk.unlock();
-    submit(s, key, r);
+    submit(s, key, r, IoPrio::Demand);
     return nullptr;
 }
 
@@ -298,11 +350,67 @@ size_t ExpertArena::prefetch(int layer, const std::vector<int>& expert_ids) {
             }
             slots_[s].prefetched = true;
             ++st_.prefetch_issued;
+            if (cfg_.demote_unused_prefetch) pf_keys_[layer].push_back(key);
             todo.push_back({s, key, r});
         }
     }
-    for (const auto& p : todo) submit(p.s, p.key, p.r);  // async reader: returns immediately
+    for (const auto& p : todo) submit(p.s, p.key, p.r, IoPrio::Prefetch);  // async reader: returns immediately
     return todo.size();
+}
+
+size_t ExpertArena::request(int layer, const std::vector<int>& expert_ids) {
+    struct Pending { int s; uint64_t key; ExpertRange r; };
+    std::vector<Pending> todo;
+    std::vector<const uint8_t*> promote;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const uint64_t gen = ++gen_;
+        const size_t max_inflight = std::max<size_t>(1, slots_.size() / 2);
+        for (int e : expert_ids) {
+            const uint64_t key = key_of(layer, e);
+            auto it = map_.find(key);
+            if (it != map_.end()) {
+                Slot& sl = slots_[it->second];
+                sl.gen = gen;  // this call must not evict it
+                touch_locked(it->second);
+                if (sl.st == St::Loading && sl.prefetched) promote.push_back(slot_ptr(it->second));
+                continue;
+            }
+            if (inflight_ >= max_inflight) break;  // leave room for fetch() to make progress
+            ExpertRange r;
+            if (!resolve_(layer, e, &r) || r.n > slot_bytes_) continue;  // fetch() reports it
+            int s = claim_locked(key, r.n, gen);
+            if (s < 0) break;
+            slots_[s].requested = true;
+            ++st_.demand_issued;
+            todo.push_back({s, key, r});
+        }
+    }
+    size_t np = 0;
+    for (const uint8_t* p : promote) np += reader_->promote(p);
+    if (np) {
+        std::lock_guard<std::mutex> lk(mu_);
+        st_.promoted += np;
+    }
+    for (const auto& p : todo) submit(p.s, p.key, p.r, IoPrio::Demand);
+    return todo.size();
+}
+
+void ExpertArena::end_layer(int layer) {
+    if (!cfg_.demote_unused_prefetch) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = pf_keys_.find(layer);
+    if (it == pf_keys_.end()) return;
+    for (uint64_t key : it->second) {
+        auto m = map_.find(key);
+        if (m == map_.end()) continue;  // already evicted (counted then)
+        Slot& sl = slots_[m->second];
+        if (!sl.prefetched) continue;   // fetched: a prefetch hit
+        sl.prefetched = false;
+        ++st_.prefetch_wasted;
+        lru_.splice(lru_.end(), lru_, sl.lru);  // next victim (once Ready)
+    }
+    it->second.clear();
 }
 
 int ExpertArena::next_moe_layer(int layer) const {
@@ -381,6 +489,8 @@ std::string ExpertArena::check_invariants() const {
     for (const Slot& sl : slots_)
         if (sl.pins < 0 || sl.waiters < 0) return "negative pin/waiter count";
     if (loading != inflight_) return "Loading slots != in-flight reads";
+    for (int s : free_)
+        if (slots_[s].prefetched || slots_[s].requested) return "free slot carries prefetched/requested";
     return "";
 }
 

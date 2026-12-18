@@ -75,8 +75,16 @@ struct Opts {
     int chunk = 64;
     int64_t ctx = 8192;
     int64_t arena_mb = 24576;             // 24 GB: measured 21.3 -> 23.3 tok/s decode vs 16 GB; RSS ~24 GB.
+                                          // 26/28/32 GB COLLAPSE to ~0.3 tok/s on the 64 GB Mac (memory
+                                          // pressure on the GPU-bound set; REPORT-arena.md) -- do not raise.
     int io_threads = 4;
     bool prefetch = true;
+    int prefetch_depth = 1;
+    int prefetch_width = 16;              // lookahead predicts top-16 (not top-10) per token: decode misses
+                                          // -38% (64/64) / -24% (512/256), p50 step -3% on 64/64 (REPORT-arena.md)
+    bool demand_request = true;
+    bool demote_unused = false;
+    bool io_nocache = false;
     float temp = 1.0f, top_p = 1.0f, min_p = 0.005f;
     uint64_t seed = 1234;
     double stall_factor = 3.0;
@@ -106,6 +114,11 @@ const char* kUsage =
     "  --arena-mb N               expert arena budget, MiB (default 24576)\n"
     "  --io-threads N             expert read threads, 0 = synchronous (default 4)\n"
     "  --no-prefetch              disable next-layer expert prefetch\n"
+    "  --prefetch-depth 1|2       MoE layers of router lookahead (default 1)\n"
+    "  --prefetch-width K         experts predicted per token per lookahead layer (default 16; 0 = top_k)\n"
+    "  --no-demand-request        fetch a layer's missing experts one blocking read at a time\n"
+    "  --demote-unused-prefetch   evict mispredicted prefetches first (default off: plain LRU)\n"
+    "  --io-nocache               F_NOCACHE on expert reads (bypass the page cache; default off)\n"
     "  --mtp auto|on|off          MTP self-speculative decode (default off; on natural text ~56% depth-1\n"
     "                             acceptance, still slower than off on this engine -- REPORT-mtp.md)\n"
     "  --mtp-depth N              drafts per MTP step, 1..3 (default 3)\n"
@@ -164,6 +177,11 @@ void parse_args(int argc, char** argv, Opts& o) {
             else if (a == "--arena-mb") o.arena_mb = to_i64(a, val());
             else if (a == "--io-threads") o.io_threads = int(to_i64(a, val()));
             else if (a == "--no-prefetch") o.prefetch = false;
+            else if (a == "--prefetch-depth") o.prefetch_depth = int(to_i64(a, val()));
+            else if (a == "--prefetch-width") o.prefetch_width = int(to_i64(a, val()));
+            else if (a == "--no-demand-request") o.demand_request = false;
+            else if (a == "--demote-unused-prefetch") o.demote_unused = true;
+            else if (a == "--io-nocache") o.io_nocache = true;
             else if (a == "--mtp") o.mtp = val();
             else if (a == "--mtp-probe") o.mtp_probe = true;
             else if (a == "--prompt-file") o.prompt_file = val();
@@ -199,6 +217,8 @@ void parse_args(int argc, char** argv, Opts& o) {
     if (o.mtp != "auto" && o.mtp != "on" && o.mtp != "off") throw UsageError("--mtp must be auto, on or off");
     if (o.mtp_depth < 1 || o.mtp_depth > kMtpDepth) throw UsageError("--mtp-depth must be 1..3");
     if (o.chunk <= 0 || o.ctx <= 0 || o.arena_mb <= 0 || o.io_threads < 0) throw UsageError("sizes must be positive");
+    if (o.prefetch_depth < 1 || o.prefetch_depth > 2) throw UsageError("--prefetch-depth must be 1 or 2");
+    if (o.prefetch_width < 0) throw UsageError("--prefetch-width must be >= 0");
     if (o.cmd == "bench" && (o.tokens <= 0 || o.prompt <= 0)) throw UsageError("--tokens and --prompt must be > 0");
     if (o.cmd == "chat" && o.max_tokens <= 0) throw UsageError("--max-tokens must be > 0");
 }
@@ -376,7 +396,9 @@ std::string arena_json(const ArenaStats& a) {
         .u64("prefetch_issued", a.prefetch_issued).u64("prefetch_hits", a.prefetch_hits)
         .u64("prefetch_resident", a.prefetch_resident).u64("prefetch_skipped", a.prefetch_skipped)
         .u64("evictions", a.evictions).u64("bytes_read", a.bytes_read).u64("io_errors", a.io_errors)
-        .u64("exhausted", a.exhausted);
+        .u64("exhausted", a.exhausted).u64("demand_issued", a.demand_issued).u64("promoted", a.promoted)
+        .u64("prefetch_wasted", a.prefetch_wasted).u64("wait_us", a.wait_us).u64("wait_count", a.wait_count)
+        .u64("wait_prefetch_us", a.wait_prefetch_us);
     return j.text();
 }
 
@@ -455,6 +477,11 @@ void load(Engine& E) {
     cfg.arena_budget = uint64_t(o.arena_mb) << 20;
     cfg.io_threads = o.io_threads;
     cfg.prefetch = o.prefetch;
+    cfg.prefetch_depth = o.prefetch_depth;
+    cfg.prefetch_width = o.prefetch_width;
+    cfg.demand_request = o.demand_request;
+    cfg.demote_unused_prefetch = o.demote_unused;
+    cfg.io_nocache = o.io_nocache;
     cfg.backend = o.backend == "metal" ? BackendKind::Metal : BackendKind::Cpu;
     cfg.backend_opts.source_root = o.kernels_dir;
     const bool kev = o.kernel_events == "on" || (o.kernel_events == "auto" && o.backend == "metal");
@@ -502,7 +529,8 @@ void load(Engine& E) {
         ExpertArena& a = E.m->arena();
         ar.u64("budget_bytes", cfg.arena_budget).u64("capacity_bytes", a.capacity_bytes()).u64("slots", a.slot_count())
             .u64("slot_bytes", a.slot_bytes()).u64("expert_span_bytes", E.m->expert_layout().span)
-            .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).b("reader_nocache", false);
+            .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).i64("prefetch_depth", o.prefetch_depth).i64("prefetch_width", o.prefetch_width)
+            .b("demand_request", o.demand_request).b("demote_unused_prefetch", o.demote_unused).b("reader_nocache", o.io_nocache);
     } else {
         ar.u64("budget_bytes", 0).u64("slots", 0);
     }
@@ -541,6 +569,16 @@ void load(Engine& E) {
         E.log.warn("planned resident set exceeds 85% of physical memory",
                    Json().u64("planned_bytes", want).u64("hw_memsize", mem).u64("dense", E.ws->dense_bytes())
                        .u64("arena", E.has_arena() ? E.m->arena().capacity_bytes() : 0).u64("kv", kv_res + ix_res));
+    // Metal binds the whole arena + dense mapping as no-copy GPU buffers. Measured on the
+    // 64 GB M5 Max (REPORT-arena.md): arena 24 GiB (planned 57% of RAM) decodes at ~23-24
+    // tok/s; 28 and 32 GiB (planned 64% / 70%) collapse to ~0.3 tok/s (3.4 s/step) under
+    // ordinary desktop load -- the VM compresses/pages arena + dense pages and every GPU
+    // submission faults them back. Warn well before that cliff.
+    else if (mem && o.backend == "metal" && double(want) > 0.60 * double(mem))
+        E.log.warn("planned GPU-bound set exceeds 60% of physical memory: measured decode collapse (~0.3 tok/s) "
+                   "at arena 28 GiB on a 64 GB Mac; lower --arena-mb",
+                   Json().u64("planned_bytes", want).u64("hw_memsize", mem).u64("dense", E.ws->dense_bytes())
+                       .u64("arena", E.has_arena() ? E.m->arena().capacity_bytes() : 0));
     if (E.has_arena() && E.m->arena().slot_count() < size_t(p.top_k) * 2)
         E.log.warn("arena holds fewer than 2 layers' worth of selected experts: expect constant misses",
                    Json().u64("slots", E.m->arena().slot_count()).i64("top_k", p.top_k));
@@ -694,6 +732,8 @@ public:
         aj.u64("hits", a.hits - la.hits).u64("misses", a.misses - la.misses)
             .u64("pf_issued", a.prefetch_issued - la.prefetch_issued).u64("pf_hits", a.prefetch_hits - la.prefetch_hits)
             .u64("evict", a.evictions - la.evictions).u64("read_bytes", a.bytes_read - la.bytes_read)
+            .u64("wait_us", a.wait_us - la.wait_us).u64("wait_pf_us", a.wait_prefetch_us - la.wait_prefetch_us)
+            .u64("wasted", a.prefetch_wasted - la.prefetch_wasted)
             .u64("used_bytes", E.arena_used());
         E.arena_last = a;
         Json mj;
