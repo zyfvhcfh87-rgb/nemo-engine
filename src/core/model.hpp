@@ -234,6 +234,7 @@ public:
     void snapshot_gdp(int slot);                  // -> scratch slot
     void restore_gdp(int slot);                   // <- scratch slot
     const std::vector<float>& last_hidden(int slot) const;  // post-norm h of the last forwarded token
+    const std::vector<float>& last_logits() const { return logits_; }  // logits [V] of the last forward's last token
 
     // Introspection
     const KVCache& kv() const { return *kv_; }
@@ -255,8 +256,15 @@ public:
     // and h_out [dim] (post mtp_norm); h_pre (optional) gets the pre-norm hidden.
     // Appends one row to the MTP KV/indexer cache of `slot`.
     void mtp_step(int slot, const float* h, int32_t token, float* logits, float* h_out, float* h_pre = nullptr);
+    // Cache-only MTP rows: appends n rows to the MTP KV/indexer cache of `slot` for inputs
+    // (h[i*dim..], tokens[i]), bitwise the rows n mtp_step calls would append, but without
+    // the MTP FFN/MoE, mtp_norm and readout (no logits / h_out). For rows whose outputs are
+    // not consumed: the prompt catch-up (MtpSession::start) and commit_draft.
+    void mtp_append(int slot, const float* h, const int32_t* tokens, int n);
     int64_t mtp_len(int slot) const;
     void mtp_truncate(int slot, int64_t len);
+    const KVCache& mtp_kv() const { return *mtp_kv_; }            // has_mtp() only
+    const IndexerCache& mtp_indexer() const { return *mtp_idx_; }  // has_mtp() only
 
 private:
     struct Impl;

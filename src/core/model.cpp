@@ -1033,6 +1033,50 @@ void NemoModel::mtp_step(int slot, const float* h, int32_t token, float* logits,
     }
 }
 
+// Cache-only MTP rows. A row's persistent effect is its K/V (+ indexer key) row, which
+// depends only on [norm_e(embed(tok)) ; norm_h(h)] -> mtp_linear -> attn_norm -> wq/wk/wv/
+// indexer projections. The FFN/MoE, mtp_norm and the [V x dim] readout that mtp_step also
+// runs only feed its logits/h_out, which the catch-up callers discarded. Every op here is
+// per row (matmul = per-row matvec on CPU and Metal), so the n rows are bitwise the rows n
+// mtp_step calls would append. The sparse attention over them still runs (dsa_mixer), but
+// its output is dropped: that is cheap next to the MoE + readout it replaces.
+void NemoModel::mtp_append(int slot, const float* h, const int32_t* tokens, int n) {
+    if (!mtp_) throw std::logic_error("model: no MTP head");
+    if (n <= 0) return;
+    const int64_t p0 = mtp_kv_->length(0, slot);
+    if (p0 + n > cfg_.capacity) throw std::length_error("model: MTP slot capacity exceeded");
+    ProfScope ps(cfg_.profile ? &prof_ : nullptr, OpProfile::MtpHead, n, cfg_.observer, -1, -1, LayerKind::Mtp);
+    try {
+        const MtpW& M = *mtp_;
+        const int D = p_.dim;
+        const size_t N = size_t(n), D2 = size_t(2 * D);
+        const float eps = p_.norm_eps;
+        sync_all();                     // the workspace is rewritten below
+        act_->reset();
+        PageArena& A = *act_;
+        float* cat = A.make<float>(N * D2);
+        for (size_t t = 0; t < N; ++t) {
+            embed(tokens[t], cat + t * D2);             // [embed(next token) ; h]  (mtp.py:115)
+            std::copy(h + t * size_t(D), h + (t + 1) * size_t(D), cat + t * D2 + D);
+        }
+        if (!M.norm_e.empty())
+            for (size_t t = 0; t < N; ++t) {            // the halves are strided: one row per call
+                be_->rmsnorm(1, D, cat + t * D2, M.norm_e.data(), eps, cat + t * D2);
+                be_->rmsnorm(1, D, cat + t * D2 + D, M.norm_h.data(), eps, cat + t * D2 + D);
+            }
+        float *x = A.make<float>(N * D), *a = A.make<float>(N * D), *att = A.make<float>(N * D);
+        mm(*be_, M.linear, cat, n, x);
+        be_->rmsnorm(n, D, x, M.attn_norm.data(), eps, a);
+        DsaBufs db(A, p_.mtp_dsa, n, D);
+        dsa_mixer(*be_, db, M.dsa, p_.mtp_dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *mtp_kv_, 0, mtp_idx_.get(), 0, slot,
+                  p0, n, a, D, att);
+        sync_all();                     // cache rows written before the caller reads/truncates
+    } catch (...) {
+        abort_pending();
+        throw;
+    }
+}
+
 // =====================================================================================
 // MtpSession
 // =====================================================================================
@@ -1045,20 +1089,20 @@ MtpSession::MtpSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_
 std::vector<int32_t> MtpSession::start(const std::vector<int32_t>& prompt, Sampler& first_token_sampler) {
     if (prompt.size() < 1) throw std::invalid_argument("MtpSession: empty prompt");
     m_.reset(slot_);
-    const int D = m_.params().dim, V = m_.vocab();
-    std::vector<float> hid, lg;
-    // Chunked prefill, collecting every token's hidden for the MTP catch-up.
-    std::vector<float> all_h;
-    for (const TokenRange& r : chunk_ranges(0, int64_t(prompt.size()), m_.config().prefill_chunk)) {
-        m_.forward(prompt.data() + r.begin, int(r.n()), slot_, &lg, &hid);
-        all_h.insert(all_h.end(), hid.begin(), hid.end());
+    const int V = m_.vocab();
+    const int64_t n = int64_t(prompt.size());
+    std::vector<float> hid;
+    // Chunked prefill. Only the last prompt token's logits are used, so no chunk asks for
+    // all-row logits (forward then reads out just its last row, the same per-row matvec).
+    // Each chunk's MTP rows go in right behind it: row p-1 uses (h_{p-1}, x_p), p = 1..n-1,
+    // cache-only (mtp_append: no MTP FFN/MoE, no readout -- their outputs were discarded).
+    for (const TokenRange& r : chunk_ranges(0, n, m_.config().prefill_chunk)) {
+        m_.forward(prompt.data() + r.begin, int(r.n()), slot_, nullptr, &hid);
+        const int64_t rows = std::min(r.end, n - 1) - r.begin;   // h_{begin..}, x_{begin+1..}
+        m_.mtp_append(slot_, hid.data(), prompt.data() + r.begin + 1, int(rows));
     }
-    std::vector<float> last(lg.end() - V, lg.end());
     std::vector<int32_t> seq = prompt;
-    seq.push_back(first_token_sampler.sample(last.data(), V));
-    // MTP rows for positions 1..n-1: row p-1 uses (h_{p-1}, x_p).
-    std::vector<float> ml(static_cast<size_t>(V)), mh(static_cast<size_t>(D));
-    for (size_t p = 1; p < prompt.size(); ++p) m_.mtp_step(slot_, all_h.data() + (p - 1) * D, prompt[p], ml.data(), mh.data());
+    seq.push_back(first_token_sampler.sample(m_.last_logits().data(), V));
     return seq;
 }
 
@@ -1087,13 +1131,11 @@ void MtpSession::propose(const std::vector<int32_t>& seq, int max_n, DraftPropos
 }
 
 void MtpSession::commit_draft(const std::vector<int32_t>& seq_after, const VerifyResult& r) {
-    const int D = m_.params().dim, V = m_.vocab();
     // Keep only the MTP row of position L-1 (true inputs); re-derive the k newly
     // committed positions L..L+k-1 from TRUE trunk hiddens h_{L-1}..h_{L+k-2}.
+    // Cache-only (mtp_append): the logits/h_out of these rows were never read.
     m_.mtp_truncate(slot_, L_ - 1);
-    std::vector<float> lg(static_cast<size_t>(V)), hn(static_cast<size_t>(D));
-    for (int i = 0; i < r.n_accepted; ++i)
-        m_.mtp_step(slot_, verify_hidden_.data() + size_t(i) * D, seq_after[size_t(L_ + i)], lg.data(), hn.data());
+    m_.mtp_append(slot_, verify_hidden_.data(), seq_after.data() + L_, r.n_accepted);
 }
 
 void MtpSession::verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) {

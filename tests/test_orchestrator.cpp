@@ -24,6 +24,7 @@
 #include "core/sampler.hpp"
 #include "core/schedule.hpp"
 #include "core/weights.hpp"
+#include "mtp_append_check.hpp"
 #include "orch_synth.hpp"
 #include "tokenizer/nemo_tokenizer.hpp"
 
@@ -720,6 +721,13 @@ static void test_mtp() {
                         ci == 0 ? "PostNorm" : "PreNorm ", same ? "yes" : "NO", caches_equal(m, 0, 1, P) ? "yes" : "NO");
         }
         CHECK(q2[0] != q2[1]);  // the choice is observable at depth 2 (test is sensitive to it)
+    }
+    // (e) cache-only MTP rows (mtp_append, lever 2): start()'s prompt catch-up and
+    //     commit_draft no longer run the MTP FFN/MoE + readout. Pin the result bitwise to the
+    //     old per-row mtp_step loop (+ all-row prefill logits) on another slot.
+    {
+        const SamplerParams sp;
+        CHECK(mtp_append_matches_mtp_step(m, prompt, sp));
     }
 }
 

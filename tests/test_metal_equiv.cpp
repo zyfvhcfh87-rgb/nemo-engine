@@ -47,6 +47,7 @@
 #include "core/mtp.hpp"
 #include "core/sampler.hpp"
 #include "core/weights.hpp"
+#include "mtp_append_check.hpp"
 #include "orch_synth.hpp"
 
 using namespace nemo;
@@ -1125,6 +1126,13 @@ static void test_metal_properties(const char* model, bool cross) {
         CHECK(m.arena().pinned_slots() == 0 && m.arena().check_invariants().empty());
         std::printf("    sampled MTP on metal: seed (41,42) twice identical (%zu tok), (41,43) differs; rollback caches == fresh prefill\n",
                     a.size());
+    }
+    // (e) cache-only MTP rows (lever 2) on metal: start() catch-up + commit shape bitwise ==
+    //     the old full per-row mtp_step + all-row prefill logits
+    {
+        const SamplerParams sp;
+        CHECK(mtp_append_matches_mtp_step(m, prompt, sp));
+        CHECK(m.arena().pinned_slots() == 0 && m.arena().check_invariants().empty());
     }
 }
 
