@@ -334,3 +334,21 @@ tools/realrun_lock.sh $VPY -I tools/vision_parity.py --weights-dir ~/nemo-engine
 - **GELU tanh vs erf** is resolvable only when the engine's rel-L2 is ≲ 5e-5 (§4).
 - **Random-weight towers lack real ViT outlier features.** The real run's `activations` block (fp16 range) and `worst_rc` are the first places to look if Metal and CPU disagree.
 - **One image per call.** Multi-image packing (`cu_seqlens` across images) is not modelled. The engine supports one image per conversation anyway.
+
+## 8. Parent real-weight run (2026-12-18, Metal, this Mac)
+
+Command: `tools/vision_parity_real.sh ~/nemo-engine/weights ~/.hermes/cache/scratch/vparity_real` (exit 0).
+
+| image | tokens | rel-L2 engine vs reference | cosine | worst token rel-L2 | bf16 floor | encode ms | ref s | verdict |
+|---|---|---|---|---|---|---|---|---|
+| photo.png | 169 | 2.85e-5 | 0.9999999996 | 3.4e-4 | 0.139 | 160.8 | 8.1 | pass |
+| photo.jpg + sips decode (same pixels as engine) | 169 | 9.37e-5 | 0.9999999956 | 1.74e-3 | 0.208 | 159.3 | 7.8 | pass |
+| alpha.png | 169 | 1.18e-4 | 0.9999999930 | 1.71e-3 | 0.275 | 160.0 | 7.7 | pass |
+| wide_2400x300.png | 385 | 1.32e-4 | 0.9999999913 | 5.62e-3 | 0.221 | 437.2 | 23.4 | pass |
+| small_61x37.png | 6 | 1.87e-6 | 0.999999999998 | 3.7e-6 | 0.013 | 24.5 | 1.0 | pass |
+| solid_28x28.png | 1 | 1.12e-6 | 0.999999999999 | 1.1e-6 | 0.0089 | 21.1 | 0.9 | pass |
+| photo.jpg (PIL-decoded, informational) | 169 | 0.227 | 0.9747 | 2.31 | 0.199 | 159.8 | 7.7 | decoder_gap |
+
+Findings:
+- The engine's vision tower matches the independent float64 reference to rel-L2 1e-6–1.3e-4 — orders of magnitude below the bf16 floor (0.009–0.275), which is the expected separation for an f32-activation engine over bf16 weights. `fp16_range_ok` true on every image; grid matches tekken.json ({14, 1540, 2}).
+- The only non-pass row is the informational PIL-decoded JPEG comparison: the embedding rel-L2 0.227 is the **Apple ImageIO vs libjpeg-turbo decoder gap**, not the tower (the `+sips` row decodes the same JPEG through ImageIO before both sides and passes at 9.4e-5). PNG paths are exact; JPEG-tower parity holds given the same decoder.
