@@ -129,7 +129,15 @@ struct Gauss {
 
 static BackendOptions metal_opts() { return BackendOptions{}; }   // NEMO_SOURCE_ROOT from the build
 
-// Page-aligned anonymous mapping (like the caches), so the Metal backend binds it in place.
+// Page-aligned anonymous mapping (like the caches), so the Metal backend binds it in place
+// (register_region). A registered region must stay valid for the backend's lifetime
+// (Backend::register_region; PageArena never unmaps a chunk for the same reason), but Pages
+// are scoped per test case while the backends live on. So the destructor frees the pages and
+// keeps the ADDRESS RANGE reserved (PROT_NONE) for the rest of the process: a later allocation
+// can never land inside a range some backend still has registered. With a plain munmap it can
+// (ASan's mmap-backed large allocations reuse freed ranges): Metal then resolves that input
+// pointer to the stale region's no-copy MTLBuffer and the GPU reads the OLD pages instead of
+// staging the input (REPORT-densewide.md addendum).
 struct Pages {
     uint8_t* p = nullptr;
     size_t n = 0;
@@ -138,7 +146,9 @@ struct Pages {
         if (m == MAP_FAILED) throw std::bad_alloc();
         p = static_cast<uint8_t*>(m);
     }
-    ~Pages() { munmap(p, n); }
+    ~Pages() {   // memory back to the OS, range kept (falls back to munmap if the remap fails)
+        if (mmap(p, n, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED) munmap(p, n);
+    }
     Pages(const Pages&) = delete;
     Pages& operator=(const Pages&) = delete;
 };
@@ -379,6 +389,19 @@ static void test_ops() {
     // Cases 2-3: the real layer dims (H24 DV64 NH3). Every case also runs on a backend with
     // gdp_fused_prep off (conv q/k/v + gates as four dispatches): y and state must be BITWISE
     // the fused gdp_prep dispatch's (dense-wide round).
+    // The per-case state Pages are registered with mtl / mtu and die at the end of each case:
+    // their ranges must stay reserved (see Pages), else a later case's large inputs can land in
+    // a dead registered range and be read from its stale pages (ASan: chunk 0's k / v in case 3).
+    {
+        uint8_t* dead = nullptr;
+        size_t dn = 0;
+        {
+            Pages t(size_t(1) << 20);
+            dead = t.p;
+            dn = t.n;
+        }
+        CHECK(msync(dead, dn, MS_ASYNC) == 0);   // still mapped (PROT_NONE); munmap'ed: ENOMEM
+    }
     BackendOptions unf = metal_opts();
     unf.gdp_fused_prep = false;
     auto mtu = make_backend(BackendKind::Metal, unf);
