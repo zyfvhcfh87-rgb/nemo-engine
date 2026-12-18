@@ -41,6 +41,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/chat_template.hpp"
@@ -411,15 +412,46 @@ uint64_t sysctl_u64(const char* name) {
     return v;
 }
 
-// Fraction of a mapping resident in memory (mincore: no page is faulted in).
+// Fraction of a mapping resident in memory (mincore: no page is faulted in). The scan is
+// chunked over threads: the kernel page-table walk of a 49.6 GB mapping costs ~0.8 s on one
+// core at every init/exit diagnostic, ~10x less split over the page-aligned chunks.
 double resident_frac(const uint8_t* base, size_t len) {
     if (!base || !len) return 0.0;
     const size_t pg = size_t(getpagesize());
     const size_t np = (len + pg - 1) / pg;
-    std::vector<char> v(np);
-    if (mincore(const_cast<uint8_t*>(base), len, v.data()) != 0) return -1.0;
+    auto count_chunk = [](const uint8_t* a, size_t pgs, size_t* out) {
+        std::vector<char> v(pgs);
+        if (mincore(const_cast<uint8_t*>(a), pgs * size_t(getpagesize()), v.data()) != 0) return false;
+        size_t r = 0;
+        for (char c : v) r += (c & 1) ? 1 : 0;
+        *out = r;
+        return true;
+    };
+    if (np < 8192) {
+        size_t r = 0;
+        if (!count_chunk(base, np, &r)) return -1.0;
+        return double(r) / double(np);
+    }
+    unsigned nt = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    nt = std::min(nt, unsigned(np / 4096));
+    const size_t per = (np + nt - 1) / nt;
+    std::vector<size_t> counts(nt, 0);
+    std::vector<char> ok(nt, 1);
+    auto work = [&](unsigned k) {
+        const size_t p0 = size_t(k) * per;
+        if (p0 >= np) return;
+        const size_t p1 = std::min(np, p0 + per);
+        ok[k] = count_chunk(base + p0 * pg, p1 - p0, &counts[k]) ? 1 : 0;
+    };
+    std::vector<std::thread> ts;
+    for (unsigned k = 1; k < nt; ++k) ts.emplace_back(work, k);
+    work(0);
+    for (std::thread& t : ts) t.join();
     size_t r = 0;
-    for (char c : v) r += (c & 1) ? 1 : 0;
+    for (unsigned k = 0; k < nt; ++k) {
+        if (!ok[k]) return -1.0;
+        r += counts[k];
+    }
     return double(r) / double(np);
 }
 
@@ -491,6 +523,11 @@ struct Engine {
     Clock::time_point t_start = Clock::now();
     std::vector<int32_t> cached;   // tokens forwarded into slot 0 (chat prefix reuse)
     double init_dense_res = -1, init_experts_res = -1;
+    double wall_us_frozen = -1;   // frozen pre-teardown wall for the summary (startup timing)
+    diag::Json frozen_summary;    // summary captured before the explicit teardown
+    bool has_frozen_summary = false;
+    double model_ctor0_us = 0;    // NemoModel ctor entry offset from load() t0
+    size_t model_phases_emitted = 0;
     // --logits-dump / --logits-ref (bench, mtp off): one record per readout = V f32 logits +
     // the int32 token taken next. Header: "NEMOLG1\0" + int32 V.
     std::FILE* ldump = nullptr;
@@ -638,7 +675,7 @@ Json summary_json(Engine& E) {
         }
     }
     j.u64("warnings", E.log.n_warn()).u64("errors", E.log.n_error());
-    j.num("wall_ms", us_since(E.t_start) / 1e3);
+    j.num("wall_ms", (E.wall_us_frozen >= 0 ? E.wall_us_frozen : us_since(E.t_start)) / 1e3);
     return j;
 }
 
@@ -648,6 +685,18 @@ void sample_mem(Engine& E) {
     E.st.peak_fp = std::max(E.st.peak_fp, pm.footprint);
 }
 
+// Emit any NemoModel load_phases appended since the last call (debug-level load_phase events,
+// at_ms relative to load() start; the ctor emits its own prefix right after construction).
+void emit_model_phases(Engine& E) {
+    if (!E.m || !E.log.enabled(Level::Debug)) return;
+    const std::vector<LoadPhase>& ps = E.m->load_phases();
+    for (size_t i = E.model_phases_emitted; i < ps.size(); ++i)
+        E.log.emit(Level::Debug, "load_phase",
+                   Json().str("phase", ps[i].name).num("at_ms", (E.model_ctor0_us + ps[i].at_us) / 1e3)
+                       .num("ms", ps[i].dur_us / 1e3));
+    E.model_phases_emitted = ps.size();
+}
+
 // =====================================================================================
 // init
 // =====================================================================================
@@ -655,11 +704,23 @@ void load(Engine& E) {
     const Opts& o = E.o;
     E.phase("load");
     const Clock::time_point t0 = Clock::now();
+    // Startup timing: debug load_phase events (phase, at_ms from load() start, ms duration).
+    auto phase_ev = [&](const char* name, double at_us, double dur_us) {
+        if (E.log.enabled(Level::Debug))
+            E.log.emit(Level::Debug, "load_phase",
+                       Json().str("phase", name).num("at_ms", at_us / 1e3).num("ms", dur_us / 1e3));
+    };
+    auto tp = [&](const char* name, Clock::time_point ta) { phase_ev(name, us_since(t0) - us_since(ta), us_since(ta)); };
+    Clock::time_point t1 = Clock::now();
     struct stat sd {};
     if (stat(o.weights_dir.c_str(), &sd) != 0 || !S_ISDIR(sd.st_mode))
         throw std::runtime_error("weights dir '" + o.weights_dir + "' does not exist or is not a directory");
     E.ws = std::make_unique<WeightStore>(o.weights_dir);
+    tp("ws_open", t1);
+    t1 = Clock::now();
     const ModelParams p = ModelParams::load(o.weights_dir + "/params.json");
+    tp("params", t1);
+    t1 = Clock::now();
     EngineConfig cfg;
     cfg.n_slots = 1;
     cfg.capacity = o.ctx;
@@ -705,7 +766,12 @@ void load(Engine& E) {
     cfg.backend_factory = [lg, tr, bk, bo, kev_on]() -> std::unique_ptr<Backend> {
         return std::make_unique<diag::TimedBackend>(make_backend(bk, bo), *lg, *tr, kev_on);
     };
+    tp("cfg_diag", t1);
+    const Clock::time_point t_ctor = Clock::now();
     E.m = std::make_unique<NemoModel>(*E.ws, o.weights_dir, p, cfg);
+    E.model_ctor0_us = us_since(t0) - us_since(t_ctor);
+    emit_model_phases(E);
+    t1 = Clock::now();
     {
         const char magic[8] = {'N', 'E', 'M', 'O', 'L', 'G', '1', 0};
         const int32_t V = int32_t(E.m->vocab());
@@ -723,10 +789,14 @@ void load(Engine& E) {
             if (rv != V) throw std::runtime_error("--logits-ref: vocab of the dump differs from the model's");
         }
     }
+    tp("logits_io", t1);
+    t1 = Clock::now();
     E.spec = !o.spec.empty() ? o.spec : (o.mtp == "on" || (o.mtp == "auto" && E.m->has_mtp())) ? "mtp" : "off";
     E.mtp_on = E.spec != "off";
     if (E.spec == "mtp" && !E.m->has_mtp()) throw std::runtime_error("--mtp on / --spec mtp but the model has no MTP head");
     E.spec_depth = E.spec == "off" ? 0 : o.spec_depth > 0 ? o.spec_depth : E.spec == "mtp" ? o.mtp_depth : E.spec == "auto" ? 6 : 3;
+    tp("spec_setup", t1);
+    t1 = Clock::now();
 
     // tokenizer: required for chat; optional for bench (keeps synthetic ids off the specials)
     const std::string tk = o.tekken.empty() ? o.weights_dir + "/tekken.json" : o.tekken;
@@ -739,6 +809,8 @@ void load(Engine& E) {
         tc.allowed_reasoning_efforts = {"low", "high", "max"};
         E.tmpl = std::make_unique<chat::ChatTemplate>(*E.tok, tc);
     }
+    tp("tokenizer", t1);
+    t1 = Clock::now();
     const double init_us = us_since(t0);
 
     // ---- init event --------------------------------------------------------------------
@@ -746,7 +818,11 @@ void load(Engine& E) {
     const auto dm = E.ws->mapping("dense");
     const auto xm = E.ws->mapping("experts");
     E.init_dense_res = resident_frac(dm.first, dm.second);
+    tp("resident_frac_dense", t1);
+    t1 = Clock::now();
     E.init_experts_res = resident_frac(xm.first, xm.second);
+    tp("resident_frac_experts", t1);
+    t1 = Clock::now();
     Json mm;
     mm.u64("dense_bytes", E.ws->dense_bytes()).u64("experts_bytes", E.ws->experts_bytes())
         .u64("dense_mapped", dm.second).u64("experts_mapped", xm.second)
@@ -771,7 +847,7 @@ void load(Engine& E) {
             .u64("warm_entries", wi.restored).u64("warm_expected_bytes", wi.expected_bytes)
             .u64("warm_bytes", wi.warm_bytes).u64("warm_failed", wi.warm_failed)
             .u64("warm_restore_us", uint64_t(wi.restore_us)).u64("warm_wait_us", uint64_t(wi.wait_us))
-            .u64("warm_created_us", wi.created_unix_us).i64("warm_io_threads", 8).b("warm_reader_nocache", true);
+            .u64("warm_created_us", wi.created_unix_us).i64("warm_io_threads", cfg.warm_io_threads).b("warm_reader_nocache", true);
     } else {
         ar.u64("budget_bytes", 0).u64("slots", 0);
     }
@@ -818,6 +894,8 @@ void load(Engine& E) {
         j.obj("residency", rj);
     }
     E.log.emit(Level::Info, "init", j);
+    tp("init_event_build", t1);
+    t1 = Clock::now();
     for (const std::string& n : sc.notes) E.log.warn("schedule note", Json().str("note", n));
 
     // ---- budget sanity warnings (warn loudly, never refuse) ------------------------------
@@ -858,6 +936,7 @@ void load(Engine& E) {
         E.log.warn("--ctx is smaller than prompt + tokens: the run will hit the capacity limit",
                    Json().i64("ctx", o.ctx).i64("prompt", o.prompt).i64("tokens", o.tokens));
     sample_mem(E);
+    tp("load_tail", t1);
     E.log.flush();
 }
 
@@ -1463,7 +1542,7 @@ void run_chat(Engine& E) {
 }
 
 void write_summary(Engine& E) {
-    const Json s = summary_json(E);
+    const Json s = E.has_frozen_summary ? E.frozen_summary : summary_json(E);
     E.log.emit(Level::Info, "summary", s);
     E.log.flush();
     if (!E.o.summary_file.empty()) {
@@ -1525,6 +1604,7 @@ int main(int argc, char** argv) {
         load(E);
         if (E.o.cmd == "bench") run_bench(E);
         else run_chat(E);
+        emit_model_phases(E);   // first_fwd_prep and anything appended during the run
         if (std::string(E.status) == "interrupted") {
             E.exit_code = 130;
             E.log.warn("interrupted by signal", Json().str("phase", g_phase));
@@ -1558,6 +1638,7 @@ int main(int argc, char** argv) {
     if (E.ws) {
         const auto dm = E.ws->mapping("dense");
         const auto xm = E.ws->mapping("experts");
+        const Clock::time_point tr_ev = Clock::now();
         E.log.emit(Level::Info, "residency",
                    Json().num("dense_resident_frac_start", E.init_dense_res).num("dense_resident_frac_end", resident_frac(dm.first, dm.second))
                        .num("experts_resident_frac_start", E.init_experts_res)
@@ -1565,6 +1646,30 @@ int main(int argc, char** argv) {
                        .i64("dense_warm_threads", E.o.warm_threads)
                        .num("dense_warm_us", E.m ? E.m->dense_warm_us() : -1.0)
                        .num("dense_warm_wait_us", E.m ? E.m->dense_warm_wait_us() : 0.0));
+        if (E.log.enabled(Level::Debug))
+            E.log.emit(Level::Debug, "load_phase",
+                       Json().str("phase", "residency_event_exit").num("at_ms", us_since(E.t_start) / 1e3)
+                           .num("ms", us_since(tr_ev) / 1e3));
+    }
+    // Freeze the summary (wall + model-dependent fields) before the explicit teardown: same
+    // wall_ms semantics as before (summary covers everything up to the exit diagnostics, not
+    // destructor time), while the timed teardown can be logged (debug) before the closing
+    // summary line.
+    E.wall_us_frozen = us_since(E.t_start);
+    E.frozen_summary = summary_json(E);
+    E.has_frozen_summary = true;
+    {
+        const Clock::time_point td = Clock::now();
+        E.m.reset();
+        const double model_ms = us_since(td) / 1e3;
+        E.ws.reset();
+        E.tok.reset();
+        E.tmpl.reset();
+        E.tr.reset();
+        if (E.log.enabled(Level::Debug))
+            E.log.emit(Level::Debug, "load_phase",
+                       Json().str("phase", "teardown").num("at_ms", us_since(E.t_start) / 1e3).num("ms", us_since(td) / 1e3)
+                           .num("model_ms", model_ms));
     }
     write_summary(E);
     return E.exit_code;

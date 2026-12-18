@@ -42,6 +42,8 @@
 //   reset       info   main (chat /reset)  -
 //   residency   info   main (exit)         dense/experts_resident_frac_{start,end} (mincore of the mmaps)
 //   arena_warm_save info main (warm-start) ok, trigger (exit|interval), path, entries, us, error
+//   load_phase  debug  main (startup timing) phase, at_ms (from load() start), ms (phase wall),
+//                                           teardown adds model_ms; emitted only with --log-level debug
 //   warn        warn   anywhere            msg, ctx{..}
 //   error       error  anywhere            msg, ctx{..}
 //   summary     info   main (exit)         status (ok|error|usage_error|interrupted), cmd, exit_code, ...

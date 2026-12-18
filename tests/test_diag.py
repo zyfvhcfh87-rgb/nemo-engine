@@ -68,7 +68,7 @@ def out(name):
 
 SMALL = ["--ctx", "256", "--arena-mb", "1", "--chunk", "16"]
 KNOWN_EVENTS = {"log_open", "init", "phase", "forward", "layer", "kernel", "token", "stats", "warn", "error",
-                "summary", "bench", "prefix", "reset", "residency", "arena_warm_save"}
+                "summary", "bench", "prefix", "reset", "residency", "arena_warm_save", "load_phase"}
 KERNELS = {"matmul_bf16", "matmul_f32", "matmul_fp8", "matmul_i8", "gdp_mixer", "dsa_kv_append", "dsa_indexer_k_append",
            "dsa_indexer_topk", "dsa_sparse_mqa", "experts",
            # glue ops (batching round: host code before, backend ops now)
