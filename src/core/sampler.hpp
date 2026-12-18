@@ -59,10 +59,18 @@ private:
 // V = 262,144.
 int sampler_probs(const float* logits, int V, const SamplerParams& p, float* probs,
                   std::vector<double>* scratch = nullptr);
+// sampler_probs plus: ids_out = ascending ids of the candidate (nonzero/superset) tokens,
+// top_out = largest processed probability. Lets a drafter draw and read q_top without
+// rescanning V (same probs bits as sampler_probs).
+int sampler_probs_ids(const float* logits, int V, const SamplerParams& p, float* probs,
+                      std::vector<double>* scratch, std::vector<int>* ids_out, float* top_out = nullptr);
 
 // Inverse-CDF draw in token-id order, u in [0, 1). Throws std::invalid_argument
 // when every probability is zero.
 int32_t sample_from_probs(const float* probs, int V, double u);
+// Same draw restricted to the candidate ids from sampler_probs_ids (identical token: the
+// skipped entries are zeros and add nothing to either running sum).
+int32_t sample_from_probs_ids(const float* probs, const std::vector<int>& ids, double u);
 
 class Sampler {
 public:

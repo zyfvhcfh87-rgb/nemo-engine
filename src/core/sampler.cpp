@@ -147,6 +147,26 @@ int sampler_probs(const float* logits, int V, const SamplerParams& p, float* pro
     return probs_impl(logits, V, p, probs, scratch, ids);
 }
 
+int sampler_probs_ids(const float* logits, int V, const SamplerParams& p, float* probs, std::vector<double>* scratch,
+                      std::vector<int>* ids, float* top_out) {
+    const int n = probs_impl(logits, V, p, probs, scratch, *ids);
+    if (top_out) {
+        float top = 0.f;
+        if (V > 0) top = 1.f;   // temperature 0 path: one-hot; otherwise overwritten below
+        if (p.temperature > 0.f) {
+            top = 0.f;
+            for (int i : *ids)
+                if (probs[i] > top) top = probs[i];
+        }
+        *top_out = top;
+    }
+    return n;
+}
+
+int32_t sample_from_probs_ids(const float* probs, const std::vector<int>& ids, double u) {
+    return draw_ids(probs, ids, u);
+}
+
 int32_t sample_from_probs(const float* probs, int V, double u) {
     double total = 0.0;
     int last = -1;

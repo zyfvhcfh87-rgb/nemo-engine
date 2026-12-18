@@ -51,6 +51,7 @@ void Tracer::layer_end(int block, int layer_id, LayerKind k, int n, double us) {
             .i64("n", n).i64("us", rnd(us));
         if (wave)
             j.i64("union", wave_.n_union).i64("calls", wave_.n_calls).i64("miss", wave_.misses).i64("waves", wave_.waves)
+                .i64("pred", wave_.n_pred).i64("pred_hit", wave_.n_pred_hit)
                 .i64("route_us", rnd(wave_.route_wait_us)).i64("io_us", rnd(wave_.io_wait_us));
         log_.emit(Level::Debug, "layer", j);
     } catch (...) {

@@ -1139,6 +1139,28 @@ static void test_auto() {
                     (unsigned long long)as.mtp_probes, (unsigned long long)as.mtp_cooldowns);
     }
     {
+        // Adaptive MTP depth 2 (q_top gate): the second chained draft + 3-row verify keep the
+        // greedy transcript == golden and the KV/indexer/GDP caches == fresh prefill, including
+        // partial-accept rollbacks of the 2-token draft.
+        const SamplerParams greedy{0.f, 1.f, 0.f};
+        const std::vector<int32_t> rp = make_prompt(8, 123, V);
+        const Golden rg = golden_greedy(r, rp, 48);
+        AutoSession sess(m, 0, greedy, 11, 13, 6, 3, 1, 8, 0.01f, 0.0f);
+        Sampler first(greedy, 3), plain(greedy, 4);
+        std::vector<int32_t> seq = sess.start(rp, first);
+        while (seq.size() < rg.seq.size()) sess.step(seq, plain);
+        const bool golden = seq.size() >= rg.seq.size() && std::equal(rg.seq.begin(), rg.seq.end(), seq.begin());
+        const bool caches = fresh_equal(seq);
+        const AutoStats as = sess.auto_stats();
+        CHECK(golden && caches);
+        CHECK(as.mtp2_steps > 0);
+        std::printf("    auto greedy non-repetitive (adaptive MTP depth 2): transcript %s golden, caches == fresh %s; "
+                    "mtp steps %llu, depth-2 drafts %llu, drafted %llu accepted %llu\n",
+                    golden ? "==" : "!=", caches ? "yes" : "NO", (unsigned long long)as.mtp_drafted_steps,
+                    (unsigned long long)as.mtp2_steps, (unsigned long long)as.mtp_drafted,
+                    (unsigned long long)as.mtp_accepted);
+    }
+    {
         auto run = [&](uint64_t seed) {
             const SamplerParams sp;
             AutoSession sess(m, 0, sp, seed + 7, seed, 6, 3, 1, 8);

@@ -143,6 +143,8 @@ struct MoeWaveInfo {
     int n_calls = 0;         // (token, expert) pairs
     int misses = 0;          // arena reads started for this layer (wave path; 0 on the sync path)
     int waves = 0;           // experts() ops issued (wave path: arena waves; sync path: batches)
+    int n_pred = 0;          // lookahead-predicted experts for this layer (0: no prediction)
+    int n_pred_hit = 0;      // predicted that the chunk actually routed to
     double route_wait_us = 0;  // waiting for the router logits (GPU drains the queue up to the router)
     double io_wait_us = 0;     // acquiring + pinning the experts (arena hits, reads, blocking)
 };
@@ -554,6 +556,7 @@ private:
     };
     GdpCapture cap_;
     bool gdp_capture_ = false;
+    std::map<int, std::vector<int>> look_pred_;   // diag: lookahead ids predicted per layer this forward
     std::shared_ptr<ExpertReader> reader_;
     std::shared_ptr<ThreadedPreadReader> warm_reader_;   // private F_NOCACHE restore reader
     std::unique_ptr<ExpertArena> arena_;
@@ -614,6 +617,7 @@ private:
     std::vector<float> lg_, hidden_;
     std::vector<std::vector<float>> p_;
     std::vector<double> scratch_;
+    std::vector<std::vector<double>> scratch_rows_;   // per-row scratch for the parallel prob rows
 };
 
 // Prompt-lookup speculation over a NemoModel slot (no draft model): propose() copies the
@@ -657,6 +661,7 @@ struct AutoStats {
     int start_lookup_depth = 1;               // initial lookup draft depth after prompt analysis
     bool mtp_deferred_start = false;          // unstructured prompt: MTP probe waits for first window
     int lookup_depth = 1;                     // current adaptive lookup draft depth (1..max)
+    uint64_t mtp2_steps = 0;                  // MTP steps that drafted a 2nd token (q_top gate)
 };
 
 // Adaptive speculative session (--spec auto): per-step draft-source selection between prompt
@@ -674,7 +679,8 @@ struct AutoStats {
 class AutoSession {
 public:
     AutoSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed, uint64_t verify_seed,
-                int max_lookup_depth = 6, int max_ngram = 3, int min_ngram = 2, int cooldown_steps = 64);
+                int max_lookup_depth = 6, int max_ngram = 3, int min_ngram = 2, int cooldown_steps = 64,
+                float mtp_d2_thresh = 0.f, float mtp_d2_q2_thresh = 0.f);
     // Resets the slot, prefills the prompt (chunked) and builds the prompt MTP rows, samples
     // the first new token with `first`. Returns prompt + that token.
     std::vector<int32_t> start(const std::vector<int32_t>& prompt, Sampler& first);
@@ -691,6 +697,12 @@ private:
     int slot_;
     SamplerParams sp_;
     int max_lookup_depth_, max_ngram_, min_ngram_, cooldown_steps_;
+    float mtp_d2_thresh_, mtp_d2_q2_thresh_;  // adaptive MTP depth 2: min q1/q2 top probability (0 = off)
+    std::vector<float> q_mtp2_;               // second draft distribution [V]
+    std::vector<float> mtp_lg_, mtp_hn_, mtp_hp_;      // draft scratch (reused across steps)
+    std::vector<float> mtp_lg2_, mtp_hn2_, mtp_hp2_;   // second-draft scratch
+    std::vector<double> mtp_scratch_;                  // sampler_probs scratch
+    std::vector<int> q_mtp_ids_, q_mtp2_ids_;          // candidate ids of the draft distributions
     SpecTarget t_;
     Rng verify_rng_, draft_rng_;
     MtpStats stats_;

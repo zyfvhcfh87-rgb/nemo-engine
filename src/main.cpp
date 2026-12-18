@@ -122,6 +122,7 @@ struct Opts {
     std::string spec;                     // off | mtp | lookup | auto ("" = from --mtp: on/auto -> mtp). Default off.
     int spec_depth = 0;                   // max drafts per step (0: mtp -> --mtp-depth; lookup -> 3; auto -> 6)
     int lookup_ngram = 3, lookup_min_ngram = 2;   // prompt lookup: longest / shortest suffix n-gram matched
+    float mtp2_thresh = 0.6f, mtp2_q2_thresh = 0.35f;  // --spec auto: adaptive MTP depth-2 q_top gates (0 off)
     // chat
     int max_tokens = 512;
     std::string system, reasoning_effort = "high";
@@ -183,7 +184,7 @@ const char* kUsage =
     "                             copied from the context (prompt-lookup n-grams, no draft model); auto: per-step\n"
     "                             adaptive selection lookup / MTP depth 1 / plain with rolling economics gating\n"
     "  --spec-depth N             max drafts per step (mtp 1..3, default --mtp-depth; lookup 1..8, default 3;\n"
-    "                             auto: max lookup depth 1..8, default 6; MTP stays depth 1)\n"
+    "                             auto: max lookup depth 1..8, default 6; MTP depth 1, adaptive depth 2 (q_top gates)\n"
     "  --lookup-ngram N           lookup: longest suffix n-gram matched (default 3); --lookup-min-ngram (default 2)\n"
     "  --temp T --top-p P --min-p M --seed S   sampling (defaults 1.0 / 1.0 / 0.005 / 1234)\n"
     "  --kernels-dir DIR          source root holding kernels/*/*.metal (metal)\n"
@@ -284,6 +285,8 @@ void parse_args(int argc, char** argv, Opts& o) {
             else if (a == "--spec-depth") o.spec_depth = int(to_i64(a, val()));
             else if (a == "--lookup-ngram") o.lookup_ngram = int(to_i64(a, val()));
             else if (a == "--lookup-min-ngram") o.lookup_min_ngram = int(to_i64(a, val()));
+            else if (a == "--mtp2-thresh") o.mtp2_thresh = float(to_f64(a, val()));
+            else if (a == "--mtp2-q2-thresh") o.mtp2_q2_thresh = float(to_f64(a, val()));
             else if (a == "--temp") o.temp = float(to_f64(a, val()));
             else if (a == "--top-p") o.top_p = float(to_f64(a, val()));
             else if (a == "--min-p") o.min_p = float(to_f64(a, val()));
@@ -319,6 +322,7 @@ void parse_args(int argc, char** argv, Opts& o) {
     if (o.spec_depth < 0 || o.spec_depth > kMaxDraft) throw UsageError("--spec-depth must be 1..8");
     if (o.spec == "mtp" && o.spec_depth > kMtpDepth) throw UsageError("--spec mtp: --spec-depth must be 1..3");
     if (o.lookup_min_ngram < 1 || o.lookup_ngram < o.lookup_min_ngram) throw UsageError("--lookup-ngram must be >= --lookup-min-ngram >= 1");
+    if (o.mtp2_thresh < 0.f || o.mtp2_q2_thresh < 0.f) throw UsageError("--mtp2-thresh / --mtp2-q2-thresh must be >= 0");
     if (o.lm_head != "bf16" && o.lm_head != "int8") throw UsageError("--lm-head must be bf16 or int8");
     if (o.sw_dense != "off" && o.sw_dense != "multi" && o.sw_dense != "all") throw UsageError("--sw-dense must be off, multi or all");
     if (o.lm_head_check && o.lm_head != "int8") throw UsageError("--lm-head-check needs --lm-head int8");
@@ -570,7 +574,7 @@ std::string mtp_json(const Engine& E) {
             .u64("lookup_weak_skips", a.lookup_weak_skips).u64("mtp_lowconf_skips", a.mtp_lowconf_skips)
             .num("prompt_repeat_frac", a.prompt_repeat_frac)
             .i64("start_lookup_depth", a.start_lookup_depth).b("mtp_deferred_start", a.mtp_deferred_start)
-            .i64("lookup_depth", a.lookup_depth);
+            .i64("lookup_depth", a.lookup_depth).u64("mtp2_steps", a.mtp2_steps);
         j.obj("auto", aj);
     }
     return j.text();
@@ -671,6 +675,13 @@ void load(Engine& E) {
     cfg.prefetch_width = o.prefetch_width;
     cfg.demand_request = o.demand_request;
     cfg.demote_unused_prefetch = o.demote_unused;
+    if (o.spec == "auto") {
+        // --spec auto verify chunks (n = 2..7): predict top_k per token (the actual union scale)
+        // and demote mispredicted prefetches to LRU (slots stay hot across verify steps). This is
+        // a pure IO-scheduling policy local to auto; plain decode keeps its defaults.
+        cfg.prefetch_width = 0;
+        cfg.demote_unused_prefetch = true;
+    }
     cfg.io_nocache = o.io_nocache;
     cfg.arena_warmstart = o.arena_warm;
     cfg.arena_warmstart_file = o.arena_warm_file.empty() ? default_arena_warmstart_path() : o.arena_warm_file;
@@ -696,6 +707,7 @@ void load(Engine& E) {
     E.tr = std::make_unique<diag::Tracer>(E.log);
     E.tr->set_stop(stop_in_prefill);   // a long prefill is interruptible at forward boundaries
     cfg.observer = E.tr.get();
+    cfg.record_events = E.log.enabled(diag::Level::Debug);   // diag: lookahead recall + arena events
     diag::EventLog* lg = &E.log;
     diag::Tracer* tr = E.tr.get();
     const BackendKind bk = cfg.backend;
@@ -997,7 +1009,8 @@ public:
         int32_t first;
         if (E.spec == "auto") {
             asess_ = std::make_unique<AutoSession>(m, 0, sp_, E.o.seed ^ 0x9E3779B97F4A7C15ull, E.o.seed + 1,
-                                                   E.spec_depth, E.o.lookup_ngram, E.o.lookup_min_ngram);
+                                                   E.spec_depth, E.o.lookup_ngram, E.o.lookup_min_ngram, 64,
+                                                   E.o.mtp2_thresh, E.o.mtp2_q2_thresh);
             seq_ = asess_->start(prompt, sampler_);
             first = seq_.back();
             E.mtp_last = MtpStats{};
