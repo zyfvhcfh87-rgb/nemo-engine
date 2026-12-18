@@ -78,6 +78,89 @@ kernel void dense_matvec_fp8(device const uchar* W [[buffer(0)]], device const f
     dense_row(LoadFP8{W, scale, p.rows / p.s_rows, p.cols / p.s_cols, p.s_cols}, X, Y, p, row, tg.y, lane);
 }
 
+// ---- readout-class matvecs (lm-head round, REPORT-lmhead.md) ---------------------------
+// The lm head is a 262144 x 3072 matrix streamed once per token: the plain kernel above
+// loads 2 B per lane per iteration and reached ~200-400 GB/s. These load 8 B (4 bf16) or
+// 16 B (16 int8) per lane, which is what saturates DRAM on the M5 Max (probe, report §2).
+// One simdgroup = one output row; lanes stride the row in vector units. TB tokens per
+// pass (1 for decode; 8 when n > 1, e.g. MTP verify / logits_all) so W is read once per
+// TB tokens instead of once per token. Same fp32 math as dense_row (bf16 widened exactly;
+// int8 * block scale), different summation order (4- / 16-wide partial dots).
+//   dense_matvec_bf16_wide_t{1,8}  W bf16 [rows, cols], cols % 4 == 0, 8 B-aligned rows
+//   dense_matvec_i8_wide_t{1,8}    W int8 [rows, cols] + f32 scale [s_rows, s_cols]:
+//                                  W = code * scale[r / bm, c / bn]; cols % 16 == 0 and
+//                                  bn % 16 == 0 (a 16-code vector never straddles a block)
+// Grid (ceil(rows / NSG), ceil(n / TB)); Y[t, r] as dense_matvec_*.
+inline float4 bf16x4(uint2 q) {   // little-endian: element 2j in the low half of word j
+    return float4(as_type<float>(q.x << 16), as_type<float>(q.x & 0xFFFF0000u), as_type<float>(q.y << 16),
+                  as_type<float>(q.y & 0xFFFF0000u));
+}
+
+template <uint TB>
+inline void bf16_wide_row(device const uint2* W, device const float4* X, device float* Y, constant DenseParams& p,
+                          uint row, uint t0, uint lane) {
+    const uint nv = p.cols / 4, nt = min(TB, p.n - t0);
+    device const uint2* w = W + ulong(row) * nv;
+    device const float4* x = X + ulong(t0) * nv;
+    float acc[TB];
+    for (uint t = 0; t < TB; ++t) acc[t] = 0.0f;
+    for (uint v = lane; v < nv; v += 32) {
+        const float4 a = bf16x4(w[v]);
+        for (uint t = 0; t < TB; ++t)
+            if (t < nt) acc[t] += dot(a, x[ulong(t) * nv + v]);
+    }
+    for (uint t = 0; t < TB; ++t) {
+        const float s = simd_sum(acc[t]);
+        if (lane == 0 && t < nt) Y[ulong(t0 + t) * p.rows + row] = s;
+    }
+}
+
+template <uint TB>
+inline void i8_wide_row(device const uint4* W, device const float* S, device const float4* X, device float* Y,
+                        constant DenseParams& p, uint row, uint t0, uint lane) {
+    const uint nv = p.cols / 16, nx = p.cols / 4, nt = min(TB, p.n - t0);
+    const uint bm = p.rows / p.s_rows, bv = (p.cols / p.s_cols) / 16;   // 16-code vectors per scale block
+    device const uint4* w = W + ulong(row) * nv;
+    device const float* srow = S + ulong(row / bm) * p.s_cols;
+    device const float4* x = X + ulong(t0) * nx;
+    float acc[TB];
+    for (uint t = 0; t < TB; ++t) acc[t] = 0.0f;
+    for (uint v = lane; v < nv; v += 32) {
+        const uint4 q = w[v];
+        const float4 a = float4(as_type<char4>(q.x)), b = float4(as_type<char4>(q.y));
+        const float4 c = float4(as_type<char4>(q.z)), d = float4(as_type<char4>(q.w));
+        const float s = srow[v / bv];
+        for (uint t = 0; t < TB; ++t)
+            if (t < nt) {
+                device const float4* xt = x + ulong(t) * nx + 4 * v;
+                acc[t] = fma(s, dot(a, xt[0]) + dot(b, xt[1]) + dot(c, xt[2]) + dot(d, xt[3]), acc[t]);
+            }
+    }
+    for (uint t = 0; t < TB; ++t) {
+        const float r = simd_sum(acc[t]);
+        if (lane == 0 && t < nt) Y[ulong(t0 + t) * p.rows + row] = r;
+    }
+}
+
+#define WIDE_KERNELS(TB)                                                                                            \
+    kernel void dense_matvec_bf16_wide_t##TB(device const uint2* W [[buffer(0)]],                                   \
+                                             device const float* unused_scale [[buffer(1)]],                        \
+                                             device const float4* X [[buffer(2)]], device float* Y [[buffer(3)]],   \
+                                             DENSE_ARGS) {                                                          \
+        const uint row = tg.x * nsg + sg, t0 = tg.y * TB;                                                           \
+        if (row >= p.rows || t0 >= p.n) return;                                                                     \
+        bf16_wide_row<TB>(W, X, Y, p, row, t0, lane);                                                               \
+    }                                                                                                               \
+    kernel void dense_matvec_i8_wide_t##TB(device const uint4* W [[buffer(0)]], device const float* scale [[buffer(1)]], \
+                                           device const float4* X [[buffer(2)]], device float* Y [[buffer(3)]],     \
+                                           DENSE_ARGS) {                                                            \
+        const uint row = tg.x * nsg + sg, t0 = tg.y * TB;                                                           \
+        if (row >= p.rows || t0 >= p.n) return;                                                                     \
+        i8_wide_row<TB>(W, scale, X, Y, p, row, t0, lane);                                                          \
+    }
+WIDE_KERNELS(1)
+WIDE_KERNELS(8)
+
 struct ActParams { uint n; float c; };
 
 kernel void ffn_act(device float* h [[buffer(0)]], constant ActParams& p [[buffer(1)]],

@@ -37,7 +37,9 @@
 // once. Any other pointer is staged through a scratch buffer per call. CPU ignores both.
 //
 // Shapes / layouts (row-major, fp32 activations):
-//   matmul         X [n, cols] -> Y [n, rows]; W per ref::DenseW (BF16 | F32 | FP8+scale)
+//   matmul         X [n, cols] -> Y [n, rows]; W per ref::DenseW (BF16 | F32 | FP8+scale |
+//                  I8+scale, the load-time int8 lm head); DenseW::wide selects the Metal
+//                  readout-class kernel (vectorized loads, several tokens per pass)
 //   gdp_mixer      projected rows q [n, H*DK], k [n, H*NH*DK], v [n, H*NH*DV] (native h n d),
 //                  b [n, H*NH], a [n, H], z [n, H*DV] -> y [n, H*DV] (pre-wo); advances st
 //   dsa_kv_append  k, v [n, HD] -> n plane rows at k_rows / v_rows (kvcache.hpp contract)

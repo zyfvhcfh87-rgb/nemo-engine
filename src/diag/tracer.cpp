@@ -131,7 +131,8 @@ void TimedBackend::wait(uint64_t t) {
 }
 
 void TimedBackend::matmul(const ref::DenseW& W, const float* X, int n, float* Y) {
-    const char* nm = W.dt == ref::WDType::BF16 ? "matmul_bf16" : W.dt == ref::WDType::F32 ? "matmul_f32" : "matmul_fp8";
+    const char* nm = W.dt == ref::WDType::BF16 ? "matmul_bf16" : W.dt == ref::WDType::F32 ? "matmul_f32"
+                   : W.dt == ref::WDType::I8 ? "matmul_i8" : "matmul_fp8";
     timed(nm, n, [&] { in_->matmul(W, X, n, Y); }, W.rows, W.cols);
 }
 

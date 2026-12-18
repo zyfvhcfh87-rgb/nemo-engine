@@ -1,10 +1,13 @@
 #include "core/model.hpp"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -126,6 +129,7 @@ ref::DenseW TRef::dense() const {
     w.scale = scale;
     w.s_rows = s_rows;
     w.s_cols = s_cols;
+    w.wide = wide;
     return w;
 }
 
@@ -248,6 +252,48 @@ TRef NemoModel::wref(const std::string& name, bool required) {
     return t;
 }
 
+const char* lm_head_name(LmHead h) { return h == LmHead::Int8 ? "int8" : "bf16"; }
+LmHead lm_head_of(const std::string& s) {
+    if (s == "bf16") return LmHead::Bf16;
+    if (s == "int8") return LmHead::Int8;
+    throw std::invalid_argument("lm head must be bf16 or int8, got '" + s + "'");
+}
+
+// Lm-head readout (lm-head round, REPORT-lmhead.md). The matrix is vocab x dim (262144 x
+// 3072 = 1.6 GB BF16) and is streamed once per forwarded token, so its kernel is
+// bandwidth-bound: mark it `wide` (vectorized Metal kernel) and, with LmHead::Int8,
+// replace it by int8 codes + per-(row, group) f32 scales in registered memory (wmem_).
+// The BF16 mapping is then never read again by the readout (embeddings still read their
+// own rows when tied). A non-BF16 head (FP8 + scale from a quantized checkpoint) is kept
+// as is: noted, not re-quantized.
+void NemoModel::prepare_lm_head() {
+    output_.wide = true;
+    if (cfg_.lm_head != LmHead::Int8) return;
+    if (output_.dt != "BF16") {
+        sched_.notes.push_back("lm head is " + output_.dt + ", not BF16: --lm-head int8 ignored, served as stored");
+        return;
+    }
+    // Scale block: lm_head_group columns, or gcd(group, dim) when it does not divide dim
+    // (synthetic dim 64 -> 64). The Metal kernel needs a multiple of 16.
+    const int R = output_.rows(), C = output_.cols(), G = cfg_.lm_head_group > 0 ? std::gcd(cfg_.lm_head_group, C) : 0;
+    if (G <= 0 || G % 16)
+        throw std::invalid_argument("lm head int8: scale block gcd(lm_head_group, dim " + std::to_string(C) + ") must be a positive multiple of 16");
+    int8_t* codes = wmem_->make<int8_t>(size_t(R) * size_t(C));
+    float* scales = wmem_->make<float>(size_t(R) * size_t(C / G));
+    ref::quantize_i8_rows(output_.p, R, C, G, codes, scales);
+    if (cfg_.lm_head_check) {
+        output_ref_ = output_;           // stays GPU-visible: no hole in register_regions
+        logits_ref_.assign(size_t(R), 0.f);
+    } else {
+        lm_head_src_ = {output_.p, size_t(R) * size_t(C) * 2};   // dead for the GPU from here on (register_regions)
+    }
+    output_.p = reinterpret_cast<const uint8_t*>(codes);
+    output_.dt = "I8";
+    output_.scale = scales;
+    output_.s_rows = R;
+    output_.s_cols = C / G;
+}
+
 std::vector<float> NemoModel::vecf(const std::string& name, bool required) const {
     const TensorMeta* t = ws_.tensor(name);
     if (!t) {
@@ -362,6 +408,7 @@ void NemoModel::bind_weights() {
     expect_shape(tok_emb_, p_.vocab_size, D, "tok_embeddings");
     output_ = p_.tied_embeddings ? tok_emb_ : wref("output.weight");
     expect_shape(output_, p_.vocab_size, D, "output");
+    prepare_lm_head();
     final_norm_ = vecf("norm.weight");
     readout_ = vecf("wide_residual_readout.read_logit");
 
@@ -529,7 +576,29 @@ void NemoModel::register_regions() {
     // Everything an op reads or writes in place: dense weights (incl. load-time FP8 codes
     // are model-owned heap -> staged), KV / indexer planes, GDP state, expert arena.
     const auto dm = ws_.mapping("dense");
-    if (dm.first && dm.second) be_->register_region(dm.first, dm.second);
+    if (dm.first && dm.second) {
+        // With an int8 lm head the BF16 original (1.6 GB) is never read by a GPU op again:
+        // leave its pages out of the GPU-visible dense region (two regions around a
+        // page-rounded hole). Measured (REPORT-lmhead.md §3.3): while those pages, faulted
+        // in by the CPU during quantization, stayed inside the no-copy dense MTLBuffer
+        // without the GPU touching them, decode steps stalled ~350-450 ms (2.6-13 tok/s),
+        // whether or not the int8 codes were mlock()ed; reading the BF16 head every step
+        // made the stall go away. Bytes of other tensors inside the rounded hole would be
+        // staged per call (correct, just copied); on the real layout the neighbours are
+        // norm.weight (host copy) and vision tensors (unused).
+        const uintptr_t b = reinterpret_cast<uintptr_t>(dm.first), e = b + dm.second;
+        const uintptr_t pg = uintptr_t(getpagesize());
+        const uintptr_t h0 = lm_head_src_.second ? reinterpret_cast<uintptr_t>(lm_head_src_.first) / pg * pg : e;
+        const uintptr_t h1 = lm_head_src_.second
+                                 ? std::min(e, (reinterpret_cast<uintptr_t>(lm_head_src_.first) + lm_head_src_.second + pg - 1) / pg * pg)
+                                 : e;
+        if (h0 >= b && h0 < e) {
+            if (h0 > b) be_->register_region(dm.first, size_t(h0 - b));
+            if (e > h1) be_->register_region(reinterpret_cast<const void*>(h1), size_t(e - h1));
+        } else {
+            be_->register_region(dm.first, dm.second);
+        }
+    }
     auto kv_regions = [&](const KVCache* kv) {
         if (!kv) return;
         for (int l = 0; l < kv->n_layers(); ++l) {
@@ -1117,6 +1186,7 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
                 std::copy(logits_all->end() - p_.vocab_size, logits_all->end(), logits_.begin());
             } else {
                 logits_of(hs + (N - 1) * size_t(D), logits_.data());
+                if (output_ref_) mm(*be_, output_ref_, hs + (N - 1) * size_t(D), 1, logits_ref_.data());
             }
             sync_all();                 // hs is read below; releases the last expert pins
             if (hidden_all) hidden_all->assign(hs, hs + N * size_t(D));

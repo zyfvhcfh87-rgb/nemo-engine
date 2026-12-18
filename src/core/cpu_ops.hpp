@@ -42,16 +42,31 @@ void matvec(const uint8_t* W, const std::string& dtype, int rows, int cols, cons
 // Decision (metal-wiring): IN-KERNEL decode, no load-time expansion -- the codes stay
 // 1 B/weight in memory on both backends. The product e4m3 * pow2-scale is exact in f32,
 // so for equal dequantized values the FP8 path is bitwise identical to the BF16 path.
-enum class WDType : uint8_t { BF16, F32, F8E4M3 };
-WDType wdtype_of(const std::string& dtype);   // "BF16" | "F32" | "F8_E4M3"
+//
+// I8 (lm-head round, REPORT-lmhead.md): signed int8 codes with the same f32 block-scale
+// grid, W[r, c] = float(int8(code[r, c])) * scale[r / bm, c / bn]. Only produced at load
+// time by quantize_i8_rows() (the lm head with --lm-head int8); never read from disk.
+//
+// wide (lm-head round): a hint for the Metal backend to use the vectorized readout-class
+// kernel (several weights per lane per load; same fp32 math, different summation order:
+// equal to the plain kernel within fp32 reassociation, not bitwise). The CPU ignores it.
+enum class WDType : uint8_t { BF16, F32, F8E4M3, I8 };
+WDType wdtype_of(const std::string& dtype);   // "BF16" | "F32" | "F8_E4M3" | "I8"
 struct DenseW {
     const uint8_t* p = nullptr;
     WDType dt = WDType::BF16;
     int rows = 0, cols = 0;
-    const float* scale = nullptr;   // F8E4M3 only
+    const float* scale = nullptr;   // F8E4M3 / I8 only
     int s_rows = 1, s_cols = 1;
+    bool wide = false;
 };
 void matvec(const DenseW& W, const float* x, float* y);
+
+// Symmetric int8 quantization of a BF16 matrix [rows, cols] with one f32 scale per
+// (row, group of `group` columns): scale = amax / 127, code = clamp(rne(w / scale), -127, 127)
+// (an all-zero group gets scale 0, codes 0). codes [rows, cols], scales [rows, cols/group].
+// cols % group == 0. Rows are split across `threads` workers (deterministic per row).
+void quantize_i8_rows(const uint8_t* bf16, int rows, int cols, int group, int8_t* codes, float* scales, int threads = 0);
 
 void rmsnorm(const float* x, const float* w, int n, float eps, float* out);
 float sigmoid(float x);

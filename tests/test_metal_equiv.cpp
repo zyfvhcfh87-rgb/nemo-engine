@@ -1368,6 +1368,184 @@ static void test_fp8() {
 }
 
 // =====================================================================================
+// 4b. lm-head readout (REPORT-lmhead.md): the vectorized BF16 kernel and the int8 head
+// =====================================================================================
+static std::vector<uint8_t> rand_bf16(Gauss& G, size_t n, float s) {
+    std::vector<uint8_t> w(2 * n);
+    for (size_t i = 0; i < n; ++i) {
+        const uint16_t h = ref::f32_to_bf16(G() * s);
+        std::memcpy(&w[2 * i], &h, 2);
+    }
+    return w;
+}
+static float bf16_at(const std::vector<uint8_t>& w, size_t i) { return ref::bf16_to_f32(uint16_t(w[2 * i] | (w[2 * i + 1] << 8))); }
+
+static void test_lm_head_ops() {
+    auto cpu = make_cpu_backend();
+    auto mtl = make_backend(BackendKind::Metal, metal_opts());
+    Gauss G(4242);
+    auto run = [](Backend& be, const ref::DenseW& W, const float* X, int n) {
+        std::vector<float> Y(size_t(n) * size_t(W.rows));
+        be.matmul(W, X, n, Y.data());
+        return Y;
+    };
+    // ---- quantizer properties (real dim 3072, group 128; plus a zero group, an outlier) ----
+    {
+        const int R = 37, C = 3072, Gp = 128;
+        std::vector<uint8_t> w = rand_bf16(G, size_t(R) * C, 0.02f);
+        std::fill(w.begin() + 2 * (5 * C + 256), w.begin() + 2 * (5 * C + 384), uint8_t(0));   // row 5, group 2: all zero
+        const uint16_t big = ref::f32_to_bf16(3.f);
+        std::memcpy(&w[2 * size_t(7 * C + 9)], &big, 2);                                       // row 7, group 0: outlier
+        std::vector<int8_t> codes(size_t(R) * C), codes1(size_t(R) * C);
+        std::vector<float> sc(size_t(R) * (C / Gp)), sc1(sc.size());
+        ref::quantize_i8_rows(w.data(), R, C, Gp, codes.data(), sc.data());
+        ref::quantize_i8_rows(w.data(), R, C, Gp, codes1.data(), sc1.data(), 1);   // single-threaded == threaded
+        bool in_range = true, err_ok = true;
+        double max_err_steps = 0;
+        for (int r = 0; r < R; ++r)
+            for (int c = 0; c < C; ++c) {
+                const size_t i = size_t(r) * C + size_t(c);
+                const float s = sc[size_t(r) * (C / Gp) + size_t(c / Gp)];
+                in_range &= codes[i] >= -127 && codes[i] <= 127;
+                const double e = std::fabs(double(codes[i]) * s - bf16_at(w, i));
+                if (s > 0) max_err_steps = std::max(max_err_steps, e / s);
+                err_ok &= e <= s * (0.5 + 1e-5) + 1e-30;   // + the f32 rounding of w / s
+            }
+        const bool zero_ok = sc[size_t(5 * (C / Gp) + 2)] == 0.f &&
+                             std::all_of(codes.begin() + 5 * C + 256, codes.begin() + 5 * C + 384, [](int8_t q) { return q == 0; });
+        const bool outlier_ok = codes[size_t(7 * C + 9)] == 127 && sc[size_t(7 * (C / Gp))] == 3.f / 127.f;
+        const bool det = codes == codes1 && sc == sc1;
+        CHECK(in_range && err_ok && zero_ok && outlier_ok && det);
+        std::printf("    quantize_i8_rows [%d x %d] group %d: codes in [-127,127] %s, |dequant - w| <= scale/2 %s (max %.3f steps), "
+                    "zero group -> scale 0 %s, outlier -> code 127 %s, threads-invariant %s\n",
+                    R, C, Gp, in_range ? "yes" : "NO", err_ok ? "yes" : "NO", max_err_steps, zero_ok ? "yes" : "NO",
+                    outlier_ok ? "yes" : "NO", det ? "yes" : "NO");
+    }
+    // ---- kernels vs CPU at the real width: rows not a multiple of NSG, n = 1 / 3 / 8 / 11 ----
+    {
+        const int R = 4099, C = 3072, Gp = 128;
+        Pages wp(size_t(R) * C * 2), cp(size_t(R) * C), sp(size_t(R) * (C / Gp) * 4), xp(size_t(16) * C * 4);
+        for (Pages* pg : {&wp, &cp, &sp, &xp}) mtl->register_region(pg->p, pg->n);   // in place, like the model
+        const std::vector<uint8_t> w = rand_bf16(G, size_t(R) * C, 0.02f);
+        std::memcpy(wp.p, w.data(), w.size());
+        ref::quantize_i8_rows(wp.p, R, C, Gp, reinterpret_cast<int8_t*>(cp.p), reinterpret_cast<float*>(sp.p));
+        float* X = reinterpret_cast<float*>(xp.p);
+        const std::vector<float> xv = G.vec(size_t(16) * C);
+        std::copy(xv.begin(), xv.end(), X);
+        ref::DenseW Wb{wp.p, ref::WDType::BF16, R, C, nullptr, 1, 1};
+        ref::DenseW Wbw = Wb;
+        Wbw.wide = true;
+        const ref::DenseW Wi{cp.p, ref::WDType::I8, R, C, reinterpret_cast<const float*>(sp.p), R, C / Gp, true};
+        Err eb, ei, eq, eplain;
+        bool tok_inv = true;
+        for (int n : {1, 3, 8, 11}) {
+            const std::vector<float> cb = run(*cpu, Wb, X, n), mb = run(*mtl, Wbw, X, n), ci = run(*cpu, Wi, X, n), mi = run(*mtl, Wi, X, n);
+            eb.merge(cmp(mb, cb));
+            ei.merge(cmp(mi, ci));
+            eq.merge(cmp(ci, cb));                         // quantization error itself (cpu int8 vs cpu bf16)
+            eplain.merge(cmp(mb, run(*mtl, Wb, X, n)));    // wide vs plain kernel on Metal
+            // multi-token pass (TB 8) == one token at a time (TB 1), bitwise, both dtypes
+            for (int t = 0; t < n; ++t) {
+                const std::vector<float> b1 = run(*mtl, Wbw, X + size_t(t) * C, 1), i1 = run(*mtl, Wi, X + size_t(t) * C, 1);
+                tok_inv &= std::equal(b1.begin(), b1.end(), mb.begin() + long(t) * R) && std::equal(i1.begin(), i1.end(), mi.begin() + long(t) * R);
+            }
+        }
+        CHECK(eb.max_rel < kTolOp && ei.max_rel < kTolOp && eplain.max_rel < kTolOp && tok_inv);
+        CHECK(eq.l2 < 1e-2);
+        std::printf("    readout kernels [%d x %d], n in {1,3,8,11}: bf16 wide vs cpu %.1e, wide vs plain metal %.1e, int8 metal vs cpu int8 %.1e "
+                    "(tol %.0e); TB8 pass == per-token TB1 bitwise %s\n",
+                    R, C, eb.max_rel, eplain.max_rel, ei.max_rel, kTolOp, tok_inv ? "yes" : "NO");
+        std::printf("    int8 (group %d) vs bf16 weights, cpu: rel-L2 %.2e, max abs %.2e of |y| <= %.2f\n", Gp, eq.l2, eq.max_abs, eq.ref_max);
+        // a staged (unregistered, heap) head: copied into scratch per call, same kernel and values
+        const std::vector<uint8_t> wh(w);
+        ref::DenseW Wh{wh.data(), ref::WDType::BF16, 64, C, nullptr, 1, 1, true};
+        const Err es = cmp(run(*mtl, Wh, xv.data(), 2), run(*cpu, Wh, xv.data(), 2));
+        CHECK(es.max_rel < kTolOp);
+        // shape guard: I8 needs cols % 16 == 0 and a 16-multiple scale block
+        bool threw = false;
+        try {
+            const ref::DenseW Wbad{cp.p, ref::WDType::I8, 8, 32, reinterpret_cast<const float*>(sp.p), 8, 4, true};
+            run(*mtl, Wbad, X, 1);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+        std::printf("    staged bf16 head (heap) vs cpu %.1e; I8 with an 8-column scale block rejected %s\n", es.max_rel,
+                    threw ? "yes" : "NO");
+    }
+}
+
+static void test_lm_head_model() {
+    const std::string dir = dir_of("model");
+    WeightStore ws(dir);
+    const ModelParams p = ModelParams::load(dir + "/params.json");
+    const int V = p.vocab_size, STEPS = 16;
+    const std::vector<int32_t> prompt = make_prompt(40, 77, V);   // == test_end_to_end: no bf16 flip in the trunk (seed 91 has one: ~6e-2 on both heads)
+    EngineConfig ci = cfg_of(BackendKind::Cpu, 64), mi = cfg_of(BackendKind::Metal, 64);
+    ci.lm_head = mi.lm_head = LmHead::Int8;
+    NemoModel cpu_b(ws, dir, p, cfg_of(BackendKind::Cpu, 64)), mtl_b(ws, dir, p, cfg_of(BackendKind::Metal, 64));
+    NemoModel cpu_i(ws, dir, p, ci), mtl_i(ws, dir, p, mi);
+    CHECK(mtl_b.lm_head_weight().dt == "BF16" && mtl_b.lm_head_weight().wide && mtl_i.lm_head_weight().dt == "I8");
+    CHECK(mtl_i.unconsumed_tensors().empty());
+    // (a) the int8 head across backends: same tolerance as the BF16 end-to-end test
+    const Trace tci = run_trace(cpu_i, 0, prompt, STEPS);
+    const Trace tmi = run_trace(mtl_i, 0, prompt, STEPS, &tci.tokens);
+    Err e_be;
+    for (size_t i = 0; i < tci.logits.size(); ++i) e_be.merge(cmp(tmi.logits[i], tci.logits[i]));
+    const Trace fci = run_trace(cpu_i, 1, prompt, STEPS), fmi = run_trace(mtl_i, 1, prompt, STEPS);
+    // control: the bf16 head, same prompt, metal vs cpu (the trunk's own cross-backend error)
+    const Trace tcb = run_trace(cpu_b, 0, prompt, STEPS);
+    const Trace tmb = run_trace(mtl_b, 0, prompt, STEPS, &tcb.tokens);
+    Err e_ctl;
+    for (size_t i = 0; i < tcb.logits.size(); ++i) e_ctl.merge(cmp(tmb.logits[i], tcb.logits[i]));
+    CHECK(e_be.max_rel < kTolE2E && fci.tokens == fmi.tokens);
+    std::printf("    int8 head, metal vs cpu (teacher-forced): rel err %.2e rel-L2 %.2e (tol %.0e); bf16-head control %.2e / %.2e; "
+                "free-running greedy transcript %s\n",
+                e_be.max_rel, e_be.l2, kTolE2E, e_ctl.max_rel, e_ctl.l2, fci.tokens == fmi.tokens ? "identical" : "DIFFERS");
+    // (b) int8 vs bf16 head on Metal, teacher-forced on the bf16 transcript: logits error and
+    //     argmax flips; a flip is only allowed where the bf16 top-2 margin < 2 x max |error|.
+    const Trace tb = run_trace(mtl_b, 0, prompt, STEPS);
+    const Trace ti = run_trace(mtl_i, 0, prompt, STEPS, &tb.tokens);
+    Err e_q;
+    int agree = 0, explained = 0;
+    double min_flip_margin = 1e30, max_abs_err = 0;
+    for (size_t i = 0; i < tb.logits.size(); ++i) {
+        const Err e = cmp(ti.logits[i], tb.logits[i]);
+        e_q.merge(e);
+        max_abs_err = std::max(max_abs_err, e.max_abs);
+        const bool same = argmax(ti.logits[i].data(), V) == argmax(tb.logits[i].data(), V);
+        agree += same;
+        if (!same) {
+            const double m = top2_margin(tb.logits[i].data(), V);
+            min_flip_margin = std::min(min_flip_margin, m);
+            explained += m <= 2 * e.max_abs;
+        }
+    }
+    const int flips = int(tb.logits.size()) - agree;
+    CHECK(e_q.l2 < 2e-2 && explained == flips);
+    std::printf("    int8 vs bf16 head (metal, teacher-forced, %zu positions): logits rel-L2 %.2e, max abs %.2e of |logit| <= %.2f; "
+                "argmax agrees %d/%zu",
+                tb.logits.size(), e_q.l2, e_q.max_abs, e_q.ref_max, agree, tb.logits.size());
+    if (flips) std::printf(" (flips only at near-ties: bf16 top-2 margin %.4f <= 2 x max abs err)", min_flip_margin);
+    std::printf("\n");
+    // (c) free-running greedy, int8 vs bf16: documented, not asserted (random-weight near-ties)
+    const Trace fb = run_trace(mtl_b, 1, prompt, STEPS), fi = run_trace(mtl_i, 1, prompt, STEPS);
+    size_t div = 0;
+    while (div < fb.tokens.size() && fb.tokens[div] == fi.tokens[div]) ++div;
+    if (div == fb.tokens.size()) {
+        std::printf("    free-running greedy, int8 vs bf16 head: identical (%d tokens)\n", STEPS);
+    } else {
+        std::printf("    free-running greedy, int8 vs bf16 head: first divergence at token %zu/%d, bf16 top-2 margin there %.4f "
+                    "(synthetic random lm head; documented, not asserted)\n",
+                    div, STEPS, top2_margin(fb.logits[div].data(), V));
+    }
+    // (d) the bf16 head through the new kernel keeps the metal == cpu greedy transcript
+    const Trace fcb = run_trace(cpu_b, 1, prompt, STEPS);
+    CHECK(fcb.tokens == fb.tokens);
+    std::printf("    bf16 head (wide kernel): metal greedy transcript %s cpu (%d tokens)\n", fcb.tokens == fb.tokens ? "==" : "!=", STEPS);
+}
+
+// =====================================================================================
 // 5. GDP decay lower bound
 // =====================================================================================
 static void test_lower_bound() {
@@ -1625,6 +1803,8 @@ int main(int argc, char** argv) {
         {"metal path, raw model: arena order, MTP greedy/oracle/sampled rollback", [] { test_metal_properties("model_sel", false); }},
         {"metal path, conditioned model: + MTP transcripts == cpu", [] { test_metal_properties("model", true); }},
         {"FP8 projections (F8 / BF16+qscale / BF16) on both backends", test_fp8},
+        {"lm head ops: wide bf16 / int8 readout kernels, quantizer", test_lm_head_ops},
+        {"lm head model: int8 head across backends, int8 vs bf16 head", test_lm_head_model},
         {"GDP decay lower bound on both backends", test_lower_bound},
         {"timing: cpu vs metal per-op vs metal batched, by op class", test_timing},
     };
