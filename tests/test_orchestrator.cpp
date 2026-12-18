@@ -1042,6 +1042,28 @@ static void test_lookup() {
                     caches ? "yes" : "NO");
     }
     {
+        // Default depth-2 acceptance gate (0.7) + cost gate: an MTP head whose drafts are never
+        // accepted stays at depth 1 (no 2nd draft is ever paid for) and is closed by the
+        // cost-normalized gain gate (cooldowns, re-probes); the transcript stays golden.
+        const SamplerParams greedy{0.f, 1.f, 0.f};
+        const std::vector<int32_t> rp = make_prompt(8, 123, V);
+        const Golden rg = golden_greedy(r, rp, 48);
+        AutoSession sess(m, 0, greedy, 11, 13, 6, 3, 1, 8, 0.01f, 0.0f);
+        Sampler first(greedy, 3), plain(greedy, 4);
+        std::vector<int32_t> seq = sess.start(rp, first);
+        while (seq.size() < rg.seq.size()) sess.step(seq, plain);
+        const bool golden = seq.size() >= rg.seq.size() && std::equal(rg.seq.begin(), rg.seq.end(), seq.begin());
+        const AutoStats as = sess.auto_stats();
+        CHECK(golden && fresh_equal(seq));
+        CHECK(as.mtp_accepted == 0 && as.mtp2_steps == 0);
+        CHECK(as.mtp_cooldowns > 0 && as.mtp_probes > 0 && as.plain_steps > 0);
+        std::printf("    auto greedy, never-accepted MTP + default depth-2 gate: transcript %s golden; mtp steps %llu, "
+                    "depth-2 drafts %llu, cooldowns %llu, probes %llu, plain %llu\n",
+                    golden ? "==" : "!=", (unsigned long long)as.mtp_drafted_steps, (unsigned long long)as.mtp2_steps,
+                    (unsigned long long)as.mtp_cooldowns, (unsigned long long)as.mtp_probes,
+                    (unsigned long long)as.plain_steps);
+    }
+    {
         auto run = [&](uint64_t seed) {
             const SamplerParams sp;
             LookupSession sess(m, 0, sp, 3, 1);
@@ -1145,7 +1167,9 @@ static void test_auto() {
         const SamplerParams greedy{0.f, 1.f, 0.f};
         const std::vector<int32_t> rp = make_prompt(8, 123, V);
         const Golden rg = golden_greedy(r, rp, 48);
-        AutoSession sess(m, 0, greedy, 11, 13, 6, 3, 1, 8, 0.01f, 0.0f);
+        // mtp_d2_min_acc 0: force depth 2 (the synthetic MTP head never lands a draft, so the
+        // default acceptance gate would keep every step at depth 1 -- checked below).
+        AutoSession sess(m, 0, greedy, 11, 13, 6, 3, 1, 8, 0.01f, 0.0f, 0.0f);
         Sampler first(greedy, 3), plain(greedy, 4);
         std::vector<int32_t> seq = sess.start(rp, first);
         while (seq.size() < rg.seq.size()) sess.step(seq, plain);
@@ -1159,6 +1183,28 @@ static void test_auto() {
                     golden ? "==" : "!=", caches ? "yes" : "NO", (unsigned long long)as.mtp_drafted_steps,
                     (unsigned long long)as.mtp2_steps, (unsigned long long)as.mtp_drafted,
                     (unsigned long long)as.mtp_accepted);
+    }
+    {
+        // Default depth-2 acceptance gate (0.7) + cost gate: an MTP head whose drafts are never
+        // accepted stays at depth 1 (no 2nd draft is ever paid for) and is closed by the
+        // cost-normalized gain gate (cooldowns, re-probes); the transcript stays golden.
+        const SamplerParams greedy{0.f, 1.f, 0.f};
+        const std::vector<int32_t> rp = make_prompt(8, 123, V);
+        const Golden rg = golden_greedy(r, rp, 48);
+        AutoSession sess(m, 0, greedy, 11, 13, 6, 3, 1, 8, 0.01f, 0.0f);
+        Sampler first(greedy, 3), plain(greedy, 4);
+        std::vector<int32_t> seq = sess.start(rp, first);
+        while (seq.size() < rg.seq.size()) sess.step(seq, plain);
+        const bool golden = seq.size() >= rg.seq.size() && std::equal(rg.seq.begin(), rg.seq.end(), seq.begin());
+        const AutoStats as = sess.auto_stats();
+        CHECK(golden && fresh_equal(seq));
+        CHECK(as.mtp_accepted == 0 && as.mtp2_steps == 0);
+        CHECK(as.mtp_cooldowns > 0 && as.mtp_probes > 0 && as.plain_steps > 0);
+        std::printf("    auto greedy, never-accepted MTP + default depth-2 gate: transcript %s golden; mtp steps %llu, "
+                    "depth-2 drafts %llu, cooldowns %llu, probes %llu, plain %llu\n",
+                    golden ? "==" : "!=", (unsigned long long)as.mtp_drafted_steps, (unsigned long long)as.mtp2_steps,
+                    (unsigned long long)as.mtp_cooldowns, (unsigned long long)as.mtp_probes,
+                    (unsigned long long)as.plain_steps);
     }
     {
         auto run = [&](uint64_t seed) {

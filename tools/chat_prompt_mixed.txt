@@ -1,0 +1,37 @@
+I wrote this helper to merge overlapping time ranges for our booking service, but some customers report that back-to-back bookings get merged and others get lost.
+
+```python
+from typing import List, Tuple
+
+Range = Tuple[int, int]
+
+
+def merge_ranges(ranges: List[Range]) -> List[Range]:
+    """Merge overlapping [start, end) ranges and return them sorted by start."""
+    if not ranges:
+        return []
+    ranges.sort()
+    merged = [ranges[0]]
+    for start, end in ranges[1:]:
+        last_start, last_end = merged[-1]
+        if start <= last_end:
+            merged[-1] = (last_start, end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def free_slots(bookings: List[Range], day_start: int, day_end: int) -> List[Range]:
+    """Return the gaps between bookings inside [day_start, day_end)."""
+    slots = []
+    cursor = day_start
+    for start, end in merge_ranges(bookings):
+        if start > cursor:
+            slots.append((cursor, start))
+        cursor = end
+    if cursor < day_end:
+        slots.append((cursor, day_end))
+    return slots
+```
+
+Can you explain what is wrong with merge_ranges, show a corrected version, and tell me whether free_slots also needs a change?
