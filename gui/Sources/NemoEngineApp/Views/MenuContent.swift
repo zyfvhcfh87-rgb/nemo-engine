@@ -12,6 +12,7 @@ struct MenuContent: View {
     var body: some View {
         @Bindable var model = model
         VStack(alignment: .leading, spacing: 10) {
+            OrphanBanner(compact: true)
             StateLine()
             if case .error(let f) = model.phase {
                 Text(verbatim: f.message).font(.caption).foregroundStyle(.secondary).lineLimit(4)

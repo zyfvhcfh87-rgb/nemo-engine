@@ -170,16 +170,7 @@ struct StateLine: View {
         }
     }
 
-    private func line(now: Date) -> String {
-        var s = model.phase.statusLine
-        if case .ready = model.phase, let r = model.idleRemaining(now: now) {
-            s += " · unloads in \(Format.countdown(r))"
-        }
-        if case .error(let f) = model.phase, f.kind == .portBusy, let o = model.portOwner {
-            s += " — held by \(o)"
-        }
-        return s
-    }
+    private func line(now: Date) -> String { model.statusLine(now: now) }
 
     private var color: Color {
         switch model.phase {
@@ -188,6 +179,57 @@ struct StateLine: View {
         case .loading, .starting, .unloading, .stopping: return .orange
         case .unloaded: return .blue
         case .stopped: return .secondary
+        }
+    }
+}
+
+/// "A NemoEngine server is already running (pid N, port P)" with Adopt / Stop it (server.lock; design §6).
+struct OrphanBanner: View {
+    @Environment(AppModel.self) private var model
+    var compact = false
+
+    var body: some View {
+        if let v = model.orphan {
+            VStack(alignment: .leading, spacing: 6) {
+                switch v {
+                case .alive(let o):
+                    Label {
+                        Text(verbatim: "A NemoEngine server is already running (pid \(o.pid), port \(String(o.port)), \(o.state))")
+                            .font(compact ? .callout : .body)
+                    } icon: {
+                        Image(systemName: "server.rack")
+                    }
+                    if let n = o.note {
+                        Text(verbatim: "Cannot adopt: \(n)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button("Adopt") { model.adoptOrphan() }
+                            .disabled(!o.adoptable || model.orphanBusy)
+                            .help("Supervise it like a server this app started (Quit stops it)")
+                        Button("Stop it") { model.stopOrphan() }.disabled(model.orphanBusy)
+                        Button("Dismiss") { model.dismissOrphan() }.disabled(model.orphanBusy)
+                        if model.orphanBusy { ProgressView().controlSize(.small) }
+                    }
+                case .unresponsive(let i, let why):
+                    Label {
+                        Text(verbatim: "A NemoEngine server (pid \(i.pid), port \(String(i.port))) holds server.lock but does not respond")
+                            .font(compact ? .callout : .body)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    }
+                    Text(verbatim: why).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                    HStack {
+                        Button("Stop it") { model.stopOrphan() }.disabled(model.orphanBusy)
+                        Button("Dismiss") { model.dismissOrphan() }.disabled(model.orphanBusy)
+                        if model.orphanBusy { ProgressView().controlSize(.small) }
+                    }
+                default:
+                    EmptyView()
+                }
+            }
+            .padding(8)
+            .background(.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+            .accessibilityElement(children: .contain)
         }
     }
 }

@@ -68,6 +68,38 @@ final class ConfigTests: XCTestCase {
         XCTAssertTrue(NemoConfig().toJSON().serialized().contains("\"seed\": null"))
     }
 
+    /// P4 settings round-trip through config.json: slots, every idle.* key (on_memory_pressure is read by the
+    /// app), respect_dev_lock; and the server parser on this tree knows idle.on_memory_pressure and model.slots.
+    func testP4SettingsRoundTrip() throws {
+        var c = NemoConfig()
+        c.model.slots = 2
+        c.model.ctx = 262_144
+        c.model.respectDevLock = false
+        c.idle.minutes = 45
+        c.idle.autoload = false
+        c.idle.loadOnStart = .lazy
+        c.idle.onMemoryPressure = false
+        let text = ConfigDocument(config: c).serialized()
+        let back = try ConfigDocument(parsing: Data(text.utf8))
+        XCTAssertEqual(back.issues, [])
+        XCTAssertEqual(back.config, c)
+        let j = back.json
+        XCTAssertEqual(j["model"]?["slots"], 2)
+        XCTAssertEqual(j["model"]?["respect_dev_lock"], false)
+        XCTAssertEqual(j["idle"], ["minutes": 45, "autoload": false, "load_on_start": "lazy", "on_memory_pressure": false])
+        // defaults: on_memory_pressure on, 1 slot
+        XCTAssertEqual(NemoConfig().toJSON()["idle"]?["on_memory_pressure"], true)
+        XCTAssertEqual(NemoConfig().toJSON()["model"]?["slots"], 1)
+        // a hand-edited file with the wrong type keeps the default and reports it
+        let bad = try ConfigDocument(parsing: Data(#"{"idle":{"on_memory_pressure":"yes"},"model":{"slots":"two"}}"#.utf8))
+        XCTAssertTrue(bad.config.idle.onMemoryPressure)
+        XCTAssertEqual(bad.config.model.slots, 1)
+        XCTAssertEqual(Set(bad.issues.map { String($0.split(separator: ":")[0]) }), ["idle.on_memory_pressure", "model.slots"])
+        let src = try Repo.text("src/server/config.cpp")
+        XCTAssertTrue(src.contains(#"d.field(id, "idle", "on_memory_pressure""#), "the server accepts the key (and ignores it)")
+        XCTAssertTrue(src.contains(#"d.field(mo, "model", "slots""#))
+    }
+
     func testUnknownKeysArePreserved() throws {
         let original = """
         { "version": 1,

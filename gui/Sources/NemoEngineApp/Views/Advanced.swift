@@ -71,7 +71,7 @@ struct AdvancedView: View {
                 }
             }
 
-            Section("Engine binary") {
+            Section("Server process") {
                 LabeledContent("Engine path") {
                     HStack {
                         TextField("bundled (Contents/Helpers/nemo)", text: $model.config.app.enginePath)
@@ -84,7 +84,15 @@ struct AdvancedView: View {
                     Text(verbatim: "Last start: \(e.url.path) (\(e.source.rawValue))" + (e.kernelsDir.map { ", kernels \($0)" } ?? ""))
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Toggle("Respect the dev real-run lock while loaded (server side lands in P4)", isOn: $model.config.model.respectDevLock)
+                Toggle("Respect the dev real-run lock while loaded (~/nemo-engine/.realrun.lockdir)", isOn: $model.config.model.respectDevLock)
+                if let d = model.devLockLine {
+                    Text(verbatim: "Dev lock: \(d)").font(.caption).foregroundStyle(.secondary)
+                }
+                HStack {
+                    Button("Scan for orphaned server") { Task { await model.scanForOrphan(userInitiated: true) } }
+                    Text(verbatim: "server.lock: \((model.serverLock.url.path as NSString).abbreviatingWithTildeInPath)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
 
             Section("App") {
@@ -105,7 +113,7 @@ struct AdvancedView: View {
                 Toggle("Load failure", isOn: $model.config.app.notifications.loadFailed)
                 Toggle("Port in use", isOn: $model.config.app.notifications.portBusy)
                 Toggle("Arena clamped by the memory guard", isOn: $model.config.app.notifications.clamped)
-                Toggle("Idle unload", isOn: $model.config.app.notifications.idleUnload)
+                Toggle("Idle / memory-pressure unload", isOn: $model.config.app.notifications.idleUnload)
             }
 
             Section("Files") {
@@ -161,7 +169,9 @@ struct EngineKnobs: View {
         }
         .padding(.vertical, 6)
         IssueRows(issues: model.issues.filter { $0.key.hasPrefix("model.advanced.") })
-        Text("Shown only when they differ from the engine defaults: these become `nemo serve` flags; io_threads / prefetch / prefetch depth & width / dense skip travel in config.json.")
+        Text(model.serverAlive && model.capabilities.p4
+             ? "All knobs travel in config.json; this server applies them at the next model load."
+             : "All knobs are saved in config.json. A server older than P4 reads only I/O threads, prefetch, depth, width and dense skip from it; the others reach it as `nemo serve` flags, so changing them needs a restart.")
             .font(.caption).foregroundStyle(.secondary)
     }
 }

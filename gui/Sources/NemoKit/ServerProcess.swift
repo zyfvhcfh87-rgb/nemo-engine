@@ -345,28 +345,7 @@ public enum EngineLocator {
     }
 }
 
-// MARK: - orphan adoption seam (P4)
-
-/// A server left running by a previous app instance. Design §6: on launch, an orphaned server
-/// holding `~/Library/Application Support/NemoEngine/server.lock` is adopted (its port is read from
-/// the lock file) or stopped. The server-side `flock` lands in P4; until then the finder reports
-/// nothing and the app always spawns its own child.
-public struct OrphanServer: Sendable, Equatable {
-    public let pid: Int32
-    public let host: String
-    public let port: Int
-}
-
-public protocol OrphanFinder: Sendable {
-    func findOrphan() -> OrphanServer?
-}
-
-public struct ServerLock: OrphanFinder {
-    public static var path: URL { ConfigStore.supportDir.appendingPathComponent("server.lock") }
-    public init() {}
-    /// P3: always nil (no server writes the lock yet).
-    public func findOrphan() -> OrphanServer? { nil }
-}
+// Orphan adoption (server.lock, AdoptedServer, ServerHandle): ServerLock.swift.
 
 // MARK: - log files
 

@@ -138,7 +138,6 @@ final class ServerProcessTests: XCTestCase {
         XCTAssertEqual(b?.kernelsDir, "/Apps/NemoEngine.app/Contents/Resources")
         XCTAssertEqual(r("", ["NEMO_ENGINE_BIN": "/env/nemo"], ["/env/nemo"])?.source, .environment)
         XCTAssertNil(r("", [:], []))
-        XCTAssertNil(ServerLock().findOrphan(), "orphan adoption is P4")
     }
 
     // MARK: log files

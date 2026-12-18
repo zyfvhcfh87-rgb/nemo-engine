@@ -23,6 +23,23 @@ public struct AdminStatus: Sendable, Equatable, Decodable {
     public var request: Request?
     public var totals: Totals?
     public var configPending: Pending?
+    /// P4: the repo's dev real-run lock (`~/nemo-engine/.realrun.lockdir`) as the server sees it; absent on
+    /// older servers (the GUI then shows nothing).
+    public var devLock: DevLock?
+
+    public struct DevLock: Sendable, Equatable, Decodable {
+        /// This server holds the lock (a model is loaded and `model.respect_dev_lock` is on).
+        public var held: Bool?
+        public var path: String?
+        /// Optional holder description (the lockdir's `owner` line), when the server reports one.
+        public var owner: String?
+
+        public init(held: Bool?, path: String?, owner: String? = nil) {
+            self.held = held
+            self.path = path
+            self.owner = owner
+        }
+    }
 
     public struct Listen: Sendable, Equatable, Decodable {
         public var host: String
@@ -72,19 +89,22 @@ public struct AdminStatus: Sendable, Equatable, Decodable {
     }
     public struct Idle: Sendable, Equatable, Decodable {
         public var minutes: Int?
-        /// When the server will unload the idle model (P4 timer). Accepts unix seconds (number) or
-        /// an ISO-8601 string; null while no unload is scheduled (always null in P1: `timer` is
-        /// "not_implemented").
+        /// When the server will unload the idle model (P4 timer; contract: unix **seconds**, integer). Unix
+        /// milliseconds and ISO-8601 strings are tolerated; null while no unload is scheduled (always null on
+        /// P1–P3 servers, whose `timer` is "not_implemented").
         public var unloadAt: Date?
         public var timer: String?
+        /// P4: a request while unloaded loads the model (true) or gets 503 (false). Absent on older servers.
+        public var autoload: Bool?
 
         // decoded with .convertFromSnakeCase: "unload_at" arrives as "unloadAt"
-        enum CodingKeys: String, CodingKey { case minutes, unloadAt, timer }
+        enum CodingKeys: String, CodingKey { case minutes, unloadAt, timer, autoload }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            minutes = try c.decodeIfPresent(Int.self, forKey: .minutes)
-            timer = try c.decodeIfPresent(String.self, forKey: .timer)
+            minutes = try? c.decodeIfPresent(Int.self, forKey: .minutes)
+            timer = try? c.decodeIfPresent(String.self, forKey: .timer)
+            autoload = try? c.decodeIfPresent(Bool.self, forKey: .autoload)
             if let d = try? c.decodeIfPresent(Double.self, forKey: .unloadAt) {
                 unloadAt = Date(timeIntervalSince1970: d > 1e11 ? d / 1000 : d)   // tolerate ms
             } else if let s = try? c.decodeIfPresent(String.self, forKey: .unloadAt) {
@@ -93,10 +113,17 @@ public struct AdminStatus: Sendable, Equatable, Decodable {
                 unloadAt = nil
             }
         }
-        public init(minutes: Int?, unloadAt: Date?, timer: String?) {
+        public init(minutes: Int?, unloadAt: Date?, timer: String?, autoload: Bool? = nil) {
             self.minutes = minutes
             self.unloadAt = unloadAt
             self.timer = timer
+            self.autoload = autoload
+        }
+
+        /// The server runs the idle timer (P4). P1–P3 report "not_implemented".
+        public var timerImplemented: Bool {
+            guard let t = timer else { return false }
+            return t != "not_implemented"
         }
     }
     public struct Queue: Sendable, Equatable, Decodable {
@@ -123,11 +150,65 @@ public struct AdminStatus: Sendable, Equatable, Decodable {
         public var needsRestart: [String]?
     }
 
+    enum CodingKeys: String, CodingKey {
+        case state, reason, pid, uptimeS, build, listen, model, memory, cache, idle, queue, request, totals, configPending, devLock
+    }
+
+    /// `state` is required; every other block is optional and decoded leniently, so a field a newer
+    /// server adds or reshapes hides that part of the UI instead of failing the whole poll.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        state = try c.decode(String.self, forKey: .state)
+        reason = try? c.decodeIfPresent(String.self, forKey: .reason)
+        pid = try? c.decodeIfPresent(Int.self, forKey: .pid)
+        uptimeS = try? c.decodeIfPresent(Int.self, forKey: .uptimeS)
+        build = try? c.decodeIfPresent(String.self, forKey: .build)
+        listen = try? c.decodeIfPresent(Listen.self, forKey: .listen)
+        model = try? c.decodeIfPresent(Model.self, forKey: .model)
+        memory = try? c.decodeIfPresent(Memory.self, forKey: .memory)
+        cache = try? c.decodeIfPresent(Cache.self, forKey: .cache)
+        idle = try? c.decodeIfPresent(Idle.self, forKey: .idle)
+        queue = try? c.decodeIfPresent(Queue.self, forKey: .queue)
+        request = try? c.decodeIfPresent(Request.self, forKey: .request)
+        totals = try? c.decodeIfPresent(Totals.self, forKey: .totals)
+        configPending = try? c.decodeIfPresent(Pending.self, forKey: .configPending)
+        devLock = try? c.decodeIfPresent(DevLock.self, forKey: .devLock)
+    }
+
+    public init(state: String, reason: String? = nil, pid: Int? = nil, idle: Idle? = nil, queue: Queue? = nil,
+                request: Request? = nil, devLock: DevLock? = nil) {
+        self.state = state
+        self.reason = reason
+        self.pid = pid
+        self.idle = idle
+        self.queue = queue
+        self.request = request
+        self.devLock = devLock
+    }
+
     public static func decode(_ data: Data) throws -> AdminStatus {
         let d = JSONDecoder()
         d.keyDecodingStrategy = .convertFromSnakeCase
         return try d.decode(AdminStatus.self, from: data)
     }
+}
+
+/// What a running server can do, read from its status (no version handshake exists). P4 servers run the idle
+/// timer (`idle.timer` is no longer "not_implemented") and/or report `dev_lock`; per the P4 contract they also
+/// read every `model.advanced.*` key and `model.respect_dev_lock` from config.json (reload tier) and accept
+/// `model.slots` 2. A P1–P3 server reads only five advanced keys: the other knobs reach it as argv flags, so a
+/// change needs a restart. Unknown (no status yet) = the conservative legacy answer: a restart applies
+/// everything on both kinds of server.
+public struct ServerCapabilities: Sendable, Equatable {
+    public var p4: Bool
+
+    public init(p4: Bool) { self.p4 = p4 }
+
+    public init(status: AdminStatus?) {
+        p4 = (status?.idle?.timerImplemented ?? false) || status?.devLock != nil
+    }
+
+    public static let legacy = ServerCapabilities(p4: false)
 }
 
 public struct ConfigPutResult: Sendable, Equatable, Decodable {
@@ -150,24 +231,31 @@ public struct ConfigPutResult: Sendable, Equatable, Decodable {
         errors = try c.decodeIfPresent([KeyError].self, forKey: .errors) ?? []
     }
 
-    /// The server tiers by prefix (config.cpp `tier_of`), so it reports two kinds of keys it does not read itself:
-    /// any `app.*` change as "restart" (only `app.log_level` reaches the engine; the rest are GUI settings that
-    /// apply at once), and any `model.*` change as "reload" — but the Advanced knobs the GUI passes as argv flags
-    /// (`EngineArgs.flagOnlyConfigKeys`) only take effect when the process starts, and `model.respect_dev_lock`
-    /// is stored only. These two accessors are the tiers as the GUI must present them.
-    public var engineRestartKeys: [String] { ConfigTiers.restart(needsRestart: needsRestart, needsReload: needsReload) }
-    public var engineReloadKeys: [String] { ConfigTiers.reload(needsReload) }
+    /// The server tiers by prefix (config.cpp `tier_of`), so it reports keys it does not act on itself: any
+    /// `app.*` change as "restart" (only `app.log_level` reaches the engine; the rest are GUI settings that apply
+    /// at once), and any `model.*` change as "reload". On a P1–P3 server the Advanced knobs it does not read
+    /// (`EngineArgs.legacyFlagOnlyConfigKeys`, passed as argv flags) only take effect when the process starts,
+    /// and `model.respect_dev_lock` is stored only; a P4 server reads them all (see `ServerCapabilities`).
+    /// These accessors are the tiers as the GUI must present them.
+    public var engineRestartKeys: [String] { engineRestartKeys(.legacy) }
+    public var engineReloadKeys: [String] { engineReloadKeys(.legacy) }
+    public func engineRestartKeys(_ caps: ServerCapabilities) -> [String] {
+        ConfigTiers.restart(needsRestart: needsRestart, needsReload: needsReload, caps: caps)
+    }
+    public func engineReloadKeys(_ caps: ServerCapabilities) -> [String] { ConfigTiers.reload(needsReload, caps: caps) }
 }
 
 /// Server-reported tiers → the tiers the GUI shows (see `ConfigPutResult`); also used for `status.config_pending`.
 public enum ConfigTiers {
-    public static func reload(_ needsReload: [String]) -> [String] {
-        needsReload.filter { !EngineArgs.flagOnlyConfigKeys.contains($0) && !EngineArgs.storedOnlyConfigKeys.contains($0) }
+    public static func reload(_ needsReload: [String], caps: ServerCapabilities = .legacy) -> [String] {
+        if caps.p4 { return needsReload }
+        return needsReload.filter { !EngineArgs.legacyFlagOnlyConfigKeys.contains($0) && !EngineArgs.legacyStoredOnlyConfigKeys.contains($0) }
     }
 
-    public static func restart(needsRestart: [String], needsReload: [String]) -> [String] {
-        needsRestart.filter { !$0.hasPrefix("app.") || $0 == "app.log_level" }
-            + needsReload.filter { EngineArgs.flagOnlyConfigKeys.contains($0) }
+    public static func restart(needsRestart: [String], needsReload: [String], caps: ServerCapabilities = .legacy) -> [String] {
+        let restart = needsRestart.filter { !$0.hasPrefix("app.") || $0 == "app.log_level" }
+        if caps.p4 { return restart }
+        return restart + needsReload.filter { EngineArgs.legacyFlagOnlyConfigKeys.contains($0) }
     }
 }
 

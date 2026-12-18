@@ -3,9 +3,11 @@
 Reference for the local API server. How to start it and wire clients: [client-wiring.md](client-wiring.md).
 Design: [design-gui-app.md](design-gui-app.md) §5. What P1 built and tested: [REPORT-serve.md](../REPORT-serve.md).
 
-**Status marks.** Unmarked sections describe `main` (P1) and were checked against the code in `src/server/` and a
-running server on the synthetic test model. Sections marked **P2** are written from the design and are not on
-`main` yet. **P4** marks behaviour whose settings are accepted today but have no effect.
+**Status marks.** Unmarked sections describe P1 and were checked against the code in `src/server/` and a running
+server on the synthetic test model. **P2** marks the Anthropic API and tool calling, implemented on branch `p2`
+(its `REPORT-p2.md` lists the conformance checks and is authoritative for exact codes and shapes); a build without
+P2 answers those routes `404` and a non-empty `tools` array with `400 tools_not_supported`. **P4** marks behaviour
+whose settings a P1 server accepts but ignores (auto-idle, load-on-request, 2 slots).
 
 | Endpoint | Purpose | State |
 |---|---|---|
@@ -14,8 +16,8 @@ running server on the synthetic test model. Sections marked **P2** are written f
 | `GET /v1/models`, `GET /v1/models/{id}` | model list | main |
 | `POST /v1/chat/completions` | OpenAI chat | main (tools: P2) |
 | `POST /v1/completions` | OpenAI raw-prompt completion | main |
-| `POST /v1/messages` | Anthropic messages | **P2** (404 today) |
-| `POST /v1/messages/count_tokens` | Anthropic token count | **P2** (404 today) |
+| `POST /v1/messages` | Anthropic messages | **P2** (404 without it) |
+| `POST /v1/messages/count_tokens` | Anthropic token count | **P2** (404 without it) |
 | `/admin/*` | status, events, config, lifecycle, logs | main |
 
 Embeddings, audio and `/v1/responses` are not served (404).
@@ -101,15 +103,18 @@ time. `GET /v1/models/{id}` returns one entry with the requested id. Both work w
 | `stream_options.include_usage` | adds a final usage chunk |
 | `return_token_ids` | extension (vLLM style): adds `prompt_token_ids` and `choices[0].token_ids` |
 | `n` | `> 1` → 400 `n_not_supported` |
-| `tools`, `functions`, assistant `tool_calls` / `function_call`, role `tool` / `function` | **P2.** Today: non-empty → 400 `tools_not_supported`. `tools: []` is accepted |
+| `tools`, assistant `tool_calls`, role `tool` | **P2** (below). Without P2: non-empty → 400 `tools_not_supported`. `tools: []` is always accepted |
+| legacy `functions`, `function_call`, role `function` | 400 `tools_not_supported` (also with P2) |
 | content parts `image_url`, `input_image`, `image`, `input_audio`, `audio`, `file`, `input_file` | 400 `unsupported_content` |
 
 A prompt with `prompt_tokens + 9 ≥ ctx` is rejected with 400 `context_length_exceeded` (`param: "messages"`).
 Nothing is truncated.
 
-**P2 additions (design §5.1):** `tools` in OpenAI function format; `tool_choice` `auto` honoured, `none` drops
-the tools, `required` / named → 400 (no constrained decoding); assistant `tool_calls` and `tool` messages in the
-history; `finish_reason: "tool_calls"`; streamed `delta.tool_calls` with server-made ids `call_<9 alnum>`.
+**P2 additions (design §5.1):** `tools` in OpenAI function format (`strict` accepted, not enforced; another tool
+`type` → 400 `unsupported_tool_type`); `tool_choice` `auto` honoured, `none` drops the tools, `required` / a named
+function → 400 `tool_choice_not_supported` (no constrained decoding); assistant `tool_calls` and `tool` messages in
+the history (a `tool` message must follow a tool call, else 400 `invalid_tool_message`); `finish_reason:
+"tool_calls"`; streamed `delta.tool_calls` with server-made ids `call_<9 alnum>`; `parallel_tool_calls` ignored.
 
 ### Response (non-streaming)
 
@@ -125,7 +130,7 @@ history; `finish_reason: "tool_calls"`; streamed `delta.tool_calls` with server-
 | Field | Meaning |
 |---|---|
 | `message.reasoning_content` | the model's `[THINK]…[/THINK]` text. Present only when non-empty. `reasoning.expose = inline` moves it into `content` as `<think>…</think>`; `hidden` drops it |
-| `finish_reason` | `stop` (end of sequence or a stop string), `length` (`max_tokens` or context full). `tool_calls`: P2 |
+| `finish_reason` | `stop` (end of sequence or a stop string), `length` (`max_tokens` or context full), `tool_calls` (P2: the turn ended after one or more tool calls) |
 | `usage.prompt_tokens` | encoded prompt length |
 | `usage.prompt_tokens_details.cached_tokens` | prefix reused from the KV cache |
 | `usage.completion_tokens` | sampled tokens including reasoning; the end-of-sequence token is not counted |
@@ -177,7 +182,8 @@ with `finish_reason`, the optional usage frame and `data: [DONE]`.
 
 ## 6. Anthropic-compatible API — P2
 
-Not on `main`. This section restates design §5.2; the P2 report is authoritative once it lands.
+Implemented by P2 (branch `p2`); a build without P2 answers `404`. This section follows design §5.2, with the
+field names and codes checked against `REPORT-p2.md` §3 on that branch, which stays authoritative.
 
 ### `POST /v1/messages`
 
@@ -186,13 +192,13 @@ Query strings (`?beta=true`) and the `anthropic-version` / `anthropic-beta` head
 | Field | Handling |
 |---|---|
 | `model` | see Model names |
-| `max_tokens` | **required** (400 if missing); clamped to the remaining context |
+| `max_tokens` | **required** (400 `max_tokens: Field required`); clamped to the remaining context |
 | `system` | string or text blocks → one system message (blocks joined with a blank line) |
 | `messages[]` | `user` / `assistant`, plus `system` entries in place. Content is a string or blocks: `text`; `thinking` (→ think chunk; `redacted_thinking` dropped); `tool_use`; `tool_result` (text parts joined; `is_error` prefixes `Error: `); `image` / `document` → 400. A trailing assistant message is a prefill |
 | `temperature`, `top_p`, `stop_sequences` | as the OpenAI side; `top_k` ignored |
 | `output_config.effort` | `low` → low; `medium` / `high` → high; `xhigh` / `max` → max |
 | `thinking` | without `effort`: `budget_tokens` < 4 096 → low, < 32 000 → high, else max. Absent or `disabled`: effort low and the thinking text is not returned (its tokens still count as output). `adaptive` without effort → `reasoning.default` |
-| `tools`, `tool_choice` | `{name, description, input_schema}`; `auto` honoured, `none` drops the tools, `any` / `tool` → 400. Server-side tools (`web_search_*` …) are dropped |
+| `tools`, `tool_choice` | `{name, description, input_schema}`; `auto` honoured, `none` drops the tools, `any` / `tool` → 400 `tool_choice_not_supported`. Server-side tools (`web_search_*`, `bash_*`, `text_editor_*` …) are dropped and listed in `x-nemo-ignored` |
 | `stream` | SSE below |
 | `cache_control`, `context_management`, `metadata`, beta fields | accepted and ignored |
 
@@ -209,7 +215,8 @@ Non-streaming response:
 
 `input_tokens` excludes the cached part, which is reported as `cache_read_input_tokens`. `stop_reason`:
 `end_turn`, `max_tokens` (also when the context is full), `stop_sequence` (with the matched string in
-`stop_sequence`), `tool_use`.
+`stop_sequence`), `tool_use`. There is no `x_nemo` field; the timings are in the `request` events of
+`/admin/logs`. Whitespace-only text blocks are not emitted.
 
 Streaming: each frame is `event: <type>` / `data: <json>` / blank line, in this order:
 
@@ -226,9 +233,12 @@ content_block_stop   {"type":"content_block_stop","index":1}
 content_block_start  {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_ab12","name":"read_file","input":{}}}
 content_block_delta  {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\": \"a.txt\"}"}}
 content_block_stop   {"type":"content_block_stop","index":2}
-message_delta        {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":15}}
+message_delta        {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":5,"cache_read_input_tokens":20,"output_tokens":15}}
 message_stop         {"type":"message_stop"}
 ```
+
+`message_start` reports the whole prompt as `input_tokens` with cache 0, because the cached / uncached split is known
+only after the prefill; `message_delta.usage` carries the final split.
 
 Errors use the Anthropic shape, and mid-stream errors arrive as `event: error`:
 
@@ -240,11 +250,12 @@ Errors use the Anthropic shape, and mid-stream errors arrive as `event: error`:
 |---|---|
 | 400 | `invalid_request_error` (context overflow: message `prompt is too long: N tokens > M maximum`) |
 | 401 | `authentication_error` |
+| 403 | `permission_error` |
 | 404 | `not_found_error` |
 | 413 | `request_too_large` |
 | 429 | `rate_limit_error` |
-| 500 | `api_error` |
-| 529 | `overloaded_error` (queue full) |
+| 500, 503 and other 5xx | `api_error` (503: model not loaded or the server is stopping) |
+| 529 | `overloaded_error` (queue full; the OpenAI side answers 429) |
 
 Retryable errors carry `retry-after: <integer ≤ 60>` and `x-should-retry: true`.
 
@@ -267,7 +278,10 @@ counting. It needs only the tokenizer, so it works while the model is unloaded a
 | 400 | | `null` (see `param`) | a field has the wrong type or range |
 | 400 | | `invalid_messages` | the chat template rejected the message sequence |
 | 400 | | `context_length_exceeded` | prompt + 9 ≥ context |
-| 400 | | `tools_not_supported` | tools / tool calls / tool results (until P2) |
+| 400 | | `tools_not_supported` | legacy `functions` / `function_call` / role `function`; without P2 also `tools` / tool calls / tool results |
+| 400 | | `tool_choice_not_supported` | P2: `tool_choice` `required` or a named function |
+| 400 | | `unsupported_tool_type` | P2: a tool whose `type` is not `function` |
+| 400 | | `invalid_tool_message` | P2: a `tool` message that does not follow a tool call |
 | 400 | | `unsupported_content` | image, audio or file part |
 | 400 | | `n_not_supported` | `n > 1` or several prompts |
 | 400 | | `invalid_prompt` | completion token id out of range |

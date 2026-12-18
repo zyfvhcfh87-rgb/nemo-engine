@@ -6,8 +6,9 @@ import SwiftUI
 import UserNotifications
 
 /// The app's single source of truth (design §1/§2/§6): config (config.json + Keychain), the
-/// server process, the admin connection (/admin/events + 1 Hz /admin/status poll), logs, and the
-/// §1 state machine (NemoKit.ServerMachine).
+/// server (its own child, or an orphan adopted through server.lock), the admin connection
+/// (/admin/events + 1 Hz /admin/status poll), logs, memory-pressure unload, and the §1 state machine
+/// (NemoKit.ServerMachine).
 @MainActor
 @Observable
 final class AppModel {
@@ -46,9 +47,29 @@ final class AppModel {
     private(set) var logs = LogBuffer(capacity: 5000)
     var toast: String?
 
-    @ObservationIgnored private var process: ServerProcess?
+    // MARK: orphan adoption (server.lock) and auto-idle
+    let serverLock = ServerLock()
+    /// A live server found through server.lock that this app does not supervise (`.alive` / `.unresponsive`):
+    /// the banner with Adopt / Stop it. nil = no banner.
+    private(set) var orphan: OrphanVerdict?
+    private(set) var orphanBusy = false
+    /// Set while supervising an adopted server (its lock document).
+    private(set) var adoptedInfo: ServerLockInfo?
+    /// Why the GUI itself unloaded the model (the server only reports `manual`).
+    private(set) var unloadCause: UnloadCause?
+    private(set) var memoryPressureLevel: MemoryPressureLevel = .normal
+
+    @ObservationIgnored private var process: (any ServerHandle)?
     @ObservationIgnored private var client: AdminClient?
     @ObservationIgnored private var adminToken = makeAdminToken()
+    /// The admin token of the server the client talks to (ours, or the adopted server's from its lock).
+    @ObservationIgnored private var connectedToken: String?
+    @ObservationIgnored private var startInFlight = false
+    /// The launch-time start was held back because another server holds server.lock.
+    @ObservationIgnored private var launchStartDeferred: Bool?
+    @ObservationIgnored private var lastPressureUnload: Date?
+    /// A critical event arrived while a request ran: re-check once the server is `ready` again.
+    @ObservationIgnored private var pressureRecheck = false
     @ObservationIgnored private var processTask: Task<Void, Never>?
     @ObservationIgnored private var eventsTask: Task<Void, Never>?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
@@ -73,12 +94,20 @@ final class AppModel {
         startMemoryPressureWatch()
     }
 
-    /// Called once the app finished launching: start the server if the setting says so. A login
-    /// launch always starts it lazy (§1: 30 GB are not claimed at login).
+    /// Called once the app finished launching: look for a server left running by an earlier app
+    /// (server.lock), then start ours if the setting says so. A login launch always starts it lazy (§1:
+    /// 30 GB are not claimed at login). A live orphan holds the start back and shows Adopt / Stop it.
     func didFinishLaunching(launchedAtLogin login: Bool) {
         launchedAtLogin = login
-        guard config.app.startServerOnLaunch else { return }
-        start(lazy: login)   // otherwise idle.load_on_start (config.json) decides
+        Task {
+            let v = await scanForOrphan(userInitiated: false)
+            if Self.blocksStart(v) {
+                if config.app.startServerOnLaunch { launchStartDeferred = login }
+                return
+            }
+            guard config.app.startServerOnLaunch else { return }
+            start(lazy: login)   // otherwise idle.load_on_start (config.json) decides
+        }
     }
 
     // MARK: - derived
@@ -100,12 +129,38 @@ final class AppModel {
     var anthropicURL: String { snippetContext.anthropicBaseURL }
 
     var estimator: MemoryEstimator { MemoryEstimator() }
-    var estimate: MemoryEstimate { estimator.estimate(ctx: config.model.ctx, arena: config.model.arenaMB) }
+    var estimate: MemoryEstimate {
+        estimator.estimate(ctx: config.model.ctx, arena: config.model.arenaMB, slots: max(1, min(2, config.model.slots)))
+    }
 
-    /// Seconds until the idle unload, when the server schedules one (P4: status.idle.unload_at).
+    /// What the connected server can do (P4 vs earlier), from its status.
+    var capabilities: ServerCapabilities { ServerCapabilities(status: status) }
+
+    /// The autoload policy in force: the server's when it reports one, else config.json's.
+    var autoload: Bool { IdleDisplay.autoload(status: status?.idle, config: config.idle.autoload) }
+
+    /// Seconds until the idle unload, when the server schedules one (P4: status.idle.unload_at); nil when
+    /// absent or stale.
     func idleRemaining(now: Date = Date()) -> Double? {
-        guard phase == .ready, let at = status?.idle?.unloadAt else { return nil }
-        return max(0, at.timeIntervalSince(now))
+        IdleDisplay.remaining(unloadAt: status?.idle?.unloadAt, phase: phase, now: now)
+    }
+
+    /// The menu-bar / Dashboard status line ("Ready · unloads in 12:40").
+    func statusLine(now: Date = Date()) -> String {
+        StatusText.line(phase: phase, idle: status?.idle, autoload: autoload, unloadCause: unloadCause,
+                        portOwner: portOwner, now: now)
+    }
+
+    /// The Dashboard "Idle unload" row.
+    func idleSummary(now: Date = Date()) -> String? {
+        IdleDisplay.summary(idle: status?.idle, phase: phase, configMinutes: config.idle.minutes, autoload: autoload, now: now)
+    }
+
+    /// The dev real-run lock line (only when the server reports `dev_lock`).
+    var devLockLine: String? {
+        guard let d = status?.devLock else { return nil }
+        let owner = d.held == true ? nil : DevLockDisplay.diskOwner(path: expandTilde(d.path ?? DevLockDisplay.defaultPath))
+        return DevLockDisplay.describe(d, respect: config.model.respectDevLock, diskOwner: owner)
     }
 
     /// Load progress 0…1 = elapsed / last measured load time (design §1 "Load progress").
@@ -153,8 +208,9 @@ final class AppModel {
             let r = try await c.putConfig(doc.json)
             applyErrors = r.errors
             if r.errors.isEmpty {
-                pendingReload = Array(Set(pendingReload + r.engineReloadKeys)).sorted()
-                pendingRestart = Array(Set(pendingRestart + r.engineRestartKeys)).sorted()
+                let caps = capabilities
+                pendingReload = Array(Set(pendingReload + r.engineReloadKeys(caps))).sorted()
+                pendingRestart = Array(Set(pendingRestart + r.engineRestartKeys(caps))).sorted()
             }
         } catch {
             appendLog("PUT /admin/config failed: \(error)", level: .warn)
@@ -180,8 +236,24 @@ final class AppModel {
 
     // MARK: - lifecycle
 
+    /// Start our own server — unless one is already running behind server.lock (then the banner offers
+    /// Adopt / Stop it: never a second server on the same port, never a second model in memory).
     func start(lazy: Bool = false) {
-        guard !serverAlive, process == nil else { return }
+        guard !serverAlive, process == nil, !startInFlight else { return }
+        startInFlight = true
+        Task {
+            defer { startInFlight = false }
+            let v = await scanForOrphan(userInitiated: false)
+            guard !Self.blocksStart(v) else {
+                toast = "Another NemoEngine server is running — adopt it or stop it first."
+                return
+            }
+            guard !serverAlive, process == nil else { return }
+            spawn(lazy: lazy)
+        }
+    }
+
+    private func spawn(lazy: Bool) {
         machine.apply(.dismissError)
         // inline validation before start, with the trial bind
         let pre = Validator.validate(config, context: ValidationContext(
@@ -234,6 +306,9 @@ final class AppModel {
             return
         }
         adminToken = makeAdminToken()
+        connectedToken = adminToken
+        adoptedInfo = nil
+        unloadCause = nil
         let key = config.network.apiKeyEnabled ? secrets.read() : nil
         let p = ServerProcess(executable: eng.url, arguments: argv,
                               environment: EngineArgs.environment(base: env, adminToken: adminToken, apiKey: key))
@@ -365,14 +440,129 @@ final class AppModel {
         }
     }
 
-    /// App quit (design §10.4): stop the server gracefully (snapshot saved), then exit.
+    /// App quit (design §10.4): stop the server gracefully (snapshot saved), then exit. This includes an
+    /// adopted server: once adopted it is supervised exactly like our own child.
     func shutdownForQuit() async {
         if serverAlive { await stop() }
     }
 
+    // MARK: - orphan adoption (server.lock)
+
+    /// A live or unresponsive server holds the lock: our own start must wait for Adopt / Stop it.
+    static func blocksStart(_ v: OrphanVerdict) -> Bool {
+        switch v {
+        case .alive, .unresponsive: return true
+        default: return false
+        }
+    }
+
+    /// Reads server.lock (removing a stale one) and shows the banner for a live server this app does not
+    /// supervise. Also the "Scan for orphaned server" action.
+    @discardableResult
+    func scanForOrphan(userInitiated: Bool) async -> OrphanVerdict {
+        let own = Set([process?.pid].compactMap { $0 })
+        let v = await serverLock.scan(ownPids: own)
+        switch v {
+        case .none:
+            orphan = nil
+            if userInitiated { toast = "No other NemoEngine server found." }
+        case .stale(_, let why):
+            orphan = nil
+            appendLog("removed a stale server.lock: \(why)", level: .info)
+            if userInitiated { toast = "Removed a stale server.lock (\(why))." }
+        case .alive(let o):
+            orphan = v
+            appendLog("found a running NemoEngine server: pid \(o.pid), port \(o.port), state \(o.state)"
+                      + (o.adoptable ? "" : " — cannot adopt: \(o.note ?? "?")"), level: .info)
+        case .unresponsive(_, let why):
+            orphan = v
+            appendLog("server.lock: \(why)", level: .warn)
+        case .indeterminate(let why):
+            orphan = nil
+            appendLog("server.lock: \(why)", level: .warn)
+            if userInitiated { toast = why }
+        }
+        return v
+    }
+
+    /// Attach to the orphan: its host/port/admin token from the lock; from now on load/unload/stop/quit
+    /// work on it as on our own child.
+    func adoptOrphan() {
+        guard case .alive(let o)? = orphan, o.adoptable, process == nil, !serverAlive else { return }
+        let h = AdoptedServer(info: o.info, lockURL: serverLock.url)
+        orphan = nil
+        launchStartDeferred = nil
+        adoptedInfo = o.info
+        engine = nil
+        logFileURL = nil
+        status = nil
+        lastExit = nil
+        portOwner = nil
+        pendingReload = []
+        pendingRestart = []
+        applyErrors = []
+        notifiedClamp = false
+        unresponsive = false
+        unloadCause = nil
+        connectedToken = o.info.adminToken
+        var what = "adopted the running server: pid \(o.pid) on \(o.host):\(o.port)"
+        if let v = o.info.version { what += ", version \(v)" }
+        if let t = o.info.startedAt { what += ", started \(t.formatted(date: .abbreviated, time: .standard))" }
+        appendLog(what, level: .info)
+        machine.apply(.startRequested)
+        process = h
+        processTask = Task { [weak self] in
+            for await e in h.events {
+                guard let self else { return }
+                self.handle(e, from: h)
+            }
+        }
+        h.start()
+    }
+
+    /// "Stop it": a graceful stop of the orphan (POST /admin/shutdown with its token when it accepts it, else
+    /// SIGTERM; SIGKILL after 10 s), then a re-scan. A start held back at launch follows.
+    func stopOrphan() {
+        guard let v = orphan, !orphanBusy else { return }
+        let info: ServerLockInfo
+        var viaAdmin = false
+        switch v {
+        case .alive(let o):
+            info = o.info
+            viaAdmin = o.adoptable
+        case .unresponsive(let i, _):
+            info = i
+        default: return
+        }
+        orphanBusy = true
+        appendLog("stopping the other server (pid \(info.pid), port \(info.port))", level: .info)
+        Task {
+            var sent = false
+            if viaAdmin, let t = info.adminToken {
+                sent = (try? await AdminClient(port: info.port, adminToken: t).shutdown()) != nil
+            }
+            let gone = await OrphanStopper.stop(pid: info.pid, signalFirst: !sent, grace: 10)
+            orphanBusy = false
+            if gone {
+                appendLog("the other server (pid \(info.pid)) stopped", level: .info)
+                orphan = nil
+                await scanForOrphan(userInitiated: false)
+                if orphan == nil, let lazy = launchStartDeferred {
+                    launchStartDeferred = nil
+                    start(lazy: lazy)
+                }
+            } else {
+                toast = "Could not stop pid \(info.pid) (not running or not a NemoEngine server)."
+                await scanForOrphan(userInitiated: false)
+            }
+        }
+    }
+
+    func dismissOrphan() { orphan = nil }
+
     // MARK: - process + admin plumbing
 
-    private func handle(_ e: ServerEvent, from p: ServerProcess) {
+    private func handle(_ e: ServerEvent, from p: any ServerHandle) {
         guard p === process else { return }
         let before = phase
         machine.apply(.process(e))
@@ -389,7 +579,14 @@ final class AppModel {
             lastExit = x
             disconnect()
             process = nil
-            appendLog("server \(x) — \(x.reason)", level: x.kind == .ok ? .info : .error)
+            let wasAdopted = adoptedInfo != nil
+            adoptedInfo = nil
+            unloadCause = nil
+            appendLog((wasAdopted ? "adopted server " : "server ") + "\(x) — \(x.reason)", level: x.kind == .ok ? .info : .error)
+            // another server may hold the port / the lock: offer Adopt / Stop it
+            if x.kind == .portInUse || (x.summary?.error ?? "").contains("server.lock") {
+                Task { await self.scanForOrphan(userInitiated: false) }
+            }
             if case .error(let f) = phase {
                 switch f.kind {
                 case .portBusy:
@@ -418,8 +615,27 @@ final class AppModel {
             loadStartedAt = nil
         }
         if case .loading = phase, loadStartedAt == nil { loadStartedAt = Date() }
-        if case .unloaded(let r) = phase, r == "idle", before != phase {
-            notify(.idleUnload, "Model unloaded after idle", "It reloads on the next request.")
+        let wasLoaded: Bool
+        switch before {
+        case .ready, .busy, .unloading: wasLoaded = true
+        default: wasLoaded = false
+        }
+        if case .unloaded(let r) = phase, wasLoaded {
+            let next = autoload ? "It reloads on the next request." : "Load it from the NemoEngine menu."
+            if unloadCause == .memoryPressure {
+                notify(.idleUnload, "Model unloaded: memory pressure", next)
+            } else if r == "idle" {
+                notify(.idleUnload, "Model unloaded after idle", next)
+            }
+        }
+        switch phase {
+        case .loading, .ready, .busy, .stopped, .starting: unloadCause = nil
+        default: break
+        }
+        // a critical memory-pressure event deferred by a running request: decide again on every event / poll
+        // while ready (the first `ready` may still carry the finished request in the last status)
+        if pressureRecheck, case .ready = phase {
+            memoryPressureChanged(memoryPressureLevel)
         }
         // a failed load on a live server: notify once on entering error (the message refines later)
         if case .error(let f) = phase, serverAlive, f.kind == .loadFailed || f.kind == .weightsMissing {
@@ -428,7 +644,8 @@ final class AppModel {
     }
 
     private func connect(port: Int) {
-        let c = AdminClient(port: port, adminToken: adminToken, apiKey: config.network.apiKeyEnabled ? secrets.read() : nil)
+        let c = AdminClient(port: port, adminToken: connectedToken ?? adminToken,
+                            apiKey: config.network.apiKeyEnabled ? secrets.read() : nil)
         client = c
         missedPolls = 0
         eventsTask = Task { [weak self] in
@@ -480,8 +697,9 @@ final class AppModel {
         status = s
         machine.apply(.status(s))
         if let r = s.configPending?.needsReload {
-            pendingReload = ConfigTiers.reload(r)
-            let restart = ConfigTiers.restart(needsRestart: [], needsReload: r)
+            let caps = ServerCapabilities(status: s)
+            pendingReload = ConfigTiers.reload(r, caps: caps)
+            let restart = ConfigTiers.restart(needsRestart: [], needsReload: r, caps: caps)
             if !restart.isEmpty { pendingRestart = Array(Set(pendingRestart + restart)).sorted() }
         }
         if s.memory?.arenaClamped == true, !notifiedClamp {
@@ -599,18 +817,48 @@ final class AppModel {
         }
     }
 
-    /// §3: on critical memory pressure, unload an idle (ready, not busy) model early.
+    /// §3: watch the system memory pressure; on `.critical` (MemoryPressurePolicy) unload a loaded, idle model
+    /// early. `.warning` is only logged.
     private func startMemoryPressureWatch() {
-        let src = DispatchSource.makeMemoryPressureSource(eventMask: .critical, queue: .main)
-        src.setEventHandler { [weak self] in
+        let src = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
+        src.setEventHandler { [weak self, weak src] in
+            guard let ev = src?.data else { return }
             MainActor.assumeIsolated {
-                guard let self, self.config.idle.onMemoryPressure, self.phase == .ready else { return }
-                self.appendLog("critical memory pressure: unloading the idle model", level: .warn)
-                self.unload()
+                self?.memoryPressureChanged(MemoryPressureLevel(ev))
             }
         }
         src.resume()
         memoryPressure = src
+    }
+
+    func memoryPressureChanged(_ level: MemoryPressureLevel, now: Date = Date()) {
+        let before = memoryPressureLevel
+        memoryPressureLevel = level
+        if level != before { appendLog("system memory pressure: \(level)", level: level == .critical ? .warn : .info) }
+        let action = MemoryPressurePolicy.decide(level: level, enabled: config.idle.onMemoryPressure, phase: phase,
+                                                 processAlive: serverAlive, status: status,
+                                                 lastUnloadRequest: lastPressureUnload, now: now)
+        pressureRecheck = false
+        switch action {
+        case .later(let why):
+            pressureRecheck = true
+            if level != before { appendLog("critical memory pressure: unload deferred — \(why)", level: .info) }
+        case .ignore(let why):
+            if level == .critical { appendLog("critical memory pressure: model kept — \(why)", level: .info) }
+        case .unload:
+            guard let c = client else { return }
+            lastPressureUnload = now
+            unloadCause = .memoryPressure   // before the request: the `unloaded` event may arrive first
+            appendLog("critical memory pressure: unloading the idle model (reason: memory pressure)", level: .warn)
+            Task {
+                do {
+                    try await c.unload(force: false)   // 409 if a request slipped in: never mid-generation
+                } catch {
+                    if unloadCause == .memoryPressure, !phase.isUnloadedOrUnloading { unloadCause = nil }
+                    appendLog("memory-pressure unload not done: \(error)", level: .info)
+                }
+            }
+        }
     }
 }
 
