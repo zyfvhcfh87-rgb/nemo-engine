@@ -1546,6 +1546,235 @@ static void test_lm_head_model() {
 }
 
 // =====================================================================================
+// 4c. dense projections (REPORT-dense-quant.md): wide FP8 kernel, int8 fallback kernels,
+//     the int8-quantized model
+// =====================================================================================
+static void test_dense_ops() {
+    auto cpu = make_cpu_backend();
+    auto mtl = make_backend(BackendKind::Metal, metal_opts());
+    Gauss G(9191);
+    auto run = [](Backend& be, const ref::DenseW& W, const float* X, int n) {
+        std::vector<float> Y(size_t(n) * size_t(W.rows));
+        be.matmul(W, X, n, Y.data());
+        return Y;
+    };
+    // ---- (a) the fp16 decode of the wide fp8 kernel is exact for every e4m3 code -----------
+    // Row r holds code r in column 0 (0x7f / 0xff, the NaN codes, never emitted by the
+    // load-time encoder: zeroed), per-row pow2 scales 2^-12 .. 2^3; x = e_0.
+    {
+        const int R = 256, C = 32;
+        Pages wp(size_t(R) * C), sp(size_t(R) * 4), xp(size_t(C) * 4);
+        for (Pages* pg : {&wp, &sp, &xp}) mtl->register_region(pg->p, pg->n);
+        float* sc = reinterpret_cast<float*>(sp.p);
+        float* X = reinterpret_cast<float*>(xp.p);
+        for (int r = 0; r < R; ++r) {
+            for (int c = 0; c < C; ++c) wp.p[size_t(r) * C + size_t(c)] = uint8_t(G() > 0 ? 0x38 : 0xb8);   // +-1 filler
+            wp.p[size_t(r) * C] = (r & 0x7f) == 0x7f ? 0 : uint8_t(r);
+            sc[r] = std::ldexp(1.f, -12 + r % 16);
+        }
+        std::fill(X, X + C, 0.f);
+        X[0] = 1.f;
+        ref::DenseW W{wp.p, ref::WDType::F8E4M3, R, C, sc, R, 1, true};
+        const std::vector<float> y = run(*mtl, W, X, 1);
+        int exact = 0;
+        for (int r = 0; r < R; ++r) exact += y[size_t(r)] == ref::fp8_e4m3_decode(wp.p[size_t(r) * C]) * sc[r];
+        CHECK(exact == R);
+        std::printf("    wide fp8 decode (via fp16 bits): %d/%d e4m3 codes exact (incl. all 14 subnormals and +-0)\n", exact, R);
+    }
+    // ---- (b) wide fp8 vs cpu / plain kernel at the real width, (1, 32) and per-row scales ----
+    {
+        const int R = 4099, C = 3072;
+        Pages wp(size_t(R) * C), sp(size_t(R) * (C / 32) * 4), xp(size_t(16) * C * 4 + 64);
+        for (Pages* pg : {&wp, &sp, &xp}) mtl->register_region(pg->p, pg->n);
+        float* sc = reinterpret_cast<float*>(sp.p);
+        std::vector<float> srow(static_cast<size_t>(R));
+        float blk[32];
+        for (int r = 0; r < R; ++r) {
+            srow[size_t(r)] = std::ldexp(1.f, -9 + r % 5);
+            for (int b = 0; b < C / 32; ++b) {
+                for (float& x : blk) x = G() * 0.02f;
+                sc[size_t(r) * (C / 32) + size_t(b)] = ref::quantize_group(blk, 32, wp.p + size_t(r) * C + size_t(b) * 32);
+            }
+        }
+        float* X = reinterpret_cast<float*>(xp.p);
+        const std::vector<float> xv = G.vec(size_t(16) * C);
+        std::copy(xv.begin(), xv.end(), X);
+        const ref::DenseW Wb{wp.p, ref::WDType::F8E4M3, R, C, sc, R, C / 32, true};
+        const ref::DenseW Wr{wp.p, ref::WDType::F8E4M3, R, C, srow.data(), R, 1, true};
+        Err ec, ep;
+        bool tok_inv = true;
+        for (const ref::DenseW& W : {Wb, Wr}) {
+            ref::DenseW plain = W;
+            plain.wide = false;
+            for (int n : {1, 3, 8, 11}) {
+                const std::vector<float> mw = run(*mtl, W, X, n);
+                ec.merge(cmp(mw, run(*cpu, W, X, n)));
+                ep.merge(cmp(mw, run(*mtl, plain, X, n)));
+                for (int t = 0; t < n; ++t) {
+                    const std::vector<float> y1 = run(*mtl, W, X + size_t(t) * C, 1);
+                    tok_inv &= std::equal(y1.begin(), y1.end(), mw.begin() + long(t) * R);
+                }
+            }
+        }
+        CHECK(ec.max_rel < kTolOp && ep.max_rel < kTolOp && tok_inv);
+        std::printf("    wide fp8 [%d x %d] ((1,32) and per-row scales), n in {1,3,8,11}: vs cpu %.1e, vs plain fp8 kernel %.1e "
+                    "(tol %.0e); TB8 pass == per-token TB1 bitwise %s\n",
+                    R, C, ec.max_rel, ep.max_rel, kTolOp, tok_inv ? "yes" : "NO");
+        // ---- (c) int8, X not 16-byte aligned: the per-element i8 kernels (decode + tiled) -----
+        const int Gp = 128;
+        Pages cp(size_t(R) * C), qp(size_t(R) * (C / Gp) * 4), bp(size_t(R) * C * 2);
+        for (Pages* pg : {&cp, &qp, &bp}) mtl->register_region(pg->p, pg->n);
+        const std::vector<uint8_t> w = rand_bf16(G, size_t(R) * C, 0.02f);
+        std::memcpy(bp.p, w.data(), w.size());
+        ref::quantize_i8_rows(bp.p, R, C, Gp, reinterpret_cast<int8_t*>(cp.p), reinterpret_cast<float*>(qp.p));
+        const ref::DenseW Wi{cp.p, ref::WDType::I8, R, C, reinterpret_cast<const float*>(qp.p), R, C / Gp, true};
+        const float* Xu = X + 1;   // 4-byte offset: the wide kernel's float4 loads are off
+        Err eu, ew;
+        int bitwise = 0, cases = 0;
+        for (int n : {1, 2, 9, 11}) {
+            const std::vector<float> mu = run(*mtl, Wi, Xu, n);
+            eu.merge(cmp(mu, run(*cpu, Wi, Xu, n)));
+            std::vector<float> xa(Xu, Xu + size_t(n) * C);   // same values, 16-byte aligned (staged): wide kernel
+            ew.merge(cmp(run(*mtl, Wi, xa.data(), n), mu));
+            if (n > 1) {   // tiled i8 == per-token i8, bitwise
+                ++cases;
+                bool same = true;
+                for (int t = 0; t < n; ++t) {
+                    const std::vector<float> y1 = run(*mtl, Wi, Xu + size_t(t) * C, 1);
+                    same &= std::equal(y1.begin(), y1.end(), mu.begin() + long(t) * R);
+                }
+                bitwise += same;
+            }
+        }
+        CHECK(eu.max_rel < kTolOp && ew.max_rel < kTolOp && bitwise == cases);
+        std::printf("    int8, unaligned X (per-element i8 kernels), n in {1,2,9,11}: vs cpu %.1e, vs wide i8 %.1e; tiled == per-token "
+                    "bitwise %d/%d\n", eu.max_rel, ew.max_rel, bitwise, cases);
+    }
+}
+
+static void test_dense_model() {
+    const std::string dir = dir_of("model");
+    WeightStore ws(dir);
+    const ModelParams p = ModelParams::load(dir + "/params.json");
+    const int V = p.vocab_size, STEPS = 12;
+    const std::vector<int32_t> prompt = make_prompt(40, 77, V);
+    auto q = [](EngineConfig c) {
+        c.dense_quant = DenseQuant::Int8;
+        c.dense_wide = true;
+        return c;
+    };
+    NemoModel cpu_x(ws, dir, p, cfg_of(BackendKind::Cpu, 64)), mtl_x(ws, dir, p, cfg_of(BackendKind::Metal, 64));
+    NemoModel cpu_q(ws, dir, p, q(cfg_of(BackendKind::Cpu, 64))), mtl_q(ws, dir, p, q(cfg_of(BackendKind::Metal, 64)));
+    NemoModel mtl_q1(ws, dir, p, q(cfg_of(BackendKind::Metal, 1)));
+    // (a) what was quantized: every BF16 projection (the synthetic model ships no FP8), one
+    //     registered chunk, the BF16 originals out of the GPU-visible set (live ranges only)
+    const DenseQuantInfo& di = mtl_q.dense_quant_info();
+    int bf16_proj = 0, i8_proj = 0;
+    for (const auto& kv : ws.tensors()) {
+        const std::string& n = kv.first;
+        if (kv.second.role != "dense" || kv.second.dt != "BF16" || kv.second.shape.size() != 2) continue;
+        (void)n;
+        ++bf16_proj;
+    }
+    i8_proj = di.tensors;
+    CHECK(di.tensors > 0 && di.i8_bytes < di.bf16_bytes && di.gpu_ranges >= 0 && cpu_q.dense_quant_info().tensors == di.tensors);
+    CHECK(mtl_q.unconsumed_tensors().empty() && mtl_x.dense_quant_info().tensors == 0 && mtl_x.dense_quant_info().gpu_ranges == -1);
+    // default skip list "router": the gates stay BF16 (GPU-visible ranges); "none" quantizes them too
+    EngineConfig cn = q(cfg_of(BackendKind::Cpu, 64));
+    cn.dense_quant_skip = "none";
+    NemoModel cpu_n(ws, dir, p, cn);
+    const int n_router = p.n_experts > 0 ? int(cpu_n.dense_quant_info().tensors - di.tensors) : 0;
+    CHECK(n_router > 0 && di.gpu_ranges > 0);
+    std::printf("    int8 at load: %d projections (%.2f MB bf16 -> %.2f MB codes + scales; %d 2-D BF16 tensors in the file), "
+                "router gates kept bf16 (%d more with skip none), GPU-visible dense.bin %d ranges / %.2f MB\n",
+                i8_proj, double(di.bf16_bytes) / 1e6, double(di.i8_bytes) / 1e6, bf16_proj, n_router, di.gpu_ranges,
+                double(di.gpu_bytes) / 1e6);
+    // (b) the int8 model is the same function on both backends (teacher-forced), greedy too
+    const Trace tc = run_trace(cpu_q, 0, prompt, STEPS);
+    const Trace tm = run_trace(mtl_q, 0, prompt, STEPS, &tc.tokens);
+    Err e_be;
+    for (size_t i = 0; i < tc.logits.size(); ++i) e_be.merge(cmp(tm.logits[i], tc.logits[i]));
+    const Trace fc = run_trace(cpu_q, 1, prompt, STEPS), fm = run_trace(mtl_q, 1, prompt, STEPS);
+    // Control: exact weights through the same wide kernels, metal vs cpu. Every projection now
+    // reassociates (4- / 16-wide partial dots), and the synthetic trunk turns that into
+    // bf16-rounding quanta of the wide-residual reads (see metal_dims): the elementwise error
+    // can exceed the 1e-3 witness of the plain kernels, so this uses the FP8 test's flip
+    // envelope; rel-L2 stays ~1e-4.
+    EngineConfig cw = cfg_of(BackendKind::Metal, 64);
+    cw.dense_wide = true;
+    NemoModel mtl_w(ws, dir, p, cw);
+    const Trace tcx = run_trace(cpu_x, 0, prompt, STEPS);
+    const Trace twx = run_trace(mtl_w, 0, prompt, STEPS, &tcx.tokens);
+    Err e_ctl;
+    for (size_t i = 0; i < tcx.logits.size(); ++i) e_ctl.merge(cmp(twx.logits[i], tcx.logits[i]));
+    CHECK(e_be.max_rel < kFlipElem && e_be.l2 < kFlipL2 && fc.tokens == fm.tokens);
+    std::printf("    int8 dense, metal vs cpu (teacher-forced): rel err %.2e rel-L2 %.2e (envelope %.2f / %.0e); control, exact weights\n"
+                "    + wide kernels: %.2e / %.2e; free-running greedy %s\n",
+                e_be.max_rel, e_be.l2, kFlipElem, kFlipL2, e_ctl.max_rel, e_ctl.l2, fc.tokens == fm.tokens ? "identical" : "DIFFERS");
+    // (c) token-tiled semantics: chunk 1 (every matmul n = 1, TB1) == chunk 64 (TB8), bitwise
+    const Trace t1 = run_trace(mtl_q1, 0, prompt, STEPS, &tc.tokens);
+    bool chunk_bitwise = true;
+    for (size_t i = 0; i < tm.logits.size(); ++i) chunk_bitwise &= t1.logits[i] == tm.logits[i];
+    CHECK(chunk_bitwise);
+    std::printf("    int8 dense on metal: prefill chunk 1 == chunk 64 logits bitwise %s\n", chunk_bitwise ? "yes" : "NO");
+    // (d) int8 vs exact on Metal, teacher-forced on the exact transcript; flips only at near-ties
+    const Trace tx = run_trace(mtl_x, 0, prompt, STEPS);
+    const Trace tq = run_trace(mtl_q, 0, prompt, STEPS, &tx.tokens);
+    Err e_q;
+    int agree = 0, explained = 0;
+    for (size_t i = 0; i < tx.logits.size(); ++i) {
+        const Err e = cmp(tq.logits[i], tx.logits[i]);
+        e_q.merge(e);
+        const bool same = argmax(tq.logits[i].data(), V) == argmax(tx.logits[i].data(), V);
+        agree += same;
+        if (!same) explained += top2_margin(tx.logits[i].data(), V) <= 2 * e.max_abs;
+    }
+    CHECK(e_q.l2 < 5e-2 && explained == int(tx.logits.size()) - agree);
+    std::printf("    int8 vs exact dense (metal, teacher-forced, %zu positions): logits rel-L2 %.2e, max abs %.2e of |logit| <= %.2f; "
+                "argmax agrees %d/%zu\n", tx.logits.size(), e_q.l2, e_q.max_abs, e_q.ref_max, agree, tx.logits.size());
+    // (e) the wide kernels alone (no quantization) keep metal greedy == cpu
+    const Trace fw = run_trace(mtl_w, 1, prompt, STEPS), fx = run_trace(cpu_x, 1, prompt, STEPS);
+    CHECK(fw.tokens == fx.tokens && mtl_w.dense_quant_info().wide_tensors > 0);
+    std::printf("    exact weights + wide dense kernels: metal greedy transcript %s cpu (%d tokens)\n", fw.tokens == fx.tokens ? "==" : "!=", STEPS);
+    // (f) class skip list + the per-class check (BF16 originals kept GPU-visible; observe())
+    EngineConfig ck = q(cfg_of(BackendKind::Metal, 64));
+    ck.dense_quant_skip = "router, latent";
+    ck.dense_check = true;
+    NemoModel mtl_c(ws, dir, p, ck);
+    run_trace(mtl_c, 0, prompt, 4, &tc.tokens);
+    const DenseCheck* dc = mtl_c.dense_check();
+    CHECK(dc && mtl_c.dense_quant_info().gpu_ranges == -1);
+    bool skipped = dc && dc->cls[size_t(DenseClass::Router)].tensors == 0 && dc->cls[size_t(DenseClass::Latent)].tensors == 0;
+    bool seen = dc != nullptr;
+    double worst = 0;
+    std::string line;
+    if (dc)
+        for (int k = 0; k < int(DenseClass::kN); ++k) {
+            const DenseClassStats& c = dc->cls[k];
+            if (!c.tensors) continue;
+            seen &= c.w_rel_l2() > 0 && c.w_rel_l2() < 2e-2 && (c.calls == 0 || (c.rows > 0 && c.mean_rel() > 0));
+            worst = std::max(worst, c.mean_rel());   // (max: per-row rel-L2 of 2-wide gdp_gate rows is noisy near 0)
+            char b[128];
+            std::snprintf(b, sizeof b, " %s w %.1e y %.1e/%.1e (%llu)", dense_class_name(DenseClass(k)), c.w_rel_l2(), c.mean_rel(),
+                          c.max_rel, (unsigned long long)c.calls);
+            line += b;
+        }
+    seen &= dc && dc->cls[size_t(DenseClass::GdpQkv)].calls > 0 && dc->cls[size_t(DenseClass::Shared)].calls > 0;   // (mtp_linear: MTP not run)
+    CHECK(skipped && seen && worst < 2e-2);
+    bool threw = false;
+    try {
+        EngineConfig bad = q(cfg_of(BackendKind::Cpu, 64));
+        bad.dense_quant_skip = "routers";
+        NemoModel m(ws, dir, p, bad);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+    std::printf("    dense check (skip router,latent: kept bf16 %s; unknown class rejected %s):%s\n", skipped ? "yes" : "NO",
+                threw ? "yes" : "NO", line.c_str());
+}
+
+// =====================================================================================
 // 5. GDP decay lower bound
 // =====================================================================================
 static void test_lower_bound() {
@@ -1805,6 +2034,8 @@ int main(int argc, char** argv) {
         {"FP8 projections (F8 / BF16+qscale / BF16) on both backends", test_fp8},
         {"lm head ops: wide bf16 / int8 readout kernels, quantizer", test_lm_head_ops},
         {"lm head model: int8 head across backends, int8 vs bf16 head", test_lm_head_model},
+        {"dense ops: wide fp8 (exact decode), int8 fallback kernels", test_dense_ops},
+        {"dense model: int8 projections across backends, chunking, check", test_dense_model},
         {"GDP decay lower bound on both backends", test_lower_bound},
         {"timing: cpu vs metal per-op vs metal batched, by op class", test_timing},
     };

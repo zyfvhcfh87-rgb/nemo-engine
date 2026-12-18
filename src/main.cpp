@@ -93,6 +93,14 @@ struct Opts {
                                           // readout kernel 3.5 -> 1.4 ms GPU, decode p50 step -5 ms, identical real-weight
                                           // greedy and sampled chat transcripts in the checks) | bf16 (exact, as stored)
     bool lm_head_check = false;           // int8: also run the bf16 head per step and report the difference
+    std::string dense = "int8";           // dense projections: int8 (BF16 classes quantized at load, per-128-column
+                                          // scales, REPORT-dense-quant.md) | bf16 (as stored)
+    std::string dense_skip = "router";    // classes kept exact under --dense int8 (comma list; "none" = quantize all).
+                                          // router: gates pick the experts; int8 gates moved real-weight sampling TV
+                                          // 1.40e-2 -> 1.72e-2 for ~0.1 ms/step (REPORT-dense-quant.md §4)
+    bool dense_wide = true;               // metal: vectorized ("wide") kernels for every dense projection
+    bool dense_check = false;             // int8: per-class output error vs the BF16 originals (diagnostic, slow)
+    std::string logits_dump, logits_ref;  // bench: write / teacher-force-and-compare per-readout logits
     float temp = 1.0f, top_p = 1.0f, min_p = 0.005f;
     uint64_t seed = 1234;
     double stall_factor = 3.0;
@@ -138,6 +146,14 @@ const char* kUsage =
     "                             at load, ~half the readout time, logits ~1e-2 rel-L2 off; bf16 = exact)\n"
     "  --lm-head-check            with --lm-head int8: also run the bf16 head each step; report logit\n"
     "                             rel-L2, argmax agreement and sampling TV distance (diagnostic, slower)\n"
+    "  --dense int8|bf16          dense projection weights (default int8: every BF16 projection class not in\n"
+    "                             --dense-skip quantized at load to int8 + per-128-column scales; bf16 = as\n"
+    "                             stored; the load-time FP8 projections stay FP8 either way)\n"
+    "  --dense-skip LIST          comma list of classes kept exact under --dense int8: gdp_qkv gdp_gate\n"
+    "                             gdp_out idx_k router latent, or none (default router)\n"
+    "  --dense-wide on|off        metal: vectorized loads for the BF16 / FP8 dense projections (default on)\n"
+    "  --dense-check              with --dense int8: also run each quantized projection's BF16 original on\n"
+    "                             the same input; report per-class output rel-L2 (diagnostic, slow)\n"
     "  --mtp auto|on|off          MTP self-speculative decode (default off; on natural text ~56% depth-1\n"
     "                             acceptance, still slower than off on this engine -- REPORT-mtp.md)\n"
     "  --mtp-depth N              drafts per MTP step, 1..3 (default 3)\n"
@@ -149,6 +165,9 @@ const char* kUsage =
     "        --mtp-probe (before the run: teacher-forced MTP draft agreement over the prompt,\n"
     "        fixed vs pre-fix shortcut input; diagnostic)\n"
     "        --prompt-file F (BOS + tokenized text of F, cut to --prompt tokens, instead of synthetic ids)\n"
+    "        --logits-dump F (write every readout's logits + the token taken next; mtp off)\n"
+    "        --logits-ref F (teacher-force the tokens of a --logits-dump file and compare the logits:\n"
+    "        rel-L2, argmax agreement, sampling TV; mtp off)\n"
     "chat:   --max-tokens N (per turn, default 512)  --system TEXT  --reasoning-effort low|high|max  --echo\n"
     "chat commands: /stats  /reset  /quit\n";
 
@@ -214,6 +233,12 @@ void parse_args(int argc, char** argv, Opts& o) {
             else if (a == "--tiled-dense") o.tile_dense = on_off(a, val());
             else if (a == "--lm-head") o.lm_head = val();
             else if (a == "--lm-head-check") o.lm_head_check = true;
+            else if (a == "--dense") o.dense = val();
+            else if (a == "--dense-skip") o.dense_skip = val();
+            else if (a == "--dense-wide") o.dense_wide = on_off(a, val());
+            else if (a == "--dense-check") o.dense_check = true;
+            else if (a == "--logits-dump") o.logits_dump = val();
+            else if (a == "--logits-ref") o.logits_ref = val();
             else if (a == "--mtp") o.mtp = val();
             else if (a == "--mtp-probe") o.mtp_probe = true;
             else if (a == "--prompt-file") o.prompt_file = val();
@@ -250,6 +275,10 @@ void parse_args(int argc, char** argv, Opts& o) {
     if (o.mtp_depth < 1 || o.mtp_depth > kMtpDepth) throw UsageError("--mtp-depth must be 1..3");
     if (o.lm_head != "bf16" && o.lm_head != "int8") throw UsageError("--lm-head must be bf16 or int8");
     if (o.lm_head_check && o.lm_head != "int8") throw UsageError("--lm-head-check needs --lm-head int8");
+    if (o.dense != "bf16" && o.dense != "int8") throw UsageError("--dense must be bf16 or int8");
+    if (o.dense_check && o.dense != "int8") throw UsageError("--dense-check needs --dense int8");
+    if ((!o.logits_dump.empty() || !o.logits_ref.empty()) && (o.cmd != "bench" || o.mtp == "on"))
+        throw UsageError("--logits-dump / --logits-ref are bench options and need --mtp off");
     if (o.chunk <= 0 || o.ctx <= 0 || o.arena_mb <= 0 || o.io_threads < 0 || o.warm_threads < 0) throw UsageError("sizes must be positive");
     if (o.prefetch_depth < 1 || o.prefetch_depth > 2) throw UsageError("--prefetch-depth must be 1 or 2");
     if (o.prefetch_width < 0) throw UsageError("--prefetch-width must be >= 0");
@@ -378,7 +407,15 @@ struct Stats {
     struct LmCheck {
         int64_t n = 0, argmax_agree = 0;
         double sum_l2 = 0, max_l2 = 0, max_abs = 0, sum_tv = 0, max_tv = 0, min_flip_margin = 1e30;
+        std::vector<double> l2s;   // per readout (median)
+        double median_l2() const {
+            if (l2s.empty()) return 0.0;
+            std::vector<double> v(l2s);
+            std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(v.size() / 2), v.end());
+            return v[v.size() / 2];
+        }
     } lmc;
+    LmCheck lrc;                   // --logits-ref: this run vs the reference file, per readout
 };
 
 struct Engine {
@@ -402,6 +439,20 @@ struct Engine {
     Clock::time_point t_start = Clock::now();
     std::vector<int32_t> cached;   // tokens forwarded into slot 0 (chat prefix reuse)
     double init_dense_res = -1, init_experts_res = -1;
+    // --logits-dump / --logits-ref (bench, mtp off): one record per readout = V f32 logits +
+    // the int32 token taken next. Header: "NEMOLG1\0" + int32 V.
+    std::FILE* ldump = nullptr;
+    std::FILE* lref = nullptr;
+    std::vector<float> lref_buf;
+    int64_t lref_records = 0;
+    bool lref_eof = false;
+    Engine() = default;
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+    ~Engine() {
+        if (ldump) std::fclose(ldump);
+        if (lref) std::fclose(lref);
+    }
 
     void phase(const char* p) {
         g_phase = p;
@@ -489,6 +540,16 @@ Json summary_json(Engine& E) {
         .u64("rss", s.peak_rss).u64("footprint", s.peak_fp);
     j.obj("peak", pk);
     if (E.o.lm_head_check) j.obj("lm_head_check", lm_check_json(s.lmc));
+    if (E.lref) j.obj("logits_ref_check", lm_check_json(s.lrc));
+    j.str("dense", E.o.dense);
+    if (E.m) {
+        const DenseQuantInfo& dq = E.m->dense_quant_info();
+        Json dj;
+        dj.i64("int8_tensors", dq.tensors).u64("bf16_bytes", dq.bf16_bytes).u64("int8_bytes", dq.i8_bytes)
+            .i64("wide_tensors", dq.wide_tensors).num("quant_ms", dq.quant_us / 1e3).i64("gpu_ranges", dq.gpu_ranges)
+            .u64("gpu_dense_bytes", dq.gpu_bytes);
+        j.obj("dense_quant", dj);
+    }
     j.u64("warnings", E.log.n_warn()).u64("errors", E.log.n_error());
     j.num("wall_ms", us_since(E.t_start) / 1e3);
     return j;
@@ -531,6 +592,10 @@ void load(Engine& E) {
     cfg.backend_opts.tile_dense = o.tile_dense;
     cfg.lm_head = lm_head_of(o.lm_head);
     cfg.lm_head_check = o.lm_head_check;
+    cfg.dense_quant = dense_quant_of(o.dense);
+    cfg.dense_quant_skip = o.dense_skip;
+    cfg.dense_wide = o.dense_wide;
+    cfg.dense_check = o.dense_check;
     cfg.backend = o.backend == "metal" ? BackendKind::Metal : BackendKind::Cpu;
     cfg.backend_opts.source_root = o.kernels_dir;
     const bool kev = o.kernel_events == "on" || (o.kernel_events == "auto" && o.backend == "metal");
@@ -547,6 +612,23 @@ void load(Engine& E) {
         return std::make_unique<diag::TimedBackend>(make_backend(bk, bo), *lg, *tr, kev_on);
     };
     E.m = std::make_unique<NemoModel>(*E.ws, o.weights_dir, p, cfg);
+    {
+        const char magic[8] = {'N', 'E', 'M', 'O', 'L', 'G', '1', 0};
+        const int32_t V = int32_t(E.m->vocab());
+        if (!o.logits_dump.empty()) {
+            E.ldump = std::fopen(o.logits_dump.c_str(), "wb");
+            if (!E.ldump || std::fwrite(magic, 1, 8, E.ldump) != 8 || std::fwrite(&V, 4, 1, E.ldump) != 1)
+                throw std::runtime_error("--logits-dump: cannot write " + o.logits_dump);
+        }
+        if (!o.logits_ref.empty()) {
+            E.lref = std::fopen(o.logits_ref.c_str(), "rb");
+            char m[8] = {};
+            int32_t rv = 0;
+            if (!E.lref || std::fread(m, 1, 8, E.lref) != 8 || std::memcmp(m, magic, 8) || std::fread(&rv, 4, 1, E.lref) != 1)
+                throw std::runtime_error("--logits-ref: cannot read a logits dump from " + o.logits_ref);
+            if (rv != V) throw std::runtime_error("--logits-ref: vocab of the dump differs from the model's");
+        }
+    }
     E.mtp_on = o.mtp == "on" || (o.mtp == "auto" && E.m->has_mtp());
     if (o.mtp == "on" && !E.m->has_mtp()) throw std::runtime_error("--mtp on but the model has no MTP head");
 
@@ -607,7 +689,8 @@ void load(Engine& E) {
     j.str("cmd", o.cmd).str("backend", E.m->backend().name()).str("weights_dir", o.weights_dir).obj("mmap", mm)
         .obj("arena", ar).obj("kv", kv).u64("gdp_bytes", E.gdp_bytes()).obj("schedule", sj).obj("mtp", mt)
         .obj("params", pj).obj("sampler", smp).i64("prefill_chunk", o.chunk)
-        .str("lm_head", o.lm_head).str("lm_head_dtype", E.m->lm_head_weight().dt)
+        .str("lm_head", o.lm_head).str("lm_head_dtype", E.m->lm_head_weight().dt).str("dense", o.dense)
+        .str("dense_skip", o.dense_skip).b("dense_wide", o.dense_wide)
         .b("kernel_events", kev).b("tokenizer", bool(E.tok)).u64("hw_memsize", sysctl_u64("hw.memsize"))
         .u64("rss", pm.rss).u64("footprint", pm.footprint).num("init_us", init_us);
     {
@@ -692,11 +775,13 @@ private:
 // rel-L2 / max |d| on the raw logits; argmax agreement (+ the bf16 top-2 margin where they
 // differ); total-variation distance between the two processed sampling distributions
 // under the run's sampler params (0 = identical sampling behaviour).
-void lm_head_check(Engine& E, const std::vector<float>& lg, const SamplerParams& sp) {
-    const std::vector<float>* ref = E.m->lm_head_ref_logits();
-    if (!ref) return;
+// Compare a readout `lg` with reference logits `r`: rel-L2 / max |d| on the raw logits;
+// argmax agreement (+ the reference top-2 margin where they differ); total-variation
+// distance between the two processed sampling distributions under the run's sampler params
+// (0 = identical sampling behaviour).
+void compare_logits(Engine& E, const float* lg, const float* r, const SamplerParams& sp, Stats::LmCheck& c, const char* ev,
+                    const char* a_name, const char* b_name) {
     const int V = E.m->vocab();
-    const std::vector<float>& r = *ref;
     double dd = 0, rr = 0, mabs = 0;
     int a = 0, b = 0, b2 = -1;
     for (int i = 0; i < V; ++i) {
@@ -711,29 +796,61 @@ void lm_head_check(Engine& E, const std::vector<float>& lg, const SamplerParams&
     thread_local std::vector<float> p, q;
     p.resize(size_t(V));
     q.resize(size_t(V));
-    sampler_probs(lg.data(), V, sp, p.data());
-    sampler_probs(r.data(), V, sp, q.data());
+    sampler_probs(lg, V, sp, p.data());
+    sampler_probs(r, V, sp, q.data());
     double tv = 0;
     for (int i = 0; i < V; ++i) tv += std::fabs(double(p[size_t(i)]) - double(q[size_t(i)]));
     tv *= 0.5;
     const double l2 = rr > 0 ? std::sqrt(dd / rr) : std::sqrt(dd);
-    Stats::LmCheck& c = E.st.lmc;
     ++c.n;
     c.argmax_agree += a == b;
     if (a != b && b2 >= 0) c.min_flip_margin = std::min(c.min_flip_margin, double(r[size_t(b)]) - double(r[size_t(b2)]));
     c.sum_l2 += l2;
+    c.l2s.push_back(l2);
     c.max_l2 = std::max(c.max_l2, l2);
     c.max_abs = std::max(c.max_abs, mabs);
     c.sum_tv += tv;
     c.max_tv = std::max(c.max_tv, tv);
-    E.log.emit(Level::Debug, "lm_head_check", Json().num("rel_l2", l2).num("max_abs", mabs).b("argmax_agree", a == b)
-                                                    .num("tv", tv).i64("argmax_int8", a).i64("argmax_bf16", b));
+    E.log.emit(Level::Debug, ev, Json().num("rel_l2", l2).num("max_abs", mabs).b("argmax_agree", a == b)
+                                     .num("tv", tv).i64(a_name, a).i64(b_name, b));
+}
+
+// --lm-head-check: compare the readout just produced (int8 head) with the bf16 head's.
+void lm_head_check(Engine& E, const std::vector<float>& lg, const SamplerParams& sp) {
+    const std::vector<float>* ref = E.m->lm_head_ref_logits();
+    if (!ref) return;
+    compare_logits(E, lg.data(), ref->data(), sp, E.st.lmc, "lm_head_check", "argmax_int8", "argmax_bf16");
+}
+
+// --logits-dump / --logits-ref, after a readout `lg` that produced token `tok`. Dump: record
+// (lg, tok). Ref: compare lg with the reference record's logits and return the reference's
+// token instead (teacher forcing: both runs then see the same token sequence, so the
+// comparison measures this run's function, not a diverged transcript). Past the end of the
+// reference file: no comparison, tok unchanged.
+int32_t logits_tap(Engine& E, const std::vector<float>& lg, const SamplerParams& sp, int32_t tok) {
+    const int V = E.m->vocab();
+    if (E.ldump) {
+        if (std::fwrite(lg.data(), 4, size_t(V), E.ldump) != size_t(V) || std::fwrite(&tok, 4, 1, E.ldump) != 1)
+            throw std::runtime_error("--logits-dump: write failed");
+    }
+    if (E.lref && !E.lref_eof) {
+        E.lref_buf.resize(size_t(V));
+        int32_t rt = 0;
+        if (std::fread(E.lref_buf.data(), 4, size_t(V), E.lref) != size_t(V) || std::fread(&rt, 4, 1, E.lref) != 1) {
+            E.lref_eof = true;
+            return tok;
+        }
+        ++E.lref_records;
+        compare_logits(E, lg.data(), E.lref_buf.data(), sp, E.st.lrc, "logits_ref_check", "argmax", "argmax_ref");
+        return rt;
+    }
+    return tok;
 }
 
 Json lm_check_json(const Stats::LmCheck& c) {
     Json j;
     j.i64("readouts", c.n).i64("argmax_agree", c.argmax_agree).num("rel_l2_mean", c.n ? c.sum_l2 / double(c.n) : 0.0)
-        .num("rel_l2_max", c.max_l2).num("max_abs", c.max_abs).num("tv_mean", c.n ? c.sum_tv / double(c.n) : 0.0)
+        .num("rel_l2_median", c.median_l2()).num("rel_l2_max", c.max_l2).num("max_abs", c.max_abs).num("tv_mean", c.n ? c.sum_tv / double(c.n) : 0.0)
         .num("tv_max", c.max_tv).num("min_flip_margin", c.min_flip_margin < 1e29 ? c.min_flip_margin : -1.0);
     return j;
 }
@@ -773,7 +890,7 @@ public:
             const std::vector<int32_t> rest(prompt.begin() + std::ptrdiff_t(reuse), prompt.end());
             const std::vector<float>& lg = m.prefill(rest, 0);
             lm_head_check(E, lg, sp_);
-            first = sampler_.sample(lg.data(), m.vocab());
+            first = logits_tap(E, lg, sp_, sampler_.sample(lg.data(), m.vocab()));
             E.cached = prompt;
             next_ = first;
         }
@@ -812,7 +929,7 @@ public:
             const std::vector<float>& lg = m.decode_step(0, next_);
             lm_head_check(E, lg, sp_);
             E.cached.push_back(next_);
-            next_ = sampler_.sample(lg.data(), m.vocab());
+            next_ = logits_tap(E, lg, sp_, sampler_.sample(lg.data(), m.vocab()));
             out.push_back(next_);
         }
         const double us = us_since(t0);
@@ -949,6 +1066,30 @@ void print_stats(Engine& E, std::FILE* f) {
                         "max |d| %.3g | sampling TV mean %.2e max %.2e\n",
                      (long long)c.n, (long long)c.argmax_agree, (long long)c.n, c.n ? c.sum_l2 / double(c.n) : 0.0, c.max_l2, c.max_abs,
                      c.n ? c.sum_tv / double(c.n) : 0.0, c.max_tv);
+    }
+    if (E.m) {
+        const DenseQuantInfo& dq = E.m->dense_quant_info();
+        std::fprintf(f, "[stats] dense %s: %d tensors int8 (%.2f GB bf16 -> %.2f GB), quantized in %.0f ms | %d wide | GPU-visible dense.bin %.2f GB (%s)\n",
+                     E.o.dense.c_str(), dq.tensors, double(dq.bf16_bytes) / 1e9, double(dq.i8_bytes) / 1e9, dq.quant_us / 1e3,
+                     dq.wide_tensors, double(dq.gpu_bytes) / 1e9,
+                     dq.gpu_ranges < 0 ? "whole mapping" : (std::to_string(dq.gpu_ranges) + " ranges").c_str());
+    }
+    if (E.lref) {
+        const Stats::LmCheck& c = st.lrc;
+        std::fprintf(f, "[stats] logits vs ref (%lld readouts, teacher-forced): argmax agree %lld/%lld | logits rel-L2 mean %.2e median %.2e max %.2e, "
+                        "max |d| %.3g | sampling TV mean %.2e max %.2e | min flip margin %.3g\n",
+                     (long long)c.n, (long long)c.argmax_agree, (long long)c.n, c.n ? c.sum_l2 / double(c.n) : 0.0, c.median_l2(), c.max_l2,
+                     c.max_abs, c.n ? c.sum_tv / double(c.n) : 0.0, c.max_tv, c.min_flip_margin < 1e29 ? c.min_flip_margin : -1.0);
+    }
+    if (const DenseCheck* dc = E.m ? E.m->dense_check() : nullptr) {
+        for (int k = 0; k < int(DenseClass::kN); ++k) {
+            const DenseClassStats& c = dc->cls[k];
+            if (!c.tensors) continue;
+            std::fprintf(f, "[dense-check] %-10s %3d tensors %6.1f M params | weight rel-L2 %.2e | output rel-L2 mean %.2e max %.2e"
+                            " max |d| %.3g (%llu calls, %llu rows)\n",
+                         dense_class_name(DenseClass(k)), c.tensors, double(c.params) / 1e6, c.w_rel_l2(), c.mean_rel(), c.max_rel,
+                         c.max_abs, (unsigned long long)c.calls, (unsigned long long)c.rows);
+        }
     }
     if (tot > 0) {
         std::fprintf(f, "[stats] layer time:");

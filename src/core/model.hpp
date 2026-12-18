@@ -57,6 +57,7 @@
 //   truncate(slot, len) on KV + indexer and a GDP snapshot/restore + re-forward.
 #pragma once
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -159,6 +160,30 @@ enum class LmHead : uint8_t { Bf16, Int8 };
 const char* lm_head_name(LmHead h);      // "bf16" | "int8"
 LmHead lm_head_of(const std::string& s); // throws std::invalid_argument
 
+// Dense projections (dense-quant round, REPORT-dense-quant.md). Off: as stored (BF16, or
+// the load-time FP8 of params.quant_fp8). Int8: every BF16 matmul weight of a class not
+// in EngineConfig::dense_quant_skip is quantized at load like the int8 lm head (symmetric,
+// one f32 scale per (row, dense_quant_group columns)).
+enum class DenseQuant : uint8_t { Off, Int8 };
+const char* dense_quant_name(DenseQuant q);        // "bf16" | "int8"
+DenseQuant dense_quant_of(const std::string& s);   // "bf16"/"off" | "int8"; throws std::invalid_argument
+// Weight classes of the dense matmuls (quantization unit, check / report granularity).
+enum class DenseClass : uint8_t {
+    GdpQkv,     // GDP attention wq / wk / wv              (BF16)
+    GdpGate,    // GDP w_beta / w_decay                    (BF16, tiny)
+    GdpOut,     // GDP wo_gate / wo                        (BF16)
+    DsaAttn,    // DSA wq / wk / wv / wo                   (FP8 at load on the real model)
+    IdxQ,       // DSA indexer wq_b                        (FP8 at load on the real model)
+    IdxK,       // DSA indexer wk / weights_proj           (BF16, tiny)
+    Router,     // MoE gate [n_experts, dim]               (BF16)
+    Latent,     // MoE routed_expert_down_proj / up_proj   (BF16)
+    Shared,     // MoE shared expert w1 / w2               (FP8 at load on the real model)
+    DenseFfn,   // dense FFN w1 / w2                       (FP8 at load on the real model)
+    MtpLinear,  // mtp_linear                              (FP8 at load on the real model)
+    kN
+};
+const char* dense_class_name(DenseClass c);         // "gdp_qkv", "gdp_gate", ...
+
 struct EngineConfig {
     int n_slots = 1;                   // sequences (each also gets a GDP snapshot slot)
     int64_t capacity = 4096;             // tokens per slot (KV / indexer reservation)
@@ -204,6 +229,23 @@ struct EngineConfig {
     // single-token readout into lm_head_ref_logits(), so a caller can measure the int8
     // head against it on real weights (nemo --lm-head-check). Costs one BF16 readout/step.
     bool lm_head_check = false;
+    // Dense projections (dense-quant round). dense_quant Int8: BF16 classes -> int8 codes +
+    // f32 scales [rows, cols / group] in registered memory; the BF16 originals leave the
+    // GPU-visible set (only still-read dense ranges are registered). dense_quant_skip: comma
+    // list of dense_class_name()s kept exact ("none": quantize every class); default "router":
+    // the gates decide the discrete expert choice, and quantizing them measurably moved the
+    // real-weight sampling distribution (TV 1.40e-2 -> 1.72e-2) for ~0.1 ms/step
+    // (REPORT-dense-quant.md §4). dense_wide: Metal readout-class kernels for every
+    // dense projection (BF16 / FP8 vectorized loads; I8 always uses them) -- fp32
+    // reassociation of the plain kernels, not bitwise. Library defaults: exact model.
+    DenseQuant dense_quant = DenseQuant::Off;
+    int dense_quant_group = 128;
+    std::string dense_quant_skip = "router";
+    bool dense_wide = false;
+    // Diagnostics (Int8): keep the BF16 originals GPU-visible and, after every quantized
+    // matmul, also run the BF16 weight on the same input; per-class output rel-L2 on the real
+    // activations + weight-space rel-L2 (NemoModel::dense_check()). Synchronizes every call.
+    bool dense_check = false;
 };
 
 // Wall-clock time per op class, accumulated over forwards when EngineConfig::profile.
@@ -228,6 +270,7 @@ struct ArenaEvent {
 };
 
 // Small typed view of a manifest tensor.
+struct DenseCheck;
 struct TRef {
     const uint8_t* p = nullptr;
     std::string dt;                      // effective dtype ("F8_E4M3" after load-time quantization)
@@ -235,6 +278,11 @@ struct TRef {
     const float* scale = nullptr;        // FP8 / I8 block scale [s_rows, s_cols] (model-owned f32)
     int s_rows = 1, s_cols = 1;
     bool wide = false;                   // Metal readout-class kernel (ref::DenseW::wide)
+    // Dense-quant round: the class this matmul weight belongs to (-1: not a dense projection),
+    // its BF16 original when quantized at load, and the diagnostic sink (dense_check only).
+    int8_t cls = -1;
+    const uint8_t* exact = nullptr;
+    DenseCheck* check = nullptr;
     explicit operator bool() const { return p != nullptr; }
     int rows() const { return shape.empty() ? 0 : int(shape[0]); }
     int cols() const;                    // product of the remaining dims
@@ -247,6 +295,33 @@ struct TRef {
 struct ExpertLayout {
     uint64_t w1 = 0, w1s = 0, w2 = 0, w2s = 0, span = 0;
     int hidden = 0, latent = 0;
+};
+
+// EngineConfig::dense_check accumulators, per DenseClass (quantized classes only).
+struct DenseClassStats {
+    int tensors = 0;                     // weights of the class quantized at load
+    uint64_t params = 0;
+    double w_err2 = 0, w_ref2 = 0;       // sum |W - dequant(Wq)|^2, sum |W|^2 (weight-space rel-L2)
+    uint64_t calls = 0, rows = 0;        // matmul calls / token rows compared
+    double sum_rel = 0, max_rel = 0;     // per-token-row output rel-L2: sum / max
+    double max_abs = 0;                  // max |y_q - y_exact|
+    double w_rel_l2() const { return w_ref2 > 0 ? std::sqrt(w_err2 / w_ref2) : 0.0; }
+    double mean_rel() const { return rows ? sum_rel / double(rows) : 0.0; }
+};
+struct DenseCheck {
+    DenseClassStats cls[size_t(DenseClass::kN)];
+    std::vector<float> ref, got;         // host scratch
+    void observe(Backend& be, const TRef& W, const float* X, int n, const float* Y);
+};
+// What dense quantization did at load (NemoModel::dense_quant_info()).
+struct DenseQuantInfo {
+    int tensors = 0;                     // quantized to int8
+    uint64_t bf16_bytes = 0;             // BF16 bytes replaced
+    uint64_t i8_bytes = 0;               // codes + scales
+    int wide_tensors = 0;                // dense projections marked wide
+    double quant_us = 0;                 // load-time quantization wall
+    int gpu_ranges = 0;                  // registered dense.bin ranges (-1: whole mapping)
+    uint64_t gpu_bytes = 0;              // dense.bin bytes GPU-visible
 };
 
 class NemoModel {
@@ -265,6 +340,10 @@ public:
     // EngineConfig::lm_head_check: the BF16-head logits of the last single-token readout
     // (decode step / last prefill chunk); nullptr when the check is off.
     const std::vector<float>* lm_head_ref_logits() const { return output_ref_ ? &logits_ref_ : nullptr; }
+    // Dense-quant round: what load-time quantization did, and the EngineConfig::dense_check
+    // accumulators (nullptr when the check is off).
+    const DenseQuantInfo& dense_quant_info() const { return dq_info_; }
+    const DenseCheck* dense_check() const { return dq_check_.get(); }
     // Accounting dims for kvcache's cache_budget(). with_scales=false is the design-notes
     // reading (512 B/token/DSA layer); true is the real fork row (K|V codes + fp32 group
     // scales, 528 B) plus the indexer (132 B) on indexer layers.
@@ -363,6 +442,8 @@ private:
     std::vector<float> vecf(const std::string& name, bool required = true) const;
     void bind_weights();
     void prepare_lm_head();
+    void prepare_dense();                // dense-quant round: classes, wide marks, int8 quantization
+    void for_each_dense(const std::function<void(TRef&, DenseClass)>& f);   // every dense projection weight
     // MoE in two halves (batching round). moe_issue: router logits (+ the next MoE layer's
     // lookahead logits) and the down projection of the shortcut input, then submit -> ticket.
     // moe_finish: wait for that ticket, route on the host, prefetch, expert batches through
@@ -425,6 +506,9 @@ private:
     std::pair<const uint8_t*, size_t> lm_head_src_{nullptr, 0};   // BF16 head replaced by int8 (not GPU-registered)
     TRef output_ref_;                    // lm_head_check: the BF16 head kept beside the int8 one
     std::vector<float> logits_ref_;
+    std::unique_ptr<PageArena> qmem_;    // dense-quant int8 codes + scales (one registered chunk)
+    DenseQuantInfo dq_info_;
+    std::unique_ptr<DenseCheck> dq_check_;
     std::vector<float> final_norm_, readout_;
     std::vector<std::thread> warm_;
     std::atomic<bool> warm_stop_{false};
