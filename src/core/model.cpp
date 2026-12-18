@@ -8,9 +8,11 @@
 #include <cstring>
 #include <fstream>
 #include <numeric>
+#include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -294,6 +296,196 @@ void NemoModel::prepare_lm_head() {
     output_.s_cols = C / G;
 }
 
+const char* dense_quant_name(DenseQuant q) { return q == DenseQuant::Int8 ? "int8" : "bf16"; }
+DenseQuant dense_quant_of(const std::string& s) {
+    if (s == "bf16" || s == "off") return DenseQuant::Off;
+    if (s == "int8") return DenseQuant::Int8;
+    throw std::invalid_argument("dense quantization must be bf16 or int8, got '" + s + "'");
+}
+const char* dense_class_name(DenseClass c) {
+    static const char* const n[] = {"gdp_qkv", "gdp_gate", "gdp_out", "dsa_attn", "idx_q", "idx_k",
+                                    "router", "latent", "shared", "dense_ffn", "mtp_linear"};
+    const int k = int(c);
+    return k >= 0 && k < int(DenseClass::kN) ? n[k] : "?";
+}
+
+// EngineConfig::dense_check: after a quantized matmul, run the BF16 original on the same
+// input (staged output: synchronous) and compare per token row.
+void DenseCheck::observe(Backend& be, const TRef& W, const float* X, int n, const float* Y) {
+    if (!W.exact || W.cls < 0 || n <= 0) return;
+    be.flush();   // Y (workspace) is host-visible from here
+    const size_t R = size_t(W.rows()), N = size_t(n);
+    ref.assign(N * R, 0.f);
+    ref::DenseW e;
+    e.p = W.exact;
+    e.dt = ref::WDType::BF16;
+    e.rows = W.rows();
+    e.cols = W.cols();
+    e.wide = true;
+    be.matmul(e, X, n, ref.data());
+    DenseClassStats& c = cls[size_t(W.cls)];
+    ++c.calls;
+    for (size_t t = 0; t < N; ++t) {
+        double d2 = 0, r2 = 0;
+        for (size_t r = 0; r < R; ++r) {
+            const double d = double(Y[t * R + r]) - double(ref[t * R + r]);
+            d2 += d * d;
+            r2 += double(ref[t * R + r]) * double(ref[t * R + r]);
+            c.max_abs = std::max(c.max_abs, std::fabs(d));
+        }
+        const double rel = r2 > 0 ? std::sqrt(d2 / r2) : std::sqrt(d2);
+        c.sum_rel += rel;
+        c.max_rel = std::max(c.max_rel, rel);
+        ++c.rows;
+    }
+}
+
+// Every dense projection weight of the model with its class (blocks, then the MTP head).
+void NemoModel::for_each_dense(const std::function<void(TRef&, DenseClass)>& f) {
+    auto add = [&](TRef& t, DenseClass c) { if (t) f(t, c); };
+    auto dsa = [&](DsaW& d) {
+        add(d.wq, DenseClass::DsaAttn); add(d.wk, DenseClass::DsaAttn); add(d.wv, DenseClass::DsaAttn); add(d.wo, DenseClass::DsaAttn);
+        add(d.iwq_b, DenseClass::IdxQ); add(d.iwk, DenseClass::IdxK); add(d.iwp, DenseClass::IdxK);
+    };
+    auto moe = [&](MoeW& m) {
+        add(m.gate, DenseClass::Router); add(m.down, DenseClass::Latent); add(m.up, DenseClass::Latent);
+        add(m.sh_w1, DenseClass::Shared); add(m.sh_w2, DenseClass::Shared);
+    };
+    for (BlockW& w : blocks_w_) {
+        GdpW& g = w.gdp;
+        add(g.wq, DenseClass::GdpQkv); add(g.wk, DenseClass::GdpQkv); add(g.wv, DenseClass::GdpQkv);
+        add(g.w_beta, DenseClass::GdpGate); add(g.w_decay, DenseClass::GdpGate);
+        add(g.wo_gate, DenseClass::GdpOut); add(g.wo, DenseClass::GdpOut);
+        dsa(w.dsa);
+        moe(w.moe);
+        add(w.ffn_w1, DenseClass::DenseFfn); add(w.ffn_w2, DenseClass::DenseFfn);
+    }
+    if (mtp_) {
+        add(mtp_->linear, DenseClass::MtpLinear);
+        dsa(mtp_->dsa);
+        moe(mtp_->moe);
+        add(mtp_->ffn_w1, DenseClass::DenseFfn); add(mtp_->ffn_w2, DenseClass::DenseFfn);
+    }
+}
+
+// Dense-quant round (REPORT-dense-quant.md): tag every dense projection with its class,
+// mark them `wide` (EngineConfig::dense_wide), and with DenseQuant::Int8 replace the BF16
+// weights of the classes not skipped by int8 codes + f32 scales [rows, cols / G] (the lm
+// head's quantizer: symmetric per (row, G columns), G = gcd(dense_quant_group, cols)), all
+// in ONE registered chunk (qmem_). The BF16 originals stay in the mapping for the host
+// (and for EngineConfig::dense_check) but are left out of the GPU-visible set
+// (register_regions). Rows are quantized in blocks on all cores; each row's result depends
+// only on that row, so the codes are independent of the thread count.
+void NemoModel::prepare_dense() {
+    const auto t0 = std::chrono::steady_clock::now();
+    bool skip[size_t(DenseClass::kN)] = {};
+    {
+        std::stringstream ss(cfg_.dense_quant_skip);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            tok.erase(0, tok.find_first_not_of(" \t"));
+            tok.erase(tok.find_last_not_of(" \t") + 1);
+            if (tok.empty() || tok == "none") continue;
+            int k = 0;
+            while (k < int(DenseClass::kN) && tok != dense_class_name(DenseClass(k))) ++k;
+            if (k == int(DenseClass::kN)) throw std::invalid_argument("dense_quant_skip: unknown class '" + tok + "'");
+            skip[k] = true;
+        }
+    }
+    if (cfg_.dense_check && cfg_.dense_quant == DenseQuant::Int8) dq_check_ = std::make_unique<DenseCheck>();
+    struct Q { TRef* t; int R, C, G; size_t codes_off, scales_off; };
+    std::vector<Q> qs;
+    std::map<const uint8_t*, size_t> seen;   // a tensor bound twice is quantized once
+    std::vector<std::pair<TRef*, size_t>> dups;
+    size_t total = 0;
+    auto al = [](size_t b) { return (b + 255) / 256 * 256; };
+    for_each_dense([&](TRef& t, DenseClass c) {
+        t.cls = int8_t(c);
+        if (cfg_.dense_wide) { t.wide = true; ++dq_info_.wide_tensors; }
+        if (cfg_.dense_quant != DenseQuant::Int8 || skip[size_t(c)] || t.dt != "BF16") return;
+        const int R = t.rows(), C = t.cols(), G = cfg_.dense_quant_group > 0 ? std::gcd(cfg_.dense_quant_group, C) : 0;
+        if (G <= 0 || G % 16) {
+            sched_.notes.push_back("dense int8: " + std::string(dense_class_name(c)) + " weight with " + std::to_string(C) +
+                                   " columns kept BF16 (scale block gcd(group, cols) not a multiple of 16)");
+            return;
+        }
+        if (auto it = seen.find(t.p); it != seen.end()) { dups.push_back({&t, it->second}); return; }
+        seen[t.p] = qs.size();
+        const size_t cb = size_t(R) * size_t(C), sb = size_t(R) * size_t(C / G) * 4;
+        qs.push_back(Q{&t, R, C, G, total, total + al(cb)});
+        total += al(cb) + al(sb);
+    });
+    if (qs.empty()) return;
+    qmem_ = std::make_unique<PageArena>(total);
+    uint8_t* base = static_cast<uint8_t*>(qmem_->alloc(total, 16384));
+    // Jobs: (tensor, block of <= 256 rows), claimed by all cores.
+    struct Job { size_t q; int r0, r1; double err2 = 0, ref2 = 0; };
+    std::vector<Job> jobs;
+    for (size_t i = 0; i < qs.size(); ++i)
+        for (int r0 = 0; r0 < qs[i].R; r0 += 256) jobs.push_back(Job{i, r0, std::min(qs[i].R, r0 + 256)});
+    std::atomic<size_t> next{0};
+    const bool measure = dq_check_ != nullptr;
+    auto worker = [&] {
+        for (size_t j; (j = next.fetch_add(1)) < jobs.size();) {
+            Job& b = jobs[j];
+            const Q& q = qs[b.q];
+            const int ng = q.C / q.G, rows = b.r1 - b.r0;
+            const uint8_t* src = q.t->p + size_t(b.r0) * size_t(q.C) * 2;
+            int8_t* codes = reinterpret_cast<int8_t*>(base + q.codes_off) + size_t(b.r0) * size_t(q.C);
+            float* scales = reinterpret_cast<float*>(base + q.scales_off) + size_t(b.r0) * size_t(ng);
+            ref::quantize_i8_rows(src, rows, q.C, q.G, codes, scales, 1);
+            if (!measure) continue;
+            for (int r = 0; r < rows; ++r)
+                for (int c = 0; c < q.C; ++c) {
+                    const size_t i = size_t(r) * size_t(q.C) + size_t(c);
+                    const double w = ref::bf16_to_f32(uint16_t(src[2 * i] | (src[2 * i + 1] << 8)));
+                    const double d = double(codes[i]) * double(scales[size_t(r) * size_t(ng) + size_t(c / q.G)]) - w;
+                    b.err2 += d * d;
+                    b.ref2 += w * w;
+                }
+        }
+    };
+    const unsigned nt = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> ts;
+    for (unsigned i = 1; i < nt; ++i) ts.emplace_back(worker);
+    worker();
+    for (std::thread& t : ts) t.join();
+    for (const Q& q : qs) {
+        TRef& t = *q.t;
+        const DenseClass c = DenseClass(t.cls);
+        dq_info_.tensors += 1;
+        dq_info_.bf16_bytes += uint64_t(q.R) * uint64_t(q.C) * 2;
+        dq_info_.i8_bytes += uint64_t(q.R) * uint64_t(q.C) + uint64_t(q.R) * uint64_t(q.C / q.G) * 4;
+        if (dq_check_) {
+            DenseClassStats& st = dq_check_->cls[size_t(c)];
+            ++st.tensors;
+            st.params += uint64_t(q.R) * uint64_t(q.C);
+        }
+        t.exact = t.p;
+        t.p = base + q.codes_off;
+        t.dt = "I8";
+        t.scale = reinterpret_cast<const float*>(base + q.scales_off);
+        t.s_rows = q.R;
+        t.s_cols = q.C / q.G;
+        t.check = dq_check_.get();
+    }
+    if (dq_check_)
+        for (const Job& b : jobs) {
+            DenseClassStats& st = dq_check_->cls[size_t(qs[b.q].t->cls)];
+            st.w_err2 += b.err2;
+            st.w_ref2 += b.ref2;
+        }
+    for (auto& [t, qi] : dups) {
+        const TRef& src = *qs[qi].t;
+        const DenseClass c = DenseClass(t->cls);
+        const bool w = t->wide;
+        *t = src;
+        t->cls = int8_t(c);
+        t->wide = w;
+    }
+    dq_info_.quant_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+}
+
 std::vector<float> NemoModel::vecf(const std::string& name, bool required) const {
     const TensorMeta* t = ws_.tensor(name);
     if (!t) {
@@ -346,6 +538,7 @@ void NemoModel::bind_weights() {
         w.layer_id = layer_id;
         w.gate = tref(l + "gate.weight"); expect_shape(w.gate, p_.n_experts, D, l + "gate");
         if (w.gate.dt != "BF16") throw std::runtime_error("model: router gate must be BF16 (router_logits contract)");
+        // (prepare_dense may later quantize it with DenseQuant::Int8 unless "router" is skipped.)
         w.bias = vecf(l + "router_biases"); expect_len(w.bias, size_t(p_.n_experts), l + "router_biases");
         w.down = wref(l + "routed_expert_down_proj.weight"); expect_shape(w.down, p_.expert_latent, D, l + "down_proj");
         w.lat_norm = vecf(l + "routed_expert_norm.weight"); expect_len(w.lat_norm, size_t(p_.expert_latent), l + "routed_expert_norm");
@@ -435,6 +628,7 @@ void NemoModel::bind_weights() {
             M.ffn_w2 = wref(l + "ffn.ffn.w2.weight");
         }
     }
+    prepare_dense();
 }
 
 // =====================================================================================
@@ -576,7 +770,55 @@ void NemoModel::register_regions() {
     // Everything an op reads or writes in place: dense weights (incl. load-time FP8 codes
     // are model-owned heap -> staged), KV / indexer planes, GDP state, expert arena.
     const auto dm = ws_.mapping("dense");
-    if (dm.first && dm.second) {
+    if (dm.first && dm.second && dq_info_.tensors > 0 && !cfg_.dense_check) {
+        // Dense-quant round: the int8 copies replaced most of what the GPU read from dense.bin.
+        // Register only the byte ranges a GPU op still reads in place (dense projections left
+        // in BF16, a BF16 lm head), page-rounded outward and merged; the quantized originals,
+        // the int8 head's source, embeddings (host lookup), vision and every host-copied
+        // small tensor stay out of the GPU-visible set. Same reason as the lm-head hole below
+        // (REPORT-lmhead.md §3.3), and it keeps the GPU-bound set ~13.6 GB smaller.
+        // Anything a GPU op reads outside these ranges would be staged per call (correct).
+        const uintptr_t b = reinterpret_cast<uintptr_t>(dm.first), e = b + dm.second;
+        const uintptr_t pg = uintptr_t(getpagesize());
+        std::vector<std::pair<uintptr_t, uintptr_t>> live;
+        auto add = [&](const TRef& t) {
+            if (!t) return;
+            const uintptr_t a = reinterpret_cast<uintptr_t>(t.p);
+            if (a < b || a >= e) return;
+            const size_t bytes = size_t(t.rows()) * size_t(t.cols()) * ref::dtype_size(t.dt);
+            live.push_back({a / pg * pg, std::min(e, (a + bytes + pg - 1) / pg * pg)});
+        };
+        for_each_dense([&](TRef& t, DenseClass) { add(t); });
+        add(output_);
+        add(output_ref_);   // --lm-head-check keeps the BF16 head GPU-visible
+        std::sort(live.begin(), live.end());
+        std::vector<std::pair<uintptr_t, uintptr_t>> merged;
+        for (const auto& r : live) {
+            if (!merged.empty() && r.first <= merged.back().second) merged.back().second = std::max(merged.back().second, r.second);
+            else merged.push_back(r);
+        }
+        dq_info_.gpu_ranges = int(merged.size());
+        for (const auto& [r0, r1] : merged) {
+            be_->register_region(reinterpret_cast<const void*>(r0), size_t(r1 - r0));
+            dq_info_.gpu_bytes += uint64_t(r1 - r0);
+        }
+        // The load-time warm-up and the quantizer faulted the whole mapping in; outside the live
+        // ranges nothing reads it again except the host embedding lookup (one row per token,
+        // refaulted from the page cache). Drop those pages from this process (clean, file-backed:
+        // MADV_DONTNEED only unmaps them; the file data stays in the unified buffer cache).
+        join_dense_warm();
+        uintptr_t cur = b;
+        auto drop = [](uintptr_t x0, uintptr_t x1) {
+            if (x1 > x0) ::madvise(reinterpret_cast<void*>(x0), size_t(x1 - x0), MADV_DONTNEED);
+        };
+        for (const auto& [r0, r1] : merged) {
+            drop(cur, r0);
+            cur = std::max(cur, r1);
+        }
+        drop(cur, (e + pg - 1) / pg * pg);
+    } else if (dm.first && dm.second) {
+        dq_info_.gpu_ranges = -1;
+        dq_info_.gpu_bytes = dm.second;
         // With an int8 lm head the BF16 original (1.6 GB) is never read by a GPU op again:
         // leave its pages out of the GPU-visible dense region (two regions around a
         // page-rounded hole). Measured (REPORT-lmhead.md §3.3): while those pages, faulted
@@ -622,6 +864,7 @@ void NemoModel::register_regions() {
     // Activation workspace + load-time FP8 weights: page-aligned chunks, bound in place.
     Backend* be = be_.get();
     wmem_->on_chunk([be](void* b, size_t n) { be->register_region(b, n); });
+    if (qmem_) qmem_->on_chunk([be](void* b, size_t n) { be->register_region(b, n); });
     act_->on_chunk([be](void* b, size_t n) { be->register_region(b, n); });
     // Immutable per-layer vectors the glue ops / GDP mixer read: snapshotted once instead of
     // staged per call (they never change while the model lives).
@@ -714,7 +957,11 @@ std::vector<std::string> NemoModel::unconsumed_tensors() const {
 // =====================================================================================
 namespace {
 // Y[n, rows] = X[n, cols] W^T on the backend.
-void mm(Backend& be, const TRef& W, const float* X, int n, float* Y) { be.matmul(W.dense(), X, n, Y); }
+// EngineConfig::dense_check: the quantized result is compared with the BF16 original's.
+void mm(Backend& be, const TRef& W, const float* X, int n, float* Y) {
+    be.matmul(W.dense(), X, n, Y);
+    if (W.check) W.check->observe(be, W, X, n, Y);
+}
 
 // RAII wall timer into OpProfile and/or the ForwardObserver (no-op when both are off).
 // On a deferred backend this is the HOST time to issue the layer (plus any wait inside it),

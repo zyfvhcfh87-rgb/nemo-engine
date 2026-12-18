@@ -6,8 +6,9 @@
 //   kernels/dsa/dsa_kernels.metal       dsa_kv_append, dsa_indexer_k_append, dsa_indexer_scores_q{1,8},
 //                                       dsa_topk, dsa_sparse_mqa_mma
 //   kernels/mxfp4/mxfp4_kernels.metal   mxfp4_matvec_f32, mxfp4_matvec_f32_batched
-//   kernels/backend/backend_kernels.metal  dense_matvec_{bf16,f32,fp8}, dense_matvec_{bf16,i8}_wide_t{1,8}
-//                                       (readout-class: the lm head), ffn_act
+//   kernels/backend/backend_kernels.metal  dense_matvec_{bf16,f32,fp8,i8}, dense_matmul_{bf16,f32,fp8,i8}_t,
+//                                       dense_matvec_{bf16,i8,fp8}_wide_t{1,8} (readout-class: lm head,
+//                                       int8 / fp8 dense projections), ffn_act
 //   kernels/backend/glue_kernels.metal  wide_read_norm, wide_write, rmsnorm_rows, layer_norm_rows,
 //                                       vec_add, moe_combine
 //
@@ -124,9 +125,10 @@ public:
                   "dsa_sparse_mqa_mma"});
             load(root + "/kernels/mxfp4/mxfp4_kernels.metal", {"mxfp4_matvec_f32", "mxfp4_matvec_f32_batched", "mxfp4_matvec_f32_grouped"});
             load(root + "/kernels/backend/backend_kernels.metal",
-                 {"dense_matvec_bf16", "dense_matvec_f32", "dense_matvec_fp8", "dense_matvec_bf16_wide_t1",
-                  "dense_matvec_bf16_wide_t8", "dense_matvec_i8_wide_t1", "dense_matvec_i8_wide_t8", "ffn_act",
-                  "dense_matmul_bf16_t", "dense_matmul_f32_t", "dense_matmul_fp8_t"});
+                 {"dense_matvec_bf16", "dense_matvec_f32", "dense_matvec_fp8", "dense_matvec_i8", "dense_matvec_bf16_wide_t1",
+                  "dense_matvec_bf16_wide_t8", "dense_matvec_i8_wide_t1", "dense_matvec_i8_wide_t8",
+                  "dense_matvec_fp8_wide_t1", "dense_matvec_fp8_wide_t8", "ffn_act", "dense_matmul_bf16_t",
+                  "dense_matmul_f32_t", "dense_matmul_fp8_t", "dense_matmul_i8_t"});
             load(root + "/kernels/backend/glue_kernels.metal",
                  {"wide_read_norm", "wide_write", "rmsnorm_rows", "layer_norm_rows", "vec_add", "moe_combine"});
             if ([dev_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
@@ -267,7 +269,7 @@ public:
     void matmul(const ref::DenseW& W, const float* X, int n, float* Y) override {
         ++seq_;
         if (n <= 0) return;
-        const bool i8 = W.dt == ref::WDType::I8, scaled = i8 || W.dt == ref::WDType::F8E4M3;
+        const bool i8 = W.dt == ref::WDType::I8, f8 = W.dt == ref::WDType::F8E4M3, scaled = i8 || f8;
         if (scaled && (!W.scale || W.s_rows <= 0 || W.s_cols <= 0 || W.rows % W.s_rows || W.cols % W.s_cols))
             fail("matmul: FP8/I8 weight needs a block scale dividing its shape");
         if (i8 && (W.cols % 16 || (W.cols / W.s_cols) % 16))
@@ -279,24 +281,33 @@ public:
         const Arg sc = scaled ? c.in(W.scale, size_t(W.s_rows) * size_t(W.s_cols) * 4) : x;
         const Arg y = c.out(Y, size_t(n) * size_t(W.rows) * 4);
         const DenseParams p{u32(W.rows), u32(W.cols), u32(n), u32(W.s_rows), u32(W.s_cols)};
-        // Readout-class kernels (lm-head round): I8 always; BF16 when the caller marks the
-        // weight `wide` and the vector loads are aligned (else the plain kernel, same math).
+        // Readout-class ("wide") kernels: several weights per lane per load, TB tokens per pass
+        // (lm-head round; dense-quant round for every projection):
+        //   I8    always, when W and X are 16-byte aligned (else the per-element i8 kernels);
+        //   FP8   when marked `wide`, 16 | cols, 16 | the scale block width, 16-byte aligned;
+        //   BF16  when marked `wide`, 4 | cols, W 8-byte / X 16-byte aligned.
         // Otherwise n > 1 (prefill chunks, verify): token-tiled kernel, one weight read per
-        // kDenseTile tokens; bitwise the per-token kernel. n == 1 (decode) keeps the per-token kernel.
-        const bool wide = i8 || (W.wide && W.dt == ref::WDType::BF16 && W.cols % 4 == 0 && w.off % 8 == 0 && x.off % 16 == 0);
-        if (i8 && (w.off % 16 || x.off % 16)) fail("matmul: I8 weight / input not 16-byte aligned");
+        // kDenseTile tokens; bitwise the per-token kernel. n == 1 (decode): the per-token kernel.
+        // The wide kernels' TB = 8 pass is bitwise their TB = 1 pass (test_metal_equiv), so
+        // chunked prefill == token-by-token holds on every route.
+        const bool al16 = w.off % 16 == 0 && x.off % 16 == 0;
+        const bool wide = (i8 && al16) ||
+                          (W.wide && f8 && W.cols % 16 == 0 && (W.cols / W.s_cols) % 16 == 0 && al16) ||
+                          (W.wide && W.dt == ref::WDType::BF16 && W.cols % 4 == 0 && w.off % 8 == 0 && x.off % 16 == 0);
         const char* k = nullptr;
         uint32_t NSG = 4, gy = 0, TB = 1;
         if (wide) {
             TB = n > 1 ? 8 : 1;
             NSG = 8;   // probe (REPORT-lmhead.md §2): 8 simdgroups per threadgroup is best or tied at 262144 x 3072
             k = i8 ? (TB == 1 ? "dense_matvec_i8_wide_t1" : "dense_matvec_i8_wide_t8")
-                   : (TB == 1 ? "dense_matvec_bf16_wide_t1" : "dense_matvec_bf16_wide_t8");
+                : f8 ? (TB == 1 ? "dense_matvec_fp8_wide_t1" : "dense_matvec_fp8_wide_t8")
+                     : (TB == 1 ? "dense_matvec_bf16_wide_t1" : "dense_matvec_bf16_wide_t8");
             gy = (p.n + TB - 1) / TB;
         } else {
             const bool tiled = opt_.tile_dense && n > 1;
             k = W.dt == ref::WDType::BF16 ? (tiled ? "dense_matmul_bf16_t" : "dense_matvec_bf16")
                 : W.dt == ref::WDType::F32 ? (tiled ? "dense_matmul_f32_t" : "dense_matvec_f32")
+                : i8                       ? (tiled ? "dense_matmul_i8_t" : "dense_matvec_i8")
                                            : (tiled ? "dense_matmul_fp8_t" : "dense_matvec_fp8");
             gy = tiled ? (p.n + kDenseTile - 1) / kDenseTile : p.n;
         }
