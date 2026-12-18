@@ -133,6 +133,10 @@ struct MiniDims {
     float clamp = 16.f, max_forget = 0.25f, routed_scale = 3.16f;
     std::string sharing;  // dsa.sharing ("" = none)
     bool mtp = true;
+    // MTP head as in the released checkpoint (params mtp: norm_strategy "megatron",
+    // shortcut_moe true): + mtp_norm_e / mtp_norm_h and the MTP block's
+    // shortcut_moe_pre_norm. false = the historical eagle / no-shortcut head (unchanged stream).
+    bool mtp_real = false;
     // DSA attention projections wq/wk/wv/wo (quantize_attn_projections), metal-wiring:
     //   ""      BF16 (random normals)
     //   "f8"    F8_E4M3 codes + F32 qscale_weight [rows, cols/32] (pow2, OCP MXFP8 block)
@@ -300,7 +304,8 @@ inline std::string params_json(const MiniDims& d) {
         o << ", \"quantization\": {\"qformat_weight\": \"fp8_e4m3\", \"qscheme_weight\": \"BLOCK\", \"block_size_out\": 1"
              ", \"block_size_in\": 32, \"use_ue8m0_for_qscales\": true}";
     if (d.mtp)
-        o << ", \"mtp\": {\"n_layers\": 1, \"depth\": 3, \"is_moe\": true, \"shortcut_moe\": false, \"norm_strategy\": \"eagle\""
+        o << ", \"mtp\": {\"n_layers\": 1, \"depth\": 3, \"is_moe\": true, \"shortcut_moe\": "
+          << (d.mtp_real ? "true, \"norm_strategy\": \"megatron\"" : "false, \"norm_strategy\": \"eagle\"")
           << ", \"dsa\": {\"topk\": " << d.topk << ", \"n_heads\": " << d.HI << ", \"head_dim\": " << d.DI << "}}";
     o << "}\n";
     return o.str();
@@ -361,6 +366,10 @@ inline size_t write_synth_model(const std::string& dir, const MiniDims& d, uint6
     if (d.mtp) {
         w.bf16("mtp_linear.weight", {D, 2 * D}, rn(1.f / std::sqrt(float(2 * D))), -1);
         w.bf16("mtp_norm.weight", {D}, near1, -1);
+        if (d.mtp_real) {
+            w.bf16("mtp_norm_e.weight", {D}, near1, -1);
+            w.bf16("mtp_norm_h.weight", {D}, near1, -1);
+        }
     }
     const std::string pat = kNanoPattern;
     for (int i = 0; i < int(pat.size()); ++i) {
@@ -409,6 +418,7 @@ inline size_t write_synth_model(const std::string& dir, const MiniDims& d, uint6
         w.bf16(l + "attention_norm.weight", {D}, near1, 72);
         dsa(l + "attention.", 72);
         w.bf16(l + "ffn_norm.weight", {D}, near1, 72);
+        if (d.mtp_real) w.bf16(l + "shortcut_moe_pre_norm.weight", {D}, near1, 72);
         moe(l, 72);
     }
     // Routed experts (experts.bin): layer-major, expert-major, 4 tensors contiguous.

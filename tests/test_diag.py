@@ -127,12 +127,13 @@ def test_chat_piped():
 
 def test_chat_mtp():
     log = out("chat_mtp.jsonl")
-    rc, so, se = run([ARGS.nemo, "chat", "--weights-dir", cpu_model(), "--log-file", log, "--max-tokens", "12"] + SMALL,
-                     stdin="hello world\n")
+    # --mtp auto explicitly: the CLI default is off since ed8a277 (live run #1).
+    rc, so, se = run([ARGS.nemo, "chat", "--weights-dir", cpu_model(), "--log-file", log, "--max-tokens", "12", "--mtp", "auto"]
+                     + SMALL, stdin="hello world\n")
     s = last_json(so)
     CHECK(rc == 0, f"chat mtp rc 0 (got {rc}; {se[-300:]})")
     check_summary(s, "chat mtp")
-    CHECK(s and s["mtp"]["enabled"] and s["mtp"]["drafted"] > 0, "chat mtp: MTP on by default, drafts made")
+    CHECK(s and s["mtp"]["enabled"] and s["mtp"]["drafted"] > 0, "chat mtp: MTP on with --mtp auto, drafts made")
     evs = read_log(log)
     phases = {e.get("phase") for e in evs if e["ev"] == "layer"}
     CHECK(not phases, "chat mtp: no layer events at the default info level")
@@ -142,7 +143,8 @@ def test_chat_mtp():
 def test_bench_schema():
     log = out("bench.jsonl")
     rc, so, se = run([ARGS.nemo, "bench", "--weights-dir", cpu_model(), "--tokens", "24", "--prompt", "40", "--log-file", log,
-                      "--log-level", "debug", "--kernel-events", "on", "--summary-file", out("bench_summary.json")] + SMALL)
+                      "--log-level", "debug", "--kernel-events", "on", "--summary-file", out("bench_summary.json"),
+                      "--mtp", "auto"] + SMALL)   # mtp layer events: --mtp is off by default since ed8a277
     CHECK(rc == 0, f"bench rc 0 (got {rc}; {se[-300:]})")
     s = last_json(so)
     check_summary(s, "bench")

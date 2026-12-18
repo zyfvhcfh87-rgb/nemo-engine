@@ -33,7 +33,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -67,9 +69,9 @@ struct Opts {
     std::string log_file, summary_file, kernels_dir, tekken;
     std::string log_level = "info";
     std::string kernel_events = "auto";   // auto = on iff backend == metal
-    std::string mtp = "off";              // off by default: draft chaining gives ~2-6% acceptance on real
-                                          // weights (live run 2026-12-18) -> 3x SLOWER than plain decode.
-                                          // Pass --mtp on|auto explicitly when the chaining is fixed.
+    std::string mtp = "off";              // off by default (parent decides any flip). Fixed MTP path
+                                          // (REPORT-mtp.md): ~56% depth-1 acceptance on natural text,
+                                          // but decode is still below plain (verify cost, see report).
     int chunk = 64;
     int64_t ctx = 8192;
     int64_t arena_mb = 24576;             // 24 GB: measured 21.3 -> 23.3 tok/s decode vs 16 GB; RSS ~24 GB.
@@ -80,6 +82,9 @@ struct Opts {
     double stall_factor = 3.0;
     // bench
     int tokens = 128, prompt = 512;
+    bool mtp_probe = false;               // bench: teacher-forced MTP draft quality A/B (diagnostic)
+    std::string prompt_file;              // bench: tokenize this text as the prompt (else synthetic ids)
+    int mtp_depth = kMtpDepth;            // drafts per MTP step (1..3)
     // chat
     int max_tokens = 512;
     std::string system, reasoning_effort = "high";
@@ -101,12 +106,17 @@ const char* kUsage =
     "  --arena-mb N               expert arena budget, MiB (default 24576)\n"
     "  --io-threads N             expert read threads, 0 = synchronous (default 4)\n"
     "  --no-prefetch              disable next-layer expert prefetch\n"
-    "  --mtp auto|on|off          MTP self-speculative decode (default off; auto/on currently give ~2-6%\n"
+    "  --mtp auto|on|off          MTP self-speculative decode (default off; on natural text ~56% depth-1\n"
+    "                             acceptance, still slower than off on this engine -- REPORT-mtp.md)\n"
+    "  --mtp-depth N              drafts per MTP step, 1..3 (default 3)\n"
     "  --temp T --top-p P --min-p M --seed S   sampling (defaults 1.0 / 1.0 / 0.005 / 1234)\n"
     "  --kernels-dir DIR          source root holding kernels/*/*.metal (metal)\n"
     "  --tekken PATH              tokenizer (default <weights-dir>/tekken.json)\n"
     "  --stall-factor X           warn when a step is X times slower than the running median (default 3)\n"
     "bench:  --tokens N (generated, default 128)  --prompt T (prompt tokens, default 512)\n"
+    "        --mtp-probe (before the run: teacher-forced MTP draft agreement over the prompt,\n"
+    "        fixed vs pre-fix shortcut input; diagnostic)\n"
+    "        --prompt-file F (BOS + tokenized text of F, cut to --prompt tokens, instead of synthetic ids)\n"
     "chat:   --max-tokens N (per turn, default 512)  --system TEXT  --reasoning-effort low|high|max  --echo\n"
     "chat commands: /stats  /reset  /quit\n";
 
@@ -155,6 +165,9 @@ void parse_args(int argc, char** argv, Opts& o) {
             else if (a == "--io-threads") o.io_threads = int(to_i64(a, val()));
             else if (a == "--no-prefetch") o.prefetch = false;
             else if (a == "--mtp") o.mtp = val();
+            else if (a == "--mtp-probe") o.mtp_probe = true;
+            else if (a == "--prompt-file") o.prompt_file = val();
+            else if (a == "--mtp-depth") o.mtp_depth = int(to_i64(a, val()));
             else if (a == "--temp") o.temp = float(to_f64(a, val()));
             else if (a == "--top-p") o.top_p = float(to_f64(a, val()));
             else if (a == "--min-p") o.min_p = float(to_f64(a, val()));
@@ -184,6 +197,7 @@ void parse_args(int argc, char** argv, Opts& o) {
     if (o.kernel_events != "auto" && o.kernel_events != "on" && o.kernel_events != "off")
         throw UsageError("--kernel-events must be auto, on or off");
     if (o.mtp != "auto" && o.mtp != "on" && o.mtp != "off") throw UsageError("--mtp must be auto, on or off");
+    if (o.mtp_depth < 1 || o.mtp_depth > kMtpDepth) throw UsageError("--mtp-depth must be 1..3");
     if (o.chunk <= 0 || o.ctx <= 0 || o.arena_mb <= 0 || o.io_threads < 0) throw UsageError("sizes must be positive");
     if (o.cmd == "bench" && (o.tokens <= 0 || o.prompt <= 0)) throw UsageError("--tokens and --prompt must be > 0");
     if (o.cmd == "chat" && o.max_tokens <= 0) throw UsageError("--max-tokens must be > 0");
@@ -321,6 +335,8 @@ struct Engine {
     MtpStats mtp_total;
     ArenaStats arena_last{};
     MtpStats mtp_last{};
+    double mtp_phase_us[3] = {};     // draft | verify | commit wall time (MTP on)
+    uint64_t mtp_reforwards = 0;
     const char* status = "ok";
     std::string error;
     int exit_code = 0;
@@ -544,15 +560,23 @@ public:
     PhasedSession(MtpSession& s, Engine& e) : s_(s), e_(e) {}
     void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) override {
         e_.phase("draft");
+        const Clock::time_point t0 = Clock::now();
         s_.propose(seq, max_n, out);
+        e_.mtp_phase_us[0] += us_since(t0);
     }
     void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) override {
         e_.phase("verify");
+        const Clock::time_point t0 = Clock::now();
         s_.verify(seq, d, p_out);
+        e_.mtp_phase_us[1] += us_since(t0);
     }
     void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override {
         e_.phase("commit");
+        const Clock::time_point t0 = Clock::now();
+        const uint64_t rf = s_.reforwards();
         s_.commit(seq_after, r);
+        e_.mtp_reforwards += s_.reforwards() - rf;
+        e_.mtp_phase_us[2] += us_since(t0);
         e_.phase("decode");
     }
 
@@ -579,7 +603,7 @@ public:
         if (E.mtp_on) {
             sess_ = std::make_unique<MtpSession>(m, 0, sp_, E.o.seed ^ 0x9E3779B97F4A7C15ull);
             phased_ = std::make_unique<PhasedSession>(*sess_, E);
-            dec_ = std::make_unique<MtpDecoder>(*phased_, m.vocab(), E.o.seed + 1);
+            dec_ = std::make_unique<MtpDecoder>(*phased_, m.vocab(), E.o.seed + 1, E.o.mtp_depth);
             seq_ = sess_->start(prompt, sampler_);
             first = seq_.back();
             E.mtp_last = MtpStats{};
@@ -754,6 +778,14 @@ void print_stats(Engine& E, std::FILE* f) {
     std::fprintf(f, "[stats] MTP %s: acceptance %.3f, %.2f tok/step | KV %.2f MB | RSS %.1f MB (peak %.1f MB)\n",
                  E.mtp_on ? "on" : "off", E.mtp_total.acceptance_rate(), E.mtp_total.tokens_per_step(),
                  double(E.kv_bytes()) / 1e6, double(diag::proc_mem().rss) / 1e6, double(st.peak_rss) / 1e6);
+    if (E.mtp_on && E.mtp_total.steps) {
+        const double n = double(E.mtp_total.steps);
+        std::fprintf(f, "[stats] MTP step: draft %.1f ms, verify %.1f ms, commit %.1f ms (per step) | partial-accept rollbacks (GDP replay) %llu/%llu steps"
+                        " | acceptance at depth %.3f %.3f %.3f\n",
+                     E.mtp_phase_us[0] / n / 1e3, E.mtp_phase_us[1] / n / 1e3, E.mtp_phase_us[2] / n / 1e3,
+                     (unsigned long long)E.mtp_reforwards, (unsigned long long)E.mtp_total.steps, E.mtp_total.acceptance_at(0),
+                     E.mtp_total.acceptance_at(1), E.mtp_total.acceptance_at(2));
+    }
     if (tot > 0) {
         std::fprintf(f, "[stats] layer time:");
         for (int k = 0; k < 6; ++k)
@@ -777,7 +809,44 @@ void run_bench(Engine& E) {
     std::vector<int32_t> prompt(size_t(o.prompt));
     for (int32_t& t : prompt) t = int32_t(lo + int(r.next() % uint64_t(V - lo)));
     if (E.tok) prompt[0] = int32_t(E.tok->bos_id());
+    if (!o.prompt_file.empty()) {
+        if (!E.tok) throw std::runtime_error("--prompt-file needs the tokenizer (tekken.json)");
+        std::ifstream in(o.prompt_file, std::ios::binary);
+        if (!in) throw std::runtime_error("--prompt-file: cannot read " + o.prompt_file);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        prompt.assign(1, int32_t(E.tok->bos_id()));
+        for (const uint32_t t : E.tok->encode(text))
+            if (int(prompt.size()) < o.prompt) prompt.push_back(int32_t(t));
+    }
     E.log.emit(Level::Info, "bench", Json().i64("prompt_tokens", o.prompt).i64("tokens", o.tokens).i64("id_lo", lo));
+    if (o.mtp_probe) {
+        if (!E.m->has_mtp()) throw std::runtime_error("--mtp-probe: the model has no MTP head");
+        const SamplerParams sp{o.temp, o.top_p, o.min_p};
+        MtpSession ps(*E.m, 0, sp, o.seed);
+        const std::pair<unsigned, const char*> variants[] = {
+            {0, "fork contract (fixed)"},
+            {NemoModel::kMtpDbgShortcutPostAttn, "pre-fix: shortcut post-attn"},
+            {NemoModel::kMtpDbgSwapConcat, "A/B: concat [h;e]"},
+            {NemoModel::kMtpDbgHiddenPreNorm, "A/B: trunk h pre-final-norm"},
+            {NemoModel::kMtpDbgNoInputNorms, "A/B: no norm_e/norm_h"},
+        };
+        for (const auto& [bits, name] : variants) {
+            E.m->set_mtp_debug(bits);
+            const MtpSession::Probe pr = ps.probe(prompt);
+            std::printf("[mtp-probe] %-30s target top1==next %.3f", name, pr.target_true_acc);
+            for (int j = 0; j < kMtpDepth; ++j)
+                std::printf(" | d%d n=%d greedy %.3f sampled %.3f true %.3f", j + 1, pr.rows[j], pr.argmax_agree[j], pr.exp_accept[j],
+                            pr.true_acc[j]);
+            std::printf("\n");
+            std::fflush(stdout);
+            E.log.emit(Level::Info, "mtp_probe", Json().u64("debug_bits", bits).num("d1_greedy", pr.argmax_agree[0])
+                                                     .num("d1_sampled", pr.exp_accept[0]).num("d2_greedy", pr.argmax_agree[1])
+                                                     .num("d2_sampled", pr.exp_accept[1]).num("d3_greedy", pr.argmax_agree[2])
+                                                     .num("d3_sampled", pr.exp_accept[2]));
+        }
+        E.m->set_mtp_debug(0);
+        std::fflush(stdout);
+    }
     Generator g(E);
     g.start(prompt);
     E.st.turns = 1;
