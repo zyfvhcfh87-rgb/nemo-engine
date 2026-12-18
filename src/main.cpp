@@ -1362,7 +1362,8 @@ void run_chat(Engine& E) {
                    Json().str("name", "turn").i64("turn", E.st.turns).i64("prompt_tokens", int64_t(ids.size()))
                        .i64("generated", E.st.generated - gen0).i64("us", int64_t(us))
                        .b("eos", done && int(reply.size()) < o.max_tokens));
-        if (std::string(E.status) == "interrupted" || g_stop.load()) break;
+        if (std::string(E.status) == "interrupted") break;
+        if (g_stop.load()) { E.status = "interrupted"; break; }
         if (o.arena_warm && o.arena_warm_save && o.arena_warm_interval > 0 && E.m) {
             const double since = std::chrono::duration<double>(Clock::now() - last_save).count();
             if (since >= o.arena_warm_interval) {
