@@ -103,6 +103,8 @@ public:
     // One "matmul_group" event: r = total rows, c = cols, k = weights, r0 = first weight's rows,
     // wb = weight + scale bytes.
     void matmul_group(const ref::DenseW* const* Ws, float* const* Ys, int k, const float* X, int n) override;
+    // Timed under the matmul's own name (matmul_i8 / _fp8 / _bf16): the fused elementwise ops are tiny.
+    void matmul_ep(const ref::DenseW& W, const float* X, int n, float* Y, const MatmulEpilogue& ep) override;
     void gdp_mixer(const ref::GdpDims& d, const ref::GdpParams& p, int n, const GdpProj& in, ref::GdpState st,
                    float* y) override;
     void dsa_kv_append(const ref::DsaDims& d, int n, const float* k, const float* v, uint8_t* k_rows, uint8_t* v_rows,
@@ -116,6 +118,8 @@ public:
     void experts(const ExpertShape& s, const ExpertCall* calls, int n_calls) override;
     void wide_read_norm(int n, int S, int D, const float* streams, const float* logit, const float* norm_w, float eps,
                         float* out) override;
+    void wide_read_norm2(int n, int S, int D, const float* streams, float eps, const float* logit_a, const float* norm_a,
+                         float* out_a, const float* logit_b, const float* norm_b, float* out_b) override;
     void wide_write(int n, int S, int D, float* streams, const float* write_logit, const float* retention_logit,
                     float max_forget, const float* u) override;
     void rmsnorm(int n, int D, const float* x, const float* w, float eps, float* out) override;

@@ -149,3 +149,51 @@ kernel void probe_group_persist(device const uchar* W [[buffer(0)]], device cons
             i8_wide_row<1>(w, s, X, Y + E.y, E.p, gr - E.tg0, 0, lane);
     }
 }
+
+// Epilogue-fusion estimates (timing only): matvec + wide_write (S = 3) / + ffn_act in lane 0.
+struct ProbeEp { uint S; uint D; float clamp; uint act; float w[3]; float r[3]; };
+kernel void probe_i8_ep(device const uint4* W [[buffer(0)]], device const float* S [[buffer(1)]],
+                        device const float4* X [[buffer(2)]], device float* Y [[buffer(3)]], DENSE_ARGS,
+                        constant ProbeEp& ep [[buffer(5)]], device float* ST [[buffer(6)]]) {
+    const uint row = tg.x * nsg + sg;
+    if (row >= p.rows) return;
+    const uint nv = p.cols / 16, nx = p.cols / 4, bv = (p.cols / p.s_cols) / 16;
+    device const uint4* w = W + ulong(row) * nv;
+    device const float* srow = S + ulong(row) * p.s_cols;
+    float acc = 0.0f;
+    for (uint v = lane; v < nv; v += 32) {
+        const uint4 q = w[v];
+        const float4 a = float4(as_type<char4>(q.x)), b = float4(as_type<char4>(q.y));
+        const float4 c = float4(as_type<char4>(q.z)), d = float4(as_type<char4>(q.w));
+        device const float4* xt = X + 4 * v;
+        acc = fma(srow[v / bv], dot(a, xt[0]) + dot(b, xt[1]) + dot(c, xt[2]) + dot(d, xt[3]), acc);
+    }
+    float y = simd_sum(acc);
+    if (lane == 0) {
+        if (ep.act) { const float t = ep.clamp * tanh(y / ep.clamp); const float r = max(t, 0.0f); y = r * r; }
+        Y[row] = y;
+        for (uint s = 0; s < ep.S; ++s) { const ulong i = ulong(s) * ep.D + row; ST[i] = ST[i] * ep.r[s] + y * ep.w[s]; }
+    }
+}
+kernel void probe_fp8_ep(device const uint4* W [[buffer(0)]], device const float* S [[buffer(1)]],
+                         device const float4* X [[buffer(2)]], device float* Y [[buffer(3)]], DENSE_ARGS,
+                         constant ProbeEp& ep [[buffer(5)]], device float* ST [[buffer(6)]]) {
+    const uint row = tg.x * nsg + sg;
+    if (row >= p.rows) return;
+    const uint nv = p.cols / 16, nx = p.cols / 4, bv = (p.cols / p.s_cols) / 16;
+    device const uint4* w = W + ulong(row) * nv;
+    device const float* srow = S + ulong(row) * p.s_cols;
+    float acc = 0.0f;
+    for (uint v = lane; v < nv; v += 32) {
+        const uint4 q = w[v];
+        const float4 a = fp8x4(q.x), b = fp8x4(q.y), c = fp8x4(q.z), d = fp8x4(q.w);
+        device const float4* xt = X + 4 * v;
+        acc = fma(srow[v / bv] * 256.0f, dot(a, xt[0]) + dot(b, xt[1]) + dot(c, xt[2]) + dot(d, xt[3]), acc);
+    }
+    float y = simd_sum(acc);
+    if (lane == 0) {
+        if (ep.act) { const float t = ep.clamp * tanh(y / ep.clamp); const float r = max(t, 0.0f); y = r * r; }
+        Y[row] = y;
+        for (uint s = 0; s < ep.S; ++s) { const ulong i = ulong(s) * ep.D + row; ST[i] = ST[i] * ep.r[s] + y * ep.w[s]; }
+    }
+}

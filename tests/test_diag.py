@@ -530,8 +530,10 @@ def test_metal():
     CHECK(init["backend"] == "metal" and init["kernel_events"] is True, "metal: backend metal, kernel events auto-on")
     kern = [e for e in evs if e["ev"] == "kernel"]
     names = {e["name"] for e in kern}
+    # (dense-wide round: on Metal wide_write / ffn_act / add run fused into the preceding
+    # projection's store -- Backend::matmul_ep -- so they no longer show up as separate ops)
     CHECK({"gdp_mixer", "dsa_kv_append", "dsa_indexer_topk", "dsa_sparse_mqa", "experts",
-           "wide_read_norm", "wide_write", "moe_combine"} <= names and bool({"matmul_bf16", "matmul_i8"} & names) and names <= KERNELS,
+           "wide_read_norm", "moe_combine"} <= names and bool({"matmul_bf16", "matmul_i8"} & names) and names <= KERNELS,
           f"metal: kernel events for every op class ({sorted(names)})")
     # batched Metal: device-clocked events, emitted before their forward ends, router work
     # issued ahead of the mixer still attributed to its MoE layer, GPU time <= wall time.

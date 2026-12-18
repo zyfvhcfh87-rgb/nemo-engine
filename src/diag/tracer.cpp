@@ -138,6 +138,12 @@ void TimedBackend::matmul(const ref::DenseW& W, const float* X, int n, float* Y)
     timed(nm, n, [&] { in_->matmul(W, X, n, Y); }, W.rows, W.cols);
 }
 
+void TimedBackend::matmul_ep(const ref::DenseW& W, const float* X, int n, float* Y, const MatmulEpilogue& ep) {
+    const char* nm = W.dt == ref::WDType::BF16 ? "matmul_bf16" : W.dt == ref::WDType::F32 ? "matmul_f32"
+                   : W.dt == ref::WDType::I8 ? "matmul_i8" : "matmul_fp8";
+    timed(nm, n, [&] { in_->matmul_ep(W, X, n, Y, ep); }, W.rows, W.cols);
+}
+
 void TimedBackend::matmul_group(const ref::DenseW* const* Ws, float* const* Ys, int k, const float* X, int n) {
     int rows = 0;
     int64_t wb = 0;
@@ -184,6 +190,11 @@ void TimedBackend::experts(const ExpertShape& s, const ExpertCall* calls, int n_
 void TimedBackend::wide_read_norm(int n, int S, int D, const float* streams, const float* logit, const float* norm_w,
                                   float eps, float* out) {
     timed("wide_read_norm", n, [&] { in_->wide_read_norm(n, S, D, streams, logit, norm_w, eps, out); });
+}
+
+void TimedBackend::wide_read_norm2(int n, int S, int D, const float* streams, float eps, const float* logit_a,
+                                   const float* norm_a, float* out_a, const float* logit_b, const float* norm_b, float* out_b) {
+    timed("wide_read_norm", n, [&] { in_->wide_read_norm2(n, S, D, streams, eps, logit_a, norm_a, out_a, logit_b, norm_b, out_b); });
 }
 
 void TimedBackend::wide_write(int n, int S, int D, float* streams, const float* write_logit, const float* retention_logit,

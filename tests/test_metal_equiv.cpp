@@ -483,6 +483,16 @@ static void test_glue_ops() {
         CHECK(er.max_rel < 1e-6 && dw == 0);
         std::printf("    wide_read_norm S%d D%-4d: %zu/%zu elements differ in bits (max rel %.1e); wide_write: %zu differ\n", S, D,
                     dr, oc.size(), er.max_rel, dw);
+        // dense-wide round: two reads of the same streams in one op == the two single reads, bitwise
+        const std::vector<float> lg2 = G.vec(size_t(S)), nw2 = G.vec(size_t(D), 0.2f);
+        std::vector<float> a1(oc.size()), b1(oc.size()), a2(oc.size(), 9.f), b2(oc.size(), 9.f), ac(oc.size()), bc(oc.size());
+        mtl->wide_read_norm(n, S, D, st.data(), lg.data(), nw.data(), 1e-5f, a1.data());
+        mtl->wide_read_norm(n, S, D, st.data(), lg2.data(), nw2.data(), 1e-5f, b1.data());
+        mtl->wide_read_norm2(n, S, D, st.data(), 1e-5f, lg.data(), nw.data(), a2.data(), lg2.data(), nw2.data(), b2.data());
+        cpu->wide_read_norm2(n, S, D, st.data(), 1e-5f, lg.data(), nw.data(), ac.data(), lg2.data(), nw2.data(), bc.data());
+        const size_t d2 = bits_differ(a2.data(), a1.data(), a1.size()) + bits_differ(b2.data(), b1.data(), b1.size());
+        CHECK(d2 == 0 && cmp(b2, bc).max_rel < 1e-6 && cmp(a2, ac).max_rel < 1e-6);
+        std::printf("    wide_read_norm2 (one dispatch) vs two wide_read_norm: %zu/%zu elements differ in bits\n", d2, 2 * a1.size());
     }
     {
         const int n = 6, D = 128;
@@ -1924,6 +1934,79 @@ static void test_dense_group() {
     }
     std::printf("    matmul_group == per-weight matmul: %d/%d cases bitwise\n", bitwise, cases);
     CHECK(bitwise == cases);
+
+    // ---- matmul_ep: the fused epilogue kernels == matmul + ffn_act / add / wide_write ops ----
+    // (Backend::matmul_ep, the base-class sequence, run on the same Metal backend), every
+    // output (Y, add_out, the 3 streams) bitwise; D = rows of W (the model's wide_write width).
+    {
+        const int S = 3, Rm = 1152;
+        Pages stp(size_t(11) * S * Rm * 4), adp(size_t(11) * Rm * 4), aop(size_t(11) * Rm * 4);
+        for (Pages* pg : {&stp, &adp, &aop}) mtl->register_region(pg->p, pg->n);
+        const std::vector<float> wl = G.vec(size_t(S)), rl = G.vec(size_t(S)), addv = G.vec(size_t(11) * Rm, 0.3f);
+        const std::vector<float> st0 = G.vec(size_t(11) * S * Rm);
+        int ep_cases = 0, ep_bitwise = 0;
+        for (const ref::DenseW* W : {&i8w[1], &f8w[0], &bfw[0]}) {
+            for (int n : {1, 3, 8, 11}) {
+                for (int mode = 0; mode < 4; ++mode) {   // act | ww | add + ww | act + add
+                    MatmulEpilogue ep;
+                    const size_t cnt = size_t(n) * size_t(W->rows);
+                    ep.act = mode == 0 || mode == 3;
+                    ep.act_clamp = 16.f;
+                    std::vector<float> st_ref(st0.begin(), st0.begin() + long(size_t(n) * S * size_t(W->rows)));
+                    std::vector<float> y_ref(cnt, -1.f), ao_ref(cnt, -1.f);
+                    // reference: the op sequence (Backend::matmul_ep) on vectors (staged)
+                    MatmulEpilogue er = ep;
+                    if (mode >= 2) { er.add = addv.data(); er.add_out = ao_ref.data(); }
+                    if (mode == 1 || mode == 2) {
+                        er.ww_streams = st_ref.data(); er.ww_S = S; er.ww_write = wl.data(); er.ww_retention = rl.data();
+                        er.ww_max_forget = 0.25f;
+                    }
+                    mtl->Backend::matmul_ep(*W, X, n, y_ref.data(), er);
+                    // fused: registered outputs / streams / add input
+                    float* y = reinterpret_cast<float*>(yp.p);
+                    float* st = reinterpret_cast<float*>(stp.p);
+                    float* ao = reinterpret_cast<float*>(aop.p);
+                    float* ad = reinterpret_cast<float*>(adp.p);
+                    std::copy(st0.begin(), st0.begin() + long(st_ref.size()), st);
+                    std::copy(addv.begin(), addv.begin() + long(cnt), ad);
+                    std::fill(y, y + cnt, -2.f);
+                    std::fill(ao, ao + cnt, -2.f);
+                    MatmulEpilogue ef = ep;
+                    if (mode >= 2) { ef.add = ad; ef.add_out = ao; }
+                    if (mode == 1 || mode == 2) {
+                        ef.ww_streams = st; ef.ww_S = S; ef.ww_write = wl.data(); ef.ww_retention = rl.data();
+                        ef.ww_max_forget = 0.25f;
+                    }
+                    const Backend::BatchStats b0 = mtl->batch_stats();
+                    mtl->matmul_ep(*W, X, n, y, ef);
+                    mtl->flush();
+                    const uint64_t disp = mtl->batch_stats().dispatches - b0.dispatches;
+                    bool same = std::memcmp(y, y_ref.data(), cnt * 4) == 0 && disp == 1;
+                    if (mode >= 2) same &= std::memcmp(ao, ao_ref.data(), cnt * 4) == 0;
+                    if (mode == 1 || mode == 2) same &= std::memcmp(st, st_ref.data(), st_ref.size() * 4) == 0;
+                    ++ep_cases;
+                    ep_bitwise += same;
+                    if (!same)
+                        std::printf("    matmul_ep DIFF: dt %d rows %d n %d mode %d (%llu dispatches)\n", int(W->dt), W->rows, n, mode,
+                                    static_cast<unsigned long long>(disp));
+                }
+            }
+        }
+        // unaligned X: falls back to the op sequence itself (equal by construction, still checked vs the CPU)
+        {
+            MatmulEpilogue ep;
+            ep.act = true;
+            ep.act_clamp = 16.f;
+            std::vector<float> ym(size_t(3) * size_t(i8w[0].rows)), yc(ym.size());
+            mtl->matmul_ep(i8w[0], X + 1, 3, ym.data(), ep);
+            cpu->matmul_ep(i8w[0], X + 1, 3, yc.data(), ep);
+            const Err e = cmp(ym, yc);
+            CHECK(e.max_rel < kTolOp);
+        }
+        std::printf("    matmul_ep (act | wide_write | add + wide_write | act + add) x {i8, fp8, bf16} x n {1,3,8,11}: "
+                    "%d/%d cases bitwise the op sequence, 1 dispatch each\n", ep_bitwise, ep_cases);
+        CHECK(ep_bitwise == ep_cases);
+    }
 }
 
 static void test_dense_model() {

@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <random>
 #include <sstream>
@@ -122,9 +123,11 @@ struct Op {
     std::vector<const Mat*> ms;   // > 1: grouped
     bool load_only = false;
     int fixed_tg = 0;   // > 0: persistent kernels, this many threadgroups
+    std::function<void(id<MTLComputeCommandEncoder>)> custom;   // set: encodes itself
 };
 
 static void encode(id<MTLComputeCommandEncoder> e, const Op& o, id<MTLBuffer> Y) {
+    if (o.custom) { o.custom(e); return; }
     [e setComputePipelineState:pso(o.k)];
     if (o.k == "probe_empty") {
         [e setBuffer:Y offset:0 atIndex:3];
@@ -219,7 +222,7 @@ static void compare(const char* title, const std::vector<std::pair<std::string, 
         const size_t b = pass_bytes(ops);
         std::memset(YB.contents, 0, YB.length);
         (void)run_pass(ops, YB, 1);
-        const bool lo = ops[0].load_only || ops[0].k == "probe_empty";
+        const bool lo = ops[0].load_only || ops[0].k == "probe_empty" || ops[0].custom || ops.back().custom;
         std::printf("   %-28s %8.3f ms  %4zu disp  %7.2f us/disp  %6.0f GB/s  %s\n", vs[i].first.c_str(), ms, ops.size(),
                     ms * 1e3 / double(ops.size()), b > 0 ? double(b) / (ms * 1e6) : 0.0,
                     i == 0 || lo ? "" : (same_out(ops) ? "BITWISE" : "DIFF"));
@@ -246,7 +249,8 @@ int main(int argc, char** argv) {
         const std::string root = argc > 1 ? argv[1] : ".";
         if (argc > 2) g_reps = std::atoi(argv[2]);
         std::stringstream ss;
-        for (const char* f : {"/kernels/backend/backend_kernels.metal", "/tools/densewide_probe_kernels.metal"}) {
+        for (const char* f : {"/kernels/backend/backend_kernels.metal", "/tools/densewide_probe_kernels.metal",
+                              "/kernels/backend/glue_kernels.metal"}) {
             std::ifstream in(root + f);
             if (!in) { std::fprintf(stderr, "cannot read %s%s\n", root.c_str(), f); return 1; }
             ss << in.rdbuf() << "\n";
@@ -378,6 +382,98 @@ int main(int argc, char** argv) {
                                                      {"persist 80", fp(SH, sh_ix, "probe_fp8_persist", 80)},
                                                      {"persist 160", fp(SH, sh_ix, "probe_fp8_persist", 160)},
                                                      {"persist 320", fp(SH, sh_ix, "probe_fp8_persist", 320)}});
+        }
+        // ---- epilogue fusion / paired read-norm estimates (timing only)
+        {
+            struct WriteParams { uint32_t S, D, n; float w[16]; float r[16]; };
+            struct ReadNormParams { uint32_t S, D; float eps; float coef[16]; };
+            struct ProbeEp { uint32_t S, D; float clamp; uint32_t act; float w[3]; float r[3]; };
+            struct ActParams { uint32_t n; float c; };
+            id<MTLBuffer> ST = [dev newBufferWithLength:size_t(64) * 3 * 12288 * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> NW = [dev newBufferWithLength:12288 * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> H = [dev newBufferWithLength:size_t(64) * 12288 * 4 options:MTLResourceStorageModeShared];
+            {
+                float* st = (float*)ST.contents;
+                for (size_t j = 0; j < size_t(64) * 3 * 12288; ++j) st[j] = 0.01f * float(int(j % 97) - 48);
+                float* nw = (float*)NW.contents;
+                for (int j = 0; j < 12288; ++j) nw[j] = 1.0f;
+            }
+            auto mv = [&](const Pool& P, size_t mi, int layer, bool ep_ww, bool ep_act, const char* kplain, const char* kep) {
+                Op o;
+                const Mat* m = &P.mats[mi];
+                o.custom = [=, &P](id<MTLComputeCommandEncoder> e) {
+                    const DenseParams p{uint32_t(m->rows), uint32_t(m->cols), 1u, uint32_t(m->rows), uint32_t(m->cols / (m->f8 ? 32 : 128))};
+                    [e setComputePipelineState:pso(ep_ww || ep_act ? kep : kplain)];
+                    [e setBuffer:P.buf offset:m->w atIndex:0];
+                    [e setBuffer:P.buf offset:m->s atIndex:1];
+                    [e setBuffer:X offset:x_off(m->cols) * 4 atIndex:2];
+                    [e setBuffer:YB offset:m->y * 4 atIndex:3];
+                    [e setBytes:&p length:sizeof p atIndex:4];
+                    ProbeEp ep{ep_ww ? 3u : 0u, uint32_t(m->rows), 16.f, ep_act ? 1u : 0u, {0.5f, 0.7f, 0.9f}, {0.99f, 0.98f, 0.97f}};
+                    [e setBytes:&ep length:sizeof ep atIndex:5];
+                    [e setBuffer:ST offset:size_t(layer % 64) * 3 * 12288 * 4 atIndex:6];
+                    [e dispatchThreadgroups:MTLSizeMake((m->rows + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                };
+                o.ms = {m};
+                return o;
+            };
+            auto ww = [&](int layer, int D) {
+                Op o;
+                o.custom = [=](id<MTLComputeCommandEncoder> e) {
+                    WriteParams p{3u, uint32_t(D), 1u, {0.5f, 0.7f, 0.9f}, {0.99f, 0.98f, 0.97f}};
+                    [e setComputePipelineState:pso("wide_write")];
+                    [e setBuffer:ST offset:size_t(layer % 64) * 3 * 12288 * 4 atIndex:0];
+                    [e setBuffer:YB offset:0 atIndex:1];
+                    [e setBytes:&p length:sizeof p atIndex:2];
+                    [e dispatchThreadgroups:MTLSizeMake((D + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                };
+                return o;
+            };
+            auto act = [&](int D) {
+                Op o;
+                o.custom = [=](id<MTLComputeCommandEncoder> e) {
+                    ActParams p{uint32_t(D), 16.f};
+                    [e setComputePipelineState:pso("ffn_act")];
+                    [e setBuffer:H offset:0 atIndex:0];
+                    [e setBytes:&p length:sizeof p atIndex:1];
+                    [e dispatchThreadgroups:MTLSizeMake((D + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                };
+                return o;
+            };
+            auto rn = [&](int layer, int ntok) {
+                Op o;
+                o.custom = [=](id<MTLComputeCommandEncoder> e) {
+                    ReadNormParams p{3u, 3072u, 1e-5f, {0.3f, 0.4f, 0.5f}};
+                    [e setComputePipelineState:pso("wide_read_norm")];
+                    [e setBuffer:ST offset:size_t(layer % 32) * 3 * 3072 * 4 atIndex:0];
+                    [e setBuffer:NW offset:0 atIndex:1];
+                    [e setBuffer:H offset:size_t(layer % 32) * 3072 * 4 * 2 atIndex:2];
+                    [e setBytes:&p length:sizeof p atIndex:3];
+                    [e dispatchThreadgroups:MTLSizeMake(size_t(ntok), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                };
+                return o;
+            };
+            std::vector<Op> a, b, c, d, f, g;
+            for (int l = 0; l < 32; ++l) {
+                a.push_back(mv(G, size_t(l * 7 + 6), l, false, false, "dense_matvec_i8_wide_t1", "probe_i8_ep"));
+                a.push_back(ww(l, 3072));
+                b.push_back(mv(G, size_t(l * 7 + 6), l, true, false, "dense_matvec_i8_wide_t1", "probe_i8_ep"));
+            }
+            compare("GDP wo + wide_write x32", {{"wo, wide_write (2 disp)", a}, {"wo + ww epilogue", b}});
+            for (int l = 0; l < 28; ++l) {
+                c.push_back(mv(SH, size_t(l * 2), l, false, false, "dense_matvec_fp8_wide_t1", "probe_fp8_ep"));
+                c.push_back(act(4096));
+                c.push_back(mv(SH, size_t(l * 2 + 1), l, false, false, "dense_matvec_fp8_wide_t1", "probe_fp8_ep"));
+                d.push_back(mv(SH, size_t(l * 2), l, false, true, "dense_matvec_fp8_wide_t1", "probe_fp8_ep"));
+                d.push_back(mv(SH, size_t(l * 2 + 1), l, false, false, "dense_matvec_fp8_wide_t1", "probe_fp8_ep"));
+            }
+            compare("shared w1, act, w2 x28", {{"w1, ffn_act, w2 (3 disp)", c}, {"w1+act epilogue, w2", d}});
+            for (int l = 0; l < 28; ++l) {
+                f.push_back(rn(l, 1));
+                f.push_back(rn(l + 1, 1));
+                g.push_back(rn(l, 2));
+            }
+            compare("wide_read_norm pairs x28", {{"2 dispatches (1 TG each)", f}, {"1 dispatch (2 TGs)", g}});
         }
         // ---- latent + idx
         compare("latent down 768x3072 x28", {{"current", each(L, sel(28, 2, {0}), "dense_matvec_i8_wide_t1")},

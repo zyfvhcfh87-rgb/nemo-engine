@@ -3,6 +3,7 @@
 // decode step needs no per-op readback. Each mirrors a src/core/cpu_ops.cpp reference:
 //
 //   wide_read_norm  out[t] = rmsnorm(bf16(sum_s coef[s] * streams[t, s]), w)   ref::wide_read_norm
+//                   (wide_read_norm2: two of them -- two coef / w / out sets -- in one dispatch)
 //                   (coef[s] = sigmoid(read_logit[s]) is computed on the HOST with ref::sigmoid
 //                   and passed in, so the mix weights are bit-identical to the CPU's)
 //   wide_write      streams[t, s] = streams[t, s] * r[s] + u[t] * w[s]          ref::wide_write
@@ -151,12 +152,14 @@ inline float rms_factor(dd ss, uint D, float eps) {
         ss = dd_add(ss, two_prod(m_, m_));                                            \
     }
 
-kernel void wide_read_norm(device const float* streams [[buffer(0)]], device const float* w [[buffer(1)]],
-                           device float* out [[buffer(2)]], constant ReadNormParams& p [[buffer(3)]], ROW_ARGS) {
-    threadgroup float sh[66];
-    constexpr uint kCache = 3072;
-    threadgroup float mix[kCache];   // bf16-rounded mixed row (thread-private slots)
-    threadgroup float wc[kCache];    // norm weight prefetched during pass 1
+constant uint kWrnCache = 3072;
+// The kernel body, shared by wide_read_norm and wide_read_norm2 (bitwise the same code).
+// sh[66], mix[kWrnCache] (bf16-rounded mixed row, thread-private slots), wc[kWrnCache] (norm
+// weight prefetched during pass 1): threadgroup memory of the calling kernel.
+inline void wrn_body(device const float* streams, device const float* w, device float* out, constant ReadNormParams& p,
+                     uint t, uint tid, uint nt, uint sg, uint lane, uint nsg, threadgroup float* sh,
+                     threadgroup float* mix, threadgroup float* wc) {
+    constexpr uint kCache = kWrnCache;
     device const float* st = streams + ulong(t) * p.S * p.D;
     device float* orow = out + ulong(t) * p.D;
     if (p.D > kCache) {   // uniform fallback: two-pass (never the model: D 3072, nt 256)
@@ -205,6 +208,35 @@ kernel void wide_read_norm(device const float* streams [[buffer(0)]], device con
     }
     const float r = rms_factor(tg_sum<false>(ss, sh, sg, lane, nsg), p.D, p.eps);
     for (uint d = tid; d < p.D; d += nt) orow[d] = mix[d] * r * wc[d];
+}
+
+kernel void wide_read_norm(device const float* streams [[buffer(0)]], device const float* w [[buffer(1)]],
+                           device float* out [[buffer(2)]], constant ReadNormParams& p [[buffer(3)]], ROW_ARGS) {
+    threadgroup float sh[66];
+    threadgroup float mix[kWrnCache];
+    threadgroup float wc[kWrnCache];
+    wrn_body(streams, w, out, p, t, tid, nt, sg, lane, nsg, sh, mix, wc);
+}
+
+// Two reads of the SAME streams in one dispatch (dense-wide round: a MoE block's shortcut
+// read and its mixer's attention read, both of the pre-mixer streams): grid (n, 2), row
+// tg.y = 0 -> (wa, oa, pa), 1 -> (wb, ob, pb). Each threadgroup is exactly wide_read_norm's.
+// The kernel is latency bound (~3.5 us per dispatch at n = 1), so the pair costs one.
+kernel void wide_read_norm2(device const float* streams [[buffer(0)]], device const float* wa [[buffer(1)]],
+                            device float* oa [[buffer(2)]], constant ReadNormParams& pa [[buffer(3)]],
+                            device const float* wb [[buffer(4)]], device float* ob [[buffer(5)]],
+                            constant ReadNormParams& pb [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]], uint2 ntg [[threads_per_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                            uint nsg [[simdgroups_per_threadgroup]]) {
+    threadgroup float sh[66];
+    threadgroup float mix[kWrnCache];
+    threadgroup float wc[kWrnCache];
+    const uint nt = ntg.x;
+    if (tg.y == 0)
+        wrn_body(streams, wa, oa, pa, tg.x, tid, nt, sg, lane, nsg, sh, mix, wc);
+    else
+        wrn_body(streams, wb, ob, pb, tg.x, tid, nt, sg, lane, nsg, sh, mix, wc);
 }
 #undef WRN_MIX_ONE
 #pragma METAL fp contract(on)

@@ -41,6 +41,7 @@
 //                  I8+scale, the load-time int8 lm head); DenseW::wide selects the Metal
 //                  readout-class kernel (vectorized loads, several tokens per pass)
 //   matmul_group   k weights sharing X: Ys[i] [n, Ws[i].rows] (one dispatch on Metal)
+//   matmul_ep      matmul + fused elementwise epilogue (ffn_act / add / wide_write)
 //   gdp_mixer      projected rows q [n, H*DK], k [n, H*NH*DK], v [n, H*NH*DV] (native h n d),
 //                  b [n, H*NH], a [n, H], z [n, H*DV] -> y [n, H*DV] (pre-wo); advances st
 //   dsa_kv_append  k, v [n, HD] -> n plane rows at k_rows / v_rows (kvcache.hpp contract)
@@ -51,7 +52,7 @@
 //   experts        per call: y[L] = w2 act(w1 x[L]) on one MXFP4 expert span
 //   glue ops (host code before this round; CPU defaults == the cpu_ops reference calls the
 //   model made, in the same order -> the CPU golden is unchanged):
-//   wide_read_norm out[t] = ref::wide_read_norm(streams[t] (S x D), logit, norm_w)
+//   wide_read_norm out[t] = ref::wide_read_norm(streams[t] (S x D), logit, norm_w)  (wide_read_norm2: two)
 //   wide_write     streams[t] = ref::wide_write(streams[t], write/retention logits, u[t])
 //   rmsnorm        out[t] = ref::rmsnorm(x[t], w (nullable))      layer_norm: ref::layer_norm
 //   ffn_act        h[i] = ref::ffn_act(h[i], clamp), in place      add: out = a + b
@@ -103,6 +104,24 @@ struct ExpertCall {
     const uint8_t* span = nullptr;   // pinned arena slot
     const float* x = nullptr;        // [latent]
     float* y = nullptr;              // [latent]
+};
+
+// Elementwise ops that follow a matmul Y [n, rows] = X W^T in the model (dense-wide round),
+// in this order (Backend::matmul_ep; the default runs exactly these ops after matmul()):
+//   act          Y <- ffn_act(Y, act_clamp)                       (dense / shared FFN w1)
+//   add          add_out = Y + add (both [n, rows]); u = add_out  (MoE: routed + shared)
+//   ww_streams   wide_write(n, ww_S, rows, ww_streams, ww_write, ww_retention, ww_max_forget,
+//                u = add ? add_out : Y)                            (mixer / FFN output)
+struct MatmulEpilogue {
+    bool act = false;
+    float act_clamp = 0.f;
+    const float* add = nullptr;
+    float* add_out = nullptr;
+    float* ww_streams = nullptr;
+    int ww_S = 0;
+    const float* ww_write = nullptr;
+    const float* ww_retention = nullptr;
+    float ww_max_forget = 0.f;
 };
 
 class Backend {
@@ -165,6 +184,23 @@ public:
     virtual void matmul_group(const ref::DenseW* const* Ws, float* const* Ys, int k, const float* X, int n) {
         for (int i = 0; i < k; ++i) matmul(*Ws[i], X, n, Ys[i]);
     }
+    // matmul() then the epilogue's elementwise ops (see MatmulEpilogue), bitwise that op
+    // sequence. Metal: fused into the wide matvec's store (one dispatch instead of up to 4).
+    virtual void matmul_ep(const ref::DenseW& W, const float* X, int n, float* Y, const MatmulEpilogue& ep) {
+        matmul(W, X, n, Y);
+        epilogue_ops(W.rows, n, Y, ep);
+    }
+    // The epilogue's ops as separate backend ops (the default matmul_ep after its matmul).
+    void epilogue_ops(int rows, int n, float* Y, const MatmulEpilogue& ep) {
+        const size_t count = size_t(n > 0 ? n : 0) * size_t(rows > 0 ? rows : 0);
+        if (ep.act) ffn_act(count, ep.act_clamp, Y);
+        const float* u = Y;
+        if (ep.add) {
+            add(count, Y, ep.add, ep.add_out);
+            u = ep.add_out;
+        }
+        if (ep.ww_streams) wide_write(n, ep.ww_S, rows, ep.ww_streams, ep.ww_write, ep.ww_retention, ep.ww_max_forget, u);
+    }
     virtual void gdp_mixer(const ref::GdpDims& d, const ref::GdpParams& p, int n, const GdpProj& in,
                            ref::GdpState st, float* y) = 0;
     virtual void dsa_kv_append(const ref::DsaDims& d, int n, const float* k, const float* v, uint8_t* k_rows,
@@ -180,6 +216,13 @@ public:
     // ---- glue ops (default: the CPU reference, synchronous) -------------------------
     virtual void wide_read_norm(int n, int S, int D, const float* streams, const float* logit, const float* norm_w,
                                 float eps, float* out);
+    // Two reads of the same streams (dense-wide round): exactly wide_read_norm(.., logit_a,
+    // norm_a, .., out_a) then (.., logit_b, norm_b, .., out_b); Metal: one dispatch.
+    virtual void wide_read_norm2(int n, int S, int D, const float* streams, float eps, const float* logit_a,
+                                 const float* norm_a, float* out_a, const float* logit_b, const float* norm_b, float* out_b) {
+        wide_read_norm(n, S, D, streams, logit_a, norm_a, eps, out_a);
+        wide_read_norm(n, S, D, streams, logit_b, norm_b, eps, out_b);
+    }
     virtual void wide_write(int n, int S, int D, float* streams, const float* write_logit, const float* retention_logit,
                             float max_forget, const float* u);
     virtual void rmsnorm(int n, int D, const float* x, const float* w, float eps, float* out);
