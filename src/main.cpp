@@ -613,7 +613,7 @@ std::string mtp_json(const Engine& E) {
             .u64("lookup_probes", a.lookup_probes).u64("mtp_probes", a.mtp_probes)
             .u64("lookup_weak_skips", a.lookup_weak_skips).u64("mtp_lowconf_skips", a.mtp_lowconf_skips)
             .num("prompt_repeat_frac", a.prompt_repeat_frac)
-            .i64("start_lookup_depth", a.start_lookup_depth)
+            .i64("start_lookup_depth", a.start_lookup_depth).b("mtp_deferred_start", a.mtp_deferred_start)
             .i64("lookup_depth", a.lookup_depth).u64("mtp2_steps", a.mtp2_steps);
         j.obj("auto", aj);
     }

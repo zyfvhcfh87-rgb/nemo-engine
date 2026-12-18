@@ -2162,10 +2162,16 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
         if (frac >= 0.25) {
             prompt_repetitive_ = true;
             lookup_depth_ = max_lookup_depth_;
+        } else if (frac < 0.02 && m_.has_mtp()) {
+            // Structurally flat prompt (natural prose): the MTP probe waits one MTP window. Raw
+            // prose continuations open with an unpredictable stretch; measured on the 512-token
+            // prose bench prompt at 64 tokens: starting MTP at once 0.93x/0.95x plain (temp 1/0),
+            // deferring 0.99x/1.05x. Half a window (not b002680's full one) keeps the later
+            // predictable stretches of short replies.
+            mtp_active_ = false;
+            mtp_cd_until_ = mtp_cooldown_steps_;
+            ast_.mtp_deferred_start = true;
         }
-        // No flat-prompt MTP deferral: an MTP probe is d1-only until proven (mtp_d2_min_acc_) and the
-        // cost gate below closes a losing probe within a few steps, while chat replies often open
-        // with a predictable stretch (restating the question) that a deferral would skip.
         ast_.start_lookup_depth = lookup_depth_;
         ast_.lookup_depth = lookup_depth_;
     }

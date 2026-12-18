@@ -682,6 +682,7 @@ struct AutoStats {
     uint64_t mtp_lowconf_skips = 0;           // first MTP probe aborted before verify (low draft confidence)
     double prompt_repeat_frac = 0.0;          // repeated 6-gram token coverage of the prompt
     int start_lookup_depth = 1;               // initial lookup draft depth after prompt analysis
+    bool mtp_deferred_start = false;          // unstructured prompt: MTP probe waits one MTP window
     int lookup_depth = 1;                     // current adaptive lookup draft depth (1..max)
     uint64_t mtp2_steps = 0;                  // MTP steps that drafted a 2nd token (q_top + acceptance gate)
 };
@@ -694,7 +695,8 @@ struct AutoStats {
 // closes on content where MTP loses -- greedy or sampled -- whatever the draft confidence); an
 // underperforming source is put on a cooldown and re-probed later (MTP: half the lookup
 // window, x2 after a repeated failure), so the choice adapts as the content changes
-// (prose -> code -> repetitive). Undrafted steps use the plain fast
+// (prose -> code -> repetitive). A structurally flat prompt (natural prose, no repeated
+// 6-grams) starts with MTP on cooldown for one MTP window. Undrafted steps use the plain fast
 // decode_step + Sampler path (no full-probability round trip), so a plain step is exactly
 // plain decode. The MTP KV rows are kept in lockstep for every step (cache-only
 // mtp_append), so MTP can be enabled at any time. Output distribution: every drafted step
