@@ -119,8 +119,8 @@ struct Opts {
     bool mtp_probe = false;               // bench: teacher-forced MTP draft quality A/B (diagnostic)
     std::string prompt_file;              // bench: tokenize this text as the prompt (else synthetic ids)
     int mtp_depth = 1;                    // drafts per MTP step (1..3); default 1: depth 2-3 lose on prose/code even here
-    std::string spec;                     // off | mtp | lookup ("" = from --mtp: on/auto -> mtp). Default off.
-    int spec_depth = 0;                   // max drafts per step (0: mtp -> --mtp-depth; lookup -> 3)
+    std::string spec;                     // off | mtp | lookup | auto ("" = from --mtp: on/auto -> mtp). Default off.
+    int spec_depth = 0;                   // max drafts per step (0: mtp -> --mtp-depth; lookup -> 3; auto -> 6)
     int lookup_ngram = 3, lookup_min_ngram = 2;   // prompt lookup: longest / shortest suffix n-gram matched
     // chat
     int max_tokens = 512;
@@ -179,9 +179,11 @@ const char* kUsage =
     "  --mtp auto|on|off          MTP self-speculative decode (default off; on natural text ~56% depth-1\n"
     "                             acceptance, still slower than off on this engine -- REPORT-mtp.md)\n"
     "  --mtp-depth N              drafts per MTP step, 1..3 (default 1; deeper loses on prose/code)\n"
-    "  --spec off|mtp|lookup      speculative decode (default off; --mtp on|auto == --spec mtp). lookup: drafts\n"
-    "                             copied from the context (prompt-lookup n-grams, no draft model)\n"
-    "  --spec-depth N             max drafts per step (mtp 1..3, default --mtp-depth; lookup 1..8, default 3)\n"
+    "  --spec off|mtp|lookup|auto speculative decode (default off; --mtp on|auto == --spec mtp). lookup: drafts\n"
+    "                             copied from the context (prompt-lookup n-grams, no draft model); auto: per-step\n"
+    "                             adaptive selection lookup / MTP depth 1 / plain with rolling economics gating\n"
+    "  --spec-depth N             max drafts per step (mtp 1..3, default --mtp-depth; lookup 1..8, default 3;\n"
+    "                             auto: max lookup depth 1..8, default 6; MTP stays depth 1)\n"
     "  --lookup-ngram N           lookup: longest suffix n-gram matched (default 3); --lookup-min-ngram (default 2)\n"
     "  --temp T --top-p P --min-p M --seed S   sampling (defaults 1.0 / 1.0 / 0.005 / 1234)\n"
     "  --kernels-dir DIR          source root holding kernels/*/*.metal (metal)\n"
@@ -312,7 +314,8 @@ void parse_args(int argc, char** argv, Opts& o) {
         throw UsageError("--kernel-events must be auto, on or off");
     if (o.mtp != "auto" && o.mtp != "on" && o.mtp != "off") throw UsageError("--mtp must be auto, on or off");
     if (o.mtp_depth < 1 || o.mtp_depth > kMtpDepth) throw UsageError("--mtp-depth must be 1..3");
-    if (!o.spec.empty() && o.spec != "off" && o.spec != "mtp" && o.spec != "lookup") throw UsageError("--spec must be off, mtp or lookup");
+    if (!o.spec.empty() && o.spec != "off" && o.spec != "mtp" && o.spec != "lookup" && o.spec != "auto")
+        throw UsageError("--spec must be off, mtp, lookup or auto");
     if (o.spec_depth < 0 || o.spec_depth > kMaxDraft) throw UsageError("--spec-depth must be 1..8");
     if (o.spec == "mtp" && o.spec_depth > kMtpDepth) throw UsageError("--spec mtp: --spec-depth must be 1..3");
     if (o.lookup_min_ngram < 1 || o.lookup_ngram < o.lookup_min_ngram) throw UsageError("--lookup-ngram must be >= --lookup-min-ngram >= 1");
@@ -479,6 +482,7 @@ struct Engine {
     MtpStats mtp_total;
     ArenaStats arena_last{};
     MtpStats mtp_last{};
+    AutoStats auto_stats{};
     double mtp_phase_us[3] = {};     // draft | verify | commit wall time (MTP on)
     uint64_t mtp_reforwards = 0;
     const char* status = "ok";
@@ -555,6 +559,20 @@ std::string mtp_json(const Engine& E) {
         at += b;
     }
     j.raw("acceptance_at_depth", at + "]").u64("empty_steps", s.empty_steps);
+    if (E.spec == "auto") {
+        const AutoStats& a = E.auto_stats;
+        Json aj;
+        aj.u64("lookup_steps", a.lookup_drafted_steps).u64("mtp_steps", a.mtp_drafted_steps)
+            .u64("plain_steps", a.plain_steps).u64("lookup_drafted", a.lookup_drafted).u64("lookup_accepted", a.lookup_accepted)
+            .u64("mtp_drafted", a.mtp_drafted).u64("mtp_accepted", a.mtp_accepted)
+            .u64("lookup_cooldowns", a.lookup_cooldowns).u64("mtp_cooldowns", a.mtp_cooldowns)
+            .u64("lookup_probes", a.lookup_probes).u64("mtp_probes", a.mtp_probes)
+            .u64("lookup_weak_skips", a.lookup_weak_skips).u64("mtp_lowconf_skips", a.mtp_lowconf_skips)
+            .num("prompt_repeat_frac", a.prompt_repeat_frac)
+            .i64("start_lookup_depth", a.start_lookup_depth).b("mtp_deferred_start", a.mtp_deferred_start)
+            .i64("lookup_depth", a.lookup_depth);
+        j.obj("auto", aj);
+    }
     return j.text();
 }
 
@@ -708,7 +726,7 @@ void load(Engine& E) {
     E.spec = !o.spec.empty() ? o.spec : (o.mtp == "on" || (o.mtp == "auto" && E.m->has_mtp())) ? "mtp" : "off";
     E.mtp_on = E.spec != "off";
     if (E.spec == "mtp" && !E.m->has_mtp()) throw std::runtime_error("--mtp on / --spec mtp but the model has no MTP head");
-    E.spec_depth = E.spec == "off" ? 0 : o.spec_depth > 0 ? o.spec_depth : E.spec == "mtp" ? o.mtp_depth : 3;
+    E.spec_depth = E.spec == "off" ? 0 : o.spec_depth > 0 ? o.spec_depth : E.spec == "mtp" ? o.mtp_depth : E.spec == "auto" ? 6 : 3;
 
     // tokenizer: required for chat; optional for bench (keeps synthetic ids off the specials)
     const std::string tk = o.tekken.empty() ? o.weights_dir + "/tekken.json" : o.tekken;
@@ -977,7 +995,13 @@ public:
         const Clock::time_point t0 = Clock::now();
         size_t reuse = 0;
         int32_t first;
-        if (E.spec == "mtp") {
+        if (E.spec == "auto") {
+            asess_ = std::make_unique<AutoSession>(m, 0, sp_, E.o.seed ^ 0x9E3779B97F4A7C15ull, E.o.seed + 1,
+                                                   E.spec_depth, E.o.lookup_ngram, E.o.lookup_min_ngram);
+            seq_ = asess_->start(prompt, sampler_);
+            first = seq_.back();
+            E.mtp_last = MtpStats{};
+        } else if (E.spec == "mtp") {
             sess_ = std::make_unique<MtpSession>(m, 0, sp_, E.o.seed ^ 0x9E3779B97F4A7C15ull);
             MtpSession* s = sess_.get();
             phased_ = std::make_unique<PhasedSession>(*sess_, [s] { return s->reforwards(); }, E);
@@ -1037,7 +1061,11 @@ public:
         const uint64_t fwd0 = E.tr->fwd() + 1;
         const Clock::time_point t0 = Clock::now();
         std::vector<int32_t> out;
-        if (E.mtp_on) {
+        if (E.spec == "auto") {
+            const size_t before = seq_.size();
+            asess_->step(seq_, sampler_);
+            out.assign(seq_.begin() + std::ptrdiff_t(before), seq_.end());
+        } else if (E.mtp_on) {
             const size_t before = seq_.size();
             dec_->step(seq_);
             out.assign(seq_.begin() + std::ptrdiff_t(before), seq_.end());
@@ -1088,12 +1116,21 @@ public:
         E.arena_last = a;
         Json mj;
         if (E.mtp_on) {
-            const MtpStats& ms = dec_->stats();
+            const MtpStats& ms = E.spec == "auto" ? asess_->stats() : dec_->stats();
             const MtpStats& lm = E.mtp_last;
             mj.u64("drafted", ms.drafted - lm.drafted).u64("accepted", ms.accepted - lm.accepted)
                 .u64("rejected", (ms.drafted - ms.accepted) - (lm.drafted - lm.accepted));
             accumulate_mtp(ms, lm);
             E.mtp_last = ms;
+            if (E.spec == "auto") {
+                for (int i = 0; i < 3; ++i) {
+                    const double now = asess_->phase_us(i);
+                    E.mtp_phase_us[i] += now - auto_phase_last_[i];
+                    auto_phase_last_[i] = now;
+                }
+                E.mtp_reforwards = asess_->rollbacks();
+                E.auto_stats = asess_->auto_stats();
+            }
         } else {
             mj.u64("drafted", 0).u64("accepted", 0).u64("rejected", 0);
         }
@@ -1135,8 +1172,10 @@ private:
     Sampler sampler_;
     std::unique_ptr<MtpSession> sess_;
     std::unique_ptr<LookupSession> lsess_;
+    std::unique_ptr<AutoSession> asess_;
     std::unique_ptr<PhasedSession> phased_;
     std::unique_ptr<MtpDecoder> dec_;
+    double auto_phase_last_[3] = {};
     std::vector<int32_t> seq_;
     int32_t next_ = 0;
 };
@@ -1168,7 +1207,8 @@ void print_stats(Engine& E, std::FILE* f) {
                  (long long)st.slow_steps, acc ? 100.0 * double(a.hits) / double(acc) : 0.0, (unsigned long long)a.hits,
                  (unsigned long long)acc, (unsigned long long)a.evictions, double(a.bytes_read) / 1e6);
     std::fprintf(f, "[stats] MTP %s: acceptance %.3f, %.2f tok/step | KV %.2f MB | RSS %.1f MB (peak %.1f MB)\n",
-                 E.spec == "lookup" ? "lookup" : E.mtp_on ? "on" : "off", E.mtp_total.acceptance_rate(), E.mtp_total.tokens_per_step(),
+                 E.spec == "lookup" ? "lookup" : E.spec == "auto" ? "auto" : E.mtp_on ? "on" : "off",
+                 E.mtp_total.acceptance_rate(), E.mtp_total.tokens_per_step(),
                  double(E.kv_bytes()) / 1e6, double(diag::proc_mem().rss) / 1e6, double(st.peak_rss) / 1e6);
     if (E.mtp_on && E.mtp_total.steps) {
         const double n = double(E.mtp_total.steps);

@@ -1076,6 +1076,84 @@ static void test_lookup() {
     }
 }
 
+// ---- adaptive spec (--spec auto): lookup + MTP + plain with rolling gating ----------------
+//   (a) repetitive prompt: AutoSession greedy == golden, caches == fresh prefill, lookup drafts
+//       actually used and promoted to depth > 1;
+//   (b) non-repetitive prompt (longer than one cooldown): transcript == golden, caches == fresh
+//       prefill -- exercises MTP -> plain transitions and deferred MTP-row flush;
+//   (c) sampled: deterministic per seed, caches == fresh prefill.
+static void test_auto() {
+    WeightStore ws(model_dir());
+    const ModelParams p = ModelParams::load(model_dir() + "/params.json");
+    const int V = p.vocab_size;
+    const LayerSchedule s = schedule_from_manifest(ManifestCensus::from_names(tensor_names(ws), 72));
+    const RefModel r{ws, p, s};
+    const int N = 24;
+    const std::vector<int32_t> base = make_prompt(9, 57, V);
+    const Golden g0 = golden_greedy(r, base, 12);
+    std::vector<int32_t> prompt = g0.seq;
+    prompt.insert(prompt.end(), base.begin(), base.end());
+    const Golden g = golden_greedy(r, prompt, N);
+    NemoModel m(ws, model_dir(), p, small_cfg());
+    auto fresh_equal = [&](const std::vector<int32_t>& seq) {
+        const int64_t L = m.pos(0);
+        if (L != int64_t(seq.size()) - 1) return false;
+        m.reset(1);
+        m.prefill(std::vector<int32_t>(seq.begin(), seq.begin() + L), 1);
+        return m.pos(1) == L && caches_equal(m, 0, 1, L);
+    };
+    {
+        const SamplerParams greedy{0.f, 1.f, 0.f};
+        AutoSession sess(m, 0, greedy, 7, 9, 6, 3, 1, 64);
+        Sampler first(greedy, 1), plain(greedy, 2);
+        std::vector<int32_t> seq = sess.start(prompt, first);
+        while (seq.size() < g.seq.size()) sess.step(seq, plain);
+        const bool golden = seq.size() >= g.seq.size() && std::equal(g.seq.begin(), g.seq.end(), seq.begin());
+        const bool caches = fresh_equal(seq);
+        const AutoStats as = sess.auto_stats();
+        CHECK(golden && caches);
+        CHECK(as.lookup_drafted_steps > 0 && as.lookup_drafted > 0);
+        CHECK(as.prompt_repeat_frac >= 0.25 && as.start_lookup_depth > 1);
+        std::printf("    auto greedy repetitive: transcript %s golden, caches == fresh %s; lookup steps %llu drafts %llu/%llu, "
+                    "mtp steps %llu, plain %llu, start depth %d\n",
+                    golden ? "==" : "!=", caches ? "yes" : "NO", (unsigned long long)as.lookup_drafted_steps,
+                    (unsigned long long)as.lookup_accepted, (unsigned long long)as.lookup_drafted,
+                    (unsigned long long)as.mtp_drafted_steps, (unsigned long long)as.plain_steps, as.start_lookup_depth);
+    }
+    {
+        const SamplerParams greedy{0.f, 1.f, 0.f};
+        const std::vector<int32_t> rp = make_prompt(8, 123, V);
+        const Golden rg = golden_greedy(r, rp, 48);
+        AutoSession sess(m, 0, greedy, 11, 13, 6, 3, 1, 8);
+        Sampler first(greedy, 3), plain(greedy, 4);
+        std::vector<int32_t> seq = sess.start(rp, first);
+        while (seq.size() < rg.seq.size()) sess.step(seq, plain);
+        const bool golden = seq.size() >= rg.seq.size() && std::equal(rg.seq.begin(), rg.seq.end(), seq.begin());
+        const bool caches = fresh_equal(seq);
+        const AutoStats as = sess.auto_stats();
+        CHECK(golden && caches);
+        std::printf("    auto greedy non-repetitive: transcript %s golden, caches == fresh %s; lookup steps %llu, mtp steps %llu, "
+                    "plain %llu, probes mtp %llu, cooldowns mtp %llu\n",
+                    golden ? "==" : "!=", caches ? "yes" : "NO", (unsigned long long)as.lookup_drafted_steps,
+                    (unsigned long long)as.mtp_drafted_steps, (unsigned long long)as.plain_steps,
+                    (unsigned long long)as.mtp_probes, (unsigned long long)as.mtp_cooldowns);
+    }
+    {
+        auto run = [&](uint64_t seed) {
+            const SamplerParams sp;
+            AutoSession sess(m, 0, sp, seed + 7, seed, 6, 3, 1, 8);
+            Sampler first(sp, 3), plain(sp, 4);
+            std::vector<int32_t> seq = sess.start(prompt, first);
+            while (seq.size() < prompt.size() + 20) sess.step(seq, plain);
+            CHECK(fresh_equal(seq));
+            return seq;
+        };
+        const std::vector<int32_t> a = run(42), b = run(42), c = run(43);
+        CHECK(a == b && a != c);
+        std::printf("    auto sampled: seed 42 twice -> identical %zu tokens, seed 43 differs; caches == fresh prefill\n", a.size());
+    }
+}
+
 // ---- MTP chaining contract (lever 1 regression) -----------------------------------------
 // Checkpoint-shaped MTP head (params mtp: norm_strategy megatron, shortcut_moe true -- the
 // released NemoChonk params.json) against the independent RefModel::MtpRef (fork
@@ -1398,6 +1476,7 @@ int main(int argc, char** argv) {
         {"sampler + MTP: determinism, greedy == golden, rollback", test_mtp},
         {"MTP chaining contract: megatron + shortcut head vs reference", test_mtp_contract},
         {"spec decode: prompt lookup drafting + shared verify target", test_lookup},
+        {"adaptive spec: auto lookup/mtp/plain gating + greedy identity", test_auto},
         {"chat template (Mistral v5 / tekken v15)", test_chat_template},
         {"chat -> tokens -> prefill -> sampled decode", test_chat_to_decode},
         {"params/manifest contract errors", test_contracts},

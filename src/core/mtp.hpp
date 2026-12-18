@@ -69,7 +69,8 @@ struct VerifyResult {
 // of seq). Returns the draft length (0: no match). The draft is a deterministic proposal: its
 // q is one-hot, so speculative_verify accepts d_i with probability p_i(d_i) and on rejection
 // samples p_i with d_i removed -- exact target-only sampling (greedy: accept iff argmax).
-int lookup_draft(const std::vector<int32_t>& seq, int max_n, int max_ngram, int min_ngram, int32_t* out);
+int lookup_draft(const std::vector<int32_t>& seq, int max_n, int max_ngram, int min_ngram, int32_t* out,
+                 int* out_matched_ngram = nullptr, int* out_match_end = nullptr);
 
 // Core decision. p[0..d.n] are the n+1 target distributions, d.q[0..d.n) the drafts'.
 // `residual` is reusable scratch of V floats.

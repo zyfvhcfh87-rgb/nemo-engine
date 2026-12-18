@@ -14,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -1962,6 +1963,307 @@ void LookupSession::propose(const std::vector<int32_t>& seq, int max_n, DraftPro
         q_hot_[i] = out.tokens[i];
         out.q[i] = q.data();
     }
+}
+
+AutoSession::AutoSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed, uint64_t verify_seed,
+                         int max_lookup_depth, int max_ngram, int min_ngram, int cooldown_steps)
+    : m_(m), slot_(slot), sp_(sp), max_lookup_depth_(max_lookup_depth), max_ngram_(max_ngram),
+      min_ngram_(min_ngram), cooldown_steps_(cooldown_steps), t_(m, slot, sp),
+      verify_rng_(verify_seed), draft_rng_(draft_seed) {
+    if (min_ngram < 1 || max_ngram < min_ngram) throw std::invalid_argument("AutoSession: bad n-gram range");
+    if (max_lookup_depth < 1 || max_lookup_depth > kMaxDraft) throw std::invalid_argument("AutoSession: bad lookup depth");
+    if (cooldown_steps < 0) throw std::invalid_argument("AutoSession: bad cooldown");
+    lookup_depth_ = 1;
+    ast_.lookup_depth = lookup_depth_;
+    if (!m_.has_mtp()) mtp_active_ = false;
+}
+
+std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Sampler& first) {
+    if (prompt.empty()) throw std::invalid_argument("AutoSession: empty prompt");
+    m_.reset(slot_);
+    const int V = m_.vocab();
+    // Repetitive prompts (repeated blocks/lines) are where prompt lookup pays immediately:
+    // start at the full lookup depth instead of probing at depth 1. Score = fraction of
+    // prompt tokens covered by a repeated 6-gram (prose 0, code ~0.06, repeated blocks ~0.55).
+    {
+        const int n = int(prompt.size()), g = 6;
+        double frac = 0.0;
+        if (n >= 2 * g) {
+            std::unordered_set<uint64_t> seen;
+            std::vector<uint8_t> cov(size_t(n), 0);
+            for (int i = 0; i + g <= n; ++i) {
+                uint64_t hv = 1469598103934665603ull;
+                for (int j = 0; j < g; ++j) {
+                    hv ^= uint64_t(uint32_t(prompt[size_t(i + j)])) + 0x9e3779b97f4a7c15ull;
+                    hv *= 1099511628211ull;
+                }
+                if (!seen.insert(hv).second)
+                    for (int j = 0; j < g; ++j) cov[size_t(i + j)] = 1;
+            }
+            int c = 0;
+            for (uint8_t x : cov) c += x;
+            frac = double(c) / double(n);
+        }
+        ast_.prompt_repeat_frac = frac;
+        if (frac >= 0.25) {
+            prompt_repetitive_ = true;
+            lookup_depth_ = max_lookup_depth_;
+        } else if (frac < 0.02 && m_.has_mtp()) {
+            // Structurally flat prompt (natural prose): start skeptical -- the MTP probe waits
+            // for the first cooldown window instead of paying draft cost on plain prose.
+            mtp_active_ = false;
+            mtp_cd_until_ = cooldown_steps_;
+            ast_.mtp_deferred_start = true;
+        }
+        ast_.start_lookup_depth = lookup_depth_;
+        ast_.lookup_depth = lookup_depth_;
+    }
+    if (!m_.has_mtp()) {
+        const std::vector<float>& lg = m_.prefill(prompt, slot_);
+        std::vector<int32_t> seq = prompt;
+        seq.push_back(first.sample(lg.data(), V));
+        return seq;
+    }
+    const int64_t n = int64_t(prompt.size());
+    std::vector<float> hid;
+    for (const TokenRange& r : chunk_ranges(0, n, m_.config().prefill_chunk)) {
+        m_.forward(prompt.data() + r.begin, int(r.n()), slot_, nullptr, &hid);
+        const int64_t rows = std::min(r.end, n - 1) - r.begin;
+        if (rows > 0) m_.mtp_append(slot_, hid.data(), prompt.data() + r.begin + 1, int(rows));
+    }
+    std::vector<int32_t> seq = prompt;
+    seq.push_back(first.sample(m_.last_logits().data(), V));
+    return seq;
+}
+
+void AutoSession::disable_lookup() {
+    lookup_active_ = false;
+    lookup_cd_until_ = step_count_ + cooldown_steps_;
+    ++ast_.lookup_cooldowns;
+}
+
+void AutoSession::disable_mtp() {
+    mtp_active_ = false;
+    mtp_cd_until_ = step_count_ + cooldown_steps_;
+    ++ast_.mtp_cooldowns;
+}
+
+void AutoSession::flush_mtp_pending() {
+    if (pend_rows_ <= 0) return;
+    m_.mtp_append(slot_, pend_h_.data(), pend_tok_.data(), pend_rows_);
+    pend_h_.clear();
+    pend_tok_.clear();
+    pend_rows_ = 0;
+}
+
+void AutoSession::queue_mtp_rows(const float* h, const int32_t* toks, int n) {
+    if (n <= 0 || !m_.has_mtp()) return;
+    const size_t D = size_t(m_.params().dim);
+    pend_h_.insert(pend_h_.end(), h, h + size_t(n) * D);
+    pend_tok_.insert(pend_tok_.end(), toks, toks + n);
+    pend_rows_ += n;
+    if (pend_rows_ >= 512) flush_mtp_pending();
+}
+
+void AutoSession::update_lookup_gate(const VerifyResult& r, int back_match) {
+    ++ast_.lookup_drafted_steps;
+    ast_.lookup_drafted += uint64_t(r.n_drafted);
+    ast_.lookup_accepted += uint64_t(r.n_accepted);
+    const double ar = r.n_drafted ? double(r.n_accepted) / double(r.n_drafted) : 0.0;
+    lookup_acc_ema_ = 0.8 * lookup_acc_ema_ + 0.2 * ar;
+    ++lookup_obs_;
+    const bool full = r.n_accepted == r.n_drafted;
+    if (full && (back_match >= 7 || (lookup_obs_ >= 5 && lookup_acc_ema_ >= 0.72))) {
+        lookup_depth_ = max_lookup_depth_;
+    } else if (full && lookup_obs_ >= 2 && lookup_acc_ema_ >= 0.85) {
+        lookup_depth_ = std::min(max_lookup_depth_, lookup_depth_ * 2);
+    } else if (r.n_accepted == 0 && lookup_acc_ema_ < 0.65 && lookup_depth_ > 1) {
+        lookup_depth_ = std::max(1, lookup_depth_ / 2);
+    }
+    ast_.lookup_depth = lookup_depth_;
+    if (lookup_obs_ >= 3 && lookup_acc_ema_ < 0.55) disable_lookup();
+}
+
+void AutoSession::update_mtp_gate(const VerifyResult& r, float q_top) {
+    ++ast_.mtp_drafted_steps;
+    ast_.mtp_drafted += uint64_t(r.n_drafted);
+    ast_.mtp_accepted += uint64_t(r.n_accepted);
+    const double k = r.n_drafted ? double(r.n_accepted) / double(r.n_drafted) : 0.0;
+    mtp_acc_ema_ = 0.65 * mtp_acc_ema_ + 0.35 * k;
+    mtp_q_ema_ = 0.65 * mtp_q_ema_ + 0.35 * double(q_top);
+    ++mtp_obs_;
+    const bool greedy = sp_.temperature == 0.f;
+    const bool low_conf = greedy ? true : (mtp_q_ema_ < 0.42);
+    if (mtp_acc_ema_ < 0.55 && low_conf && (!greedy || mtp_obs_ >= 4)) disable_mtp();
+}
+
+int AutoSession::plain_step(std::vector<int32_t>& seq, Sampler& plain_sampler) {
+    const int V = m_.vocab();
+    const int64_t L = int64_t(seq.size());
+    if (m_.pos(slot_) != L - 1) throw std::logic_error("AutoSession: cache invariant broken (plain)");
+    if (m_.has_mtp() && m_.mtp_len(slot_) + pend_rows_ != L - 2)
+        throw std::logic_error("AutoSession: MTP rows != L-2 (plain)");
+    const bool mtp = m_.has_mtp();
+    const std::vector<float> pre_h = mtp ? m_.last_hidden(slot_) : std::vector<float>();
+    const int32_t tok_in = seq.back();
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<float>& lg = m_.decode_step(slot_, tok_in);
+    phase_us_[1] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    const int32_t tok = plain_sampler.sample(lg.data(), V);
+    seq.push_back(tok);
+    if (mtp) queue_mtp_rows(pre_h.data(), &tok_in, 1);
+    VerifyResult r;
+    r.n_drafted = 0;
+    r.n_accepted = 0;
+    r.n_tokens = 1;
+    r.tokens[0] = tok;
+    stats_.add(r);
+    ++ast_.plain_steps;
+    return 1;
+}
+
+int AutoSession::step(std::vector<int32_t>& seq, Sampler& plain_sampler) {
+    if (seq.empty()) throw std::invalid_argument("AutoSession: empty sequence (need a last token)");
+    const int V = m_.vocab();
+    const int64_t L = int64_t(seq.size());
+    ++step_count_;
+    ++ast_.steps;
+    if (!lookup_active_ && step_count_ >= lookup_cd_until_) {
+        lookup_active_ = true;
+        lookup_depth_ = 1;
+        lookup_acc_ema_ = 0.6;
+        lookup_obs_ = 0;
+        ast_.lookup_depth = lookup_depth_;
+        ++ast_.lookup_probes;
+    }
+    if (!mtp_active_ && m_.has_mtp() && step_count_ >= mtp_cd_until_) {
+        mtp_active_ = true;
+        mtp_acc_ema_ = 0.62;
+        mtp_q_ema_ = 0.45;
+        mtp_obs_ = 0;
+        ++ast_.mtp_probes;
+    }
+    if (m_.pos(slot_) != L - 1) throw std::logic_error("AutoSession: cache invariant broken (pos != L-1)");
+    if (m_.has_mtp() && m_.mtp_len(slot_) + pend_rows_ != L - 2)
+        throw std::logic_error("AutoSession: MTP rows != L-2");
+
+    DraftProposal d;
+    bool did_lookup = false, did_mtp = false;
+    float q_top = 0.f;
+    int back = 0;
+    if (lookup_active_) {
+        int32_t toks[kMaxDraft] = {};
+        int matched_g = 0, match_end = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        const int n = lookup_draft(seq, std::min(lookup_depth_, max_lookup_depth_), max_ngram_, min_ngram_, toks,
+                                   &matched_g, &match_end);
+        phase_us_[0] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        // Skip weak lookup drafts before paying for verify: a prompt already scored repetitive
+        // takes any match; otherwise require a long repeated suffix (back >= 7 tokens, i.e. a
+        // genuinely repeated line/block, not an accidental 2-gram) or a lookup drafter that has
+        // already proven itself. Plain prose has many accidental 2-grams; verifying them costs a
+        // 2-token forward for almost no acceptance, and on code they mostly misfire.
+        back = 0;
+        if (n > 0) {
+            int k = 0;
+            const int Ls = int(seq.size());
+            while (match_end - 1 - k >= 0 && Ls - 1 - k >= 0 &&
+                   seq[size_t(match_end - 1 - k)] == seq[size_t(Ls - 1 - k)])
+                ++k;
+            back = k;
+        }
+        const bool strong =
+            n > 0 && (prompt_repetitive_ || back >= 12 || (lookup_obs_ >= 2 && lookup_acc_ema_ >= 0.72));
+        if (n > 0 && !strong) ++ast_.lookup_weak_skips;
+        if (strong) {
+            did_lookup = true;
+            d.n = n;
+            if (q_.size() < size_t(n)) {
+                q_.resize(size_t(n));
+                q_hot_.resize(size_t(n), -1);
+            }
+            for (int i = 0; i < n; ++i) {
+                std::vector<float>& q = q_[size_t(i)];
+                if (q.size() != size_t(V)) {
+                    q.assign(size_t(V), 0.f);
+                    q_hot_[size_t(i)] = -1;
+                }
+                if (q_hot_[size_t(i)] >= 0) q[size_t(q_hot_[size_t(i)])] = 0.f;
+                q[size_t(toks[i])] = 1.f;
+                q_hot_[size_t(i)] = toks[i];
+                d.tokens[i] = toks[i];
+                d.q[i] = q.data();
+            }
+        }
+    }
+    if (!did_lookup && mtp_active_ && m_.has_mtp()) {
+        const int D = m_.params().dim;
+        flush_mtp_pending();
+        if (m_.mtp_len(slot_) != L - 2) throw std::logic_error("AutoSession: MTP rows != L-2 (propose)");
+        const auto t0 = std::chrono::steady_clock::now();
+        q_mtp_.resize(size_t(V));
+        std::vector<float> h = m_.last_hidden(slot_);
+        std::vector<float> hn(static_cast<size_t>(D), 0.f);
+        std::vector<float> hp(static_cast<size_t>(D), 0.f);
+        std::vector<float> lg(static_cast<size_t>(V), 0.f);
+        m_.mtp_step(slot_, h.data(), seq.back(), lg.data(), hn.data(), hp.data());
+        sampler_probs(lg.data(), V, sp_, q_mtp_.data());
+        phase_us_[0] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        for (int x = 0; x < V; ++x)
+            if (q_mtp_[size_t(x)] > q_top) q_top = q_mtp_[size_t(x)];
+        if (mtp_obs_ == 0 && q_top < 0.30f) {
+            // Unproven MTP probe whose draft distribution is nearly flat: do not pay for the
+            // verify forward. Undo the speculative MTP row and take a plain step; cooldown.
+            m_.mtp_truncate(slot_, L - 2);
+            ++ast_.mtp_lowconf_skips;
+            disable_mtp();
+        } else {
+            const int32_t tok = sample_from_probs(q_mtp_.data(), V, draft_rng_.uniform());
+            d.n = 1;
+            d.tokens[0] = tok;
+            d.q[0] = q_mtp_.data();
+            did_mtp = true;
+        }
+    }
+    if (!did_lookup && !did_mtp) return plain_step(seq, plain_sampler);
+
+    std::vector<float> pre_h;
+    if (did_lookup && m_.has_mtp()) pre_h = m_.last_hidden(slot_);
+    const float* p[kMaxDraft + 1] = {};
+    const auto tv0 = std::chrono::steady_clock::now();
+    t_.verify(seq, d, p);
+    phase_us_[1] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tv0).count();
+    const VerifyResult r = speculative_verify(d, p, V, verify_rng_, residual_);
+    seq.insert(seq.end(), r.tokens, r.tokens + r.n_tokens);
+    stats_.add(r);
+    const auto tc0 = std::chrono::steady_clock::now();
+    if (did_lookup) {
+        t_.commit(r);
+        if (m_.has_mtp()) {
+            const int D = m_.params().dim;
+            const int k = r.n_accepted;
+            std::vector<float> hb(size_t(k + 1) * size_t(D));
+            std::copy(pre_h.begin(), pre_h.end(), hb.begin());
+            const std::vector<float>& hid = t_.hidden();
+            for (int j = 0; j < k; ++j)
+                std::copy(hid.begin() + size_t(j) * size_t(D), hid.begin() + size_t(j + 1) * size_t(D),
+                          hb.begin() + size_t(j + 1) * size_t(D));
+            std::vector<int32_t> tb(size_t(k + 1));
+            tb[0] = seq[size_t(L - 1)];
+            for (int j = 0; j < k; ++j) tb[size_t(j + 1)] = r.tokens[j];
+            queue_mtp_rows(hb.data(), tb.data(), k + 1);
+        }
+        update_lookup_gate(r, back);
+    } else {
+        t_.commit(r);
+        if (m_.has_mtp()) {
+            m_.mtp_truncate(slot_, L - 1);
+            m_.mtp_append(slot_, t_.hidden().data(), seq.data() + L, r.n_accepted);
+        }
+        update_mtp_gate(r, q_top);
+    }
+    phase_us_[2] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc0).count();
+    return r.n_tokens;
 }
 
 MtpSession::MtpSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed, MtpChain chain)

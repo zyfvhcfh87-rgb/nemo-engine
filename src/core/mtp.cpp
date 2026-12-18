@@ -55,7 +55,8 @@ void MtpStats::add(const VerifyResult& r) {
     ++accept_len_hist[r.n_accepted];
 }
 
-int lookup_draft(const std::vector<int32_t>& seq, int max_n, int max_ngram, int min_ngram, int32_t* out) {
+int lookup_draft(const std::vector<int32_t>& seq, int max_n, int max_ngram, int min_ngram, int32_t* out,
+                 int* out_matched_ngram, int* out_match_end) {
     const int L = int(seq.size());
     max_n = std::min(max_n, kMaxDraft);
     if (max_n <= 0 || min_ngram < 1 || max_ngram < min_ngram) return 0;
@@ -66,9 +67,12 @@ int lookup_draft(const std::vector<int32_t>& seq, int max_n, int max_ngram, int 
             if (!std::equal(suf, suf + g, seq.data() + (e - g))) continue;
             const int n = std::min(max_n, L - e);
             std::copy(seq.data() + e, seq.data() + e + n, out);
+            if (out_matched_ngram) *out_matched_ngram = g;
+            if (out_match_end) *out_match_end = e;
             return n;
         }
     }
+    if (out_matched_ngram) *out_matched_ngram = 0;
     return 0;
 }
 

@@ -641,6 +641,91 @@ private:
     int32_t q_hot_[kMaxDraft] = {};                  // the hot index of each q_ row (-1: all zero)
 };
 
+// Per-source telemetry for the adaptive drafter (--spec auto).
+struct AutoStats {
+    uint64_t steps = 0;                       // all decoded steps (lookup + mtp + plain)
+    uint64_t lookup_drafted_steps = 0;        // steps with a lookup draft verified
+    uint64_t mtp_drafted_steps = 0;           // steps with an MTP draft verified
+    uint64_t plain_steps = 0;                 // undrafted plain steps (no match + gates closed)
+    uint64_t lookup_drafted = 0, lookup_accepted = 0;
+    uint64_t mtp_drafted = 0, mtp_accepted = 0;
+    uint64_t lookup_cooldowns = 0, mtp_cooldowns = 0;   // times a source was put on cooldown
+    uint64_t lookup_probes = 0, mtp_probes = 0;         // re-enables after a cooldown
+    uint64_t lookup_weak_skips = 0;           // 2-gram matches skipped while lookup is unproven
+    uint64_t mtp_lowconf_skips = 0;           // first MTP probe aborted before verify (low draft confidence)
+    double prompt_repeat_frac = 0.0;          // repeated 6-gram token coverage of the prompt
+    int start_lookup_depth = 1;               // initial lookup draft depth after prompt analysis
+    bool mtp_deferred_start = false;          // unstructured prompt: MTP probe waits for first window
+    int lookup_depth = 1;                     // current adaptive lookup draft depth (1..max)
+};
+
+// Adaptive speculative session (--spec auto): per-step draft-source selection between prompt
+// lookup (when an n-gram match exists and lookup is not on cooldown), MTP depth-1 (when the
+// MTP gate is open) and a plain undrafted step. Both drafters share SpecTarget for verify /
+// commit / rollback. Each source keeps an EMA of its recent success (accepted drafts per
+// step; MTP also guards against a reject streak with the draft top-probability EMA); an
+// underperforming source is put on a cooldown and re-probed later, so the choice adapts as
+// the content changes (prose -> code -> repetitive). Undrafted steps use the plain fast
+// decode_step + Sampler path (no full-probability round trip), so a plain step is exactly
+// plain decode. The MTP KV rows are kept in lockstep for every step (cache-only
+// mtp_append), so MTP can be enabled at any time. Output distribution: every drafted step
+// is verified by SpecTarget + speculative_verify (exact speculative sampling), plain steps
+// sample the target directly; greedy output is identical to plain mode.
+class AutoSession {
+public:
+    AutoSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed, uint64_t verify_seed,
+                int max_lookup_depth = 6, int max_ngram = 3, int min_ngram = 2, int cooldown_steps = 64);
+    // Resets the slot, prefills the prompt (chunked) and builds the prompt MTP rows, samples
+    // the first new token with `first`. Returns prompt + that token.
+    std::vector<int32_t> start(const std::vector<int32_t>& prompt, Sampler& first);
+    // One adaptive step: appends 1..max_lookup_depth+1 tokens to seq and returns the count.
+    // Drafted steps go through SpecTarget::verify/commit; plain steps use decode_step + plain_sampler.
+    int step(std::vector<int32_t>& seq, Sampler& plain_sampler);
+    const MtpStats& stats() const { return stats_; }
+    const AutoStats& auto_stats() const { return ast_; }
+    uint64_t rollbacks() const { return t_.rollbacks(); }
+    double phase_us(int i) const { return i >= 0 && i < 3 ? phase_us_[i] : 0.0; }  // draft | verify | commit
+
+private:
+    NemoModel& m_;
+    int slot_;
+    SamplerParams sp_;
+    int max_lookup_depth_, max_ngram_, min_ngram_, cooldown_steps_;
+    SpecTarget t_;
+    Rng verify_rng_, draft_rng_;
+    MtpStats stats_;
+    AutoStats ast_;
+    std::vector<std::vector<float>> q_;       // lookup one-hot q rows
+    std::vector<int32_t> q_hot_;              // hot index per q_ row (-1: all zero)
+    std::vector<float> q_mtp_;                // MTP draft distribution [V]
+    std::vector<float> residual_;
+    int step_count_ = 0;
+    // lookup gate / length adaptation
+    bool lookup_active_ = true;
+    int lookup_cd_until_ = 0;
+    double lookup_acc_ema_ = 0.6;
+    int lookup_obs_ = 0;
+    int lookup_depth_ = 1;
+    bool prompt_repetitive_ = false;          // repeated 6-gram coverage >= threshold at start
+    std::vector<float> pend_h_;               // deferred MTP rows (h [pend_rows_*D])
+    std::vector<int32_t> pend_tok_;           // deferred MTP row tokens
+    int pend_rows_ = 0;
+    // MTP gate (depth 1)
+    bool mtp_active_ = true;
+    int mtp_cd_until_ = 0;
+    double mtp_acc_ema_ = 0.62;
+    double mtp_q_ema_ = 0.45;
+    int mtp_obs_ = 0;
+    double phase_us_[3] = {};
+    void disable_lookup();
+    void disable_mtp();
+    void flush_mtp_pending();
+    void queue_mtp_rows(const float* h, const int32_t* toks, int n);
+    void update_lookup_gate(const VerifyResult& r, int back_match);
+    void update_mtp_gate(const VerifyResult& r, float q_top);
+    int plain_step(std::vector<int32_t>& seq, Sampler& plain_sampler);
+};
+
 // Which hidden the MTP head feeds to its NEXT depth step (draft-hidden-state chaining).
 // CONFIRMED (REPORT-mtp.md; fork github.com/mistral/Mistral5-NemoChonk-Preview @16916ca8):
 //   PostNorm (default): h'_j = mtp_norm(x_j + ffn_j), the vector the shared lm head reads.
