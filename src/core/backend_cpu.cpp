@@ -1,6 +1,7 @@
 // CpuBackend: the reference ops of cpu_ops.hpp behind the Backend seam. Each method is
 // the exact per-token loop NemoModel ran before the seam existed (same calls, same
 // order), so the CPU path stays bitwise identical to the reference golden.
+#include <cstring>
 #include <algorithm>
 #include <stdexcept>
 
@@ -35,6 +36,12 @@ void Backend::layer_norm(int n, int D, const float* x, const float* w, const flo
 
 void Backend::ffn_act(size_t count, float clamp, float* h) {
     for (size_t i = 0; i < count; ++i) h[i] = ref::ffn_act(h[i], clamp);
+}
+
+void Backend::copy(void* dst, const void* src, size_t bytes) {
+    if (!bytes) return;
+    wait(submit());   // a wrapper that does not forward copy() may still sit on a deferred backend
+    std::memcpy(dst, src, bytes);
 }
 
 void Backend::add(size_t count, const float* a, const float* b, float* out) {

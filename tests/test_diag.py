@@ -72,7 +72,9 @@ KNOWN_EVENTS = {"log_open", "init", "phase", "forward", "layer", "kernel", "toke
 KERNELS = {"matmul_bf16", "matmul_f32", "matmul_fp8", "matmul_i8", "gdp_mixer", "dsa_kv_append", "dsa_indexer_k_append",
            "dsa_indexer_topk", "dsa_sparse_mqa", "experts",
            # glue ops (batching round: host code before, backend ops now)
-           "wide_read_norm", "wide_write", "rmsnorm", "layer_norm", "ffn_act", "add", "moe_combine"}
+           "wide_read_norm", "wide_write", "rmsnorm", "layer_norm", "ffn_act", "add", "moe_combine",
+           # spec-decode round: GPU-side GDP snapshot / restore (Backend::copy)
+           "copy"}
 
 
 def check_log_schema(evs, where):

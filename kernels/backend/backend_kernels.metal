@@ -295,3 +295,134 @@ kernel void dense_matmul_i8_t(device const char* W [[buffer(0)]], device const f
     if (row >= p.rows || t0 >= p.n) return;
     dense_row_tiled(LoadI8{W, scale, p.rows / p.s_rows, p.cols / p.s_cols, p.s_cols}, X, Y, p, row, t0, lane);
 }
+
+// ---- shuffle-wide small-tile projections (spec-decode round, REPORT-spec-decode.md) -------
+// dense_row / dense_row_tiled issue one 2 B (bf16) / 1 B (fp8) load per lane per column step:
+// 64 / 32 B per simdgroup load instruction, far below DRAM bandwidth, and the tiled kernel's
+// 8 predicated accumulators make a 2-token verify cost ~1.8x a decode step. These kernels do
+// EXACTLY the same arithmetic per output -- lane l accumulates columns l, l+32, l+64, ... in
+// that order with the same fma(w, x, acc) (w = the same dequantized float), then the same
+// simd_sum -- so every Y[t, r] is bitwise dense_matvec_*'s. Only the data movement differs:
+//   * the simdgroup reads a 128-column block of a row with ONE wide load per lane (lane j holds
+//     columns 4j..4j+3: uint2 = 4 bf16, uint = 4 fp8 codes) and simd_shuffle hands lane l its
+//     column 32k+l (k = 0..3) from lane 8k + l/4;
+//   * one simdgroup computes R rows x TB tokens, so each x element loaded is reused R times;
+//   * fp8 codes decode through half (exact: every e4m3 value is a half; x256 restores the
+//     bias) -- bitwise fp8_decode, NaN codes included.
+// Columns past the last whole 128-block continue the plain lane-strided loop (same order).
+// Out-of-range rows / tokens of a partial tile recompute a valid one and are not stored.
+// Requirements (host-checked): cols % 4 == 0; W base 8 B (bf16) / 4 B (fp8) aligned.
+// Grid (ceil(rows / (NSG * R)), ceil(n / TB)).
+inline float fp8_decode_h(uint b) {   // == fp8_decode(b), bit for bit
+    const float v = float(as_type<half>(ushort(((b & 0x80u) << 8) | ((b & 0x7Fu) << 7)))) * 256.0f;
+    return (b & 0x7Fu) == 0x7Fu ? as_type<float>(0x7FC00000u | ((b & 0x80u) << 24)) : v;
+}
+
+template <uint TB, uint R>
+inline void bf16_rows_sw(device const ushort* W, device const float* X, device float* Y, constant DenseParams& p,
+                         uint row0, uint t0, uint lane) {
+    const uint nt = min(TB, p.n - t0), nr = min(R, p.rows - row0), nb = p.cols / 128;
+    device const ushort* w16[R];
+    for (uint r = 0; r < R; ++r) w16[r] = W + ulong(row0 + min(r, nr - 1)) * p.cols;
+    device const float* x[TB];
+    for (uint t = 0; t < TB; ++t) x[t] = X + ulong(t0 + min(t, nt - 1)) * p.cols;
+    float acc[R][TB];
+    for (uint r = 0; r < R; ++r)
+        for (uint t = 0; t < TB; ++t) acc[r][t] = 0.0f;
+    const uint src = lane >> 2, odd = lane & 1u, hiw = (lane >> 1) & 1u;
+    for (uint b = 0; b < nb; ++b) {
+        uint2 v[R];
+        for (uint r = 0; r < R; ++r) v[r] = reinterpret_cast<device const uint2*>(w16[r])[b * 32 + lane];
+        for (uint k = 0; k < 4; ++k) {
+            const uint c = b * 128 + 32 * k + lane;
+            float xv[TB];
+            for (uint t = 0; t < TB; ++t) xv[t] = x[t][c];
+            for (uint r = 0; r < R; ++r) {
+                const uint2 s = simd_shuffle(v[r], ushort(src + 8 * k));
+                const uint word = hiw ? s.y : s.x;
+                const float wv = as_type<float>(odd ? (word & 0xFFFF0000u) : (word << 16));
+                for (uint t = 0; t < TB; ++t) acc[r][t] = fma(wv, xv[t], acc[r][t]);
+            }
+        }
+    }
+    for (uint c = nb * 128 + lane; c < p.cols; c += 32)
+        for (uint r = 0; r < R; ++r) {
+            const float wv = as_type<float>(uint(w16[r][c]) << 16);
+            for (uint t = 0; t < TB; ++t) acc[r][t] = fma(wv, x[t][c], acc[r][t]);
+        }
+    for (uint r = 0; r < R; ++r)
+        for (uint t = 0; t < TB; ++t) {
+            const float s = simd_sum(acc[r][t]);
+            if (lane == 0 && r < nr && t < nt) Y[ulong(t0 + t) * p.rows + row0 + r] = s;
+        }
+}
+
+template <uint TB, uint R>
+inline void fp8_rows_sw(device const uchar* W, device const float* S, device const float* X, device float* Y,
+                        constant DenseParams& p, uint row0, uint t0, uint lane) {
+    const uint nt = min(TB, p.n - t0), nr = min(R, p.rows - row0), nb = p.cols / 128;
+    const uint bm = p.rows / p.s_rows, bn = p.cols / p.s_cols;
+    device const uchar* w8[R];
+    device const float* srow[R];
+    for (uint r = 0; r < R; ++r) {
+        const uint row = row0 + min(r, nr - 1);
+        w8[r] = W + ulong(row) * p.cols;
+        srow[r] = S + ulong(row / bm) * p.s_cols;
+    }
+    device const float* x[TB];
+    for (uint t = 0; t < TB; ++t) x[t] = X + ulong(t0 + min(t, nt - 1)) * p.cols;
+    float acc[R][TB];
+    for (uint r = 0; r < R; ++r)
+        for (uint t = 0; t < TB; ++t) acc[r][t] = 0.0f;
+    const uint src = lane >> 2, sh = (lane & 3u) * 8u;
+    for (uint b = 0; b < nb; ++b) {
+        uint v[R];
+        for (uint r = 0; r < R; ++r) v[r] = reinterpret_cast<device const uint*>(w8[r])[b * 32 + lane];
+        for (uint k = 0; k < 4; ++k) {
+            const uint c = b * 128 + 32 * k + lane;
+            float xv[TB];
+            for (uint t = 0; t < TB; ++t) xv[t] = x[t][c];
+            for (uint r = 0; r < R; ++r) {
+                const uint s = simd_shuffle(v[r], ushort(src + 8 * k));
+                const float wv = fp8_decode_h((s >> sh) & 0xFFu) * srow[r][c / bn];
+                for (uint t = 0; t < TB; ++t) acc[r][t] = fma(wv, xv[t], acc[r][t]);
+            }
+        }
+    }
+    for (uint c = nb * 128 + lane; c < p.cols; c += 32)
+        for (uint r = 0; r < R; ++r) {
+            const float wv = fp8_decode_h(w8[r][c]) * srow[r][c / bn];
+            for (uint t = 0; t < TB; ++t) acc[r][t] = fma(wv, x[t][c], acc[r][t]);
+        }
+    for (uint r = 0; r < R; ++r)
+        for (uint t = 0; t < TB; ++t) {
+            const float s = simd_sum(acc[r][t]);
+            if (lane == 0 && r < nr && t < nt) Y[ulong(t0 + t) * p.rows + row0 + r] = s;
+        }
+}
+
+#define SW_KERNELS(TB, R)                                                                                           \
+    kernel void dense_matmul_bf16_sw##TB##r##R(device const ushort* W [[buffer(0)]],                                \
+                                               device const float* unused_scale [[buffer(1)]],                      \
+                                               device const float* X [[buffer(2)]], device float* Y [[buffer(3)]],  \
+                                               DENSE_ARGS) {                                                        \
+        const uint row0 = (tg.x * nsg + sg) * R, t0 = tg.y * TB;                                                    \
+        if (row0 >= p.rows || t0 >= p.n) return;                                                                    \
+        bf16_rows_sw<TB, R>(W, X, Y, p, row0, t0, lane);                                                            \
+    }                                                                                                               \
+    kernel void dense_matmul_fp8_sw##TB##r##R(device const uchar* W [[buffer(0)]],                                  \
+                                              device const float* scale [[buffer(1)]],                              \
+                                              device const float* X [[buffer(2)]], device float* Y [[buffer(3)]],   \
+                                              DENSE_ARGS) {                                                         \
+        const uint row0 = (tg.x * nsg + sg) * R, t0 = tg.y * TB;                                                    \
+        if (row0 >= p.rows || t0 >= p.n) return;                                                                    \
+        fp8_rows_sw<TB, R>(W, scale, X, Y, p, row0, t0, lane);                                                      \
+    }
+SW_KERNELS(1, 1)
+SW_KERNELS(1, 2)
+SW_KERNELS(2, 1)
+SW_KERNELS(2, 2)
+SW_KERNELS(2, 4)
+SW_KERNELS(4, 1)
+SW_KERNELS(4, 2)
+SW_KERNELS(4, 4)

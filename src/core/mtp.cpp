@@ -7,7 +7,7 @@ namespace nemo {
 
 VerifyResult speculative_verify(const DraftProposal& d, const float* const* p, int V, Rng& rng,
                                 std::vector<float>& residual) {
-    if (d.n < 0 || d.n > kMtpDepth || V <= 0 || !p) throw std::invalid_argument("speculative_verify: bad args");
+    if (d.n < 0 || d.n > kMaxDraft || V <= 0 || !p) throw std::invalid_argument("speculative_verify: bad args");
     VerifyResult r;
     r.n_drafted = d.n;
     for (int i = 0; i < d.n; ++i) {
@@ -47,6 +47,7 @@ void MtpStats::add(const VerifyResult& r) {
     emitted += uint64_t(r.n_tokens);
     if (r.n_drafted > 0 && r.n_accepted == r.n_drafted) ++all_accept_steps;
     if (r.n_drafted > 0 && r.n_accepted == 0) ++zero_accept_steps;
+    if (r.n_drafted == 0) ++empty_steps;
     // Depth i is examined iff all earlier drafts were accepted.
     const int examined = std::min(r.n_drafted, r.n_accepted + 1);
     for (int i = 0; i < examined; ++i) ++drafted_at[i];
@@ -54,14 +55,31 @@ void MtpStats::add(const VerifyResult& r) {
     ++accept_len_hist[r.n_accepted];
 }
 
+int lookup_draft(const std::vector<int32_t>& seq, int max_n, int max_ngram, int min_ngram, int32_t* out) {
+    const int L = int(seq.size());
+    max_n = std::min(max_n, kMaxDraft);
+    if (max_n <= 0 || min_ngram < 1 || max_ngram < min_ngram) return 0;
+    for (int g = std::min(max_ngram, L - 1); g >= min_ngram; --g) {
+        const int32_t* suf = seq.data() + (L - g);
+        // most recent earlier occurrence: its end e (exclusive) < L, so >= 1 token follows it
+        for (int e = L - 1; e >= g; --e) {
+            if (!std::equal(suf, suf + g, seq.data() + (e - g))) continue;
+            const int n = std::min(max_n, L - e);
+            std::copy(seq.data() + e, seq.data() + e + n, out);
+            return n;
+        }
+    }
+    return 0;
+}
+
 MtpDecoder::MtpDecoder(SpecSession& session, int vocab, uint64_t seed, int depth)
     : s_(session), V_(vocab), depth_(depth), rng_(seed) {
-    if (vocab <= 0 || depth < 0 || depth > kMtpDepth) throw std::invalid_argument("MtpDecoder: bad config");
+    if (vocab <= 0 || depth < 0 || depth > kMaxDraft) throw std::invalid_argument("MtpDecoder: bad config");
 }
 
 MtpDecoder::MtpDecoder(DraftProvider& draft, TargetVerifier& target, int vocab, uint64_t seed, int depth)
     : owned_(std::make_unique<ComposedSession>(draft, target)), s_(*owned_), V_(vocab), depth_(depth), rng_(seed) {
-    if (vocab <= 0 || depth < 0 || depth > kMtpDepth) throw std::invalid_argument("MtpDecoder: bad config");
+    if (vocab <= 0 || depth < 0 || depth > kMaxDraft) throw std::invalid_argument("MtpDecoder: bad config");
 }
 
 int MtpDecoder::step(std::vector<int32_t>& seq) {
@@ -69,7 +87,7 @@ int MtpDecoder::step(std::vector<int32_t>& seq) {
     DraftProposal d;
     s_.propose(seq, depth_, d);
     if (d.n < 0 || d.n > depth_) throw std::logic_error("MtpDecoder: provider returned too many drafts");
-    const float* p[kMtpDepth + 1] = {};
+    const float* p[kMaxDraft + 1] = {};
     s_.verify(seq, d, p);
     last_ = speculative_verify(d, p, V_, rng_, residual_);
     seq.insert(seq.end(), last_.tokens, last_.tokens + last_.n_tokens);

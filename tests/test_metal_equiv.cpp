@@ -631,11 +631,119 @@ static void test_deferred() {
 // 1c. prefill batching (lever 5): token-tiled dense projections, grouped experts, arena
 //     waves -- all bitwise the per-token / per-call paths
 // =====================================================================================
+// =====================================================================================
+// spec-decode round: shuffle-wide small-n dense kernels + the GPU copy op
+// =====================================================================================
+// dense_matmul_{bf16,fp8}_sw* must be BITWISE the per-token kernel for every n they serve
+// (1..8), including the column tail past the last 128-block, a partial last row pair (fp8
+// computes 2 rows per simdgroup), every fp8 scale layout and all 256 e4m3 codes (the
+// half-based decode, NaN codes included). Backend::copy is ordered with the queued ops.
+static void test_sw_dense() {
+    BackendOptions all = metal_opts(), off = metal_opts();
+    all.sw_dense_min = 1;
+    off.sw_dense_min = 0;
+    off.tile_dense = false;
+    auto ma = make_backend(BackendKind::Metal, all), mo = make_backend(BackendKind::Metal, off);
+    auto cpu = make_cpu_backend();
+    CHECK(ma->sw_dense_min() == 1 && mo->sw_dense_min() == 0);
+    Gauss G(91);
+    int cases = 0, bitwise = 0;
+    Err e;
+    for (const int C : {128, 160, 260, 3072 / 4}) {
+        for (const int R : {137, 64}) {
+            std::vector<uint8_t> w16(size_t(R) * C * 2), codes(size_t(R) * C);
+            std::vector<float> sc(size_t(R) * (C / 4)), srow(static_cast<size_t>(R)), sten{0.0078125f};
+            for (size_t i = 0; i < size_t(R) * C; ++i) {
+                const uint16_t h = ref::f32_to_bf16(G() * 0.1f);
+                std::memcpy(&w16[2 * i], &h, 2);
+            }
+            float blk[4];
+            for (int r = 0; r < R; ++r) {
+                srow[size_t(r)] = std::ldexp(1.f, -8 + r % 5);
+                for (int b = 0; b < C / 4; ++b) {
+                    for (float& x : blk) x = G() * 0.1f;
+                    sc[size_t(r * (C / 4) + b)] = ref::quantize_group(blk, 4, codes.data() + r * C + b * 4);
+                }
+            }
+            const std::vector<ref::DenseW> Ws = {
+                {w16.data(), ref::WDType::BF16, R, C, nullptr, 1, 1},
+                {codes.data(), ref::WDType::F8E4M3, R, C, sc.data(), R, C / 4},
+                {codes.data(), ref::WDType::F8E4M3, R, C, srow.data(), R, 1},
+                {codes.data(), ref::WDType::F8E4M3, R, C, sten.data(), 1, 1},
+            };
+            for (int n = 1; n <= 9; ++n) {
+                const std::vector<float> X = G.vec(size_t(n) * C);
+                for (const ref::DenseW& W : Ws) {
+                    std::vector<float> ya(size_t(n) * R, 9.f), yo(ya.size(), 7.f), yc(ya.size());
+                    ma->matmul(W, X.data(), n, ya.data());
+                    mo->matmul(W, X.data(), n, yo.data());
+                    cpu->matmul(W, X.data(), n, yc.data());
+                    ++cases;
+                    bitwise += same_bits(ya.data(), yo.data(), ya.size() * 4);
+                    e.merge(cmp(ya.data(), yc.data(), yc.size()));
+                }
+            }
+        }
+    }
+    CHECK(bitwise == cases && e.max_rel < kTolOp);
+    // every e4m3 code (incl. -0, subnormals, the max and both NaN codes) through both the
+    // shuffle path (column 0 of a 128-block) and the tail path (C = 4: no whole block)
+    int codes_ok = 0;
+    for (const int C : {128, 4}) {
+        const int R = 256;
+        std::vector<uint8_t> w(size_t(R) * C, 0);
+        for (int r = 0; r < R; ++r) w[size_t(r) * C] = uint8_t(r);
+        const std::vector<float> one{1.f};
+        const ref::DenseW W{w.data(), ref::WDType::F8E4M3, R, C, one.data(), 1, 1};
+        for (const int n : {1, 3}) {
+            std::vector<float> X(size_t(n) * C, 0.f);
+            for (int t = 0; t < n; ++t) X[size_t(t) * C] = float(t + 1);
+            std::vector<float> ya(size_t(n) * R), yo(ya.size());
+            ma->matmul(W, X.data(), n, ya.data());
+            mo->matmul(W, X.data(), n, yo.data());
+            codes_ok += same_bits(ya.data(), yo.data(), ya.size() * 4);
+        }
+    }
+    CHECK(codes_ok == 4);
+    // Backend::copy: deferred, ordered after a queued op that writes the source, before one that
+    // reads the destination; plus the unaligned host fallback.
+    {
+        std::vector<float> a(4096), b(4096, 0.f), c(4096, 0.f);
+        PageArena pa(1 << 20);
+        float* ra = pa.make<float>(4096);
+        float* rb = pa.make<float>(4096);
+        float* rc = pa.make<float>(4096);
+        pa.on_chunk([&](void* base, size_t len) { ma->register_region(base, len); });
+        const std::vector<float> x = G.vec(4096), y = G.vec(4096);
+        std::copy(x.begin(), x.end(), ra);
+        std::fill(rb, rb + 4096, 0.f);
+        ma->set_deferred(true);
+        ma->add(4096, ra, ra, ra);            // ra = 2x   (queued)
+        ma->copy(rb, ra, 4096 * 4);           // rb = ra   (queued, after the add)
+        std::copy(y.begin(), y.end(), rc);
+        ma->add(4096, rb, rc, rc);            // rc = rb + y
+        ma->wait(ma->submit());
+        ma->set_deferred(false);
+        bool ok = true;
+        for (size_t i = 0; i < 4096; ++i) ok &= rb[i] == x[i] + x[i] && rc[i] == (x[i] + x[i]) + y[i];
+        std::vector<uint8_t> src(1000), dst(1000, 0);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 7);
+        ma->copy(dst.data() + 1, src.data() + 3, 997);   // unaligned, unregistered: host fallback
+        ok &= std::memcmp(dst.data() + 1, src.data() + 3, 997) == 0 && dst[0] == 0;
+        CHECK(ok);
+        std::printf("    Backend::copy: deferred + ordered between dependent ops, unaligned fallback: %s\n", ok ? "ok" : "WRONG");
+    }
+    std::printf("    shuffle-wide dense (sw) vs per-token kernel: %d/%d cases bitwise (bf16 + fp8 x3 scale layouts, "
+                "C in {128,160,260,768} (tails), R in {137,64}, n = 1..9); vs cpu %.1e; all 256 fp8 codes "
+                "(block + tail path, n 1/3) bitwise: %d/4\n", bitwise, cases, e.max_rel, codes_ok);
+}
+
 static void test_prefill_batching() {
     auto cpu = make_cpu_backend();
     BackendOptions off = metal_opts();
     off.tile_dense = false;
     off.group_experts = false;
+    off.sw_dense_min = 0;          // the per-token kernel for every n (sw kernels: test_sw_dense)
     auto mt = make_backend(BackendKind::Metal, metal_opts()), mp = make_backend(BackendKind::Metal, off);
     Gauss G(77);
     // ---- (a) token-tiled dense matmul == per-token kernel, bitwise, every dtype / tile edge --
@@ -689,10 +797,15 @@ static void test_prefill_batching() {
         es.hidden = H; es.latent = L; es.clamp = 16.f;
         es.w1 = 0; es.w1s = uint64_t(H * L / 2); es.w2 = 2048; es.w2s = es.w2 + uint64_t(L * H / 2);
         const size_t span = 4096;
-        const std::vector<int> group = {1, 3, 8, 9, 17, 2};
+        // {1,2,2,1}: tile 2; {1,3,4,2}: tile 4 (verify-sized unions); the last crosses the 8-tile.
+        const int kMaxE = 6, kMaxNC = 40;
+        Pages arena(span * kMaxE), xs(size_t(kMaxNC) * L * 4), ys(size_t(kMaxNC) * L * 4 * 2);
+        for (Backend* b : {mt.get(), mp.get()})
+            for (Pages* pp : {&arena, &xs, &ys}) b->register_region(pp->p, pp->n);
+        for (const std::vector<int>& group : std::vector<std::vector<int>>{{1, 2, 2, 1}, {1, 3, 4, 2}, {1, 3, 8, 9, 17, 2}}) {
         int NC = 0;
         for (int g : group) NC += g;
-        Pages arena(span * group.size()), xs(size_t(NC) * L * 4), ys(size_t(NC) * L * 4 * 2);
+        CHECK(NC <= kMaxNC && int(group.size()) <= kMaxE);
         Rng r(11);
         for (size_t i = 0; i < arena.n; ++i) arena.p[i] = uint8_t(r.next());
         for (size_t e = 0; e < group.size(); ++e) {
@@ -702,8 +815,6 @@ static void test_prefill_batching() {
         }
         const std::vector<float> x = G.vec(size_t(NC) * L);
         std::memcpy(xs.p, x.data(), x.size() * 4);
-        for (Backend* b : {mt.get(), mp.get()})
-            for (Pages* pp : {&arena, &xs, &ys}) b->register_region(pp->p, pp->n);
         float* y1 = reinterpret_cast<float*>(ys.p);
         float* y2 = y1 + size_t(NC) * L;
         std::vector<ExpertCall> c1, c2, cc;
@@ -725,8 +836,12 @@ static void test_prefill_batching() {
         const bool bit = same_bits(y1, y2, size_t(NC) * L * 4);
         const Err e = cmp(y1, yc.data(), yc.size());
         CHECK(bit && e.max_rel < kTolOp && d1.dispatches - d0.dispatches == 3);
-        std::printf("    grouped experts: %d calls in %zu experts (groups 1..17, tile 8) -> 3 dispatches; == batched per-call "
-                    "kernel bitwise %s; vs cpu %.1e\n", NC, group.size(), bit ? "yes" : "NO", e.max_rel);
+        int mg = 0;
+        for (int g : group) mg = std::max(mg, g);
+        std::printf("    grouped experts: %d calls in %zu experts (max group %d, tile %d) -> 3 dispatches; == batched per-call "
+                    "kernel bitwise %s; vs cpu %.1e\n", NC, group.size(), mg, mg <= 2 ? 2 : mg <= 4 ? 4 : 8, bit ? "yes" : "NO",
+                    e.max_rel);
+        }
     }
     // ---- (c) model: arena waves (tiny arena, async IO) == big arena == waves off == kernels off --
     {
@@ -762,6 +877,7 @@ static void test_prefill_batching() {
         plain.expert_waves = false;
         plain.backend_opts.tile_dense = false;
         plain.backend_opts.group_experts = false;
+        plain.backend_opts.sw_dense_min = 0;
         std::unique_ptr<NemoModel> hb, ht, hn, hp, hc;
         NemoModel* mtiny = nullptr;
         const auto tc = trace(cfg_of(BackendKind::Cpu, 64), nullptr, hc);
@@ -2026,6 +2142,7 @@ int main(int argc, char** argv) {
         {"glue ops (norms, wide read/write, act, add, combine): Metal vs CPU", test_glue_ops},
         {"deferred execution: tickets, staging, register_const, batched experts", test_deferred},
         {"prefill batching: tiled dense, grouped experts, arena waves, residency", test_prefill_batching},
+        {"spec decode: shuffle-wide small-n dense kernels, GPU copy", test_sw_dense},
         {"lockstep (raw top-8 model): every forward op, both backends", [] { test_lockstep("model_sel"); }},
         {"lockstep (FP8 DSA projections, GDP lower bound)", [] { test_lockstep("model_f8"); test_lockstep("model_lb"); }},
         {"end to end: metal vs cpu logits, prefill chunk {1,64} + decode", test_end_to_end},

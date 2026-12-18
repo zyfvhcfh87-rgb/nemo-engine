@@ -990,6 +990,19 @@ struct ProfScope {
     }
 };
 
+// MTP head ops (draft rows, n = 1): shuffle-wide dense kernels even at n = 1 when the backend
+// has them enabled at all (BackendOptions::sw_dense_min > 0). They are bitwise the per-token
+// kernel, so this changes no output -- only the draft's cost (MTP is off by default; plain
+// decode keeps the configured kernel choice).
+struct SwDenseScope {
+    Backend& b;
+    int old;
+    explicit SwDenseScope(Backend& be) : b(be), old(be.sw_dense_min()) { if (old > 1) b.set_sw_dense_min(1); }
+    ~SwDenseScope() { b.set_sw_dense_min(old); }
+    SwDenseScope(const SwDenseScope&) = delete;
+    SwDenseScope& operator=(const SwDenseScope&) = delete;
+};
+
 // Backend ops issued in this scope belong to (layer id, kind) without a layer call.
 struct Attrib {
     ForwardObserver* o;
@@ -1489,14 +1502,18 @@ void NemoModel::truncate(int slot, int64_t len) {
     pos_[size_t(slot)] = len;
 }
 
-// Host copies of GPU-written state: wait for every queued op first.
+// Whole-slot GDP copies, queued on the backend in op order (Metal: one 16 B-vector copy kernel,
+// ~0.2 ms for the real 63 MB slot instead of a host memcpy behind a full sync), then synced so
+// the state is host-visible on return, as before.
 void NemoModel::snapshot_gdp(int slot) {
+    Attrib at(cfg_.observer, -1, LayerKind::Gdp);   // the copy kernel's events: GDP state
+    if (gdp_) be_->copy(gdp_->base() + gdp_->offset(slot + cfg_.n_slots, 0), gdp_->base() + gdp_->offset(slot, 0), gdp_->slot_stride());
     sync_all();
-    if (gdp_) gdp_->copy(slot, slot + cfg_.n_slots);
 }
 void NemoModel::restore_gdp(int slot) {
+    Attrib at(cfg_.observer, -1, LayerKind::Gdp);
+    if (gdp_) be_->copy(gdp_->base() + gdp_->offset(slot, 0), gdp_->base() + gdp_->offset(slot + cfg_.n_slots, 0), gdp_->slot_stride());
     sync_all();
-    if (gdp_) gdp_->copy(slot + cfg_.n_slots, slot);
 }
 void NemoModel::forward_verify(const int32_t* tokens, int n, int slot, std::vector<float>* logits_all,
                                std::vector<float>* hidden_all) {
@@ -1561,6 +1578,7 @@ void NemoModel::mtp_forward(int slot, const float* h, const int32_t* tokens, int
     if (n <= 0) throw std::invalid_argument("model: empty MTP forward");
     if (mtp_kv_->length(0, slot) + n > cfg_.capacity) throw std::length_error("model: MTP capacity exceeded");
     ProfScope ps(cfg_.profile ? &prof_ : nullptr, OpProfile::MtpHead, n, cfg_.observer, -1, -1, LayerKind::Mtp);
+    SwDenseScope sw(*be_);
     try {
         const MtpW& M = *mtp_;
         const int D = p_.dim;
@@ -1685,8 +1703,80 @@ void NemoModel::mtp_append(int slot, const float* h, const int32_t* tokens, int 
 // =====================================================================================
 // MtpSession
 // =====================================================================================
+// =====================================================================================
+// SpecTarget / LookupSession (spec-decode round)
+// =====================================================================================
+void SpecTarget::verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) {
+    const int V = m_.vocab();
+    L_ = int64_t(seq.size());
+    if (m_.pos(slot_) != L_ - 1) throw std::logic_error("SpecTarget: cache invariant broken (pos != L-1)");
+    in_.assign(size_t(d.n) + 1, 0);
+    in_[0] = seq.back();
+    for (int i = 0; i < d.n; ++i) in_[size_t(i) + 1] = d.tokens[i];
+    if (d.n == 0) {
+        // No draft: a plain decode step (same forward as decode_step), nothing to roll back.
+        m_.forward(in_.data(), 1, slot_, nullptr, &hidden_);
+        lg_.assign(m_.last_logits().begin(), m_.last_logits().end());
+    } else {
+        m_.snapshot_gdp(slot_);
+        m_.forward_verify(in_.data(), int(in_.size()), slot_, &lg_, &hidden_);
+    }
+    if (p_.size() < in_.size()) p_.resize(in_.size());
+    for (size_t i = 0; i < in_.size(); ++i) {
+        p_[i].resize(size_t(V));
+        sampler_probs(lg_.data() + i * size_t(V), V, sp_, p_[i].data(), &scratch_);
+        p_out[i] = p_[i].data();
+    }
+    n_drafted_ = d.n;
+}
+
+void SpecTarget::commit(const VerifyResult& r) {
+    const int k = r.n_accepted;
+    if (k < n_drafted_) {
+        // GDP cannot be truncated: restore the pre-verify snapshot and re-advance the GDP
+        // recurrences over the k+1 valid inputs seq[L-1], d_1..d_k from the projections the
+        // verify forward captured (kvsam rollback contract; no model re-forward).
+        m_.rollback_verify(slot_, k + 1);
+        ++rollbacks_;
+    } else {
+        m_.truncate(slot_, L_ + k);                       // rows L-1 .. L-1+k are valid (no-op: all accepted)
+    }
+}
+
+LookupSession::LookupSession(NemoModel& m, int slot, SamplerParams sp, int max_ngram, int min_ngram)
+    : m_(m), slot_(slot), max_ngram_(max_ngram), min_ngram_(min_ngram), t_(m, slot, sp) {
+    if (min_ngram < 1 || max_ngram < min_ngram) throw std::invalid_argument("LookupSession: bad n-gram range");
+    for (int32_t& h : q_hot_) h = -1;
+}
+
+std::vector<int32_t> LookupSession::start(const std::vector<int32_t>& prompt, Sampler& first) {
+    if (prompt.empty()) throw std::invalid_argument("LookupSession: empty prompt");
+    m_.reset(slot_);
+    const std::vector<float>& lg = m_.prefill(prompt, slot_);
+    std::vector<int32_t> seq = prompt;
+    seq.push_back(first.sample(lg.data(), m_.vocab()));
+    return seq;
+}
+
+void LookupSession::propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) {
+    const int V = m_.vocab();
+    out.n = lookup_draft(seq, std::min(max_n, kMaxDraft), max_ngram_, min_ngram_, out.tokens);
+    if (q_.size() < size_t(out.n)) q_.resize(size_t(out.n));
+    for (int i = 0; i < out.n; ++i) {
+        std::vector<float>& q = q_[size_t(i)];
+        if (q.size() != size_t(V)) {
+            q.assign(size_t(V), 0.f);
+            q_hot_[i] = -1;
+        }
+        if (q_hot_[i] >= 0) q[size_t(q_hot_[i])] = 0.f;
+        q[size_t(out.tokens[i])] = 1.f;
+        q_hot_[i] = out.tokens[i];
+        out.q[i] = q.data();
+    }
+}
+
 MtpSession::MtpSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed, MtpChain chain)
-    : m_(m), slot_(slot), sp_(sp), rng_(draft_seed), chain_(chain) {
+    : m_(m), slot_(slot), sp_(sp), rng_(draft_seed), chain_(chain), t_(m, slot, sp) {
     if (!m.has_mtp()) throw std::logic_error("MtpSession: model has no MTP head");
     if (m.params().mtp_depth < 1) throw std::logic_error("MtpSession: mtp depth must be >= 1");
 }
@@ -1779,41 +1869,16 @@ void MtpSession::commit_draft(const std::vector<int32_t>& seq_after, const Verif
     // Keep only the MTP row of position L-1 (true inputs); re-derive the k newly
     // committed positions L..L+k-1 from TRUE trunk hiddens h_{L-1}..h_{L+k-2}.
     // Cache-only (mtp_append): the logits/h_out of these rows were never read.
-    m_.mtp_truncate(slot_, L_ - 1);
-    m_.mtp_append(slot_, verify_hidden_.data(), seq_after.data() + L_, r.n_accepted);
+    const int64_t L = t_.L();
+    m_.mtp_truncate(slot_, L - 1);
+    m_.mtp_append(slot_, t_.hidden().data(), seq_after.data() + L, r.n_accepted);
 }
 
 void MtpSession::verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) {
-    const int V = m_.vocab();
-    L_ = int64_t(seq.size());
-    std::vector<int32_t> in(size_t(d.n) + 1);
-    in[0] = seq.back();
-    for (int i = 0; i < d.n; ++i) in[size_t(i) + 1] = d.tokens[i];
-    m_.snapshot_gdp(slot_);
-    std::vector<float> lg;
-    m_.forward_verify(in.data(), int(in.size()), slot_, &lg, &verify_hidden_);
-    p_.assign(in.size(), std::vector<float>(size_t(V)));
-    for (size_t i = 0; i < in.size(); ++i) {
-        sampler_probs(lg.data() + i * size_t(V), V, sp_, p_[i].data());
-        p_out[i] = p_[i].data();
-    }
-    n_drafted_ = d.n;
-    drafts_.assign(in.begin(), in.end());
+    t_.verify(seq, d, p_out);
 }
 
-void MtpSession::commit_target(const std::vector<int32_t>& /*seq_after*/, const VerifyResult& r) {
-    const int k = r.n_accepted;
-    const int64_t keep = L_ + k;                          // rows L-1 .. L-1+k are valid
-    if (k < n_drafted_) {
-        // GDP cannot be truncated: restore the pre-verify snapshot and re-advance the GDP
-        // recurrences over the k+1 valid inputs seq[L-1], d_1..d_k from the projections the
-        // verify forward captured (kvsam rollback contract; no model re-forward).
-        m_.rollback_verify(slot_, k + 1);
-        ++reforwards_;
-    } else {
-        m_.truncate(slot_, keep);                         // no-op when all accepted
-    }
-}
+void MtpSession::commit_target(const std::vector<int32_t>& /*seq_after*/, const VerifyResult& r) { t_.commit(r); }
 
 void MtpSession::commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) {
     commit_target(seq_after, r);

@@ -832,6 +832,107 @@ static void test_mtp() {
     }
 }
 
+// ---- spec-decode round: prompt-lookup drafting + the shared verify target ------------------
+//   (a) lookup_draft: longest suffix n-gram first, most recent occurrence, max_n / end-of-seq
+//       caps, min_ngram, self-overlapping repeats;
+//   (b) greedy LookupSession (depth 8 > kMtpDepth) == the reference golden on a repetitive
+//       prompt, with drafts made and rejected (GDP-replay rollbacks); caches == fresh prefill;
+//   (c) sampled LookupSession: deterministic per seed, caches == fresh prefill;
+//   (d) oracle drafts up to depth 8 through the shared SpecTarget (MtpSession's target half):
+//       all-accept and partial accepts at every k reproduce the golden, caches == fresh prefill.
+static void test_lookup() {
+    {
+        int32_t o[kMaxDraft] = {};
+        const std::vector<int32_t> s1 = {5, 1, 2, 3, 4, 9, 1, 2, 3};
+        CHECK(lookup_draft(s1, 4, 3, 2, o) == 4 && o[0] == 4 && o[1] == 9 && o[2] == 1 && o[3] == 2);
+        CHECK(lookup_draft(s1, 2, 3, 2, o) == 2 && o[0] == 4 && o[1] == 9);
+        const std::vector<int32_t> s2 = {1, 2, 7, 1, 2, 8, 1, 2};       // most recent [1 2] -> 8 1 2 (end-of-seq cap)
+        CHECK(lookup_draft(s2, 5, 3, 2, o) == 3 && o[0] == 8 && o[1] == 1 && o[2] == 2);
+        CHECK(lookup_draft({1, 2, 3, 4}, 4, 3, 1, o) == 0);
+        const std::vector<int32_t> s4 = {7, 3, 9, 3};
+        CHECK(lookup_draft(s4, 4, 3, 1, o) == 2 && o[0] == 9 && o[1] == 3);
+        CHECK(lookup_draft(s4, 4, 3, 2, o) == 0);                       // min_ngram 2: a single token is not enough
+        const std::vector<int32_t> s5 = {1, 2, 3, 9, 5, 2, 3, 8, 1, 2, 3};
+        CHECK(lookup_draft(s5, 1, 3, 2, o) == 1 && o[0] == 9);          // the 3-gram wins over the newer 2-gram
+        CHECK(lookup_draft(s5, 1, 2, 2, o) == 1 && o[0] == 8);
+        CHECK(lookup_draft({4, 4, 4, 4}, 8, 3, 2, o) == 1 && o[0] == 4);  // overlapping repeat
+        CHECK(lookup_draft(s1, 0, 3, 2, o) == 0 && lookup_draft(s1, 99, 3, 2, o) == 5);   // [1 2 3] at 1..4 -> 4 9 1 2 3
+    }
+    WeightStore ws(model_dir());
+    const ModelParams p = ModelParams::load(model_dir() + "/params.json");
+    const int V = p.vocab_size;
+    const LayerSchedule s = schedule_from_manifest(ManifestCensus::from_names(tensor_names(ws), 72));
+    const RefModel r{ws, p, s};
+    // A random synthetic model rarely repeats its context on its own. So the prompt embeds the
+    // model's own greedy continuation: P + G(P) + P, where G(P) is the golden of P. Continuing
+    // it, lookup proposes G(P) again; the model may or may not follow it (accepts + rejects).
+    const int N = 24;
+    const std::vector<int32_t> base = make_prompt(9, 57, V);
+    const Golden g0 = golden_greedy(r, base, 12);
+    std::vector<int32_t> prompt = g0.seq;
+    prompt.insert(prompt.end(), base.begin(), base.end());
+    const Golden g = golden_greedy(r, prompt, N);
+    NemoModel m(ws, model_dir(), p, small_cfg());
+    auto fresh_equal = [&](const std::vector<int32_t>& seq) {
+        const int64_t L = m.pos(0);
+        if (L != int64_t(seq.size()) - 1) return false;
+        m.reset(1);
+        m.prefill(std::vector<int32_t>(seq.begin(), seq.begin() + L), 1);
+        return m.pos(1) == L && caches_equal(m, 0, 1, L);
+    };
+    {
+        const SamplerParams greedy{0.f, 1.f, 0.f};
+        LookupSession sess(m, 0, greedy, 3, 1);
+        Sampler first(greedy, 1);
+        std::vector<int32_t> seq = sess.start(prompt, first);
+        MtpDecoder dec(sess, V, 5, kMaxDraft);
+        while (seq.size() < g.seq.size()) dec.step(seq);
+        const bool caches = fresh_equal(seq);
+        seq.resize(g.seq.size());
+        const MtpStats& st = dec.stats();
+        CHECK(seq == g.seq && caches);
+        CHECK(st.drafted > 0 && sess.reforwards() > 0);
+        std::printf("    greedy lookup (depth %d, n-gram 3..1): transcript %s golden; %llu steps, drafted %llu, accepted %llu, "
+                    "%llu empty steps, %llu rollbacks; caches == fresh prefill: %s\n",
+                    kMaxDraft, seq == g.seq ? "==" : "!=", (unsigned long long)st.steps, (unsigned long long)st.drafted,
+                    (unsigned long long)st.accepted, (unsigned long long)st.empty_steps, (unsigned long long)sess.reforwards(),
+                    caches ? "yes" : "NO");
+    }
+    {
+        auto run = [&](uint64_t seed) {
+            const SamplerParams sp;
+            LookupSession sess(m, 0, sp, 3, 1);
+            Sampler first(sp, 3);
+            std::vector<int32_t> seq = sess.start(prompt, first);
+            MtpDecoder dec(sess, V, seed, 4);
+            while (seq.size() < prompt.size() + 20) dec.step(seq);
+            CHECK(fresh_equal(seq));
+            return seq;
+        };
+        const std::vector<int32_t> a = run(42), b = run(42), c = run(43);
+        CHECK(a == b && a != c);
+        std::printf("    sampled lookup: seed 42 twice -> identical %zu tokens, seed 43 differs; caches == fresh prefill\n", a.size());
+    }
+    {
+        const SamplerParams greedy{0.f, 1.f, 0.f};
+        MtpSession sess(m, 0, greedy, 7);
+        Sampler first(greedy, 1);
+        std::vector<int32_t> seq = sess.start(prompt, first);
+        OracleDraft od(g.seq, V);
+        MtpDecoder dec(od, static_cast<TargetVerifier&>(sess), V, 5, kMaxDraft);
+        while (seq.size() + 1 < g.seq.size()) dec.step(seq);
+        const size_t ov = std::min(seq.size(), g.seq.size());
+        CHECK(ov + 1 >= g.seq.size() && std::equal(seq.begin(), seq.begin() + long(ov), g.seq.begin()));
+        const MtpStats& st = dec.stats();
+        CHECK(st.all_accept_steps > 0 && st.accept_len_hist[1] > 0 && sess.reforwards() > 0);
+        CHECK(fresh_equal(seq));
+        std::printf("    oracle drafts depth %d through SpecTarget: %llu steps, all-accept %llu, k=1 %llu, rollbacks %llu; "
+                    "transcript == golden, caches == fresh prefill\n",
+                    kMaxDraft, (unsigned long long)st.steps, (unsigned long long)st.all_accept_steps,
+                    (unsigned long long)st.accept_len_hist[1], (unsigned long long)sess.reforwards());
+    }
+}
+
 // ---- MTP chaining contract (lever 1 regression) -----------------------------------------
 // Checkpoint-shaped MTP head (params mtp: norm_strategy megatron, shortcut_moe true -- the
 // released NemoChonk params.json) against the independent RefModel::MtpRef (fork
@@ -1151,6 +1252,7 @@ int main(int argc, char** argv) {
         {"arena: prefetch(N+1) before fetch(N+1), async IO", test_arena_pipelining},
         {"sampler + MTP: determinism, greedy == golden, rollback", test_mtp},
         {"MTP chaining contract: megatron + shortcut head vs reference", test_mtp_contract},
+        {"spec decode: prompt lookup drafting + shared verify target", test_lookup},
         {"chat template (Mistral v5 / tekken v15)", test_chat_template},
         {"chat -> tokens -> prefill -> sampled decode", test_chat_to_decode},
         {"params/manifest contract errors", test_contracts},
