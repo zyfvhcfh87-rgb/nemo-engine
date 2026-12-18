@@ -80,6 +80,7 @@ struct GroupedMatvecParams { uint32_t N, K, n_tiles; };
 struct GroupTile { uint64_t w, s; uint32_t c0, n; };   // == mxfp4_kernels.metal GroupTile (24 B)
 struct CallXY { uint64_t x, y; };
 constexpr uint32_t kGroupTile = 8;                     // == MXFP4_GROUP_TILE
+constexpr uint32_t kBatchRows = 2;                     // == MXFP4_BATCH_ROWS (wide batched kernel rows/simdgroup)
 constexpr uint32_t kDenseTile = 8;                     // == backend_kernels.metal DENSE_TILE
 constexpr uint32_t kMaxS = 16;   // == glue_kernels.metal MAXS
 struct ReadNormParams { uint32_t S, D; float eps; float coef[kMaxS]; };
@@ -527,10 +528,12 @@ public:
             const Arg W{bs[0].w1.buf, 0}, X{bs[0].x.buf, 0}, Y{bs[0].y.buf, 0}, Hb{h.buf, 0};
             const BatchedMatvecParams q1{p1.N, p1.K, u32(int64_t(NC))}, q2{p2.N, p2.K, u32(int64_t(NC))};
             c.run([&](id<MTLComputeCommandEncoder> e) {
-                dispatch(e, "mxfp4_matvec_f32_batched", {W, X, Hb, a1}, &q1, sizeof q1, MTLSizeMake((H + NSG - 1) / NSG, NC, 1),
+                dispatch(e, "mxfp4_matvec_f32_batched", {W, X, Hb, a1}, &q1, sizeof q1,
+                         MTLSizeMake((H + NSG * kBatchRows - 1) / (NSG * kBatchRows), NC, 1),
                          MTLSizeMake(32 * NSG, 1, 1));
                 dispatch(e, "ffn_act", {h}, &pa, sizeof pa, MTLSizeMake((NC * H + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
-                dispatch(e, "mxfp4_matvec_f32_batched", {W, Hb, Y, a2}, &q2, sizeof q2, MTLSizeMake((L + NSG - 1) / NSG, NC, 1),
+                dispatch(e, "mxfp4_matvec_f32_batched", {W, Hb, Y, a2}, &q2, sizeof q2,
+                         MTLSizeMake((L + NSG * kBatchRows - 1) / (NSG * kBatchRows), NC, 1),
                          MTLSizeMake(32 * NSG, 1, 1));
             });
             return;

@@ -2110,6 +2110,108 @@ static void test_timing() {
     CHECK(fwd_dec[Batched] < fwd_dec[Sync]);
 }
 
+
+// =====================================================================================
+// experts-kernel round: the wide MXFP4 batched/grouped kernels must stay BITWISE the
+// original per-call kernel (mxfp4_matvec_f32). Real expert geometry (H 4096, L 768,
+// span 3,342,336 B), edge ue8m0 scales (0, 1, 240, 241, 254, 255 NaN), 16B-unaligned x
+// pointers (scalar x fallback), and grouped tiles 2 / 4 / 8 vs the batched kernel.
+// =====================================================================================
+static void test_experts_wide() {
+    const int H = 4096, L = 768;
+    ExpertShape es;
+    es.hidden = H; es.latent = L; es.clamp = 16.f;
+    es.w1 = 0; es.w1s = uint64_t(H) * L / 2; es.w2 = es.w1s + uint64_t(H) * L / 32;
+    es.w2s = es.w2 + uint64_t(L) * H / 2;
+    const size_t span = size_t(es.w2s) + size_t(L) * H / 32;
+    CHECK(span == 3342336);
+    const int NC = 8;
+    Pages arena(span * 2), xs(size_t(NC + 2) * L * 4), xs2(size_t(NC + 2) * L * 4), ys(size_t(NC) * L * 4 * 4);
+    Rng r(31);
+    for (size_t i = 0; i < arena.n; ++i) arena.p[i] = uint8_t(r.next());
+    for (int e = 0; e < 2; ++e) {
+        uint8_t* sp = arena.p + size_t(e) * span;
+        auto fill = [&](uint64_t off, int cnt) {
+            for (int i = 0; i < cnt; ++i) {
+                uint8_t v = uint8_t(122 + r.next() % 4);
+                if (i % 13 == 5) v = 0;       // 2^-127 (subnormal scale)
+                else if (i % 17 == 7) v = 1;  // 2^-126
+                else if (i % 19 == 3) v = 240; // max folded exponent
+                else if (i % 23 == 11) v = 241; // folded would overflow -> slow path
+                else if (i % 29 == 2) v = 254; // huge
+                else if (i % 31 == 9) v = 255; // NaN
+                sp[off + size_t(i)] = v;
+            }
+        };
+        fill(es.w1s, H * L / 32);
+        fill(es.w2s, L * H / 32);
+    }
+    const std::vector<float> x = Gauss(47).vec(size_t(32) * L);   // >= largest grouped call list (31)
+    std::memcpy(xs.p, x.data(), size_t(NC + 2) * L * 4);
+    std::memcpy(xs2.p, x.data(), size_t(NC + 2) * L * 4);
+    // batched path config
+    auto mt_b = make_backend(BackendKind::Metal, metal_opts());
+    BackendOptions off = metal_opts();
+    off.group_experts = false;
+    auto mt_p = make_backend(BackendKind::Metal, off);
+    for (Pages* pp : {&arena, &xs, &xs2, &ys}) { mt_b->register_region(pp->p, pp->n); mt_p->register_region(pp->p, pp->n); }
+    float* yb = reinterpret_cast<float*>(ys.p);
+    float* yp = yb + size_t(NC) * L;
+    std::vector<ExpertCall> cb, cp;
+    for (int i = 0; i < NC; ++i) {
+        const uint8_t* sp = arena.p + size_t(i % 2) * span;
+        // odd calls use an intentionally 16B-unaligned x pointer (4B aligned -> legal)
+        float* xb0 = reinterpret_cast<float*>(xs.p) + size_t(i) * L + (i % 2 ? 1 : 0);
+        float* xb1 = reinterpret_cast<float*>((i % 2 ? xs2 : xs).p) + size_t(i) * L + (i % 2 ? 1 : 0);
+        cb.push_back({sp, xb0, yb + size_t(i) * L});
+        cp.push_back({sp, xb1, yp + size_t(i) * L});
+    }
+    const auto d0 = mt_b->batch_stats();
+    mt_b->experts(es, cb.data(), NC);
+    const auto d1 = mt_b->batch_stats();
+    const auto p0 = mt_p->batch_stats();
+    mt_p->experts(es, cp.data(), NC);
+    const auto p1 = mt_p->batch_stats();
+    const bool bit = same_bits(yb, yp, size_t(NC) * L * 4);
+    CHECK(bit && d1.dispatches - d0.dispatches == 3 && p1.dispatches - p0.dispatches == 3 * NC);
+    std::printf("    wide experts H%d L%d (%d calls, edge scales 0/1/240/241/254/255, unaligned x): "
+                "batched vs per-call BITWISE %s (%llu / %llu dispatches)\n", H, L, NC, bit ? "yes" : "NO",
+                (unsigned long long)(d1.dispatches - d0.dispatches), (unsigned long long)(p1.dispatches - p0.dispatches));
+    // grouped tiles 2 / 4 / 8 == batched, bitwise, real geometry
+    const std::vector<std::vector<int>> groups = {{2, 2}, {4, 4}, {8, 8}, {1, 3, 8, 17, 2}};
+    int gok = 0;
+    for (const std::vector<int>& gv : groups) {
+        int nc = 0;
+        for (int g : gv) nc += g;
+        Pages xr(size_t(nc) * L * 4), yr(size_t(nc) * L * 4 * 2);
+        std::memcpy(xr.p, x.data(), size_t(nc) * L * 4);
+        auto mg = make_backend(BackendKind::Metal, metal_opts());
+        auto mb = make_backend(BackendKind::Metal, off);
+        for (Pages* pp : {&arena, &xr, &yr}) { mg->register_region(pp->p, pp->n); mb->register_region(pp->p, pp->n); }
+        float* yg = reinterpret_cast<float*>(yr.p);
+        float* ybb = yg + size_t(nc) * L;
+        std::vector<ExpertCall> cg, cbb;
+        int c = 0, mgs = 0;
+        for (size_t e = 0; e < gv.size(); ++e) {
+            const uint8_t* sp = arena.p + (e % 2) * span;
+            for (int k = 0; k < gv[e]; ++k, ++c) {
+                float* xp = reinterpret_cast<float*>(xr.p) + size_t(c) * L;
+                cg.push_back({sp, xp, yg + size_t(c) * L});
+                cbb.push_back({sp, xp, ybb + size_t(c) * L});
+            }
+            mgs = std::max(mgs, gv[e]);
+        }
+        mg->experts(es, cg.data(), nc);
+        mb->experts(es, cbb.data(), nc);
+        const bool gsame = same_bits(yg, ybb, size_t(nc) * L * 4);
+        CHECK(gsame);
+        gok += gsame;
+    }
+    std::printf("    wide grouped tiles (tile 2/4/8 + mixed {1,3,8,17,2}) vs batched: %d/%zu BITWISE\n", gok, groups.size());
+}
+
+
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_metal_equiv <scratch dir>\n"); return 2; }
     g_dir = argv[1];
@@ -2142,6 +2244,7 @@ int main(int argc, char** argv) {
         {"glue ops (norms, wide read/write, act, add, combine): Metal vs CPU", test_glue_ops},
         {"deferred execution: tickets, staging, register_const, batched experts", test_deferred},
         {"prefill batching: tiled dense, grouped experts, arena waves, residency", test_prefill_batching},
+        {"experts wide: batched/grouped t2/t4/t8 bitwise per-call, real shape", test_experts_wide},
         {"spec decode: shuffle-wide small-n dense kernels, GPU copy", test_sw_dense},
         {"lockstep (raw top-8 model): every forward op, both backends", [] { test_lockstep("model_sel"); }},
         {"lockstep (FP8 DSA projections, GDP lower bound)", [] { test_lockstep("model_f8"); test_lockstep("model_lb"); }},
