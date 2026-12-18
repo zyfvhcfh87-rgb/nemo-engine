@@ -86,6 +86,13 @@ struct Opts {
     bool demand_request = true;
     bool demote_unused = false;
     bool io_nocache = false;
+    // warm-start arena (CLI default ON; EngineConfig default off so tests are unchanged)
+    bool arena_warm = true;
+    std::string arena_warm_file;          // empty = ~/.cache/nemo-engine/arena-warmstart.bin
+    bool arena_warm_save = true;
+    double arena_warm_interval = 0.0;     // chat: per-turn save interval seconds (default 60)
+    bool arena_warm_interval_set = false;
+    bool arena_warm_prefetched = true;
     bool expert_waves = true, grouped_experts = true, tile_dense = true;   // prefill expert-union batching (ablation switches)
     int warm_threads = 8;                 // dense.bin prefault threads at load (0 = off)
     bool resident_at_load = true;         // metal: make the registered regions resident at load
@@ -135,6 +142,13 @@ const char* kUsage =
     "  --no-demand-request        fetch a layer's missing experts one blocking read at a time\n"
     "  --demote-unused-prefetch   evict mispredicted prefetches first (default off: plain LRU)\n"
     "  --io-nocache               F_NOCACHE on expert reads (bypass the page cache; default off)\n"
+    "  --arena-warm on|off        persist/restore the expert-arena slot map across runs (default on;\n"
+    "                             off = cold every run)\n"
+    "  --arena-warm-file PATH     snapshot path (default ~/.cache/nemo-engine/arena-warmstart.bin;\n"
+    "                             the manifest hash makes a shared path safe)\n"
+    "  --arena-warm-save on|off   save the snapshot on clean exit (default on; never on error/interrupt)\n"
+    "  --arena-warm-interval S    chat: save at most once per S seconds between turns (default 60; 0 = exit only)\n"
+    "  --arena-warm-prefetched on|off  restore prefetched-only entries (default on)\n"
     "  --dense-warm-threads N     prefault dense.bin on N threads during load, joined by the first forward\n"
     "                             (default 8, 0 = off; else the first forward pays the page-in)\n"
     "  --resident-at-load on|off  metal: make weights/arena/caches GPU-resident during load (default on;\n"
@@ -226,6 +240,14 @@ void parse_args(int argc, char** argv, Opts& o) {
             else if (a == "--no-demand-request") o.demand_request = false;
             else if (a == "--demote-unused-prefetch") o.demote_unused = true;
             else if (a == "--io-nocache") o.io_nocache = true;
+            else if (a == "--arena-warm") o.arena_warm = on_off(a, val());
+            else if (a == "--no-arena-warm") o.arena_warm = false;
+            else if (a == "--arena-warm-file") o.arena_warm_file = val();
+            else if (a == "--arena-warm-save") o.arena_warm_save = on_off(a, val());
+            else if (a == "--arena-warm-interval") {
+                o.arena_warm_interval = to_f64(a, val());
+                o.arena_warm_interval_set = true;
+            } else if (a == "--arena-warm-prefetched") o.arena_warm_prefetched = on_off(a, val());
             else if (a == "--dense-warm-threads") o.warm_threads = int(to_i64(a, val()));
             else if (a == "--resident-at-load") o.resident_at_load = on_off(a, val());
             else if (a == "--expert-waves") o.expert_waves = on_off(a, val());
@@ -280,6 +302,8 @@ void parse_args(int argc, char** argv, Opts& o) {
     if ((!o.logits_dump.empty() || !o.logits_ref.empty()) && (o.cmd != "bench" || o.mtp == "on"))
         throw UsageError("--logits-dump / --logits-ref are bench options and need --mtp off");
     if (o.chunk <= 0 || o.ctx <= 0 || o.arena_mb <= 0 || o.io_threads < 0 || o.warm_threads < 0) throw UsageError("sizes must be positive");
+    if (o.arena_warm_interval < 0) throw UsageError("--arena-warm-interval must be >= 0");
+    if (o.cmd == "chat" && !o.arena_warm_interval_set) o.arena_warm_interval = 60.0;
     if (o.prefetch_depth < 1 || o.prefetch_depth > 2) throw UsageError("--prefetch-depth must be 1 or 2");
     if (o.prefetch_width < 0) throw UsageError("--prefetch-width must be >= 0");
     if (o.cmd == "bench" && (o.tokens <= 0 || o.prompt <= 0)) throw UsageError("--tokens and --prompt must be > 0");
@@ -488,7 +512,9 @@ std::string arena_json(const ArenaStats& a) {
         .u64("evictions", a.evictions).u64("bytes_read", a.bytes_read).u64("io_errors", a.io_errors)
         .u64("exhausted", a.exhausted).u64("demand_issued", a.demand_issued).u64("promoted", a.promoted)
         .u64("prefetch_wasted", a.prefetch_wasted).u64("wait_us", a.wait_us).u64("wait_count", a.wait_count)
-        .u64("wait_prefetch_us", a.wait_prefetch_us);
+        .u64("wait_prefetch_us", a.wait_prefetch_us)
+        .u64("warm_restored", a.warm_restored).u64("warm_bytes", a.warm_bytes)
+        .u64("warm_failed", a.warm_failed).u64("warm_us", a.warm_us);
     return j.text();
 }
 
@@ -549,6 +575,25 @@ Json summary_json(Engine& E) {
             .i64("wide_tensors", dq.wide_tensors).num("quant_ms", dq.quant_us / 1e3).i64("gpu_ranges", dq.gpu_ranges)
             .u64("gpu_dense_bytes", dq.gpu_bytes);
         j.obj("dense_quant", dj);
+        const ArenaWarmInfo& wi = E.m->warm_start_info();
+        if (wi.enabled) {
+            Json wj;
+            wj.b("enabled", wi.enabled).str("path", wi.path).b("ok", wi.ok).b("missing", wi.missing)
+                .str("error", wi.error).u64("restored", wi.restored).u64("expected_bytes", wi.expected_bytes)
+                .u64("warm_bytes", wi.warm_bytes).u64("warm_failed", wi.warm_failed)
+                .u64("created_us", wi.created_unix_us).num("restore_ms", wi.restore_us / 1e3)
+                .num("wait_ms", wi.wait_us / 1e3).b("saved", wi.saved).str("save_error", wi.save_error)
+                .u64("saved_entries", wi.saved_entries).num("save_ms", wi.save_us / 1e3);
+            j.obj("arena_warm", wj);
+        }
+        const ArenaBudgetInfo& abi = E.m->arena_budget_info();
+        if (abi.requested_bytes) {
+            Json bj;
+            bj.u64("requested_bytes", abi.requested_bytes).u64("effective_bytes", abi.effective_bytes)
+                .u64("avail_bytes", abi.avail_bytes).u64("planned_bytes", abi.planned_bytes)
+                .u64("reserve_bytes", abi.reserve_bytes).b("sampled", abi.sampled).b("clamped", abi.clamped);
+            j.obj("arena_budget", bj);
+        }
     }
     j.u64("warnings", E.log.n_warn()).u64("errors", E.log.n_error());
     j.num("wall_ms", us_since(E.t_start) / 1e3);
@@ -585,6 +630,12 @@ void load(Engine& E) {
     cfg.demand_request = o.demand_request;
     cfg.demote_unused_prefetch = o.demote_unused;
     cfg.io_nocache = o.io_nocache;
+    cfg.arena_warmstart = o.arena_warm;
+    cfg.arena_warmstart_file = o.arena_warm_file.empty() ? default_arena_warmstart_path() : o.arena_warm_file;
+    cfg.warm_io_threads = 8;
+    cfg.arena_warmstart_interval_s = o.arena_warm_interval;
+    cfg.arena_warmstart_prefetched = o.arena_warm_prefetched;
+    cfg.arena_warmstart_save = o.arena_warm_save;
     cfg.expert_waves = o.expert_waves;
     cfg.warm_threads = o.warm_threads;
     cfg.resident_at_load = o.resident_at_load;
@@ -655,14 +706,26 @@ void load(Engine& E) {
     mm.u64("dense_bytes", E.ws->dense_bytes()).u64("experts_bytes", E.ws->experts_bytes())
         .u64("dense_mapped", dm.second).u64("experts_mapped", xm.second)
         .num("dense_resident_frac", E.init_dense_res).num("experts_resident_frac", E.init_experts_res);
+    const ArenaBudgetInfo abi = E.m->arena_budget_info();
+    const ArenaWarmInfo wi = E.m->warm_start_info();
     Json ar;
     if (E.has_arena()) {
         ExpertArena& a = E.m->arena();
-        ar.u64("budget_bytes", cfg.arena_budget).u64("capacity_bytes", a.capacity_bytes()).u64("slots", a.slot_count())
+        ar.u64("budget_bytes", abi.effective_bytes ? abi.effective_bytes : cfg.arena_budget)
+            .u64("requested_bytes", abi.requested_bytes).b("budget_clamped", abi.clamped)
+            .b("avail_sampled", abi.sampled).u64("avail_bytes", abi.avail_bytes)
+            .u64("planned_bytes", abi.planned_bytes).u64("reserve_bytes", abi.reserve_bytes)
+            .u64("capacity_bytes", a.capacity_bytes()).u64("slots", a.slot_count())
             .u64("slot_bytes", a.slot_bytes()).u64("expert_span_bytes", E.m->expert_layout().span)
             .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).i64("prefetch_depth", o.prefetch_depth).i64("prefetch_width", o.prefetch_width)
             .b("demand_request", o.demand_request).b("demote_unused_prefetch", o.demote_unused).b("reader_nocache", o.io_nocache)
-            .b("expert_waves", o.expert_waves).b("grouped_experts", o.grouped_experts).b("tiled_dense", o.tile_dense);
+            .b("expert_waves", o.expert_waves).b("grouped_experts", o.grouped_experts).b("tiled_dense", o.tile_dense)
+            .b("warmstart", wi.enabled).str("warmstart_path", wi.path).b("warm_ok", wi.ok)
+            .b("warm_missing", wi.missing).str("warm_error", wi.error)
+            .u64("warm_entries", wi.restored).u64("warm_expected_bytes", wi.expected_bytes)
+            .u64("warm_bytes", wi.warm_bytes).u64("warm_failed", wi.warm_failed)
+            .u64("warm_restore_us", uint64_t(wi.restore_us)).u64("warm_wait_us", uint64_t(wi.wait_us))
+            .u64("warm_created_us", wi.created_unix_us).i64("warm_io_threads", 8).b("warm_reader_nocache", true);
     } else {
         ar.u64("budget_bytes", 0).u64("slots", 0);
     }
@@ -730,6 +793,20 @@ void load(Engine& E) {
     if (E.has_arena() && E.m->arena().slot_count() < size_t(p.top_k) * 2)
         E.log.warn("arena holds fewer than 2 layers' worth of selected experts: expect constant misses",
                    Json().u64("slots", E.m->arena().slot_count()).i64("top_k", p.top_k));
+    if (E.has_arena() && abi.clamped) {
+        char msg[256];
+        std::snprintf(msg, sizeof msg,
+                      "arena clamped from %.2f GiB to %.2f GiB (avail %.2f, planned %.2f, reserve %.2f)",
+                      double(abi.requested_bytes) / double(1ull << 30), double(abi.effective_bytes) / double(1ull << 30),
+                      double(abi.avail_bytes) / double(1ull << 30), double(abi.planned_bytes) / double(1ull << 30),
+                      double(abi.reserve_bytes) / double(1ull << 30));
+        E.log.warn(msg, Json().u64("requested_bytes", abi.requested_bytes).u64("effective_bytes", abi.effective_bytes)
+                            .u64("avail_bytes", abi.avail_bytes).u64("planned_bytes", abi.planned_bytes)
+                            .u64("reserve_bytes", abi.reserve_bytes));
+    }
+    if (wi.enabled && !wi.ok && !wi.missing)
+        E.log.warn("arena warm-start snapshot rejected; cold start",
+                   Json().str("path", wi.path).str("error", wi.error));
     if (o.cmd == "bench" && int64_t(o.prompt) + o.tokens + kMtpDepth + 1 > o.ctx)
         E.log.warn("--ctx is smaller than prompt + tokens: the run will hit the capacity limit",
                    Json().i64("ctx", o.ctx).i64("prompt", o.prompt).i64("tokens", o.tokens));
@@ -1217,6 +1294,7 @@ void run_chat(Engine& E) {
     std::vector<chat::Message> history;
     if (!o.system.empty()) history.push_back(chat::Message::system(o.system));
     Generator g(E);
+    Clock::time_point last_save = Clock::now();
     std::string line;
     for (;;) {
         if (tty) { std::fprintf(stderr, "> "); std::fflush(stderr); }
@@ -1284,7 +1362,19 @@ void run_chat(Engine& E) {
                    Json().str("name", "turn").i64("turn", E.st.turns).i64("prompt_tokens", int64_t(ids.size()))
                        .i64("generated", E.st.generated - gen0).i64("us", int64_t(us))
                        .b("eos", done && int(reply.size()) < o.max_tokens));
-        if (std::string(E.status) == "interrupted") break;
+        if (std::string(E.status) == "interrupted" || g_stop.load()) break;
+        if (o.arena_warm && o.arena_warm_save && o.arena_warm_interval > 0 && E.m) {
+            const double since = std::chrono::duration<double>(Clock::now() - last_save).count();
+            if (since >= o.arena_warm_interval) {
+                const bool ok = E.m->save_arena_snapshot();
+                const ArenaWarmInfo& wi = E.m->warm_start_info();
+                E.log.emit(Level::Info, "arena_warm_save",
+                           Json().b("ok", ok).str("trigger", "interval").i64("turn", E.st.turns)
+                               .str("path", wi.path).u64("entries", wi.saved_entries).num("us", wi.save_us)
+                               .str("error", wi.save_error));
+                last_save = Clock::now();
+            }
+        }
     }
 }
 
@@ -1370,6 +1460,17 @@ int main(int argc, char** argv) {
         E.log.error(e.what(), ctx);
     }
     sample_mem(E);
+    if (std::string(E.status) == "ok" && E.o.arena_warm && E.o.arena_warm_save && E.m) {
+        const bool ok = E.m->save_arena_snapshot();
+        const ArenaWarmInfo& wi = E.m->warm_start_info();
+        E.log.emit(Level::Info, "arena_warm_save",
+                   Json().b("ok", ok).str("trigger", "exit").str("path", wi.path)
+                       .u64("entries", wi.saved_entries).num("us", wi.save_us).str("error", wi.save_error));
+        if (!ok)
+            E.log.warn("arena warm-start snapshot save failed",
+                       Json().str("path", wi.path).str("error", wi.save_error));
+        E.log.flush();
+    }
     if (E.ws) {
         const auto dm = E.ws->mapping("dense");
         const auto xm = E.ws->mapping("experts");

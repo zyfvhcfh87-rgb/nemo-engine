@@ -64,6 +64,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "core/arena.hpp"
@@ -78,6 +79,13 @@
 #include "core/weights.hpp"
 
 namespace nemo {
+
+// Warm-start snapshot default path: ~/.cache/nemo-engine/arena-warmstart.bin.
+std::string default_arena_warmstart_path();
+// Arena budget clamp rule (docs/research/residency-set-spike.md §6): clamp request to
+// avail - planned - 6 GiB reserve, with an 8 GiB floor; never raises a small request.
+uint64_t clamp_arena_budget(uint64_t requested_bytes, uint64_t avail_bytes, uint64_t planned_bytes,
+                            bool sampled, bool* clamped = nullptr);
 
 // params.json fields the engine consumes (key names as the fork reads them:
 // vllm/transformers_utils/configs/mistral.py _remap_general_mistral_args :224-250 and the
@@ -196,6 +204,15 @@ struct EngineConfig {
     bool demand_request = true;          // arena.request(): a layer's misses read in parallel, Demand priority
     bool demote_unused_prefetch = false; // mispredicted prefetches -> LRU end at end of their layer
     bool io_nocache = false;             // F_NOCACHE on experts.bin reads (bypass the page cache)
+    // Warm-start arena (docs/research/warm-start-arena-design.md): save the arena slot map on
+    // clean exit and restore it at load by re-reading the spans from experts.bin with a
+    // private F_NOCACHE reader BEFORE make_resident. Library default off (tests unchanged).
+    bool arena_warmstart = false;
+    std::string arena_warmstart_file;    // empty -> default_arena_warmstart_path()
+    int warm_io_threads = 8;             // private restore reader threads
+    double arena_warmstart_interval_s = 0;  // chat: min seconds between per-turn saves (0 = exit only)
+    bool arena_warmstart_prefetched = true; // restore flag bit0 (prefetched-only entries)
+    bool arena_warmstart_save = true;       // main: save on clean exit
     // Deferred (Metal) MoE: fetch a chunk's whole expert union as arena-bounded IO waves and
     // run each wave as ONE experts() op (false: the older fixed expert_batch batches, which
     // wait between batches). No effect on synchronous (CPU) backends.
@@ -246,6 +263,40 @@ struct EngineConfig {
     // matmul, also run the BF16 weight on the same input; per-class output rel-L2 on the real
     // activations + weight-space rel-L2 (NemoModel::dense_check()). Synchronizes every call.
     bool dense_check = false;
+};
+
+// Result of the arena memory-budget clamp (docs/research/residency-set-spike.md §6): computed
+// after dense load/warm from host_statistics64 avail = free+inactive+speculative, minus
+// kv+indexer+gdp at cfg.capacity, minus the 6 GiB reserve; floor 8 GiB.
+struct ArenaBudgetInfo {
+    uint64_t requested_bytes = 0;
+    uint64_t effective_bytes = 0;
+    uint64_t avail_bytes = 0;
+    uint64_t planned_bytes = 0;   // kv + indexer + gdp reserved bytes
+    uint64_t reserve_bytes = 0;
+    bool sampled = false;         // host_statistics64 succeeded
+    bool clamped = false;         // effective < requested
+};
+
+// Warm-start arena telemetry (NemoModel::warm_start_info()).
+struct ArenaWarmInfo {
+    bool enabled = false;
+    std::string path;
+    bool ok = false;              // snapshot accepted and restore submitted
+    bool missing = false;         // no snapshot file (silent cold start)
+    std::string error;            // rejection reason ("" when ok/missing)
+    uint32_t restored = 0;        // entries restored (after capacity truncation)
+    uint64_t expected_bytes = 0;  // sum of restored span sizes
+    uint64_t warm_bytes = 0;      // bytes completed by restore reads
+    uint64_t warm_failed = 0;     // restore read failures
+    uint64_t created_unix_us = 0; // snapshot creation wall stamp
+    double restore_us = 0;        // validation + submit wall time
+    double wait_us = 0;           // blocking wait for restore reads (first wait_restore)
+    bool waited = false;
+    bool saved = false;           // last save_arena_snapshot result
+    std::string save_error;
+    uint64_t saved_entries = 0;
+    double save_us = 0;
 };
 
 // Wall-clock time per op class, accumulated over forwards when EngineConfig::profile.
@@ -397,6 +448,12 @@ public:
     const std::vector<Backend::Residency>& residency() const { return residency_; }
     // Manifest tensors no op reads (e.g. quantization side tensors); for the report.
     std::vector<std::string> unconsumed_tensors() const;
+    // Warm-start arena: persist/restore + budget clamp telemetry.
+    const ArenaBudgetInfo& arena_budget_info() const { return budget_info_; }
+    const ArenaWarmInfo& warm_start_info() const { return warm_info_; }
+    uint64_t manifest_hash() const { return manifest_hash_; }
+    bool save_arena_snapshot(const std::string& path = "");  // sync, wait idle, atomic save
+    void wait_restore();                                     // block until restore reads complete
 
     // ---- MTP head (single-stream DSA + FFN block, own KV) ------------------------------
     bool has_mtp() const { return mtp_ != nullptr; }
@@ -465,6 +522,8 @@ private:
     void init_rest(const std::string& weights_dir);   // constructor body after the warm-up starts
     void start_dense_warm();
     void join_dense_warm();                        // idempotent; first forward + destructor
+    std::vector<std::pair<uintptr_t, uintptr_t>> dense_live_ranges();
+    void drop_dead_dense_pages();
 
     const WeightStore& ws_;
     ModelParams p_;
@@ -496,6 +555,7 @@ private:
     GdpCapture cap_;
     bool gdp_capture_ = false;
     std::shared_ptr<ExpertReader> reader_;
+    std::shared_ptr<ThreadedPreadReader> warm_reader_;   // private F_NOCACHE restore reader
     std::unique_ptr<ExpertArena> arena_;
     std::vector<int64_t> pos_;
     std::vector<std::vector<float>> last_h_;
@@ -516,6 +576,11 @@ private:
     std::atomic<double> warm_us_{-1.0};
     double warm_wait_us_ = 0;
     std::vector<Backend::Residency> residency_;
+    uint64_t manifest_hash_ = 0;
+    bool manifest_hash_ok_ = false;
+    ArenaBudgetInfo budget_info_;
+    ArenaWarmInfo warm_info_;
+    bool restore_waited_ = false;
     // Last member: destroyed FIRST, so GPU wrappers of the caches/arena/weights/workspace
     // above are released while that memory is still mapped.
     std::unique_ptr<Backend> be_;

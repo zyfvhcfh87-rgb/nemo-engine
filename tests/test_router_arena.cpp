@@ -22,6 +22,10 @@
 #include <thread>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "core/arena.hpp"
 #include "core/router.hpp"
 
@@ -1064,6 +1068,322 @@ static void test_arena_wave_errors() {
     CHECK(a.check_invariants().empty());
 }
 
+// ---- warm-start snapshot tests ---------------------------------------------------------
+
+static uint16_t snap_u16(const std::vector<uint8_t>& b, size_t o) {
+    return uint16_t(uint16_t(b[o]) | (uint16_t(b[o + 1]) << 8));
+}
+static uint32_t snap_u32(const std::vector<uint8_t>& b, size_t o) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) v |= uint32_t(b[o + size_t(i)]) << (8 * i);
+    return v;
+}
+static uint64_t snap_u64(const std::vector<uint8_t>& b, size_t o) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= uint64_t(b[o + size_t(i)]) << (8 * i);
+    return v;
+}
+static void snap_put_u32(std::vector<uint8_t>& b, size_t o, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b[o + size_t(i)] = uint8_t((v >> (8 * i)) & 0xFFu);
+}
+static void snap_put_u64(std::vector<uint8_t>& b, size_t o, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b[o + size_t(i)] = uint8_t((v >> (8 * i)) & 0xFFu);
+}
+static uint64_t snap_fnv(const uint8_t* p, size_t n) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= uint64_t(p[i]);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+static std::vector<uint8_t> read_bytes(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+static bool write_bytes(const std::string& path, const std::vector<uint8_t>& b) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size()));
+    return bool(f);
+}
+
+struct CountingReader : ExpertReader {
+    PreadReader inner;
+    int reads = 0;
+    uint64_t bytes = 0;
+    explicit CountingReader(const std::string& path) : inner(path) {}
+    bool read(uint64_t off, uint64_t n, uint8_t* dst) override {
+        ++reads;
+        bytes += n;
+        return inner.read(off, n, dst);
+    }
+    void read_async(uint64_t off, uint64_t n, uint8_t* dst, Done done) override {
+        done(read(off, n, dst));
+    }
+};
+
+static void test_arena_snapshot_roundtrip() {
+    const Synth& s = *g_s;
+    const std::string path = g_synth + ".snapshot.bin";
+    const std::string path2 = path + ".2";
+    std::remove(path.c_str());
+    std::remove(path2.c_str());
+    const uint64_t mhash = 0x123456789abcdef0ull, ebytes = 424242;
+    auto rd = std::make_shared<PreadReader>(g_synth);
+    ExpertArena a(cfg_slots(s, 32), resolver(s), rd);
+    const std::vector<std::pair<int, int>> fetched = {{1, 0}, {1, 1}, {5, 2}, {9, 3}, {5, 4}, {1, 6}};
+    for (auto [l, e] : fetched) CHECK(bytes_match(s, l, e, a.fetch(l, e)));
+    CHECK(a.prefetch(9, {7}) == 1);  // prefetched-only entry
+    a.wait_idle();
+    const size_t used = a.used_slots();
+    const auto order = a.lru_order();
+    CHECK(used == fetched.size() + 1 && order.size() == used);
+    std::string err = "stale";
+    CHECK(a.save_snapshot(path, mhash, ebytes, &err) && err.empty());
+    const std::vector<uint8_t> raw = read_bytes(path);
+    CHECK(raw.size() == 96 + 16 * used);
+    if (raw.size() == 96 + 16 * used) {
+        CHECK(std::memcmp(raw.data(), "NEMOAW01", 8) == 0);
+        CHECK(snap_u32(raw, 8) == 1 && snap_u32(raw, 12) == 96);
+        CHECK(snap_u64(raw, 16) == mhash && snap_u64(raw, 24) == ebytes);
+        CHECK(snap_u64(raw, 32) == a.slot_bytes());
+        CHECK(snap_u64(raw, 40) == a.slot_bytes() * uint64_t(a.slot_count()));
+        CHECK(snap_u32(raw, 48) == uint32_t(a.slot_count()) && snap_u32(raw, 52) == uint32_t(used));
+        CHECK(snap_u64(raw, 56) != 0);
+        CHECK(snap_u64(raw, 64) == snap_fnv(raw.data() + 96, raw.size() - 96));
+        bool reserved_zero = true;
+        for (size_t i = 80; i < 96; ++i) reserved_zero = reserved_zero && raw[i] == 0;
+        CHECK(reserved_zero);
+        bool order_ok = true;
+        for (size_t i = 0; i < order.size(); ++i) {
+            const uint8_t* r = raw.data() + 96 + 16 * i;
+            order_ok = order_ok && int(snap_u16(raw, 96 + 16 * i + 4)) == order[i].first &&
+                       int(snap_u16(raw, 96 + 16 * i + 6)) == order[i].second;
+            (void)r;
+        }
+        CHECK(order_ok);
+        const uint8_t* last = raw.data() + 96 + 16 * (used - 1);
+        CHECK((last[12] & 0x01) == 1);  // prefetched-only entry sits MRU/body tail with flag bit0
+        bool rsvd_zero = true;
+        for (size_t i = 0; i < used; ++i) {
+            const uint8_t* r = raw.data() + 96 + 16 * i;
+            rsvd_zero = rsvd_zero && r[13] == 0 && r[14] == 0 && r[15] == 0;
+        }
+        CHECK(rsvd_zero);
+    }
+
+    // Restore into a fresh arena with a counting reader.
+    auto cr = std::make_shared<CountingReader>(g_synth);
+    ExpertArena b(cfg_slots(s, 32), resolver(s), cr);
+    ArenaRestoreResult rr = b.restore_snapshot(path, mhash, ebytes, cr, true);
+    CHECK(rr.ok && !rr.missing && rr.error.empty());
+    CHECK(rr.entries == used && rr.created_us == snap_u64(raw, 56));
+    uint64_t sum_spans = 0;
+    for (auto [l, e] : order) sum_spans += s.spans.at({l, e}).n;
+    CHECK(rr.bytes == sum_spans);
+    b.wait_restore();
+    CHECK(b.used_slots() == used);
+    CHECK(b.lru_order() == order);
+    CHECK(b.check_invariants().empty());
+    ArenaStats st = b.stats();
+    CHECK(st.warm_restored == used && st.warm_failed == 0);
+    CHECK(st.warm_bytes == sum_spans && st.bytes_read == 0 && st.io_errors == 0);
+    CHECK(cr->reads == int(used) && cr->bytes == sum_spans);
+    // Second save is byte-identical except created_unix_us (bytes 56..63).
+    CHECK(b.save_snapshot(path2, mhash, ebytes));
+    const std::vector<uint8_t> raw2 = read_bytes(path2);
+    bool identical = raw2.size() == raw.size();
+    for (size_t i = 0; identical && i < raw.size(); ++i)
+        if (i < 56 || i >= 64) identical = raw[i] == raw2[i];
+    CHECK(identical);
+
+    // Re-fetch every key: hits, no new reads; only the prefetched flag hit is counted.
+    for (auto [l, e] : order) CHECK(bytes_match(s, l, e, b.fetch(l, e)));
+    st = b.stats();
+    CHECK(st.hits == used && st.misses == 0 && st.bytes_read == 0 && st.prefetch_hits == 1);
+    CHECK(cr->reads == int(used));
+
+    // load_prefetched=false drops flag bit0: the prefetched-only entry is a plain hit.
+    auto cr2 = std::make_shared<CountingReader>(g_synth);
+    ExpertArena c(cfg_slots(s, 32), resolver(s), cr2);
+    CHECK(c.restore_snapshot(path, mhash, ebytes, cr2, false).ok);
+    c.wait_restore();
+    for (auto [l, e] : order) CHECK(bytes_match(s, l, e, c.fetch(l, e)));
+    CHECK(c.stats().prefetch_hits == 0 && c.stats().misses == 0);
+
+    // Restore into a non-empty arena is rejected.
+    ExpertArena d(cfg_slots(s, 32), resolver(s), std::make_shared<PreadReader>(g_synth));
+    d.fetch(1, 0);
+    CHECK(!d.restore_snapshot(path, mhash, ebytes, std::make_shared<PreadReader>(g_synth), true).ok);
+    std::remove(path.c_str());
+    std::remove(path2.c_str());
+}
+
+static void test_arena_snapshot_corrupt() {
+    const Synth& s = *g_s;
+    const std::string path = g_synth + ".corrupt.bin";
+    const uint64_t mhash = 0xfeedfacecafebeefull, ebytes = 99999;
+    std::remove(path.c_str());
+    {
+        ExpertArena a(cfg_slots(s, 16), resolver(s), std::make_shared<PreadReader>(g_synth));
+        for (int e = 0; e < 8; ++e) a.fetch(1, e);
+        a.wait_idle();
+        CHECK(a.save_snapshot(path, mhash, ebytes));
+    }
+    const std::vector<uint8_t> good = read_bytes(path);
+    const uint32_t n_slots = snap_u32(good, 48), n_entries = snap_u32(good, 52);
+    CHECK(good.size() == 96 + 16 * n_entries);
+    auto expect_reject = [&](const std::string& tag, const std::vector<uint8_t>& bytes, uint64_t mh, uint64_t eb) {
+        const bool ok_write = write_bytes(path, bytes);
+        CHECK(ok_write);
+        auto cr = std::make_shared<CountingReader>(g_synth);
+        ExpertArena a(cfg_slots(s, 16), resolver(s), cr);
+        ArenaRestoreResult rr = a.restore_snapshot(path, mh, eb, cr, true);
+        CHECK(!rr.ok && !rr.missing);
+        CHECK(a.used_slots() == 0 && a.check_invariants().empty() && a.stats().warm_restored == 0);
+        const uint8_t* p = a.fetch(1, 0);  // first fetch is a normal miss
+        CHECK(bytes_match(s, 1, 0, p) && a.stats().misses == 1 && a.stats().bytes_read == s.spans.at({1, 0}).n);
+        if (!rr.ok) std::printf("      %-24s -> %s\n", tag.c_str(), rr.error.c_str());
+    };
+    const std::vector<uint8_t> base = good;
+    { std::vector<uint8_t> b = base; b[0] ^= 0xFF; expect_reject("bad magic", b, mhash, ebytes); }
+    { std::vector<uint8_t> b = base; snap_put_u32(b, 8, 2); expect_reject("version 2", b, mhash, ebytes); }
+    { std::vector<uint8_t> b = base; snap_put_u32(b, 12, 95); expect_reject("bad header_bytes", b, mhash, ebytes); }
+    { std::vector<uint8_t> b = base; b.resize(b.size() - 1); expect_reject("truncated", b, mhash, ebytes); }
+    { std::vector<uint8_t> b = base; b.push_back(0); expect_reject("trailing byte", b, mhash, ebytes); }
+    { std::vector<uint8_t> b = base; b.back() ^= 0x01; expect_reject("flipped body byte", b, mhash, ebytes); }
+    { std::vector<uint8_t> b = base; b.resize(40); expect_reject("truncated header", b, mhash, ebytes); }
+    expect_reject("wrong manifest_hash", base, mhash ^ 1, ebytes);
+    expect_reject("wrong experts_bytes", base, mhash, ebytes ^ 1);
+    { std::vector<uint8_t> b = base; snap_put_u64(b, 32, snap_u64(b, 32) + 16384); expect_reject("wrong slot_bytes", b, mhash, ebytes); }
+    { std::vector<uint8_t> b = base; snap_put_u64(b, 40, snap_u64(b, 40) + 1); expect_reject("wrong capacity_bytes", b, mhash, ebytes); }
+    { std::vector<uint8_t> b = base; snap_put_u32(b, 52, n_slots + 1); b.resize(96 + 16 * (n_slots + 1), 0); expect_reject("n_entries > n_slots", b, mhash, ebytes); }
+    // Body mutations with a recomputed body FNV so record validation is reached.
+    auto with_fnv = [](std::vector<uint8_t>& b) { snap_put_u64(b, 64, snap_fnv(b.data() + 96, b.size() - 96)); };
+    { std::vector<uint8_t> b = base; snap_put_u32(b, 96 + 16, snap_u32(b, 96)); with_fnv(b); expect_reject("duplicate slot", b, mhash, ebytes); }
+    { std::vector<uint8_t> b = base; std::memcpy(b.data() + 96 + 16 + 4, b.data() + 96 + 4, 4); with_fnv(b); expect_reject("duplicate key", b, mhash, ebytes); }
+    { std::vector<uint8_t> b = base; b[96 + 4] = 0xFF; b[96 + 5] = 0xFF; with_fnv(b); expect_reject("unknown layer/expert", b, mhash, ebytes); }
+    { std::vector<uint8_t> b = base; b[96 + 12] |= 0x10; with_fnv(b); expect_reject("unknown flag bit", b, mhash, ebytes); }
+    { std::vector<uint8_t> b = base; snap_put_u32(b, 96, n_slots); with_fnv(b); expect_reject("record slot out of range", b, mhash, ebytes); }
+
+    // Missing file: silent cold start.
+    std::remove(path.c_str());
+    auto cr = std::make_shared<CountingReader>(g_synth);
+    ExpertArena a(cfg_slots(s, 16), resolver(s), cr);
+    ArenaRestoreResult rr = a.restore_snapshot(path, mhash, ebytes, cr, true);
+    CHECK(!rr.ok && rr.missing && a.used_slots() == 0);
+    CHECK(bytes_match(s, 1, 0, a.fetch(1, 0)) && a.stats().misses == 1 && a.stats().warm_failed == 0);
+}
+
+static void test_arena_snapshot_budget() {
+    const Synth& s = *g_s;
+    const std::string path = g_synth + ".budget.bin";
+    const uint64_t mhash = 0xABCDEF0123456789ull, ebytes = 12345;
+    std::remove(path.c_str());
+    std::vector<std::pair<int, int>> keys;
+    for (int e = 0; e < 24; ++e) keys.push_back({1, e});
+    for (int e = 0; e < 8; ++e) keys.push_back({5, e});
+    {
+        ExpertArena a(cfg_slots(s, 32), resolver(s), std::make_shared<PreadReader>(g_synth));
+        for (auto [l, e] : keys) CHECK(a.fetch(l, e) != nullptr);
+        a.wait_idle();
+        CHECK(a.save_snapshot(path, mhash, ebytes));
+    }
+    // Into 16 slots: keep the MRU 16 (body tail), in the same LRU order.
+    std::vector<std::pair<int, int>> tail(keys.end() - 16, keys.end());
+    {
+        auto cr = std::make_shared<CountingReader>(g_synth);
+        ExpertArena b(cfg_slots(s, 16), resolver(s), cr);
+        ArenaRestoreResult rr = b.restore_snapshot(path, mhash, ebytes, cr, true);
+        CHECK(rr.ok && rr.entries == 16);
+        b.wait_restore();
+        CHECK(b.used_slots() == 16 && b.lru_order() == tail);
+        CHECK(b.check_invariants().empty() && b.pinned_slots() == 0);
+        for (size_t i = 0; i < keys.size() - 16; ++i)
+            CHECK(!b.resident(keys[i].first, keys[i].second));
+        for (auto [l, e] : tail) CHECK(b.resident(l, e));
+        const auto before = b.stats();
+        CHECK(bytes_match(s, keys[0].first, keys[0].second, b.fetch(keys[0].first, keys[0].second)));
+        CHECK(b.stats().misses == before.misses + 1);
+    }
+    // Into 64 slots: all 32 restored, 32 free.
+    {
+        auto cr = std::make_shared<CountingReader>(g_synth);
+        ExpertArena c(cfg_slots(s, 64), resolver(s), cr);
+        ArenaRestoreResult rr = c.restore_snapshot(path, mhash, ebytes, cr, true);
+        CHECK(rr.ok && rr.entries == 32);
+        c.wait_restore();
+        CHECK(c.used_slots() == 32 && c.slot_count() == 64 && c.lru_order() == keys);
+        CHECK(c.stats().bytes_read == 0 && c.stats().misses == 0);
+        for (auto [l, e] : keys) CHECK(c.fetch(l, e) != nullptr);
+        CHECK(c.stats().hits == 32 && c.stats().misses == 0);
+        CHECK(c.check_invariants().empty());
+    }
+    // Eviction with restore: 16 restored + 17 new fetches -> victim is the LRU end, no exhaustion.
+    {
+        auto cr = std::make_shared<CountingReader>(g_synth);
+        ExpertArena d(cfg_slots(s, 16), resolver(s), cr);
+        CHECK(d.restore_snapshot(path, mhash, ebytes, cr, true).ok);
+        d.wait_restore();
+        CHECK(d.lru_order() == tail);
+        const std::pair<int, int> victim0 = tail.front();
+        std::vector<std::pair<int, int>> fresh;
+        for (int e = 0; e < 17; ++e) fresh.push_back({9, e});
+        for (size_t i = 0; i < fresh.size(); ++i) {
+            const auto [l, e] = fresh[i];
+            CHECK(bytes_match(s, l, e, d.fetch(l, e)));
+            if (i == 0) {
+                CHECK(!d.resident(victim0.first, victim0.second));
+                CHECK(d.stats().evictions == 1);
+            }
+        }
+        CHECK(d.stats().exhausted == 0);
+        CHECK(d.pinned_slots() == 0 && d.check_invariants().empty());
+        for (int e = 1; e < 17; ++e) CHECK(d.resident(9, e));
+        CHECK(!d.resident(9, 0));  // the 17th fetch evicted the 1st fresh fetch (plain LRU)
+    }
+    std::remove(path.c_str());
+}
+
+static void test_arena_snapshot_atomic() {
+    const Synth& s = *g_s;
+    const std::string dir = g_synth + ".atomicdir";
+    const std::string path = dir + "/snap.bin";
+    ::mkdir(dir.c_str(), 0700);
+    ::unlink(path.c_str());
+    ::unlink((path + ".tmp." + std::to_string(static_cast<long long>(::getpid()))).c_str());
+    auto rd = std::make_shared<PreadReader>(g_synth);
+    ExpertArena a(cfg_slots(s, 8), resolver(s), rd);
+    a.fetch(1, 0);
+    a.fetch(1, 1);
+    a.wait_idle();
+    CHECK(a.save_snapshot(path, 42, 7));
+    const std::vector<uint8_t> v1 = read_bytes(path);
+    CHECK(!v1.empty());
+    a.fetch(1, 2);
+    a.wait_idle();
+    CHECK(a.save_snapshot(path, 42, 7));
+    const std::vector<uint8_t> v2 = read_bytes(path);
+    CHECK(v2.size() > v1.size());
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+    CHECK(::access(tmp.c_str(), F_OK) != 0);  // no .tmp left after a clean save
+    if (::geteuid() != 0) {
+        CHECK(::chmod(dir.c_str(), 0500) == 0);
+        a.fetch(1, 3);
+        a.wait_idle();
+        std::string err;
+        CHECK(!a.save_snapshot(path, 42, 7, &err));
+        CHECK(!err.empty());
+        CHECK(read_bytes(path) == v2);            // previous snapshot intact
+        CHECK(::access(tmp.c_str(), F_OK) != 0);
+        CHECK(::chmod(dir.c_str(), 0700) == 0);
+        std::printf("      failing write in read-only dir: old snapshot intact (%zu B), error: %s\n", v2.size(), err.c_str());
+    }
+    CHECK(a.save_snapshot(path, 42, 7));          // clean save replaces it
+    CHECK(read_bytes(path).size() == 96 + 16 * 4);
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: test_router_arena <router_golden.txt> <synthetic experts file>\n");
@@ -1103,6 +1423,10 @@ int main(int argc, char** argv) {
     run("wave: resident union held (no self / prefetch eviction)", test_arena_wave_holds_union);
     run("wave: union > arena -> deferred waves; pins respected", test_arena_wave_exhaustion);
     run("wave: unknown / oversize / io error / abort", test_arena_wave_errors);
+    run("snapshot: round-trip / header / FNV / LRU / prefetched flag", test_arena_snapshot_roundtrip);
+    run("snapshot: corrupt / mismatch / missing -> cold fallback", test_arena_snapshot_corrupt);
+    run("snapshot: smaller/larger arena, MRU truncation, eviction", test_arena_snapshot_budget);
+    run("snapshot: atomic save, failed write leaves old intact", test_arena_snapshot_atomic);
 
     std::printf("%d/%d tests passed, %d checks, %d failed checks\n", g_tests - g_tests_failed, g_tests, g_checks,
                 g_fail);

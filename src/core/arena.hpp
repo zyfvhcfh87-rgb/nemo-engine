@@ -155,6 +155,23 @@ struct ArenaStats {
     uint64_t wait_count = 0;        // fetch() calls that had to block
     uint64_t wait_prefetch_us = 0;  // part of wait_us spent on reads a prefetch started (late prefetch)
     uint64_t waves = 0;             // wave_begin calls (prefill expert-union batching)
+    // Warm-start snapshot restore (design docs/research/warm-start-arena-design.md). Kept
+    // separate from bytes_read: restored spans are read at load, not on demand.
+    uint64_t warm_restored = 0;     // entries restored (submitted) from a snapshot
+    uint64_t warm_bytes = 0;        // bytes loaded by restore reads that completed ok
+    uint64_t warm_failed = 0;       // restore reads that failed (slot freed; key misses later)
+    uint64_t warm_us = 0;           // wall time validating + submitting the restore
+};
+
+// Result of ExpertArena::restore_snapshot. All-or-nothing: ok=false leaves the arena
+// untouched and cold. missing=true is the silent cold start (no snapshot file yet).
+struct ArenaRestoreResult {
+    bool ok = false;
+    bool missing = false;
+    uint32_t entries = 0;           // records restored (after capacity truncation)
+    uint64_t bytes = 0;             // sum of restored spans (expected warm bytes)
+    uint64_t created_us = 0;        // snapshot wall-clock creation stamp
+    std::string error;              // rejection reason (empty when ok or missing)
 };
 
 // One IO wave over a set of experts of one layer (ExpertArena::wave_begin / wave_finish).
@@ -227,6 +244,19 @@ public:
 
     void wait_idle();  // block until no read is in flight
 
+    // ---- warm-start snapshot (v1, little-endian: 96 B header + 16 B/record, LRU->MRU) ----
+    // Save the current slot map (only when idle). Atomic tmp+fsync+rename; returns false
+    // (never throws) on any error, leaving a previous snapshot intact.
+    bool save_snapshot(const std::string& path, uint64_t manifest_hash, uint64_t experts_bytes,
+                       std::string* err = nullptr);
+    // Validate the snapshot against the current weights/arena and start re-reading the
+    // saved spans through warm_reader asynchronously (MRU-first). Any mismatch/corruption
+    // rejects the whole file and leaves the arena empty (cold). Wait with wait_restore().
+    ArenaRestoreResult restore_snapshot(const std::string& path, uint64_t manifest_hash,
+                                        uint64_t experts_bytes, std::shared_ptr<ExpertReader> warm_reader,
+                                        bool load_prefetched = true);
+    void wait_restore();  // block until every restore read has completed
+
     // Introspection (tests / telemetry).
     bool resident(int layer, int expert) const;  // Ready
     bool loading(int layer, int expert) const;
@@ -254,7 +284,9 @@ private:
         int waiters = 0;  // fetch() calls blocked on this slot (internal hold)
         bool prefetched = false;  // loaded by prefetch, not yet fetched
         bool requested = false;   // loaded by request(), not yet fetched (-> a miss)
+        bool restoring = false;   // loading from a warm-start snapshot (completes -> Ready)
         uint64_t gen = 0;         // prefetch-call stamp
+        uint64_t use = 0;         // touch counter stamp (0 = unknown)
         uint64_t nbytes = 0;
         std::list<int>::iterator lru;
     };
@@ -288,6 +320,8 @@ private:
     std::list<int> lru_;  // front = most recently used; only Loading/Ready slots
     std::unordered_map<uint64_t, int> map_;
     size_t inflight_ = 0;
+    size_t restore_pending_ = 0;  // restore reads not yet completed
+    uint64_t use_seq_ = 0;        // monotonic touch stamp source
     uint64_t gen_ = 0;
     ArenaStats st_;
     std::unordered_map<int, std::vector<uint64_t>> pf_keys_;  // layer -> keys prefetched since its last end_layer
