@@ -1,0 +1,172 @@
+import XCTest
+
+@testable import NemoKit
+
+final class ConfigTests: XCTestCase {
+    /// The §4 config.json of the design decodes to exactly the app defaults (ctx 1M, arena auto, …).
+    func testDesignDocumentIsTheDefault() throws {
+        let blocks = try Repo.codeBlocks("docs/design-gui-app.md", from: "**Config file**", to: "## 5.")
+        let json = try XCTUnwrap(blocks.first(where: { $0.lang == "json" })).text
+        var issues: [String] = []
+        let c = NemoConfig(json: try JSONValue.parse(json), issues: &issues)
+        XCTAssertEqual(issues, [])
+        XCTAssertEqual(c, NemoConfig())
+        XCTAssertEqual(c.model.ctx, 1_048_576)
+        XCTAssertEqual(c.model.arenaMB, .auto)
+        XCTAssertEqual(c.network.port, 6366)
+        XCTAssertEqual(c.reasoning.history, .splice)
+        XCTAssertEqual(c.model.backend, .metal)
+        // every key of the design document is produced by toJSON (same names)
+        func keys(_ v: JSONValue, _ p: String = "") -> Set<String> {
+            guard let o = v.objectValue else { return [p] }
+            return o.members.reduce(into: Set<String>()) { $0.formUnion(keys($1.value, p.isEmpty ? $1.key : p + "." + $1.key)) }
+        }
+        let design = keys(try JSONValue.parse(json))
+        let ours = keys(NemoConfig().toJSON())
+        XCTAssertTrue(design.isSubset(of: ours), "missing: \(design.subtracting(ours).sorted())")
+    }
+
+    /// Every key the server's `apply_config_doc` reads is one the GUI writes (same spelling).
+    func testWritesEveryKeyTheServerReads() throws {
+        let src = try Repo.text("src/server/config.cpp")
+        let re = try NSRegularExpression(pattern: #"d\.field\([a-z]+, "([a-z.]+)", "([a-z_]+)""#)
+        let ns = src as NSString
+        let serverKeys = re.matches(in: src, range: NSRange(location: 0, length: ns.length)).map {
+            ns.substring(with: $0.range(at: 1)) + "." + ns.substring(with: $0.range(at: 2))
+        }
+        XCTAssertGreaterThan(serverKeys.count, 35)
+        let doc = NemoConfig().toJSON()
+        for k in serverKeys {
+            var v: JSONValue? = doc
+            for part in k.split(separator: ".") { v = v?[String(part)] }
+            XCTAssertNotNil(v, "GUI config lacks server key \(k)")
+        }
+    }
+
+    func testRoundTripIsStable() throws {
+        var c = NemoConfig()
+        c.network.port = 7000
+        c.model.ctx = 131_072
+        c.model.arenaMB = .mb(16384)
+        c.gen.seed = 42
+        c.gen.stop = ["</s>", "\n\nUser:"]
+        c.gen.temperature = 0.7
+        c.model.advanced.mtp2Thresh = 0.55
+        c.app.enginePath = "/opt/nemo"
+        let doc = ConfigDocument(config: c)
+        let text = doc.serialized()
+        let back = try ConfigDocument(parsing: Data(text.utf8))
+        XCTAssertEqual(back.config, c)
+        XCTAssertEqual(back.issues, [])
+        XCTAssertEqual(back.serialized(), text, "serialization is a fixed point")
+        XCTAssertTrue(text.contains("\"temperature\": 0.7"))
+        XCTAssertTrue(text.contains("\"top_p\": 1.0"), "floats stay floats")
+        XCTAssertTrue(text.contains("\"ctx\": 131072"))
+        XCTAssertTrue(text.contains("\"arena_mb\": 16384"))
+        XCTAssertTrue(text.contains("\"seed\": 42"))
+        XCTAssertTrue(NemoConfig().toJSON().serialized().contains("\"arena_mb\": \"auto\""))
+        XCTAssertTrue(NemoConfig().toJSON().serialized().contains("\"seed\": null"))
+    }
+
+    func testUnknownKeysArePreserved() throws {
+        let original = """
+        { "version": 1,
+          "zeta_top": {"keep": [1, 2.5, "x"]},
+          "network": { "port": 6400, "future_net": true },
+          "model": { "ctx": 32768, "custom": {"a": null}, "advanced": { "io_threads": 2, "new_knob": "v" } },
+          "app": { "updates": { "check": "launch", "channel": "main", "auto_download": false, "skipped_version": null },
+                   "log_level": "debug" },
+          "tools": { "enabled": false, "allow": ["read_file"] } }
+        """
+        var doc = try ConfigDocument(parsing: Data(original.utf8))
+        XCTAssertEqual(doc.issues, [])
+        XCTAssertEqual(doc.config.network.port, 6400)
+        XCTAssertEqual(doc.config.model.ctx, 32768)
+        XCTAssertEqual(doc.config.model.advanced.ioThreads, 2)
+        XCTAssertEqual(doc.config.app.logLevel, .debug)
+        XCTAssertFalse(doc.config.tools.enabled)
+        doc.config.network.port = 6500
+        doc.config.model.advanced.ioThreads = 8
+        let out = doc.json
+        XCTAssertEqual(out["zeta_top"], ["keep": [1, 2.5, "x"]])
+        XCTAssertEqual(out["network"]?["future_net"], true)
+        XCTAssertEqual(out["network"]?["port"], 6500)
+        XCTAssertEqual(out["model"]?["custom"], ["a": nil])
+        XCTAssertEqual(out["model"]?["advanced"]?["new_knob"], "v")
+        XCTAssertEqual(out["model"]?["advanced"]?["io_threads"], 8)
+        XCTAssertEqual(out["app"]?["updates"]?["channel"], "main")
+        XCTAssertEqual(out["tools"]?["allow"], ["read_file"])
+        // original key order first, new keys appended
+        XCTAssertEqual(Array(out.objectValue!.keys.prefix(6)), ["version", "zeta_top", "network", "model", "app", "tools"])
+        XCTAssertEqual(out["network"]?.objectValue?.keys.first, "port")
+        // and it survives a write → read cycle
+        let again = try ConfigDocument(parsing: Data(doc.serialized().utf8))
+        XCTAssertEqual(again.json, out)
+    }
+
+    func testWrongTypesFallBackWithIssues() throws {
+        let text = #"{"network":{"port":"6366","host":5},"model":{"ctx":1.5,"arena_mb":"big","spec":"turbo"},"gen":{"seed":"x"},"idle":7}"#
+        let doc = try ConfigDocument(parsing: Data(text.utf8))
+        XCTAssertEqual(doc.config.network.port, 6366)
+        XCTAssertEqual(doc.config.model.ctx, 1_048_576)
+        XCTAssertEqual(doc.config.model.arenaMB, .auto)
+        XCTAssertEqual(doc.config.model.spec, .off)
+        XCTAssertEqual(Set(doc.issues.map { String($0.split(separator: ":")[0]) }),
+                       ["network.port", "network.host", "model.ctx", "model.arena_mb", "model.spec", "gen.seed", "idle"])
+    }
+
+    func testMigrationAndVersion() throws {
+        let doc = try ConfigDocument(parsing: Data(#"{"model":{"ctx":8192}}"#.utf8))
+        XCTAssertEqual(doc.json["version"], 1)
+        XCTAssertEqual(doc.config.model.ctx, 8192)
+        let newer = try ConfigDocument(parsing: Data(#"{"version":2,"model":{"ctx":8192}}"#.utf8))
+        XCTAssertEqual(newer.raw["version"], 2, "a newer document's version is kept in the raw tree")
+        XCTAssertThrowsError(try ConfigDocument(parsing: Data("[1,2]".utf8)))
+        XCTAssertThrowsError(try ConfigDocument(parsing: Data("{".utf8)))
+    }
+
+    func testCodableBridge() throws {
+        var c = NemoConfig()
+        c.model.arenaMB = .mb(20480)
+        c.reasoning.default = .max
+        let data = try JSONEncoder().encode(c)
+        let back = try JSONDecoder().decode(NemoConfig.self, from: data)
+        XCTAssertEqual(back, c)
+    }
+
+    func testStoreWritesAtomicallyAndReads() throws {
+        let dir = try tempDir()
+        let store = ConfigStore(url: dir.appendingPathComponent("sub/config.json"))
+        XCTAssertEqual(try store.load().config, NemoConfig(), "missing file → defaults")
+        var doc = try store.load()
+        doc.config.idle.minutes = 30
+        try store.save(doc)
+        let back = try store.load()
+        XCTAssertEqual(back.config.idle.minutes, 30)
+        let raw = try String(contentsOf: store.url, encoding: .utf8)
+        XCTAssertTrue(raw.hasPrefix("{\n  \"version\": 1,"))
+        XCTAssertFalse(raw.contains("api_key\""), "no secret key field in the file")
+    }
+
+    func testJSONValueParserEdgeCases() throws {
+        let v = try JSONValue.parse(#"{"a":"\u00e9\ud83d\ude00\n","b":-1.5e3,"c":[true,false,null],"d":9007199254740993}"#)
+        XCTAssertEqual(v["a"], "é😀\n")
+        XCTAssertEqual(v["b"]?.doubleValue, -1500)
+        XCTAssertEqual(v["c"], [true, false, nil])
+        XCTAssertEqual(v["d"], .int(9_007_199_254_740_993))
+        XCTAssertEqual(try JSONValue.parse(v.serialized(pretty: false)), v)
+        XCTAssertEqual(try JSONValue.parse(v.serialized(pretty: true)), v)
+        XCTAssertThrowsError(try JSONValue.parse(#"{"a":1,}"#))
+        XCTAssertThrowsError(try JSONValue.parse("01x"))
+        XCTAssertThrowsError(try JSONValue.parse(#""\x""#))
+        XCTAssertEqual(JSONValue.format(0.005), "0.005")
+        XCTAssertEqual(JSONValue.format(60), "60.0")
+    }
+
+    func testExpandTilde() {
+        XCTAssertEqual(expandTilde("~/nemo-engine/weights", home: "/Users/x"), "/Users/x/nemo-engine/weights")
+        XCTAssertEqual(expandTilde("~", home: "/Users/x"), "/Users/x")
+        XCTAssertEqual(expandTilde("/abs/~/p", home: "/Users/x"), "/abs/~/p")
+        XCTAssertEqual(expandTilde("~other/p", home: "/Users/x"), "~other/p")
+    }
+}

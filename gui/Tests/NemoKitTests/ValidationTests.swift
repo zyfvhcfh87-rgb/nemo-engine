@@ -1,0 +1,179 @@
+import XCTest
+
+@testable import NemoKit
+
+final class ValidationTests: XCTestCase {
+    /// A context where the weights folder is complete (presence only; synthetic paths).
+    func ctx(files: Set<String> = Set(WeightsCheck.requiredFiles.map { "/w/" + $0 }), dirs: Set<String> = ["/w"],
+             ram: Int64 = MemoryConstants.referenceRAM, portFree: Bool? = nil, key: Bool = false,
+             exec: Set<String> = []) -> ValidationContext {
+        ValidationContext(
+            ramBytes: ram, home: "/Users/t", fileExists: { files.contains($0) || dirs.contains($0) },
+            isDirectory: { dirs.contains($0) }, isExecutable: { exec.contains($0) },
+            portIsFree: portFree.map { f in { @Sendable _, _ in f } }, apiKeyPresent: key)
+    }
+
+    func base() -> NemoConfig {
+        var c = NemoConfig()
+        c.model.weightsDir = "/w"
+        return c
+    }
+
+    func keys(_ i: [ValidationIssue], _ s: ValidationIssue.Severity = .error) -> Set<String> {
+        Set(i.filter { $0.severity == s }.map(\.key))
+    }
+
+    func testDefaultsAreValid() {
+        let i = Validator.validate(base(), context: ctx())
+        XCTAssertEqual(i, [], "\(i)")
+    }
+
+    func testPort() {
+        var c = base()
+        c.network.port = 80
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), ["network.port"])
+        c.network.port = 70000
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), ["network.port"])
+        c.network.port = 6366
+        let busy = Validator.validate(c, context: ctx(portFree: false))
+        XCTAssertEqual(keys(busy), ["network.port"])
+        XCTAssertEqual(busy.first?.fix, "Use next free port")
+        XCTAssertEqual(Validator.validate(c, context: ctx(portFree: true)), [])
+    }
+
+    func testLANBindNeedsAnAPIKey() {
+        var c = base()
+        c.network.host = "0.0.0.0"
+        let i = Validator.validate(c, context: ctx())
+        XCTAssertEqual(keys(i), ["network.host"])
+        XCTAssertTrue(i[0].message.contains("API key"))
+        c.network.apiKeyEnabled = true
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx(key: false))), ["network.host", "network.api_key_enabled"])
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx(key: true))), [])
+        c.network.host = "localhost"
+        c.network.apiKeyEnabled = false
+        XCTAssertEqual(Validator.validate(c, context: ctx()), [])
+    }
+
+    func testWeightsFolderPresence() {
+        var c = base()
+        let partial = ctx(files: ["/w/dense.bin", "/w/params.json", "/w/tekken.json"])
+        let i = Validator.validate(c, context: partial)
+        XCTAssertEqual(keys(i), ["model.weights_dir"])
+        XCTAssertTrue(i[0].message.contains("experts.bin") && i[0].message.contains("manifest.json"), i[0].message)
+        XCTAssertFalse(i[0].message.contains("dense.bin"))
+        c.model.weightsDir = "/nope"
+        XCTAssertTrue(Validator.validate(c, context: ctx())[0].message.contains("not found"))
+        c.model.weightsDir = ""
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), ["model.weights_dir"])
+        XCTAssertEqual(WeightsCheck.requiredFiles, ["dense.bin", "experts.bin", "manifest.json", "params.json", "tekken.json"])
+    }
+
+    func testWeightsFolderOnDisk() throws {
+        let d = try tempDir()
+        for f in WeightsCheck.requiredFiles.dropLast() { FileManager.default.createFile(atPath: d.appendingPathComponent(f).path, contents: Data()) }
+        XCTAssertEqual(WeightsCheck.missing(in: d.path, fileExists: { FileManager.default.fileExists(atPath: $0) }), ["tekken.json"])
+        var c = NemoConfig()
+        c.model.weightsDir = d.path
+        XCTAssertEqual(keys(Validator.validate(c, context: ValidationContext(ramBytes: MemoryConstants.referenceRAM))), ["model.weights_dir"])
+        FileManager.default.createFile(atPath: d.appendingPathComponent("tekken.json").path, contents: Data())
+        XCTAssertEqual(Validator.validate(c, context: ValidationContext(ramBytes: MemoryConstants.referenceRAM)), [])
+    }
+
+    func testContextAndArenaRanges() {
+        var c = base()
+        c.model.ctx = 1024
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), ["model.ctx"])
+        c.model.ctx = 1_048_577
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), ["model.ctx"])
+        c.model.ctx = 2048
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), [])
+        c.model.arenaMB = .mb(4096)
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), ["model.arena_mb"])
+        c.model.arenaMB = .mb(30000)
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), ["model.arena_mb"])
+        c.model.arenaMB = .mb(24576)
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), [])
+    }
+
+    func testPlannedMemoryWarnings() {
+        var c = base()
+        // manual 24 GiB arena at 1M on 64 GB: 12.7 + 24 + 5.8 + 0.06 = 42.6 GiB = 66.5 % → red (warning)
+        c.model.arenaMB = .mb(24576)
+        let i = Validator.validate(c, context: ctx())
+        XCTAssertEqual(keys(i, .warning), ["model.arena_mb"])
+        XCTAssertTrue(i[0].message.contains("60 %"), i[0].message)
+        XCTAssertEqual(keys(i), [], "a warning, not a blocker (the engine still clamps)")
+        // auto at 1M on 64 GB = 19 GiB: fine. On 48 GB auto drops below 16 GiB → amber
+        c.model.arenaMB = .auto
+        XCTAssertEqual(Validator.validate(c, context: ctx()), [])
+        let small = Validator.validate(c, context: ctx(ram: 48 << 30))
+        XCTAssertEqual(keys(small, .warning), ["model.ctx"])
+    }
+
+    func testSamplingAndMisc() {
+        var c = base()
+        c.gen.temperature = 2.5
+        c.gen.topP = 0
+        c.gen.minP = 1
+        c.gen.seed = -1
+        c.gen.stop = Array(repeating: "x", count: 9)
+        c.gen.maxTokensDefault = 0
+        c.idle.minutes = 721
+        c.model.chunk = 8
+        c.model.slots = 2
+        c.network.queueDepth = 17
+        c.network.maxBodyMB = 0
+        c.app.logRetentionDays = 0
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())),
+                       ["gen.temperature", "gen.top_p", "gen.min_p", "gen.seed", "gen.stop", "gen.max_tokens_default",
+                        "idle.minutes", "model.chunk", "model.slots", "network.queue_depth", "network.max_body_mb",
+                        "app.log_retention_days"])
+        var d = base()
+        d.gen.maxTokensDefault = 4096
+        d.model.ctx = 2048
+        XCTAssertEqual(keys(Validator.validate(d, context: ctx()), .warning), ["gen.max_tokens_default"])
+        d.model.spec = .lookup
+        XCTAssertTrue(keys(Validator.validate(d, context: ctx()), .warning).contains("model.spec"))
+    }
+
+    func testAdvancedPaths() {
+        var c = base()
+        c.app.enginePath = "~/bin/nemo"
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), ["app.engine_path"])
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx(exec: ["/Users/t/bin/nemo"]))), [])
+        c.app.enginePath = ""
+        c.model.advanced.kernelsDir = "/k"
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), ["model.advanced.kernels_dir"])
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx(dirs: ["/w", "/k/kernels"]))), [])
+        c.model.advanced.kernelsDir = ""
+        c.model.advanced.lookupNgram = 1
+        c.model.advanced.lookupMinNgram = 2
+        c.model.advanced.prefetchDepth = 3
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), ["model.advanced.lookup_ngram", "model.advanced.prefetch_depth"])
+    }
+
+    func testPortProbeAndLsofParse() throws {
+        // bind an ephemeral port and check the probe sees it busy
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+        _ = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        Darwin.listen(fd, 1)
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }
+        let port = Int(UInt16(bigEndian: addr.sin_port))
+        XCTAssertFalse(PortProbe.isFree(port: port))
+        XCTAssertEqual(PortProbe.nextFree(after: 6366, isFree: { _, p in p == 6369 }), 6369)
+        XCTAssertEqual(PortProbe.nextFree(after: 65535, isFree: { _, p in p == 1024 }), 1024)
+        XCTAssertEqual(PortProbe.parseLsof("COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\nnemo    4242 razvan 5u IPv4 0x1 0t0 TCP 127.0.0.1:6366 (LISTEN)\n"),
+                       "nemo (pid 4242, user razvan)")
+        XCTAssertNil(PortProbe.parseLsof(""))
+        let owner = PortProbe.owner(port: port)
+        XCTAssertNotNil(owner, "lsof finds this test process as the listener")
+    }
+}

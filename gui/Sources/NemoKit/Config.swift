@@ -1,0 +1,492 @@
+import Foundation
+
+// config.json (design §4): written atomically by the GUI, read by `nemo serve --config`.
+// Unknown keys are preserved (ConfigDocument keeps the raw tree and overlays the typed values);
+// secrets never live here (API key: Keychain → env NEMO_API_KEY).
+//
+// Server reality check (src/server/config.cpp `apply_config_doc`): the server reads
+// network.{host,port,api_key_enabled,cors_origins,max_body_mb,queue_depth},
+// model.{weights_dir,backend,ctx,arena_mb,dense,lm_head,spec,chunk,warm_start,slots,aliases,
+// accept_any_model_name,advanced.{io_threads,prefetch,prefetch_depth,prefetch_width,dense_skip}},
+// gen.*, reasoning.{default,policy,expose,history}, idle.*, app.log_level. Everything else here is
+// GUI-side (app.*, tools.*), or an engine knob that EngineArgs passes as a flag
+// (model.advanced.* beyond the five above), or stored for a later phase (model.respect_dev_lock).
+
+public enum Backend: String, CaseIterable, Sendable, Codable { case metal, cpu }
+public enum Quant: String, CaseIterable, Sendable, Codable { case int8, bf16 }
+public enum SpecMode: String, CaseIterable, Sendable, Codable { case off, auto, mtp, lookup }
+public enum Policy: String, CaseIterable, Sendable, Codable { case client, force }
+public enum Effort: String, CaseIterable, Sendable, Codable { case low, high, max }
+public enum Expose: String, CaseIterable, Sendable, Codable { case separate, inline, hidden }
+public enum History: String, CaseIterable, Sendable, Codable { case splice, verbatim }
+public enum LoadOnStart: String, CaseIterable, Sendable, Codable { case eager, lazy }
+public enum LogLevel: String, CaseIterable, Sendable, Codable { case warn, info, debug }
+public enum SwDense: String, CaseIterable, Sendable, Codable { case off, multi, all }
+
+/// `model.arena_mb`: `"auto"` or MiB (8 192–24 576).
+public enum ArenaSetting: Sendable, Equatable, Hashable {
+    case auto
+    case mb(Int)
+
+    public var json: JSONValue {
+        switch self {
+        case .auto: return "auto"
+        case .mb(let m): return .int(Int64(m))
+        }
+    }
+}
+
+public struct NemoConfig: Sendable, Equatable {
+    public static let currentVersion = 1
+
+    public var version: Int = NemoConfig.currentVersion
+    public var network = Network()
+    public var model = Model()
+    public var gen = Gen()
+    public var reasoning = Reasoning()
+    public var tools = Tools()
+    public var idle = Idle()
+    public var app = AppSettings()
+
+    public init() {}
+
+    public struct Network: Sendable, Equatable {
+        public var host = "127.0.0.1"
+        public var port = 6366
+        public var apiKeyEnabled = false
+        public var corsOrigins: [String] = []
+        public var maxBodyMB = 64
+        public var queueDepth = 4
+        public init() {}
+    }
+
+    public struct Model: Sendable, Equatable {
+        public var weightsDir = "~/nemo-engine/weights"
+        public var backend: Backend = .metal
+        public var ctx = 1_048_576
+        public var arenaMB: ArenaSetting = .auto
+        public var dense: Quant = .int8
+        public var lmHead: Quant = .int8
+        public var spec: SpecMode = .off
+        public var chunk = 64
+        public var warmStart = true
+        public var slots = 1
+        public var aliases = ["mistral-5-nano", "nemo"]
+        public var acceptAnyModelName = true
+        /// §10.5: take the dev real-run lock while loaded. Stored only — the server side is P4.
+        public var respectDevLock = true
+        public var advanced = Advanced()
+        public init() {}
+    }
+
+    /// Advanced engine knobs (§4 "Advanced (collapsed, all reload)"). The first five are config
+    /// keys the server reads; the rest are passed as flags by EngineArgs when they differ from the
+    /// engine default. Empty strings mean "engine default".
+    public struct Advanced: Sendable, Equatable {
+        public var ioThreads = 4
+        public var prefetch = true
+        public var prefetchDepth = 1
+        public var prefetchWidth = 0
+        public var denseSkip = "router"
+        public var denseWarmThreads = 8
+        public var residentAtLoad = true
+        public var swDense: SwDense = .multi
+        public var mmaDense = 16              // 0 = off
+        public var mmaXs = false
+        public var specDepth = 0              // 0 = auto (6 / lookup 3 / mtp 1)
+        public var lookupNgram = 3
+        public var lookupMinNgram = 2
+        public var mtp2Thresh = 0.6
+        public var mtp2Q2Thresh = 0.35
+        public var arenaWarmFile = ""         // "" = ~/.cache/nemo-engine/arena-warmstart.bin (shared with the CLI)
+        public var arenaWarmInterval = 60.0
+        public var kernelsDir = ""            // "" = the app bundle's Resources (or the engine's built-in root)
+        public var tekken = ""                // "" = <weights_dir>/tekken.json
+        public var stallFactor = 3.0
+        public init() {}
+    }
+
+    public struct Gen: Sendable, Equatable {
+        public var temperature = 1.0
+        public var topP = 1.0
+        public var minP = 0.005
+        public var seed: Int64? = nil
+        public var maxTokensDefault = 4096
+        public var stop: [String] = []
+        public var samplingPolicy: Policy = .client
+        public init() {}
+    }
+
+    public struct Reasoning: Sendable, Equatable {
+        public var `default`: Effort = .high
+        public var policy: Policy = .client
+        public var expose: Expose = .separate
+        public var history: History = .splice
+        public init() {}
+    }
+
+    public struct Tools: Sendable, Equatable {
+        public var enabled = true
+        public init() {}
+    }
+
+    public struct Idle: Sendable, Equatable {
+        public var minutes = 15
+        public var autoload = true
+        public var loadOnStart: LoadOnStart = .eager
+        public var onMemoryPressure = true
+        public init() {}
+    }
+
+    public struct AppSettings: Sendable, Equatable {
+        public var launchAtLogin = false
+        public var startServerOnLaunch = true
+        public var logLevel: LogLevel = .info
+        public var logRetentionDays = 7
+        public var logPrompts = false
+        public var notifications = Notifications()
+        /// Advanced → engine path ("" = bundle Contents/Helpers/nemo, else env NEMO_ENGINE_BIN).
+        public var enginePath = ""
+        public init() {}
+    }
+
+    public struct Notifications: Sendable, Equatable {
+        public var crash = true
+        public var loadFailed = true
+        public var portBusy = true
+        public var clamped = true
+        public var idleUnload = false
+        public init() {}
+    }
+}
+
+// MARK: - JSON mapping (design key names and order)
+
+extension NemoConfig {
+    /// The typed values in the §4 document shape and key order.
+    public func toJSON() -> JSONValue {
+        let a = model.advanced
+        let n = app.notifications
+        let netJ: [(String, JSONValue)] = [
+            ("host", .string(network.host)), ("port", .int(Int64(network.port))),
+            ("api_key_enabled", .bool(network.apiKeyEnabled)),
+            ("cors_origins", .array(network.corsOrigins.map { JSONValue.string($0) })),
+            ("max_body_mb", .int(Int64(network.maxBodyMB))), ("queue_depth", .int(Int64(network.queueDepth))),
+        ]
+        let advJ: [(String, JSONValue)] = [
+            ("io_threads", .int(Int64(a.ioThreads))), ("prefetch", .bool(a.prefetch)),
+            ("prefetch_depth", .int(Int64(a.prefetchDepth))), ("prefetch_width", .int(Int64(a.prefetchWidth))),
+            ("dense_skip", .string(a.denseSkip)),
+            ("dense_warm_threads", .int(Int64(a.denseWarmThreads))), ("resident_at_load", .bool(a.residentAtLoad)),
+            ("sw_dense", .string(a.swDense.rawValue)), ("mma_dense", .int(Int64(a.mmaDense))), ("mma_xs", .bool(a.mmaXs)),
+            ("spec_depth", .int(Int64(a.specDepth))), ("lookup_ngram", .int(Int64(a.lookupNgram))),
+            ("lookup_min_ngram", .int(Int64(a.lookupMinNgram))),
+            ("mtp2_thresh", .double(a.mtp2Thresh)), ("mtp2_q2_thresh", .double(a.mtp2Q2Thresh)),
+            ("arena_warm_file", .string(a.arenaWarmFile)), ("arena_warm_interval", .double(a.arenaWarmInterval)),
+            ("kernels_dir", .string(a.kernelsDir)), ("tekken", .string(a.tekken)), ("stall_factor", .double(a.stallFactor)),
+        ]
+        let modelJ: [(String, JSONValue)] = [
+            ("weights_dir", .string(model.weightsDir)), ("backend", .string(model.backend.rawValue)),
+            ("ctx", .int(Int64(model.ctx))), ("arena_mb", model.arenaMB.json),
+            ("dense", .string(model.dense.rawValue)), ("lm_head", .string(model.lmHead.rawValue)),
+            ("spec", .string(model.spec.rawValue)), ("chunk", .int(Int64(model.chunk))),
+            ("warm_start", .bool(model.warmStart)), ("slots", .int(Int64(model.slots))),
+            ("aliases", .array(model.aliases.map { JSONValue.string($0) })),
+            ("accept_any_model_name", .bool(model.acceptAnyModelName)),
+            ("advanced", .object(JSONObject(advJ))),
+            ("respect_dev_lock", .bool(model.respectDevLock)),
+        ]
+        let genJ: [(String, JSONValue)] = [
+            ("temperature", .double(gen.temperature)), ("top_p", .double(gen.topP)), ("min_p", .double(gen.minP)),
+            ("seed", gen.seed.map { JSONValue.int($0) } ?? .null),
+            ("max_tokens_default", .int(Int64(gen.maxTokensDefault))),
+            ("stop", .array(gen.stop.map { JSONValue.string($0) })), ("sampling_policy", .string(gen.samplingPolicy.rawValue)),
+        ]
+        let reJ: [(String, JSONValue)] = [
+            ("default", .string(reasoning.default.rawValue)), ("policy", .string(reasoning.policy.rawValue)),
+            ("expose", .string(reasoning.expose.rawValue)), ("history", .string(reasoning.history.rawValue)),
+        ]
+        let idleJ: [(String, JSONValue)] = [
+            ("minutes", .int(Int64(idle.minutes))), ("autoload", .bool(idle.autoload)),
+            ("load_on_start", .string(idle.loadOnStart.rawValue)), ("on_memory_pressure", .bool(idle.onMemoryPressure)),
+        ]
+        let notJ: [(String, JSONValue)] = [
+            ("crash", .bool(n.crash)), ("load_failed", .bool(n.loadFailed)), ("port_busy", .bool(n.portBusy)),
+            ("clamped", .bool(n.clamped)), ("idle_unload", .bool(n.idleUnload)),
+        ]
+        let appJ: [(String, JSONValue)] = [
+            ("launch_at_login", .bool(app.launchAtLogin)), ("start_server_on_launch", .bool(app.startServerOnLaunch)),
+            ("log_level", .string(app.logLevel.rawValue)), ("log_retention_days", .int(Int64(app.logRetentionDays))),
+            ("log_prompts", .bool(app.logPrompts)),
+            ("notifications", .object(JSONObject(notJ))),
+            ("engine_path", .string(app.enginePath)),
+        ]
+        let root: [(String, JSONValue)] = [
+            ("version", .int(Int64(version))),
+            ("network", .object(JSONObject(netJ))),
+            ("model", .object(JSONObject(modelJ))),
+            ("gen", .object(JSONObject(genJ))),
+            ("reasoning", .object(JSONObject(reJ))),
+            ("tools", .object(JSONObject([("enabled", .bool(tools.enabled))]))),
+            ("idle", .object(JSONObject(idleJ))),
+            ("app", .object(JSONObject(appJ))),
+        ]
+        return .object(JSONObject(root))
+    }
+
+    /// Lenient decode: missing keys take the defaults; a present key with the wrong type or an
+    /// unknown enum value keeps the default and is reported in `issues` ("model.ctx: must be an
+    /// integer"). Unknown keys are not an issue (they are preserved by ConfigDocument).
+    public init(json: JSONValue, issues: inout [String]) {
+        self.init()
+        let r = Reader()
+        let root = json.objectValue
+        if let v = root?["version"] { version = r.int(v, "version") ?? version }
+        let net = r.section(root, "network")
+        let mo = r.section(root, "model")
+        let adv = r.section(mo, "advanced", prefix: "model.")
+        let ge = r.section(root, "gen")
+        let re = r.section(root, "reasoning")
+        let to = r.section(root, "tools")
+        let id = r.section(root, "idle")
+        let ap = r.section(root, "app")
+        let no = r.section(ap, "notifications", prefix: "app.")
+
+        r.read(net, "network.host", &network.host)
+        r.read(net, "network.port", &network.port)
+        r.read(net, "network.api_key_enabled", &network.apiKeyEnabled)
+        r.read(net, "network.cors_origins", &network.corsOrigins)
+        r.read(net, "network.max_body_mb", &network.maxBodyMB)
+        r.read(net, "network.queue_depth", &network.queueDepth)
+
+        r.read(mo, "model.weights_dir", &model.weightsDir)
+        r.readEnum(mo, "model.backend", &model.backend)
+        r.read(mo, "model.ctx", &model.ctx)
+        if let v = mo?["arena_mb"] {
+            if v.stringValue == "auto" {
+                model.arenaMB = .auto
+            } else if let i = v.intValue {
+                model.arenaMB = .mb(Int(i))
+            } else {
+                r.issue("model.arena_mb", "must be \"auto\" or an integer")
+            }
+        }
+        r.readEnum(mo, "model.dense", &model.dense)
+        r.readEnum(mo, "model.lm_head", &model.lmHead)
+        r.readEnum(mo, "model.spec", &model.spec)
+        r.read(mo, "model.chunk", &model.chunk)
+        r.read(mo, "model.warm_start", &model.warmStart)
+        r.read(mo, "model.slots", &model.slots)
+        r.read(mo, "model.aliases", &model.aliases)
+        r.read(mo, "model.accept_any_model_name", &model.acceptAnyModelName)
+        r.read(mo, "model.respect_dev_lock", &model.respectDevLock)
+
+        var a = model.advanced
+        r.read(adv, "model.advanced.io_threads", &a.ioThreads)
+        r.read(adv, "model.advanced.prefetch", &a.prefetch)
+        r.read(adv, "model.advanced.prefetch_depth", &a.prefetchDepth)
+        r.read(adv, "model.advanced.prefetch_width", &a.prefetchWidth)
+        r.read(adv, "model.advanced.dense_skip", &a.denseSkip)
+        r.read(adv, "model.advanced.dense_warm_threads", &a.denseWarmThreads)
+        r.read(adv, "model.advanced.resident_at_load", &a.residentAtLoad)
+        r.readEnum(adv, "model.advanced.sw_dense", &a.swDense)
+        r.read(adv, "model.advanced.mma_dense", &a.mmaDense)
+        r.read(adv, "model.advanced.mma_xs", &a.mmaXs)
+        r.read(adv, "model.advanced.spec_depth", &a.specDepth)
+        r.read(adv, "model.advanced.lookup_ngram", &a.lookupNgram)
+        r.read(adv, "model.advanced.lookup_min_ngram", &a.lookupMinNgram)
+        r.read(adv, "model.advanced.mtp2_thresh", &a.mtp2Thresh)
+        r.read(adv, "model.advanced.mtp2_q2_thresh", &a.mtp2Q2Thresh)
+        r.read(adv, "model.advanced.arena_warm_file", &a.arenaWarmFile)
+        r.read(adv, "model.advanced.arena_warm_interval", &a.arenaWarmInterval)
+        r.read(adv, "model.advanced.kernels_dir", &a.kernelsDir)
+        r.read(adv, "model.advanced.tekken", &a.tekken)
+        r.read(adv, "model.advanced.stall_factor", &a.stallFactor)
+        model.advanced = a
+
+        r.read(ge, "gen.temperature", &gen.temperature)
+        r.read(ge, "gen.top_p", &gen.topP)
+        r.read(ge, "gen.min_p", &gen.minP)
+        if let v = ge?["seed"] {
+            if v.isNull { gen.seed = nil } else if let i = v.intValue { gen.seed = i } else { r.issue("gen.seed", "must be null or an integer") }
+        }
+        r.read(ge, "gen.max_tokens_default", &gen.maxTokensDefault)
+        r.read(ge, "gen.stop", &gen.stop)
+        r.readEnum(ge, "gen.sampling_policy", &gen.samplingPolicy)
+
+        r.readEnum(re, "reasoning.default", &reasoning.default)
+        r.readEnum(re, "reasoning.policy", &reasoning.policy)
+        r.readEnum(re, "reasoning.expose", &reasoning.expose)
+        r.readEnum(re, "reasoning.history", &reasoning.history)
+
+        r.read(to, "tools.enabled", &tools.enabled)
+
+        r.read(id, "idle.minutes", &idle.minutes)
+        r.read(id, "idle.autoload", &idle.autoload)
+        r.readEnum(id, "idle.load_on_start", &idle.loadOnStart)
+        r.read(id, "idle.on_memory_pressure", &idle.onMemoryPressure)
+
+        r.read(ap, "app.launch_at_login", &app.launchAtLogin)
+        r.read(ap, "app.start_server_on_launch", &app.startServerOnLaunch)
+        r.readEnum(ap, "app.log_level", &app.logLevel)
+        r.read(ap, "app.log_retention_days", &app.logRetentionDays)
+        r.read(ap, "app.log_prompts", &app.logPrompts)
+        r.read(ap, "app.engine_path", &app.enginePath)
+        r.read(no, "app.notifications.crash", &app.notifications.crash)
+        r.read(no, "app.notifications.load_failed", &app.notifications.loadFailed)
+        r.read(no, "app.notifications.port_busy", &app.notifications.portBusy)
+        r.read(no, "app.notifications.clamped", &app.notifications.clamped)
+        r.read(no, "app.notifications.idle_unload", &app.notifications.idleUnload)
+        issues.append(contentsOf: r.issues)
+    }
+
+    public init(json: JSONValue) {
+        var ignored: [String] = []
+        self.init(json: json, issues: &ignored)
+    }
+}
+
+/// Typed field reader with per-key issues (the key name is the last path component).
+private final class Reader {
+    var issues: [String] = []
+
+    func issue(_ path: String, _ msg: String) { issues.append("\(path): \(msg)") }
+
+    func section(_ parent: JSONObject?, _ name: String, prefix: String = "") -> JSONObject? {
+        guard let v = parent?[name], !v.isNull else { return nil }
+        guard let o = v.objectValue else {
+            issue(prefix + name, "must be an object")
+            return nil
+        }
+        return o
+    }
+
+    func int(_ v: JSONValue, _ path: String) -> Int? {
+        guard let i = v.intValue, let x = Int(exactly: i) else {
+            issue(path, "must be an integer")
+            return nil
+        }
+        return x
+    }
+
+    private func key(_ path: String) -> String { String(path.split(separator: ".").last ?? "") }
+
+    func read(_ o: JSONObject?, _ path: String, _ out: inout Int) {
+        guard let v = o?[key(path)] else { return }
+        if let x = int(v, path) { out = x }
+    }
+    func read(_ o: JSONObject?, _ path: String, _ out: inout Double) {
+        guard let v = o?[key(path)] else { return }
+        if let d = v.doubleValue { out = d } else { issue(path, "must be a number") }
+    }
+    func read(_ o: JSONObject?, _ path: String, _ out: inout Bool) {
+        guard let v = o?[key(path)] else { return }
+        if let b = v.boolValue { out = b } else { issue(path, "must be true or false") }
+    }
+    func read(_ o: JSONObject?, _ path: String, _ out: inout String) {
+        guard let v = o?[key(path)] else { return }
+        if let s = v.stringValue { out = s } else { issue(path, "must be a string") }
+    }
+    func read(_ o: JSONObject?, _ path: String, _ out: inout [String]) {
+        guard let v = o?[key(path)] else { return }
+        if let a = v.stringArray { out = a } else { issue(path, "must be an array of strings") }
+    }
+    func readEnum<E: RawRepresentable & CaseIterable>(_ o: JSONObject?, _ path: String, _ out: inout E) where E.RawValue == String {
+        guard let v = o?[key(path)] else { return }
+        if let s = v.stringValue, let e = E(rawValue: s) {
+            out = e
+        } else {
+            issue(path, "must be one of " + E.allCases.map(\.rawValue).joined(separator: "|"))
+        }
+    }
+}
+
+// MARK: - Codable (bridged through JSONValue so the document shape is the §4 one)
+
+extension NemoConfig: Codable {
+    public init(from decoder: Decoder) throws {
+        self.init(json: try JSONValue(from: decoder))
+    }
+    public func encode(to encoder: Encoder) throws {
+        try toJSON().encode(to: encoder)
+    }
+}
+
+// MARK: - document (typed values + preserved unknown keys)
+
+/// A config.json document: the raw tree as read (unknown keys, their order) plus the typed config.
+public struct ConfigDocument: Sendable, Equatable {
+    public var raw: JSONValue
+    public var config: NemoConfig
+    /// Decode problems in the file as read (the affected keys fell back to defaults).
+    public var issues: [String]
+
+    public init(config: NemoConfig = NemoConfig(), raw: JSONValue = .object(JSONObject())) {
+        self.raw = raw
+        self.config = config
+        self.issues = []
+    }
+
+    public init(parsing data: Data) throws {
+        var raw = try JSONValue.parse(data)
+        guard raw.objectValue != nil else { throw JSONParseError(message: "config.json must be a JSON object", offset: 0) }
+        raw = ConfigMigration.migrate(raw)
+        var issues: [String] = []
+        self.config = NemoConfig(json: raw, issues: &issues)
+        self.raw = raw
+        self.issues = issues
+    }
+
+    /// The document to write / PUT: the raw tree with every typed value overlaid.
+    public var json: JSONValue { raw.merged(with: config.toJSON()) }
+
+    public func serialized() -> String { json.serialized(pretty: true) }
+}
+
+/// `version` bumps run a migration here (design §4). Version 1 is the first schema.
+public enum ConfigMigration {
+    public static func migrate(_ doc: JSONValue) -> JSONValue {
+        guard var o = doc.objectValue else { return doc }
+        let v = o["version"]?.intValue ?? 0
+        if v < 1 {
+            // pre-versioned documents: same keys as v1
+            o["version"] = .int(1)
+        }
+        // v > current: newer app wrote it; keep everything (unknown keys are preserved) and do
+        // not downgrade the version number.
+        return .object(o)
+    }
+}
+
+/// Reads / writes ~/Library/Application Support/NemoEngine/config.json atomically.
+public struct ConfigStore: Sendable {
+    public let url: URL
+
+    public init(url: URL = ConfigStore.defaultURL) { self.url = url }
+
+    public static var supportDir: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/NemoEngine", isDirectory: true)
+    }
+    public static var defaultURL: URL { supportDir.appendingPathComponent("config.json") }
+
+    /// Missing file → defaults (nothing written yet). Unreadable JSON throws (the GUI shows it and
+    /// offers to reset; it never silently overwrites a hand-edited file it cannot parse).
+    public func load() throws -> ConfigDocument {
+        guard FileManager.default.fileExists(atPath: url.path) else { return ConfigDocument() }
+        return try ConfigDocument(parsing: try Data(contentsOf: url))
+    }
+
+    public func save(_ doc: ConfigDocument) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(doc.serialized().utf8).write(to: url, options: [.atomic])
+    }
+}
+
+/// `~` / `~/…` → the home directory (the server does the same for weights_dir and --config only;
+/// every other path the GUI passes as a flag is expanded here first).
+public func expandTilde(_ path: String, home: String = NSHomeDirectory()) -> String {
+    if path == "~" { return home }
+    if path.hasPrefix("~/") { return home + String(path.dropFirst(1)) }
+    return path
+}
