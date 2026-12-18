@@ -576,14 +576,12 @@ void NemoModel::register_regions() {
     }
     be_->set_deferred(true);   // no-op on CPU and on wrappers that keep their inner backend synchronous
     if (cfg_.resident_at_load) {
-        // The arena does not depend on the dense warm-up: make it resident while the warm
-        // threads still fault dense.bin in; the rest (dense mapping first) once they are done,
-        // so the residency pass finds the pages in memory instead of faulting them itself.
-        if (arena_) residency_ = be_->make_resident(arena_->base());
+        // Wait for the dense warm-up first so the residency pass finds dense.bin's pages in
+        // memory instead of faulting them itself; then every region, largest first.
+        // (Overlapping the arena's residency with the warm-up measured no better: the two
+        // compete for the same driver/VM work.)
         join_dense_warm();
-        for (const Backend::Residency& r : be_->make_resident()) residency_.push_back(r);
-        std::sort(residency_.begin(), residency_.end(),
-                  [](const Backend::Residency& a, const Backend::Residency& b) { return a.bytes > b.bytes; });
+        residency_ = be_->make_resident();
     }
 }
 
