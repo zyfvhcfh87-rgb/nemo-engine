@@ -683,6 +683,148 @@ static void test_sampler_distributions() {
     }
 }
 
+// Verbatim copy of sampler_probs / sample_from_probs as of 8827cc3 (before the lm-head
+// round's fast path): the fast path must reproduce every output bit of it.
+static int old_sampler_probs(const float* logits, int V, const SamplerParams& p, float* probs) {
+    int arg = -1;
+    float mx = -INFINITY;
+    for (int i = 0; i < V; ++i) {
+        float l = logits[i];
+        if (l > mx) { mx = l; arg = i; }
+    }
+    if (p.temperature == 0.f) {
+        std::fill(probs, probs + V, 0.f);
+        probs[arg] = 1.f;
+        return 1;
+    }
+    std::vector<double> e(static_cast<size_t>(V));
+    const double invT = 1.0 / double(p.temperature);
+    const double thr = p.min_p > 0.f ? double(p.min_p) : 0.0;
+    double kept = 0.0;
+    int n_kept = 0;
+    for (int i = 0; i < V; ++i) {
+        double x = std::exp((double(logits[i]) - double(mx)) * invT);
+        if (x <= 0.0 || x < thr) x = 0.0;
+        e[size_t(i)] = x;
+        if (x > 0.0) { kept += x; ++n_kept; }
+    }
+    if (p.top_p < 1.f && n_kept > 1) {
+        std::vector<int> idx;
+        idx.reserve(size_t(n_kept));
+        for (int i = 0; i < V; ++i)
+            if (e[size_t(i)] > 0.0) idx.push_back(i);
+        std::sort(idx.begin(), idx.end(), [&](int a, int b) {
+            return e[size_t(a)] != e[size_t(b)] ? e[size_t(a)] > e[size_t(b)] : a < b;
+        });
+        const double target = double(p.top_p) * kept;
+        double cum = 0.0;
+        size_t cut = idx.size();
+        for (size_t j = 0; j < idx.size(); ++j) {
+            cum += e[size_t(idx[j])];
+            if (cum >= target) { cut = j + 1; break; }
+        }
+        kept = 0.0;
+        for (size_t j = 0; j < cut; ++j) kept += e[size_t(idx[j])];
+        for (size_t j = cut; j < idx.size(); ++j) e[size_t(idx[j])] = 0.0;
+        n_kept = int(cut);
+    }
+    const double inv = 1.0 / kept;
+    for (int i = 0; i < V; ++i) probs[i] = float(e[size_t(i)] * inv);
+    return n_kept;
+}
+static int32_t old_sample_from_probs(const float* probs, int V, double u) {
+    double total = 0.0;
+    int last = -1;
+    for (int i = 0; i < V; ++i)
+        if (probs[i] > 0.f) { total += probs[i]; last = i; }
+    const double target = u * total;
+    double cum = 0.0;
+    for (int i = 0; i < V; ++i) {
+        cum += probs[i];
+        if (cum > target && probs[i] > 0.f) return i;
+    }
+    return last;
+}
+
+// The lm-head round's sampler fast path (min_p pre-cut without exp, partial top_p sort,
+// draw over candidate ids) == the plain implementation, bit for bit: probs, n_kept and the
+// sampled token for the same uniform, over V = 262144 and small-V edge cases.
+static void test_sampler_fastpath() {
+    Rng g(2026);
+    auto gauss = [&] {
+        double u1 = g.uniform(), u2 = g.uniform();
+        if (u1 < 1e-300) u1 = 1e-300;
+        return std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+    };
+    struct Case { std::vector<float> l; const char* what; };
+    std::vector<Case> cases;
+    {   // real-vocab-sized logits: gaussian body + a few spikes, ties and -inf bans
+        std::vector<float> l(262144);
+        for (auto& x : l) x = float(3.0 * gauss());
+        for (int k = 0; k < 8; ++k) l[size_t(g.next() % l.size())] = float(14 + k * 0.5);
+        l[100] = l[200] = l[300] = 16.f;   // a three-way tie at the top
+        for (int k = 0; k < 1000; ++k) l[size_t(g.next() % l.size())] = -INFINITY;
+        cases.push_back({l, "V=262144 gaussian+spikes+ties+bans"});
+        std::vector<float> flat(262144, 0.25f);
+        cases.push_back({flat, "V=262144 all equal"});
+    }
+    for (int c = 0; c < 60; ++c) {   // small V, including exact min_p boundaries
+        const int V = 2 + int(g.next() % 300);
+        std::vector<float> l(static_cast<size_t>(V));
+        for (auto& x : l) x = float((g.uniform() - 0.5) * (1 + c % 13));
+        if (c % 5 == 0) l[0] = float(l[1] + std::log(0.005));   // a logit right at the default min_p cut
+        if (c % 7 == 0) l[size_t(V - 1)] = -INFINITY;
+        cases.push_back({l, "small V"});
+    }
+    const float temps[] = {0.f, 0.01f, 0.3f, 0.7f, 1.f, 1.7f};
+    const float top_ps[] = {1.f, 0.95f, 0.5f, 0.02f};
+    const float min_ps[] = {0.005f, 0.f, 0.05f, 1.f, -0.1f};
+    int n = 0, bad = 0;
+    for (const Case& cs : cases) {
+        const int V = int(cs.l.size());
+        std::vector<float> a(static_cast<size_t>(V)), b(static_cast<size_t>(V));
+        for (float T : temps)
+            for (float tp : top_ps)
+                for (float mp : min_ps) {
+                    if (V > 1000 && !(mp == 0.005f || mp == 0.f) && T != 1.f) continue;   // keep the big-V grid small
+                    const SamplerParams p{T, tp, mp};
+                    const int ka = sampler_probs(cs.l.data(), V, p, a.data());
+                    const int kb = old_sampler_probs(cs.l.data(), V, p, b.data());
+                    Sampler s(p, 1000 + uint64_t(n));
+                    Rng r(1000 + uint64_t(n));
+                    bool draws = true;
+                    for (int d = 0; d < 8; ++d) draws &= s.sample(cs.l.data(), V) == old_sample_from_probs(b.data(), V, r.uniform());
+                    const bool ok = ka == kb && std::memcmp(a.data(), b.data(), a.size() * 4) == 0 && draws &&
+                                    sample_from_probs(a.data(), V, 0.37) == old_sample_from_probs(b.data(), V, 0.37);
+                    ++n;
+                    if (!ok && ++bad <= 5)
+                        std::printf("    MISMATCH %s T %.2f top_p %.2f min_p %.3f: n_kept %d vs %d\n", cs.what, T, tp, mp, ka, kb);
+                }
+    }
+    CHECK(bad == 0);
+    // cost at V = 262144, model-card defaults and a top_p setting
+    const std::vector<float>& big = cases[0].l;
+    std::vector<float> pr(big.size());
+    auto time = [&](auto&& fn) {
+        double best = 1e30;
+        for (int i = 0; i < 5; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            fn();
+            best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        return best;
+    };
+    const SamplerParams def{}, tp{0.7f, 0.95f, 0.f};
+    Sampler sd(def, 1), st(tp, 1);
+    const double t_old_d = time([&] { old_sample_from_probs(pr.data(), int(pr.size()), (old_sampler_probs(big.data(), int(big.size()), def, pr.data()), 0.5)); });
+    const double t_new_d = time([&] { sd.sample(big.data(), int(big.size())); });
+    const double t_old_t = time([&] { old_sample_from_probs(pr.data(), int(pr.size()), (old_sampler_probs(big.data(), int(big.size()), tp, pr.data()), 0.5)); });
+    const double t_new_t = time([&] { st.sample(big.data(), int(big.size())); });
+    std::printf("    fast path == plain implementation (probs bits, n_kept, 8 draws each): %d/%d parameter x logit cases\n", n - bad, n);
+    std::printf("    V=262144 sample(): defaults (T 1, min_p 0.005) %.2f -> %.2f ms; T 0.7 top_p 0.95 %.2f -> %.2f ms\n", t_old_d,
+                t_new_d, t_old_t, t_new_t);
+}
+
 // =============================== MTP ====================================================
 
 // Brute-force reference of the speculative step: explicit residual vector in double
@@ -1232,6 +1374,7 @@ int main() {
     run("Rng xoshiro256** known-answer (python reference)", test_rng_known_answer);
     run("sampler determinism (V=262144 + small V, reseed)", test_sampler_determinism);
     run("sampler distributions (uniform/peaked/tied/equal/single)", test_sampler_distributions);
+    run("sampler fast path == plain implementation, bit for bit", test_sampler_fastpath);
     std::printf("== mtp ==\n");
     run("speculative_verify == brute force (200 synthetic steps)", test_mtp_verify_vs_bruteforce);
     run("MtpDecoder == brute-force loop (200 sequences) + stats", test_mtp_decoder_vs_bruteforce);

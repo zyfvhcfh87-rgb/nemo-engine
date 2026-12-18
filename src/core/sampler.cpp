@@ -40,8 +40,11 @@ double Rng::uniform() { return double(next() >> 11) * 0x1.0p-53; }
 
 // ---- distribution -------------------------------------------------------------------
 
-int sampler_probs(const float* logits, int V, const SamplerParams& p, float* probs,
-                  std::vector<double>* scratch) {
+namespace {
+// sampler_probs + the ascending ids of every token that may be nonzero (a superset of the
+// nonzero probs: top_p-cut and denormal-rounded ids stay listed with probs 0).
+int probs_impl(const float* logits, int V, const SamplerParams& p, float* probs, std::vector<double>* scratch,
+               std::vector<int>& kept_ids) {
     if (V <= 0 || !logits || !probs) throw std::invalid_argument("sampler_probs: empty input");
     if (!(p.temperature >= 0.f) || !(p.top_p > 0.f && p.top_p <= 1.f) || !(p.min_p <= 1.f))
         throw std::invalid_argument("sampler_probs: bad params");
@@ -58,37 +61,56 @@ int sampler_probs(const float* logits, int V, const SamplerParams& p, float* pro
     if (p.temperature == 0.f) {
         std::fill(probs, probs + V, 0.f);
         probs[arg] = 1.f;
+        kept_ids.assign(1, arg);
         return 1;
     }
 
+    // Fast path (lm-head round, REPORT-lmhead.md §4), bit-identical to the plain
+    // definition above (tests/test_kvsam.cpp keeps a verbatim copy of the old loop and
+    // compares every float):
+    //  - min_p: e_i = exp(z_i) with z_i = (l_i - max) / T, and e_i < min_p iff z_i < log(min_p).
+    //    A logit whose z is below log(min_p) by more than 1e-9 (>> the 1-ulp error of
+    //    exp / log) is dropped without calling exp(); everything else takes the exact old
+    //    test. At V = 262144 and min_p 0.005 that skips all but a few hundred exp() calls.
+    //  - only kept ids are visited after that (ascending id: the same summation order as
+    //    the full loop, whose zero terms add nothing).
+    //  - top_p: the sorted prefix up to the cut is found by partial_sort on a growing
+    //    prefix; the order (probability desc, id asc) is total, so the prefix and therefore
+    //    every cumulative sum are the ones the full sort gives.
     std::vector<double> local;
     std::vector<double>& e = scratch ? *scratch : local;
     e.resize(size_t(V));
     const double invT = 1.0 / double(p.temperature);
     const double thr = p.min_p > 0.f ? double(p.min_p) : 0.0;  // e_max == 1
+    const double zcut = thr > 0.0 ? std::log(thr) - 1e-9 : -INFINITY;
+    kept_ids.clear();
     double kept = 0.0;
-    int n_kept = 0;
     for (int i = 0; i < V; ++i) {
-        double x = std::exp((double(logits[i]) - double(mx)) * invT);  // -inf -> 0
-        if (x <= 0.0 || x < thr) x = 0.0;
+        const double z = (double(logits[i]) - double(mx)) * invT;
+        if (!(z >= zcut)) continue;                              // certainly below min_p (or -inf)
+        const double x = std::exp(z);
+        if (x <= 0.0 || x < thr) continue;
         e[size_t(i)] = x;
-        if (x > 0.0) { kept += x; ++n_kept; }
+        kept += x;
+        kept_ids.push_back(i);
     }
+    int n_kept = int(kept_ids.size());
 
     if (p.top_p < 1.f && n_kept > 1) {
-        std::vector<int> idx;
-        idx.reserve(size_t(n_kept));
-        for (int i = 0; i < V; ++i)
-            if (e[size_t(i)] > 0.0) idx.push_back(i);
-        std::sort(idx.begin(), idx.end(), [&](int a, int b) {
-            return e[size_t(a)] != e[size_t(b)] ? e[size_t(a)] > e[size_t(b)] : a < b;
-        });
+        std::vector<int> idx(kept_ids);
+        auto cmp = [&](int a, int b) { return e[size_t(a)] != e[size_t(b)] ? e[size_t(a)] > e[size_t(b)] : a < b; };
         const double target = double(p.top_p) * kept;
-        double cum = 0.0;
-        size_t cut = idx.size();
-        for (size_t j = 0; j < idx.size(); ++j) {
-            cum += e[size_t(idx[j])];
-            if (cum >= target) { cut = j + 1; break; }
+        size_t cut = idx.size(), k = std::min<size_t>(idx.size(), 64);
+        for (;;) {
+            std::partial_sort(idx.begin(), idx.begin() + std::ptrdiff_t(k), idx.end(), cmp);
+            double cum = 0.0;
+            bool hit = false;
+            for (size_t j = 0; j < k; ++j) {
+                cum += e[size_t(idx[j])];
+                if (cum >= target) { cut = j + 1; hit = true; break; }
+            }
+            if (hit || k == idx.size()) break;
+            k = std::min(idx.size(), k * 8);
         }
         kept = 0.0;
         for (size_t j = 0; j < cut; ++j) kept += e[size_t(idx[j])];
@@ -97,8 +119,32 @@ int sampler_probs(const float* logits, int V, const SamplerParams& p, float* pro
     }
 
     const double inv = 1.0 / kept;
-    for (int i = 0; i < V; ++i) probs[i] = float(e[size_t(i)] * inv);
+    std::fill(probs, probs + V, 0.f);
+    for (int i : kept_ids) probs[i] = float(e[size_t(i)] * inv);
     return n_kept;
+}
+
+// sample_from_probs restricted to `ids` (ascending, a superset of the nonzero probs): the
+// skipped entries are zeros, which add nothing to either running sum -> the same draw.
+int32_t draw_ids(const float* probs, const std::vector<int>& ids, double u) {
+    double total = 0.0;
+    int last = -1;
+    for (int i : ids)
+        if (probs[i] > 0.f) { total += probs[i]; last = i; }
+    if (last < 0) throw std::invalid_argument("sample_from_probs: zero distribution");
+    const double target = u * total;
+    double cum = 0.0;
+    for (int i : ids) {
+        cum += probs[i];
+        if (cum > target && probs[i] > 0.f) return i;
+    }
+    return last;
+}
+}  // namespace
+
+int sampler_probs(const float* logits, int V, const SamplerParams& p, float* probs, std::vector<double>* scratch) {
+    thread_local std::vector<int> ids;
+    return probs_impl(logits, V, p, probs, scratch, ids);
 }
 
 int32_t sample_from_probs(const float* probs, int V, double u) {
@@ -120,13 +166,13 @@ int32_t sample_from_probs(const float* probs, int V, double u) {
 
 const std::vector<float>& Sampler::probs(const float* logits, int V) {
     probs_.resize(size_t(V));
-    sampler_probs(logits, V, params_, probs_.data(), &scratch_);
+    probs_impl(logits, V, params_, probs_.data(), &scratch_, ids_);
     return probs_;
 }
 
 int32_t Sampler::sample(const float* logits, int V) {
     probs(logits, V);
-    return sample_from_probs(probs_.data(), V, rng_.uniform());
+    return draw_ids(probs_.data(), ids_, rng_.uniform());   // == sample_from_probs(probs_, V, u)
 }
 
 }  // namespace nemo

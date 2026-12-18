@@ -140,6 +140,10 @@ public:
     virtual void attribute_end() {}
 };
 
+enum class LmHead : uint8_t { Bf16, Int8 };
+const char* lm_head_name(LmHead h);      // "bf16" | "int8"
+LmHead lm_head_of(const std::string& s); // throws std::invalid_argument
+
 struct EngineConfig {
     int n_slots = 1;                   // sequences (each also gets a GDP snapshot slot)
     int64_t capacity = 4096;             // tokens per slot (KV / indexer reservation)
@@ -156,6 +160,16 @@ struct EngineConfig {
     std::function<std::unique_ptr<Backend>()> backend_factory;
     bool profile = false;                // per-op-class wall time (NemoModel::profile())
     ForwardObserver* observer = nullptr; // diagnostics hook (not owned; must outlive the model)
+    // Lm-head readout (lm-head round, REPORT-lmhead.md). Bf16: the weight as stored, read
+    // by the vectorized readout kernel on Metal (fp32 reassociation of the plain kernel).
+    // Int8: quantized at load to int8 codes + one f32 scale per (row, lm_head_group
+    // columns) -- half the bytes per token; logits move by ~1e-3 relative (documented).
+    LmHead lm_head = LmHead::Bf16;
+    int lm_head_group = 128;             // Int8 scale block width (must divide dim; % 16 == 0)
+    // Diagnostics (Int8 only): keep the BF16 head GPU-visible and also run it after every
+    // single-token readout into lm_head_ref_logits(), so a caller can measure the int8
+    // head against it on real weights (nemo --lm-head-check). Costs one BF16 readout/step.
+    bool lm_head_check = false;
 };
 
 // Wall-clock time per op class, accumulated over forwards when EngineConfig::profile.
@@ -184,8 +198,9 @@ struct TRef {
     const uint8_t* p = nullptr;
     std::string dt;                      // effective dtype ("F8_E4M3" after load-time quantization)
     std::vector<int64_t> shape;
-    const float* scale = nullptr;        // FP8 block scale [s_rows, s_cols] (model-owned f32)
+    const float* scale = nullptr;        // FP8 / I8 block scale [s_rows, s_cols] (model-owned f32)
     int s_rows = 1, s_cols = 1;
+    bool wide = false;                   // Metal readout-class kernel (ref::DenseW::wide)
     explicit operator bool() const { return p != nullptr; }
     int rows() const { return shape.empty() ? 0 : int(shape[0]); }
     int cols() const;                    // product of the remaining dims
@@ -211,6 +226,11 @@ public:
     const ModelParams& params() const { return p_; }
     const EngineConfig& config() const { return cfg_; }
     int vocab() const { return p_.vocab_size; }
+    // Effective lm-head dtype after load ("BF16", or "I8" with --lm-head int8) + its view.
+    const TRef& lm_head_weight() const { return output_; }
+    // EngineConfig::lm_head_check: the BF16-head logits of the last single-token readout
+    // (decode step / last prefill chunk); nullptr when the check is off.
+    const std::vector<float>* lm_head_ref_logits() const { return output_ref_ ? &logits_ref_ : nullptr; }
     // Accounting dims for kvcache's cache_budget(). with_scales=false is the design-notes
     // reading (512 B/token/DSA layer); true is the real fork row (K|V codes + fp32 group
     // scales, 528 B) plus the indexer (132 B) on indexer layers.
@@ -270,6 +290,7 @@ private:
     TRef wref(const std::string& name, bool required = true);
     std::vector<float> vecf(const std::string& name, bool required = true) const;
     void bind_weights();
+    void prepare_lm_head();
     // MoE in two halves (batching round). moe_issue: router logits (+ the next MoE layer's
     // lookahead logits) and the down projection of the shortcut input, then submit -> ticket.
     // moe_finish: wait for that ticket, route on the host, prefetch, expert batches through
@@ -314,6 +335,9 @@ private:
     std::vector<ArenaEvent> events_;
     mutable std::vector<std::string> consumed_;
     TRef tok_emb_, output_;
+    std::pair<const uint8_t*, size_t> lm_head_src_{nullptr, 0};   // BF16 head replaced by int8 (not GPU-registered)
+    TRef output_ref_;                    // lm_head_check: the BF16 head kept beside the int8 one
+    std::vector<float> logits_ref_;
     std::vector<float> final_norm_, readout_;
     // Last member: destroyed FIRST, so GPU wrappers of the caches/arena/weights/workspace
     // above are released while that memory is still mapped.

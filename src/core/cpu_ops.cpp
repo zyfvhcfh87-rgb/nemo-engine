@@ -6,6 +6,8 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 namespace nemo {
 namespace ref {
@@ -75,6 +77,7 @@ WDType wdtype_of(const std::string& dt) {
     if (dt == "BF16") return WDType::BF16;
     if (dt == "F32") return WDType::F32;
     if (dt == "F8_E4M3") return WDType::F8E4M3;
+    if (dt == "I8") return WDType::I8;
     throw std::invalid_argument("dense weight: unsupported dtype " + dt);
 }
 
@@ -90,9 +93,19 @@ void matvec(const DenseW& W, const float* x, float* y) {
     if (W.dt == WDType::BF16) return matvec(W.p, "BF16", W.rows, W.cols, x, y);
     if (W.dt == WDType::F32) return matvec(W.p, "F32", W.rows, W.cols, x, y);
     if (!W.scale || W.s_rows <= 0 || W.s_cols <= 0 || W.rows % W.s_rows || W.cols % W.s_cols)
-        throw std::invalid_argument("matvec: FP8 weight needs a block scale dividing its shape");
-    const float* lut = fp8_lut().v;
+        throw std::invalid_argument("matvec: FP8/I8 weight needs a block scale dividing its shape");
     const int bm = W.rows / W.s_rows, bn = W.cols / W.s_cols;
+    if (W.dt == WDType::I8) {
+        for (int r = 0; r < W.rows; ++r) {
+            const int8_t* row = reinterpret_cast<const int8_t*>(W.p) + size_t(r) * size_t(W.cols);
+            const float* srow = W.scale + size_t(r / bm) * size_t(W.s_cols);
+            float acc = 0.f;
+            for (int c = 0; c < W.cols; ++c) acc += (float(row[c]) * srow[c / bn]) * x[c];
+            y[r] = acc;
+        }
+        return;
+    }
+    const float* lut = fp8_lut().v;
     for (int r = 0; r < W.rows; ++r) {
         const uint8_t* row = W.p + size_t(r) * size_t(W.cols);
         const float* srow = W.scale + size_t(r / bm) * size_t(W.s_cols);
@@ -100,6 +113,36 @@ void matvec(const DenseW& W, const float* x, float* y) {
         for (int c = 0; c < W.cols; ++c) acc += (lut[row[c]] * srow[c / bn]) * x[c];
         y[r] = acc;
     }
+}
+
+void quantize_i8_rows(const uint8_t* bf16, int rows, int cols, int group, int8_t* codes, float* scales, int threads) {
+    if (rows <= 0 || cols <= 0 || group <= 0 || cols % group) throw std::invalid_argument("quantize_i8_rows: bad shape/group");
+    const int ng = cols / group;
+    auto run = [=](int r0, int r1) {
+        for (int r = r0; r < r1; ++r)
+            for (int g = 0; g < ng; ++g) {
+                const size_t i0 = size_t(r) * size_t(cols) + size_t(g) * size_t(group);
+                float amax = 0.f;
+                for (int c = 0; c < group; ++c) amax = std::max(amax, std::fabs(bf16_to_f32(load_u16(bf16 + 2 * (i0 + size_t(c))))));
+                const float s = amax / 127.f;
+                scales[size_t(r) * size_t(ng) + size_t(g)] = s;
+                for (int c = 0; c < group; ++c) {
+                    const float w = bf16_to_f32(load_u16(bf16 + 2 * (i0 + size_t(c))));
+                    const float q = s > 0.f ? std::nearbyint(w / s) : 0.f;   // default FP env: round half to even
+                    codes[i0 + size_t(c)] = int8_t(std::min(127.f, std::max(-127.f, q)));
+                }
+            }
+    };
+    int nt = threads > 0 ? threads : int(std::max(1u, std::thread::hardware_concurrency()));
+    nt = std::max(1, std::min(nt, rows / 1024 + 1));
+    if (nt == 1) return run(0, rows);
+    std::vector<std::thread> ts;
+    const int per = (rows + nt - 1) / nt;
+    for (int t = 0; t < nt; ++t) {
+        const int r0 = t * per, r1 = std::min(rows, r0 + per);
+        if (r0 < r1) ts.emplace_back(run, r0, r1);
+    }
+    for (std::thread& t : ts) t.join();
 }
 
 void rmsnorm(const float* x, const float* w, int n, float eps, float* out) {

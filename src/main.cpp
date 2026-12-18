@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -75,6 +76,10 @@ struct Opts {
     int64_t arena_mb = 24576;             // 24 GB: measured 21.3 -> 23.3 tok/s decode vs 16 GB; RSS ~24 GB.
     int io_threads = 4;
     bool prefetch = true;
+    std::string lm_head = "int8";         // int8 (quantized at load; default since the lm-head round, REPORT-lmhead.md:
+                                          // readout kernel 3.5 -> 1.4 ms GPU, decode p50 step -5 ms, identical real-weight
+                                          // greedy and sampled chat transcripts in the checks) | bf16 (exact, as stored)
+    bool lm_head_check = false;           // int8: also run the bf16 head per step and report the difference
     float temp = 1.0f, top_p = 1.0f, min_p = 0.005f;
     uint64_t seed = 1234;
     double stall_factor = 3.0;
@@ -101,6 +106,10 @@ const char* kUsage =
     "  --arena-mb N               expert arena budget, MiB (default 24576)\n"
     "  --io-threads N             expert read threads, 0 = synchronous (default 4)\n"
     "  --no-prefetch              disable next-layer expert prefetch\n"
+    "  --lm-head int8|bf16        lm-head readout weights (default int8: per-128-column scales, quantized\n"
+    "                             at load, ~half the readout time, logits ~1e-2 rel-L2 off; bf16 = exact)\n"
+    "  --lm-head-check            with --lm-head int8: also run the bf16 head each step; report logit\n"
+    "                             rel-L2, argmax agreement and sampling TV distance (diagnostic, slower)\n"
     "  --mtp auto|on|off          MTP self-speculative decode (default off; auto/on currently give ~2-6%\n"
     "  --temp T --top-p P --min-p M --seed S   sampling (defaults 1.0 / 1.0 / 0.005 / 1234)\n"
     "  --kernels-dir DIR          source root holding kernels/*/*.metal (metal)\n"
@@ -154,6 +163,8 @@ void parse_args(int argc, char** argv, Opts& o) {
             else if (a == "--arena-mb") o.arena_mb = to_i64(a, val());
             else if (a == "--io-threads") o.io_threads = int(to_i64(a, val()));
             else if (a == "--no-prefetch") o.prefetch = false;
+            else if (a == "--lm-head") o.lm_head = val();
+            else if (a == "--lm-head-check") o.lm_head_check = true;
             else if (a == "--mtp") o.mtp = val();
             else if (a == "--temp") o.temp = float(to_f64(a, val()));
             else if (a == "--top-p") o.top_p = float(to_f64(a, val()));
@@ -184,6 +195,8 @@ void parse_args(int argc, char** argv, Opts& o) {
     if (o.kernel_events != "auto" && o.kernel_events != "on" && o.kernel_events != "off")
         throw UsageError("--kernel-events must be auto, on or off");
     if (o.mtp != "auto" && o.mtp != "on" && o.mtp != "off") throw UsageError("--mtp must be auto, on or off");
+    if (o.lm_head != "bf16" && o.lm_head != "int8") throw UsageError("--lm-head must be bf16 or int8");
+    if (o.lm_head_check && o.lm_head != "int8") throw UsageError("--lm-head-check needs --lm-head int8");
     if (o.chunk <= 0 || o.ctx <= 0 || o.arena_mb <= 0 || o.io_threads < 0) throw UsageError("sizes must be positive");
     if (o.cmd == "bench" && (o.tokens <= 0 || o.prompt <= 0)) throw UsageError("--tokens and --prompt must be > 0");
     if (o.cmd == "chat" && o.max_tokens <= 0) throw UsageError("--max-tokens must be > 0");
@@ -306,6 +319,11 @@ struct Stats {
     std::vector<double> step_us;   // raw step wall time (stall detection / ranking: MTP-neutral)
     uint64_t peak_kv = 0, peak_rss = 0, peak_fp = 0, peak_arena_used = 0;
     int64_t slow_steps = 0;
+    // --lm-head-check: int8 head vs the bf16 head, per single-token readout
+    struct LmCheck {
+        int64_t n = 0, argmax_agree = 0;
+        double sum_l2 = 0, max_l2 = 0, max_abs = 0, sum_tv = 0, max_tv = 0, min_flip_margin = 1e30;
+    } lmc;
 };
 
 struct Engine {
@@ -380,12 +398,14 @@ std::string mtp_json(const Engine& E) {
     return j.text();
 }
 
+Json lm_check_json(const Stats::LmCheck& c);
+
 Json summary_json(Engine& E) {
     Stats& s = E.st;
     Json j;
     j.str("status", E.status).str("cmd", E.o.cmd).i64("exit_code", E.exit_code);
     if (!E.error.empty()) j.str("error", E.error);
-    j.str("backend", E.o.backend).str("weights_dir", E.o.weights_dir).str("log_file", E.o.log_file);
+    j.str("backend", E.o.backend).str("weights_dir", E.o.weights_dir).str("log_file", E.o.log_file).str("lm_head", E.o.lm_head);
     j.i64("prompt_tokens", s.prompt_tokens).i64("prefilled_tokens", s.prefilled).i64("reused_tokens", s.reused)
         .i64("generated_tokens", s.generated).i64("steps", s.steps);
     if (E.o.cmd == "chat") j.i64("turns", s.turns);
@@ -409,6 +429,7 @@ Json summary_json(Engine& E) {
     pk.u64("kv_bytes", s.peak_kv).u64("gdp_bytes", E.gdp_bytes()).u64("arena_used_bytes", s.peak_arena_used)
         .u64("rss", s.peak_rss).u64("footprint", s.peak_fp);
     j.obj("peak", pk);
+    if (E.o.lm_head_check) j.obj("lm_head_check", lm_check_json(s.lmc));
     j.u64("warnings", E.log.n_warn()).u64("errors", E.log.n_error());
     j.num("wall_ms", us_since(E.t_start) / 1e3);
     return j;
@@ -439,6 +460,8 @@ void load(Engine& E) {
     cfg.arena_budget = uint64_t(o.arena_mb) << 20;
     cfg.io_threads = o.io_threads;
     cfg.prefetch = o.prefetch;
+    cfg.lm_head = lm_head_of(o.lm_head);
+    cfg.lm_head_check = o.lm_head_check;
     cfg.backend = o.backend == "metal" ? BackendKind::Metal : BackendKind::Cpu;
     cfg.backend_opts.source_root = o.kernels_dir;
     const bool kev = o.kernel_events == "on" || (o.kernel_events == "auto" && o.backend == "metal");
@@ -513,6 +536,7 @@ void load(Engine& E) {
     j.str("cmd", o.cmd).str("backend", E.m->backend().name()).str("weights_dir", o.weights_dir).obj("mmap", mm)
         .obj("arena", ar).obj("kv", kv).u64("gdp_bytes", E.gdp_bytes()).obj("schedule", sj).obj("mtp", mt)
         .obj("params", pj).obj("sampler", smp).i64("prefill_chunk", o.chunk)
+        .str("lm_head", o.lm_head).str("lm_head_dtype", E.m->lm_head_weight().dt)
         .b("kernel_events", kev).b("tokenizer", bool(E.tok)).u64("hw_memsize", sysctl_u64("hw.memsize"))
         .u64("rss", pm.rss).u64("footprint", pm.footprint).num("init_us", init_us);
     E.log.emit(Level::Info, "init", j);
@@ -561,6 +585,56 @@ private:
     Engine& e_;
 };
 
+// --lm-head-check: compare the readout just produced (int8 head) with the bf16 head's.
+// rel-L2 / max |d| on the raw logits; argmax agreement (+ the bf16 top-2 margin where they
+// differ); total-variation distance between the two processed sampling distributions
+// under the run's sampler params (0 = identical sampling behaviour).
+void lm_head_check(Engine& E, const std::vector<float>& lg, const SamplerParams& sp) {
+    const std::vector<float>* ref = E.m->lm_head_ref_logits();
+    if (!ref) return;
+    const int V = E.m->vocab();
+    const std::vector<float>& r = *ref;
+    double dd = 0, rr = 0, mabs = 0;
+    int a = 0, b = 0, b2 = -1;
+    for (int i = 0; i < V; ++i) {
+        const double d = double(lg[size_t(i)]) - double(r[size_t(i)]);
+        dd += d * d;
+        rr += double(r[size_t(i)]) * double(r[size_t(i)]);
+        mabs = std::max(mabs, std::fabs(d));
+        if (lg[size_t(i)] > lg[size_t(a)]) a = i;
+        if (r[size_t(i)] > r[size_t(b)]) { b2 = b; b = i; }
+        else if (i != b && (b2 < 0 || r[size_t(i)] > r[size_t(b2)])) b2 = i;
+    }
+    thread_local std::vector<float> p, q;
+    p.resize(size_t(V));
+    q.resize(size_t(V));
+    sampler_probs(lg.data(), V, sp, p.data());
+    sampler_probs(r.data(), V, sp, q.data());
+    double tv = 0;
+    for (int i = 0; i < V; ++i) tv += std::fabs(double(p[size_t(i)]) - double(q[size_t(i)]));
+    tv *= 0.5;
+    const double l2 = rr > 0 ? std::sqrt(dd / rr) : std::sqrt(dd);
+    Stats::LmCheck& c = E.st.lmc;
+    ++c.n;
+    c.argmax_agree += a == b;
+    if (a != b && b2 >= 0) c.min_flip_margin = std::min(c.min_flip_margin, double(r[size_t(b)]) - double(r[size_t(b2)]));
+    c.sum_l2 += l2;
+    c.max_l2 = std::max(c.max_l2, l2);
+    c.max_abs = std::max(c.max_abs, mabs);
+    c.sum_tv += tv;
+    c.max_tv = std::max(c.max_tv, tv);
+    E.log.emit(Level::Debug, "lm_head_check", Json().num("rel_l2", l2).num("max_abs", mabs).b("argmax_agree", a == b)
+                                                    .num("tv", tv).i64("argmax_int8", a).i64("argmax_bf16", b));
+}
+
+Json lm_check_json(const Stats::LmCheck& c) {
+    Json j;
+    j.i64("readouts", c.n).i64("argmax_agree", c.argmax_agree).num("rel_l2_mean", c.n ? c.sum_l2 / double(c.n) : 0.0)
+        .num("rel_l2_max", c.max_l2).num("max_abs", c.max_abs).num("tv_mean", c.n ? c.sum_tv / double(c.n) : 0.0)
+        .num("tv_max", c.max_tv).num("min_flip_margin", c.min_flip_margin < 1e29 ? c.min_flip_margin : -1.0);
+    return j;
+}
+
 class Generator {
 public:
     explicit Generator(Engine& e)
@@ -595,6 +669,7 @@ public:
             }
             const std::vector<int32_t> rest(prompt.begin() + std::ptrdiff_t(reuse), prompt.end());
             const std::vector<float>& lg = m.prefill(rest, 0);
+            lm_head_check(E, lg, sp_);
             first = sampler_.sample(lg.data(), m.vocab());
             E.cached = prompt;
             next_ = first;
@@ -632,6 +707,7 @@ public:
             out.assign(seq_.begin() + std::ptrdiff_t(before), seq_.end());
         } else {
             const std::vector<float>& lg = m.decode_step(0, next_);
+            lm_head_check(E, lg, sp_);
             E.cached.push_back(next_);
             next_ = sampler_.sample(lg.data(), m.vocab());
             out.push_back(next_);
@@ -754,6 +830,13 @@ void print_stats(Engine& E, std::FILE* f) {
     std::fprintf(f, "[stats] MTP %s: acceptance %.3f, %.2f tok/step | KV %.2f MB | RSS %.1f MB (peak %.1f MB)\n",
                  E.mtp_on ? "on" : "off", E.mtp_total.acceptance_rate(), E.mtp_total.tokens_per_step(),
                  double(E.kv_bytes()) / 1e6, double(diag::proc_mem().rss) / 1e6, double(st.peak_rss) / 1e6);
+    if (E.o.lm_head_check) {
+        const Stats::LmCheck& c = st.lmc;
+        std::fprintf(f, "[stats] lm-head check (int8 vs bf16, %lld readouts): argmax agree %lld/%lld | logits rel-L2 mean %.2e max %.2e, "
+                        "max |d| %.3g | sampling TV mean %.2e max %.2e\n",
+                     (long long)c.n, (long long)c.argmax_agree, (long long)c.n, c.n ? c.sum_l2 / double(c.n) : 0.0, c.max_l2, c.max_abs,
+                     c.n ? c.sum_tv / double(c.n) : 0.0, c.max_tv);
+    }
     if (tot > 0) {
         std::fprintf(f, "[stats] layer time:");
         for (int k = 0; k < 6; ++k)
