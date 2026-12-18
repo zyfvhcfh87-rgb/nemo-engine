@@ -16,8 +16,8 @@ DIAG_CORE = src/core/weights.cpp src/core/router.cpp src/core/arena.cpp src/core
             src/app/engine_host.cpp $(SERVE_CORE) src/main.cpp
 # nemo serve (docs/design-gui-app.md P1): HTTP core, JSON, SSE, OpenAI + admin APIs.
 SERVE_CORE = src/server/json.cpp src/server/http.cpp src/server/sse.cpp src/server/textstream.cpp \
-             src/server/api_openai.cpp src/server/config.cpp src/server/session.cpp src/server/core.cpp \
-             src/server/serve.cpp
+             src/server/pyjson.cpp src/server/api_openai.cpp src/server/api_anthropic.cpp src/server/config.cpp \
+             src/server/session.cpp src/server/core.cpp src/server/serve.cpp
 DIAG_SRC = $(addprefix $(DIAG_ROOT)/,$(DIAG_CORE)) $(DIAG_ROOT)/src/core/backend_metal.mm $(DIAG_ROOT)/src/core/image_io.mm
 DIAG_HDR = $(wildcard $(DIAG_ROOT)/src/core/*.hpp $(DIAG_ROOT)/src/diag/*.hpp $(DIAG_ROOT)/src/tokenizer/*.hpp \
                       $(DIAG_ROOT)/src/app/*.hpp $(DIAG_ROOT)/src/server/*.hpp)

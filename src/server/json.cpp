@@ -313,7 +313,10 @@ static void dump_to(std::string& o, const Value& v, bool py) {
         case Value::Type::Null: o += "null"; break;
         case Value::Type::Bool: o += v.as_bool() ? "true" : "false"; break;
         case Value::Type::Int: o += std::to_string(v.as_int()); break;
-        case Value::Type::Double: o += py ? py_float(v.as_number()) : number(v.as_number()); break;
+        case Value::Type::Double:
+            if (py && !v.big_int_literal().empty()) o += v.big_int_literal();   // a Python int
+            else o += py ? py_float(v.as_number()) : number(v.as_number());
+            break;
         case Value::Type::String: quote_to(o, v.as_string()); break;
         case Value::Type::Array: {
             o += '[';
@@ -329,12 +332,26 @@ static void dump_to(std::string& o, const Value& v, bool py) {
         case Value::Type::Object: {
             o += '{';
             bool first = true;
-            for (const Value::Member& m : v.members()) {
+            const std::vector<Value::Member>& ms = v.members();
+            for (size_t i = 0; i < ms.size(); ++i) {
+                const Value::Member& m = ms[i];
+                const Value* val = &m.second;
+                if (py) {
+                    // a Python dict: a repeated key keeps its first position and its last value
+                    bool seen = false;
+                    for (size_t j = 0; j < i && !seen; ++j) seen = ms[j].first == m.first;
+                    if (seen) continue;
+                    for (size_t j = ms.size(); j-- > i + 1;)
+                        if (ms[j].first == m.first) {
+                            val = &ms[j].second;
+                            break;
+                        }
+                }
                 if (!first) o += py ? ", " : ",";
                 first = false;
                 quote_to(o, m.first);
                 o += py ? ": " : ":";
-                dump_to(o, m.second, py);
+                dump_to(o, *val, py);
             }
             o += '}';
             break;
@@ -362,6 +379,7 @@ struct Parser {
     size_t i = 0;
     int max_depth;
     std::string err;
+    bool py = false;   // Python json.loads extras (NaN / Infinity / -Infinity, overflow -> inf)
 
     bool fail(const char* msg) {
         if (err.empty()) err = std::string(msg) + " at offset " + std::to_string(i);
@@ -459,6 +477,11 @@ struct Parser {
         const size_t b = i;
         if (s[i] == '-') ++i;
         if (i >= s.size()) return fail("truncated number");
+        if (py && s.substr(i, 8) == "Infinity") {
+            i += 8;
+            *out = Value(s[b] == '-' ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity());
+            return true;
+        }
         if (s[i] == '0') {
             ++i;
         } else if (s[i] >= '1' && s[i] <= '9') {
@@ -492,9 +515,19 @@ struct Parser {
         }
         errno = 0;
         const double d = std::strtod(t.c_str(), nullptr);
-        if (!std::isfinite(d)) {
+        if (!std::isfinite(d) && !py) {
             i = b;
             return fail("number out of range");
+        }
+        if (integral) {
+            // outside int64: a double for arithmetic, the literal for dump_python (a Python int).
+            // CPython refuses int literals over 4300 digits (ValueError).
+            if (py && t.size() - (t[0] == '-' ? 1 : 0) > 4300) {
+                i = b;
+                return fail("integer literal too long");
+            }
+            *out = Value::big_int(d, t);
+            return true;
         }
         *out = Value(d);
         return true;
@@ -559,6 +592,8 @@ struct Parser {
         if (c == 't') { if (!lit("true")) return false; *out = Value(true); return true; }
         if (c == 'f') { if (!lit("false")) return false; *out = Value(false); return true; }
         if (c == 'n') { if (!lit("null")) return false; *out = Value(); return true; }
+        if (py && c == 'N') { if (!lit("NaN")) return false; *out = Value(std::numeric_limits<double>::quiet_NaN()); return true; }
+        if (py && c == 'I') { if (!lit("Infinity")) return false; *out = Value(std::numeric_limits<double>::infinity()); return true; }
         if (c == '-' || (c >= '0' && c <= '9')) return num(out);
         return fail("unexpected character");
     }
@@ -566,8 +601,8 @@ struct Parser {
 
 }  // namespace
 
-bool parse(std::string_view text, Value* out, std::string* err, int max_depth) {
-    Parser p{text, 0, max_depth, {}};
+static bool parse_impl(std::string_view text, Value* out, std::string* err, int max_depth, bool py) {
+    Parser p{text, 0, max_depth, {}, py};
     Value v;
     bool ok = p.value(&v, 0);
     if (ok) {
@@ -580,6 +615,14 @@ bool parse(std::string_view text, Value* out, std::string* err, int max_depth) {
     }
     *out = std::move(v);
     return true;
+}
+
+bool parse(std::string_view text, Value* out, std::string* err, int max_depth) {
+    return parse_impl(text, out, err, max_depth, false);
+}
+
+bool parse_python(std::string_view text, Value* out, std::string* err, int max_depth) {
+    return parse_impl(text, out, err, max_depth, true);
 }
 
 }  // namespace json

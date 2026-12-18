@@ -1,4 +1,5 @@
-// `nemo serve`: the local OpenAI-compatible API server + admin API (design §2, §5.1, §5.3, §5.4, §8).
+// `nemo serve`: the local OpenAI- and Anthropic-compatible API server + admin API (design §2, §5.1,
+// §5.2, §5.3, §5.4, §8).
 //
 //   main thread       args, log, tokenizer, bind (EADDRINUSE -> exit 3), the "listening" line,
 //                     then polls the stop flags (SIGTERM / SIGINT / POST /admin/shutdown) and ticks
@@ -33,6 +34,7 @@
 #include <vector>
 
 #include "app/engine_host.hpp"
+#include "server/api_anthropic.hpp"
 #include "server/api_openai.hpp"
 #include "server/config.hpp"
 #include "server/core.hpp"
@@ -95,7 +97,10 @@ struct Ctx {
     std::string request_id;
     http::Headers extra;     // CORS, x-nemo-ignored, ...
     bool keep_alive = true;  // false after a mid-stream error / client gone
+    bool anthropic = false;  // /v1/messages*: Anthropic error shape (design §5.2)
 };
+
+bool anthropic_path(const std::string& p) { return p == "/v1/messages" || p.rfind("/v1/messages/", 0) == 0; }
 
 struct Server {
     Server(Core& c, app::Engine& e) : core(c), E(e) {}
@@ -165,8 +170,16 @@ bool send_json(Ctx& c, int status, const Value& v, http::Headers more = {}) {
 
 bool send_error(Ctx& c, const ApiError& e) {
     http::Headers more;
+    if (e.status >= 500 && e.status != 503 && e.status != 529) c.S.core.count_error();
+    if (c.anthropic) {
+        // Anthropic shape; retryable errors carry retry-after (<= 60 s) and x-should-retry
+        if (e.status == 429 || e.status == 529 || e.status >= 500) {
+            more.emplace_back("retry-after", "5");
+            more.emplace_back("x-should-retry", "true");
+        }
+        return send_json(c, e.status, anthropic_error(e, c.request_id), std::move(more));
+    }
     if (e.status == 429 || e.status == 503) more.emplace_back("retry-after", "5");
-    if (e.status >= 500 && e.status != 503) c.S.core.count_error();
     return send_json(c, e.status, openai_error(e), std::move(more));
 }
 
@@ -231,31 +244,6 @@ struct StreamFmt {
     bool return_ids = false;
 };
 
-std::string chat_delta_frames(const StreamFmt& f, const OutputStream::Delta& d, bool* in_think) {
-    std::string out;
-    auto frame = [&](const char* key, const std::string& text) {
-        Value delta = Value::object();
-        delta.set(key, text);
-        out += sse_data(json::dump(chat_chunk_json(f.id, f.created, f.model, delta, "")));
-    };
-    if (!d.reasoning.empty()) {
-        if (f.expose == "separate") frame("reasoning_content", d.reasoning);
-        else if (f.expose == "inline") {
-            frame("content", (*in_think ? "" : "<think>") + d.reasoning);
-            *in_think = true;
-        }
-    }
-    if (!d.content.empty()) {
-        if (f.expose == "inline" && *in_think) {
-            frame("content", "</think>" + d.content);
-            *in_think = false;
-        } else {
-            frame("content", d.content);
-        }
-    }
-    return out;
-}
-
 // Streams a job's output as SSE. Headers go out immediately (queued requests get keep-alives).
 void stream_job(Ctx& c, const std::shared_ptr<Job>& job, const StreamFmt& f, int ahead) {
     http::Headers h = base_headers(c);
@@ -276,13 +264,13 @@ void stream_job(Ctx& c, const std::shared_ptr<Job>& job, const StreamFmt& f, int
     };
     if (!c.conn.write_all(head)) return gone();
     Clock::time_point last = Clock::now();
-    bool in_think = false;
+    ChatSseState st;
     bool done = false;
     while (!done) {
         const std::vector<OutputStream::Delta> ds = job->wait(50, &done);
         std::string out;
         for (const auto& d : ds) {
-            if (f.chat) out += chat_delta_frames(f, d, &in_think);
+            if (f.chat) out += chat_delta_sse(f.id, f.created, f.model, f.expose, d, &st);
             else if (!d.content.empty() || !d.reasoning.empty())
                 out += sse_data(json::dump(text_chunk_json(f.id, f.created, f.model, d.reasoning + d.content, "")));
         }
@@ -306,7 +294,7 @@ void stream_job(Ctx& c, const std::shared_ptr<Job>& job, const StreamFmt& f, int
         c.keep_alive = false;
         return;
     }
-    if (f.chat && f.expose == "inline" && in_think) {
+    if (f.chat && f.expose == "inline" && st.in_think) {
         Value delta = Value::object();
         delta.set("content", "</think>");
         tail += sse_data(json::dump(chat_chunk_json(f.id, f.created, f.model, delta, "")));
@@ -356,7 +344,8 @@ bool admit(Ctx& c, const std::shared_ptr<Job>& job, int* ahead) {
     switch (c.S.core.submit(job, ahead)) {
         case Core::kAdmitted: return true;
         case Core::kFull:
-            send_error(c, api_error(429, "the request queue is full; retry shortly", "rate_limit_exceeded", "", "rate_limit_error"));
+            if (c.anthropic) send_error(c, api_error(529, "Overloaded: the request queue is full; retry shortly", "overloaded"));
+            else send_error(c, api_error(429, "the request queue is full; retry shortly", "rate_limit_exceeded", "", "rate_limit_error"));
             return false;
         case Core::kNotLoaded:
             send_error(c, api_error(503, "model not loaded (POST /admin/load or the GUI loads it)", "model_not_loaded"));
@@ -423,7 +412,7 @@ void handle_chat(Ctx& c) {
     PromptBuild pb;
     try {
         pb = build_chat_prompt(*c.S.core.tmpl, *c.S.core.tok, plan.messages, plan.effort, plan.json_schema, splice,
-                               splice ? c.S.core.turn_record() : TurnRecord{});
+                               splice ? c.S.core.turn_record() : TurnRecord{}, plan.tools_json);
     } catch (const std::exception& e) {
         return (void)send_error(c, api_error(400, std::string("invalid messages: ") + e.what(), "invalid_messages", "messages"));
     }
@@ -449,6 +438,8 @@ void handle_chat(Ctx& c) {
     s.msgs = plan.messages;
     s.effort = plan.effort;
     s.json_schema = plan.json_schema;
+    s.tools_json = plan.tools_json;
+    s.tools = plan.n_tools > 0;
     s.spliced = pb.spliced;
     s.substituted = pb.substituted;
     s.created = int64_t(std::time(nullptr));
@@ -477,7 +468,7 @@ void handle_chat(Ctx& c) {
     } else if (cfg.expose == "hidden") {
         reasoning.clear();
     }
-    Value v = chat_completion_json(js.id, js.created, js.model, content, reasoning, r.finish, r.usage);
+    Value v = chat_completion_json(js.id, js.created, js.model, content, reasoning, r.finish, r.usage, openai_tool_calls(r.blocks));
     v.set("x_nemo", x_nemo(r));
     if (plan.return_ids) {
         v.set("prompt_token_ids", ids_json(js.prompt));
@@ -551,6 +542,131 @@ void handle_completion(Ctx& c) {
         v.set("prompt_token_ids", ids_json(js.prompt));
         v.find("choices")->items()[0].set("token_ids", ids_json(r.gen));
     }
+    send_json(c, 200, v);
+}
+
+// ---- POST /v1/messages (Anthropic) -------------------------------------------------------------
+// Streams a messages job: message_start + ping at once (queued / loading requests get pings every
+// keep-alive interval), content blocks per delta, message_delta + message_stop; errors mid-stream
+// as event: error, then close.
+void stream_messages(Ctx& c, const std::shared_ptr<Job>& job, MessagesSse& fmt) {
+    http::Headers h = base_headers(c);
+    h.emplace_back("content-type", "text/event-stream");
+    h.emplace_back("cache-control", "no-cache");
+    h.emplace_back("x-accel-buffering", "no");
+    std::string head = http::head(200, h, c.rq.keep_alive, -1);
+    head += http::chunk(fmt.start(int64_t(job->spec.prompt.size())));
+    auto gone = [&]() {
+        job->request_cancel(Job::kClient);
+        c.S.core.withdraw(job);
+        c.keep_alive = false;
+    };
+    if (!c.conn.write_all(head)) return gone();
+    Clock::time_point last = Clock::now();
+    bool done = false;
+    while (!done) {
+        const std::vector<OutputStream::Delta> ds = job->wait(50, &done);
+        std::string out;
+        for (const auto& d : ds) out += fmt.delta(d);
+        if (!out.empty()) {
+            if (!c.conn.write_all(http::chunk(out))) return gone();
+            last = Clock::now();
+        }
+        if (done) break;
+        if (ms_since(last) >= c.S.keepalive_ms) {
+            if (!c.conn.write_all(http::chunk(MessagesSse::ping()))) return gone();
+            last = Clock::now();
+        }
+        if (c.conn.peer_closed()) return gone();
+    }
+    const JobResult& r = job->result();
+    if (!r.ok) {   // (counted by the core's request accounting)
+        c.conn.write_all(http::chunk(MessagesSse::error(r.error, c.request_id)) + http::kLastChunk);
+        c.keep_alive = false;
+        return;
+    }
+    const std::string tail = fmt.finish(anthropic_stop_reason(r.finish, r.stop_sequence), r.stop_sequence, r.usage);
+    if (!c.conn.write_all(http::chunk(tail) + http::kLastChunk)) c.keep_alive = false;
+    if (!c.rq.keep_alive) c.keep_alive = false;
+}
+
+// Parses + renders an Anthropic request (shared by messages and count_tokens). false after answering.
+bool messages_prompt(Ctx& c, const ServeConfig& cfg, bool count, MessagesPlan* plan, PromptBuild* pb) {
+    Value body;
+    if (!parse_body(c, &body)) return false;
+    ApiError err;
+    GenDefaults d = cfg.gen;
+    if (!parse_messages_request(body, d, count, plan, &err)) return (void)send_error(c, err), false;
+    if (cfg.expose == "hidden") plan->thinking = false;
+    set_ignored(c, plan->ignored);
+    if (!cfg.accept_any_model && !plan->model.empty() && !cfg.known_model(plan->model))
+        return (void)send_error(c, api_error(404, "model: " + plan->model, "model_not_found", "model")), false;
+    const bool splice = !count && cfg.history == "splice";
+    try {
+        *pb = build_chat_prompt(*c.S.core.tmpl, *c.S.core.tok, plan->messages, plan->effort, plan->json_schema, splice,
+                                splice ? c.S.core.turn_record() : TurnRecord{}, plan->tools_json);
+    } catch (const std::exception& e) {
+        return (void)send_error(c, api_error(400, std::string("messages: ") + e.what(), "invalid_messages", "messages")), false;
+    }
+    return true;
+}
+
+void handle_messages(Ctx& c) {
+    const ServeConfig cfg = c.S.core.config();
+    MessagesPlan plan;
+    PromptBuild pb;
+    if (!messages_prompt(c, cfg, false, &plan, &pb)) return;
+    if (!check_loaded_for_admission(c)) return;
+    const int64_t ctx = effective_ctx(c.S, cfg);
+    const int64_t P = int64_t(pb.ids.size());
+    if (P + kMaxDraft + 1 >= ctx)   // the wording Claude Code matches to compact
+        return (void)send_error(c, api_error(400, prompt_too_long_message(P, ctx - (kMaxDraft + 1) - 1), "context_length_exceeded", "messages"));
+    JobSpec s;
+    s.id = "msg_" + random_alnum(24);
+    s.request_id = c.request_id;
+    s.api = Api::Messages;
+    s.model = plan.model.empty() ? kCanonicalModel : plan.model;
+    s.stream = plan.stream;
+    s.prompt = std::move(pb.ids);
+    s.sp = plan.s.sp;
+    s.seed = plan.s.seed_set ? plan.s.seed : random_u64();
+    s.max_tokens = std::min<int64_t>(plan.s.max_tokens, ctx - P - (kMaxDraft + 1));
+    s.stop = plan.s.stop;
+    s.record_turn = true;
+    s.msgs = plan.messages;
+    s.effort = plan.effort;
+    s.json_schema = plan.json_schema;
+    s.tools_json = plan.tools_json;
+    s.tools = plan.n_tools > 0;
+    s.spliced = pb.spliced;
+    s.substituted = pb.substituted;
+    s.created = int64_t(std::time(nullptr));
+    auto job = std::make_shared<Job>(std::move(s));
+    int ahead = 0;
+    if (!admit(c, job, &ahead)) return;
+    const JobSpec& js = job->spec;
+    if (plan.stream) {
+        MessagesSse fmt(js.id, js.model, plan.thinking);
+        return stream_messages(c, job, fmt);
+    }
+    if (!wait_job(c, job)) return;
+    const JobResult& r = job->result();
+    if (!r.ok) return (void)send_error(c, r.error);
+    Value v;
+    ApiError err;
+    if (!messages_response_json(js.id, js.model, r.blocks, plan.thinking, r.finish, r.stop_sequence, r.usage, &v, &err))
+        return (void)send_error(c, err);
+    send_json(c, 200, v);
+}
+
+// POST /v1/messages/count_tokens: template + tokenizer only; works while unloaded, never loads.
+void handle_count_tokens(Ctx& c) {
+    const ServeConfig cfg = c.S.core.config();
+    MessagesPlan plan;
+    PromptBuild pb;
+    if (!messages_prompt(c, cfg, true, &plan, &pb)) return;
+    Value v = Value::object();
+    v.set("input_tokens", int64_t(pb.ids.size()));
     send_json(c, 200, v);
 }
 
@@ -761,6 +877,11 @@ void route(Ctx& c) {
         if (p == "/v1/chat/completions") return handle_chat(c);
         return handle_completion(c);
     }
+    if (p == "/v1/messages" || p == "/v1/messages/count_tokens") {
+        if (rq.method != "POST") return (void)send_error(c, api_error(405, "method not allowed; use POST", "method_not_allowed"));
+        if (p == "/v1/messages") return handle_messages(c);
+        return handle_count_tokens(c);
+    }
     send_error(c, api_error(404, "Unknown route: " + rq.method + " " + p, "not_found"));
 }
 
@@ -774,7 +895,7 @@ void serve_connection(Server* S, int fd, std::shared_ptr<std::atomic<bool>> done
             lim.max_body = size_t(cfg.max_body_mb) << 20;
             const int r = conn.read_request(rq, lim, S->stopping);
             if (r == http::Conn::kClosed) break;
-            Ctx c{*S, conn, rq, "req_" + random_alnum(24), {}, true};
+            Ctx c{*S, conn, rq, "req_" + random_alnum(24), {}, true, anthropic_path(rq.path)};
             if (r != http::Conn::kOk) {
                 c.keep_alive = false;
                 rq.keep_alive = false;

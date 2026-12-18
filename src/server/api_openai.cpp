@@ -1,9 +1,13 @@
 #include "server/api_openai.hpp"
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <ctime>
 #include <random>
+
+#include "server/pyjson.hpp"
+#include "server/sse.hpp"
 
 namespace nemo {
 namespace server {
@@ -207,21 +211,72 @@ bool parse_return_ids(const Value& body, bool* out, ApiError* err) {
     return true;
 }
 
+// tools: [{type: function, function: {name, description, parameters, strict}}] -> ToolDefs.
+bool parse_openai_tools(const Value& body, std::vector<ToolDef>* tools, bool* strict, ApiError* err) {
+    const Value* t = present(body, "tools");
+    if (!t) return true;
+    if (!t->is_array()) return fail(err, "tools must be an array", "tools");
+    for (size_t i = 0; i < t->items().size(); ++i) {
+        const Value& x = t->items()[i];
+        const std::string w = "tools[" + std::to_string(i) + "]";
+        if (!x.is_object()) return fail(err, w + " must be an object", w);
+        const Value* ty = present(x, "type");
+        if (ty && (!ty->is_string() || ty->as_string() != "function"))
+            return fail(err, w + ".type: only function tools are supported", w + ".type", "unsupported_tool_type");
+        const Value* fn = present(x, "function");
+        if (!fn || !fn->is_object()) return fail(err, w + ".function must be an object", w + ".function");
+        const Value* nm = present(*fn, "name");
+        if (!nm || !nm->is_string() || nm->as_string().empty())
+            return fail(err, w + ".function.name must be a non-empty string", w + ".function.name");
+        ToolDef def;
+        def.name = nm->as_string();
+        if (const Value* ds = present(*fn, "description")) {
+            if (!ds->is_string()) return fail(err, w + ".function.description must be a string", w + ".function.description");
+            def.description = ds->as_string();
+        }
+        def.parameters = Value::object();
+        if (const Value* pa = present(*fn, "parameters")) {
+            if (!pa->is_object()) return fail(err, w + ".function.parameters must be a JSON schema object", w + ".function.parameters");
+            def.parameters = *pa;
+        }
+        if (const Value* st = present(*fn, "strict"))
+            if (st->is_bool() && st->as_bool()) *strict = true;
+        tools->push_back(std::move(def));
+    }
+    return true;
+}
+
 }  // namespace
 
 bool parse_chat_request(const Value& body, const GenDefaults& d, ChatPlan* out, ApiError* err) {
     if (!body.is_object()) return fail(err, "request body must be a JSON object");
     ChatPlan p;
     if (!parse_model(body, &p.model, err)) return false;
-    // tools (P2): refuse rather than silently ignore -- a client that sends tools expects calls.
-    for (const char* k : {"tools", "functions"}) {
-        if (const Value* t = present(body, k)) {
-            if (!t->is_array()) return fail(err, std::string(k) + " must be an array", k);
-            if (!t->items().empty())
-                return fail(err, "tool calling is not supported by this server yet", k, "tools_not_supported");
+    // legacy function calling: refuse rather than silently ignore (use tools)
+    if (const Value* f = present(body, "functions")) {
+        if (!f->is_array()) return fail(err, "functions must be an array", "functions");
+        if (!f->items().empty())
+            return fail(err, "legacy functions are not supported; use tools", "functions", "tools_not_supported");
+    }
+    std::vector<ToolDef> tools;
+    bool strict = false;
+    if (!parse_openai_tools(body, &tools, &strict, err)) return false;
+    if (const Value* tc = present(body, "tool_choice")) {
+        if (tools.empty()) {
+            p.ignored.push_back("tool_choice");   // nothing to choose from
+        } else if (tc->is_string() && tc->as_string() == "auto") {
+        } else if (tc->is_string() && tc->as_string() == "none") {
+            tools.clear();   // no tools in the prompt, no tool-call parsing
+        } else if ((tc->is_string() && tc->as_string() == "required") || tc->is_object()) {
+            return fail(err, "tool_choice other than auto / none is not supported (no constrained decoding)", "tool_choice",
+                        "tool_choice_not_supported");
+        } else {
+            return fail(err, "tool_choice must be auto, none, required or a named function", "tool_choice");
         }
     }
-    if (present(body, "tool_choice")) p.ignored.push_back("tool_choice");
+    if (strict && !tools.empty()) p.ignored.push_back("strict");
+    p.n_tools = int(tools.size());
+    p.tools_json = py_tools_json(tools);
     const Value* msgs = body.find("messages");
     if (!msgs || !msgs->is_array() || msgs->items().empty())
         return fail(err, "messages must be a non-empty array", "messages");
@@ -247,12 +302,32 @@ bool parse_chat_request(const Value& body, const GenDefaults& d, ChatPlan* out, 
         } else if (role == "assistant") {
             if (const Value* tc = present(m, "tool_calls")) {
                 if (!tc->is_array()) return fail(err, w + ".tool_calls must be an array", w + ".tool_calls");
-                if (!tc->items().empty())
-                    return fail(err, "tool calls in the history are not supported by this server yet", w + ".tool_calls",
-                                "tools_not_supported");
+                for (size_t j = 0; j < tc->items().size(); ++j) {
+                    const Value& c = tc->items()[j];
+                    const std::string cw = w + ".tool_calls[" + std::to_string(j) + "]";
+                    if (!c.is_object()) return fail(err, cw + " must be an object", cw);
+                    const Value* ty = present(c, "type");
+                    if (ty && (!ty->is_string() || ty->as_string() != "function"))
+                        return fail(err, cw + ".type: only function tool calls are supported", cw + ".type", "unsupported_tool_type");
+                    const Value* id = present(c, "id");
+                    if (!id || !id->is_string() || id->as_string().empty())
+                        return fail(err, cw + ".id must be a non-empty string", cw + ".id");
+                    const Value* fn = present(c, "function");
+                    if (!fn || !fn->is_object()) return fail(err, cw + ".function must be an object", cw + ".function");
+                    const Value* nm = present(*fn, "name");
+                    if (!nm || !nm->is_string()) return fail(err, cw + ".function.name must be a string", cw + ".function.name");
+                    const Value* args = fn->find("arguments");
+                    if (args && !(args->is_null() || args->is_string() || args->is_object()))
+                        return fail(err, cw + ".function.arguments must be a JSON string", cw + ".function.arguments");
+                    chat::ToolCall call;
+                    call.id = id->as_string();
+                    call.name = nm->as_string();
+                    call.arguments_json = args ? py_arguments(*args) : std::string("{}");
+                    cm.tool_calls.push_back(std::move(call));
+                }
             }
             if (present(m, "function_call"))
-                return fail(err, "function calls are not supported by this server yet", w + ".function_call", "tools_not_supported");
+                return fail(err, "legacy function_call is not supported; use tool_calls", w + ".function_call", "tools_not_supported");
             cm.role = chat::Role::Assistant;
             std::string reasoning;
             for (const char* k : {"reasoning_content", "reasoning"}) {
@@ -265,9 +340,25 @@ bool parse_chat_request(const Value& body, const GenDefaults& d, ChatPlan* out, 
             if (!content_texts(m.find("content"), w, true, &texts, err)) return false;
             for (std::string& t : texts)
                 if (!t.empty()) cm.content.push_back(chat::Chunk::text_(std::move(t)));
-            if (cm.content.empty()) continue;   // empty assistant message: dropped (the template rejects it)
-        } else if (role == "tool" || role == "function") {
-            return fail(err, "tool results are not supported by this server yet", w + ".role", "tools_not_supported");
+            if (cm.content.empty() && cm.tool_calls.empty()) continue;   // empty assistant message: dropped (the template rejects it)
+        } else if (role == "tool") {
+            const Value* id = present(m, "tool_call_id");
+            if (!id || !id->is_string() || id->as_string().empty())
+                return fail(err, w + ".tool_call_id must be a non-empty string", w + ".tool_call_id");
+            // mistral-common's order rule: a tool result answers the assistant's tool calls
+            const bool after_call = !p.messages.empty() && (p.messages.back().role == chat::Role::Tool ||
+                                                            (p.messages.back().role == chat::Role::Assistant &&
+                                                             !p.messages.back().tool_calls.empty()));
+            if (!after_call)
+                return fail(err, w + ": tool messages must follow an assistant message with tool_calls (or another tool message)",
+                            w + ".role", "invalid_tool_message");
+            if (!content_texts(m.find("content"), w, true, &texts, err)) return false;
+            cm.role = chat::Role::Tool;
+            cm.tool_call_id = id->as_string();
+            for (std::string& t : texts) cm.content.push_back(chat::Chunk::text_(std::move(t)));
+            if (cm.content.empty()) cm.content.push_back(chat::Chunk::text_(""));
+        } else if (role == "function") {
+            return fail(err, "legacy function messages are not supported; use role tool", w + ".role", "tools_not_supported");
         } else {
             return fail(err, "unknown role '" + role + "'", w + ".role");
         }
@@ -414,13 +505,48 @@ static Value envelope(const std::string& id, const char* object, int64_t created
     return o;
 }
 
+std::string new_tool_id(const char* prefix, size_t n, std::vector<std::string>* used) {
+    for (;;) {
+        std::string id = std::string(prefix) + random_alnum(n);
+        if (std::find(used->begin(), used->end(), id) == used->end()) {
+            used->push_back(id);
+            return id;
+        }
+    }
+}
+
+std::vector<ToolCallOut> openai_tool_calls(const std::vector<OutputStream::Block>& blocks) {
+    std::vector<ToolCallOut> out;
+    std::vector<std::string> used;
+    for (const OutputStream::Block& b : blocks)
+        if (b.kind == OutputStream::Block::Kind::Tool) out.push_back({new_tool_id("call_", 9, &used), b.name, b.args});
+    return out;
+}
+
+static Value tool_call_json(const ToolCallOut& c) {
+    Value fn = Value::object();
+    fn.set("name", c.name);
+    fn.set("arguments", c.arguments);
+    Value o = Value::object();
+    o.set("id", c.id);
+    o.set("type", "function");
+    o.set("function", std::move(fn));
+    return o;
+}
+
 Value chat_completion_json(const std::string& id, int64_t created, const std::string& model, const std::string& content,
-                           const std::string& reasoning, const std::string& finish, const Usage& u) {
+                           const std::string& reasoning, const std::string& finish, const Usage& u,
+                           const std::vector<ToolCallOut>& calls) {
     Value o = envelope(id, "chat.completion", created, model);
     Value msg = Value::object();
     msg.set("role", "assistant");
-    msg.set("content", content);
+    msg.set("content", calls.empty() || !content.empty() ? Value(content) : Value());
     if (!reasoning.empty()) msg.set("reasoning_content", reasoning);
+    if (!calls.empty()) {
+        Value tc = Value::array();
+        for (const ToolCallOut& c : calls) tc.push(tool_call_json(c));
+        msg.set("tool_calls", std::move(tc));
+    }
     Value ch = Value::object();
     ch.set("index", 0);
     ch.set("message", std::move(msg));
@@ -451,6 +577,55 @@ Value chat_usage_chunk_json(const std::string& id, int64_t created, const std::s
     o.set("choices", Value::array());
     o.set("usage", chat_usage_json(u));
     return o;
+}
+
+std::string chat_delta_sse(const std::string& id, int64_t created, const std::string& model, const std::string& expose,
+                           const OutputStream::Delta& d, ChatSseState* st) {
+    std::string out;
+    auto frame = [&](Value delta) { out += sse_data(json::dump(chat_chunk_json(id, created, model, std::move(delta), ""))); };
+    auto text_frame = [&](const char* key, const std::string& text) {
+        Value delta = Value::object();
+        delta.set(key, text);
+        frame(std::move(delta));
+    };
+    if (!d.reasoning.empty()) {
+        if (expose == "separate") {
+            text_frame("reasoning_content", d.reasoning);
+        } else if (expose == "inline") {
+            text_frame("content", (st->in_think ? "" : "<think>") + d.reasoning);
+            st->in_think = true;
+        }
+    }
+    if (!d.content.empty()) {
+        if (expose == "inline" && st->in_think) {
+            text_frame("content", "</think>" + d.content);
+            st->in_think = false;
+        } else {
+            text_frame("content", d.content);
+        }
+    }
+    for (const OutputStream::Piece& pc : d.seq) {
+        if (pc.kind != OutputStream::Piece::Kind::ToolStart && pc.kind != OutputStream::Piece::Kind::ToolArgs) continue;
+        Value call = Value::object();
+        call.set("index", pc.tool);
+        Value fn = Value::object();
+        if (pc.kind == OutputStream::Piece::Kind::ToolStart) {
+            while (int(st->tool_ids.size()) <= pc.tool) new_tool_id("call_", 9, &st->tool_ids);
+            call.set("id", st->tool_ids[size_t(pc.tool)]);
+            call.set("type", "function");
+            fn.set("name", pc.text);
+            fn.set("arguments", "");
+        } else {
+            fn.set("arguments", pc.text);
+        }
+        call.set("function", std::move(fn));
+        Value calls = Value::array();
+        calls.push(std::move(call));
+        Value delta = Value::object();
+        delta.set("tool_calls", std::move(calls));
+        frame(std::move(delta));
+    }
+    return out;
 }
 
 Value text_completion_json(const std::string& id, int64_t created, const std::string& model, const std::string& text,

@@ -36,7 +36,8 @@ namespace server {
 
 using Clock = std::chrono::steady_clock;
 
-enum class Api : uint8_t { Chat, Completion };
+enum class Api : uint8_t { Chat, Completion, Messages };   // OpenAI chat / completions, Anthropic messages
+const char* api_name(Api a);   // openai.chat | openai.completions | anthropic.messages
 
 struct PromptBuild {
     std::vector<int32_t> ids;
@@ -45,9 +46,11 @@ struct PromptBuild {
 };
 // Renders ids with special tokens marked ("\xFF<id>\xFF"; valid UTF-8 text cannot contain 0xFF).
 std::string canon_ids(const NemoTokenizer& tok, const std::vector<int32_t>& ids);
-// Throws std::invalid_argument (template rule violations).
+// Throws std::invalid_argument (template rule violations). tools_json: the [AVAILABLE_TOOLS]
+// payload (pyjson.hpp; "" = none).
 PromptBuild build_chat_prompt(const chat::ChatTemplate& tmpl, const NemoTokenizer& tok, const std::vector<chat::Message>& msgs,
-                              const std::string& effort, const std::string& json_schema, bool splice, const TurnRecord& rec);
+                              const std::string& effort, const std::string& json_schema, bool splice, const TurnRecord& rec,
+                              const std::string& tools_json = "");
 SpecialIds special_ids(const NemoTokenizer& tok);
 
 struct JobSpec {
@@ -64,6 +67,8 @@ struct JobSpec {
     bool record_turn = false;   // chat: remember this turn for the reasoning splice
     std::vector<chat::Message> msgs;   // chat: the client's messages + template settings (splice record)
     std::string effort, json_schema;
+    std::string tools_json;     // chat / messages: the request's tools ("" = none)
+    bool tools = false;         // parse [TOOL_CALLS] name [ARGS] json into tool calls
     bool spliced = false, substituted = false;
     int64_t created = 0;        // unix seconds
     Clock::time_point t_received = Clock::now();
@@ -74,8 +79,11 @@ struct JobResult {
     ApiError error;             // !ok
     bool cancelled = false;
     int cancel_reason = 0;
-    std::string finish;         // stop | length
+    std::string finish;         // stop | length | tool_calls (EOS after at least one tool call)
+    std::string stop_sequence;  // the stop string that ended the turn ("" otherwise)
     std::string content, reasoning;
+    std::vector<OutputStream::Block> blocks;   // reasoning / text / tool calls in order
+    int tool_calls = 0;
     Usage usage;
     std::vector<int32_t> gen;   // sampled ids (EOS excluded)
     char path = '-';            // prefix reuse path a | b | c | s
