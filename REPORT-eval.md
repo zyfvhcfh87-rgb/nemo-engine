@@ -378,3 +378,19 @@ tools/eval_quality.sh --variant exact="--dense bf16 --lm-head bf16" \
 ```
 Results go to `build/eval-runs/<stamp>/`: `{ppl,mcq}_<variant>.json` summaries, `.jsonl` event
 logs, and the delta table on stdout.
+
+## Parent real-weight baseline (2026-12-18, Metal, this Mac; `tools/eval_quality.sh --mcq --compare`)
+
+```
+perplexity: tools/eval_data/corpus_en.txt | 2874 tokens, 13592 bytes | ctx-len 2048, stride 2048
+variant  status   ppl    mean_nll  bpb     top1    scored  windows  tok/s  load_s  d_nll%   config
+base     ok     1.0470    0.04596  0.0140  0.9920   2874   2       262.7  3.3     +0.000   dense=int8 skip=router lm_head=int8 mma=16
+bf16     ok     1.0469    0.04581  0.0140  0.9923   2874   2       225.6  12.5    -0.340   dense=bf16 skip=router lm_head=int8 mma=16
+
+multiple choice: tools/eval_data/mcq_sample.jsonl | 12 items, cloze, 0-shot
+base     ok  acc 1.000  12/12  ties 0  nll_corr 0.8186  margin +7.3534
+bf16     ok  acc 1.000  12/12  ties 0  nll_corr 0.8128  margin +7.3101
+gate: base mean NLL vs bf16: +0.3412% (report only)
+```
+
+Caveats: the shipped 2.9K-token corpus and 12-item MCQ are smoke/baseline data (very low PPL — the text is largely memorized by the model, top-1 99%); they demonstrate the harness and give an int8-vs-bf16 regression anchor (int8 dense + int8 lm-head costs +0.34 % mean NLL, spacing/accuracy unchanged), not a general quality score. Real quality numbers need a larger held-out corpus / MCQ set supplied by the user (same CLI). Real-weight timing here: 2,874 tokens teacher-forced in 16 s (262.7 tok/s prefill incl. load).
