@@ -22,6 +22,10 @@
 //   phase       info   main                name (prefill|decode|turn), tokens, us, tok_s
 //   forward     debug  Tracer              fwd, phase, slot, p0, n, us
 //   layer       debug  Tracer              fwd, phase, blk, id, kind (gdp|dsa|moe|dense|readout|mtp), n, us
+//                                          moe only: union (distinct experts), calls (token,expert
+//                                          pairs), miss (arena reads started; wave path), waves
+//                                          (experts() ops), route_us (router wait), io_us (expert
+//                                          acquire + pin wait) -- ForwardObserver::moe_wave
 //   kernel      debug  TimedBackend        fwd, phase, id, kind (layer context), name, n, us, clock [, r, c]
 //                                          clock "host": wall time around a synchronous op (CPU);
 //                                          clock "gpu": device time of the op's encoder (Metal,

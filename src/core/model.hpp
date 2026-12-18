@@ -56,11 +56,13 @@
 //   forwards one token at pos(slot). verify forwards [tok, d_1..d_n]; rollback is
 //   truncate(slot, len) on KV + indexer and a GDP snapshot/restore + re-forward.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/arena.hpp"
@@ -124,6 +126,17 @@ struct ModelParams {
 // granularity as OpProfile); readout = final norm + output head; mtp = one mtp_step.
 enum class LayerKind : uint8_t { Gdp, Dsa, Moe, Dense, Readout, Mtp };
 const char* layer_kind_name(LayerKind k);   // "gdp" "dsa" "moe" "dense" "readout" "mtp"
+// What one MoE layer call did on the host (ForwardObserver::moe_wave). Wall times.
+struct MoeWaveInfo {
+    int layer_id = -1;
+    int n = 0;               // tokens
+    int n_union = 0;         // distinct experts routed to by the chunk
+    int n_calls = 0;         // (token, expert) pairs
+    int misses = 0;          // arena reads started for this layer (wave path; 0 on the sync path)
+    int waves = 0;           // experts() ops issued (wave path: arena waves; sync path: batches)
+    double route_wait_us = 0;  // waiting for the router logits (GPU drains the queue up to the router)
+    double io_wait_us = 0;     // acquiring + pinning the experts (arena hits, reads, blocking)
+};
 class ForwardObserver {
 public:
     virtual ~ForwardObserver() = default;
@@ -138,7 +151,10 @@ public:
     // + down projection BEFORE its mixer so the GPU computes them while the host waits.
     virtual void attribute_begin(int /*layer_id*/, LayerKind /*k*/) {}
     virtual void attribute_end() {}
+    // Once per MoE layer call, just before its layer_end: how the experts were obtained.
+    virtual void moe_wave(const MoeWaveInfo& /*info*/) {}
 };
+
 
 struct EngineConfig {
     int n_slots = 1;                   // sequences (each also gets a GDP snapshot slot)
@@ -147,11 +163,25 @@ struct EngineConfig {
     uint64_t arena_budget = 64ull << 20;
     int io_threads = 0;                  // 0: synchronous PreadReader; >0: ThreadedPreadReader
     bool prefetch = true;
-    int prefetch_depth = 1;
-    int prefetch_width = 0;              // experts predicted per token per lookahead layer (0: top_k)              // MoE layers of router lookahead (1: N+1; 2: also N+2)
+    int prefetch_depth = 1;              // MoE layers of router lookahead (1: N+1; 2: also N+2)
+    int prefetch_width = 0;              // experts predicted per token per lookahead layer (0: top_k)
     bool demand_request = true;          // arena.request(): a layer's misses read in parallel, Demand priority
     bool demote_unused_prefetch = false; // mispredicted prefetches -> LRU end at end of their layer
     bool io_nocache = false;             // F_NOCACHE on experts.bin reads (bypass the page cache)
+    // Deferred (Metal) MoE: fetch a chunk's whole expert union as arena-bounded IO waves and
+    // run each wave as ONE experts() op (false: the older fixed expert_batch batches, which
+    // wait between batches). No effect on synchronous (CPU) backends.
+    bool expert_waves = true;
+    // Prefault the dense.bin mapping on background threads from construction on (overlapping
+    // the rest of init); the first forward joins it. Without it the first command buffer that
+    // binds the 13.6 GB dense region pays the page-in inside the first MoE router wait
+    // (live run: one 2.3-3.6 s "moe" layer). 0 threads = off.
+    int warm_threads = 8;
+    // After the warm-up, make every registered region device-resident at construction
+    // (Backend::make_resident) so the first forward does not pay the driver's first-use
+    // residency work inside a MoE router wait. Moves a one-time cost into load (reported
+    // per region by NemoModel::residency()).
+    bool resident_at_load = true;
     bool strict_pattern = true;          // throw if manifest schedule != hybrid_layer_pattern
     bool record_events = false;          // arena event log (tests)
     BackendKind backend = BackendKind::Cpu;  // compute backend, chosen at construction
@@ -262,6 +292,11 @@ public:
     const ExpertLayout& expert_layout() const { return elay_; }
     const std::vector<ArenaEvent>& events() const { return events_; }
     void clear_events() { events_.clear(); }
+    // Dense prefault (EngineConfig::warm_threads): wall time of the warm-up and how long the
+    // first forward waited for it (0 when it finished during init). -1 = not run.
+    double dense_warm_us() const { return warm_us_.load(); }
+    double dense_warm_wait_us() const { return warm_wait_us_; }
+    const std::vector<Backend::Residency>& residency() const { return residency_; }
     // Manifest tensors no op reads (e.g. quantization side tensors); for the report.
     std::vector<std::string> unconsumed_tensors() const;
 
@@ -326,6 +361,9 @@ private:
     void sync_to(uint64_t t);
     void sync_all();
     void abort_pending() noexcept;
+    void init_rest(const std::string& weights_dir);   // constructor body after the warm-up starts
+    void start_dense_warm();
+    void join_dense_warm();                        // idempotent; first forward + destructor
 
     const WeightStore& ws_;
     ModelParams p_;
@@ -365,6 +403,12 @@ private:
     mutable std::vector<std::string> consumed_;
     TRef tok_emb_, output_;
     std::vector<float> final_norm_, readout_;
+    std::vector<std::thread> warm_;
+    std::atomic<bool> warm_stop_{false};
+    std::atomic<int> warm_left_{0};
+    std::atomic<double> warm_us_{-1.0};
+    double warm_wait_us_ = 0;
+    std::vector<Backend::Residency> residency_;
     // Last member: destroyed FIRST, so GPU wrappers of the caches/arena/weights/workspace
     // above are released while that memory is still mapped.
     std::unique_ptr<Backend> be_;

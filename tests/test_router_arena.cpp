@@ -927,6 +927,139 @@ static void test_arena_demote_unused() {
     b.fetch(1, 1);                              // evicts (5,3), never used
     CHECK(b.stats().prefetch_wasted == 1);
     std::printf("       demote on: LRU end = (5,1) -> evicted first; off: (1,0) evicted, (5,1) kept\n");
+// ---- wave fetch (prefill expert-union batching) ------------------------------------------
+static void test_arena_wave_parallel() {
+    // ONE wave: every miss is submitted before anything waits. With a gated reader nothing
+    // completes until the test fires, so a fetch-one-then-wait loop would leave exactly one
+    // read pending; the wave leaves all of them pending, then pins all.
+    const Synth& s = *g_s;
+    auto gr = std::make_shared<GatedReader>(g_synth);
+    ExpertArena a(cfg_slots(s, 16), resolver(s), gr);
+    const std::vector<int> ids = {3, 0, 7, 11, 2, 9};
+    ExpertWave w;
+    a.wave_begin(5, ids, w);
+    CHECK(gr->pending() == ids.size());   // all reads in flight at once
+    CHECK(w.ids == ids && w.misses == ids.size() && w.deferred.empty() && w.unknown.empty());
+    std::vector<const uint8_t*> ptrs;
+    bool ok = false;
+    std::thread t([&] { ok = a.wave_finish(w, ptrs); });
+    while (gr->pending() == 0) std::this_thread::yield();
+    gr->fire_all();
+    t.join();
+    CHECK(ok && ptrs.size() == ids.size());
+    bool bytes = true;
+    for (size_t i = 0; i < ids.size(); ++i) bytes = bytes && bytes_match(s, 5, ids[i], ptrs[i]);
+    CHECK(bytes);
+    CHECK(a.pinned_slots() == ids.size());
+    CHECK(a.stats().misses == ids.size() && a.stats().waves == 1);
+    for (int e : ids) a.release(5, e);
+    CHECK(a.pinned_slots() == 0 && a.check_invariants().empty());
+    // second wave over a superset: the 6 are hits, only the 2 new ones are read
+    ExpertWave w2;
+    a.wave_begin(5, {0, 1, 2, 3, 7, 9, 11, 12}, w2);
+    CHECK(w2.misses == 2 && gr->pending() == 2);
+    gr->fire_all();
+    CHECK(a.wave_finish(w2, ptrs) && ptrs.size() == 8 && bytes_match(s, 5, 12, ptrs[7]));
+    for (int e : w2.ids) a.release(5, e);
+    CHECK(a.pinned_slots() == 0 && a.check_invariants().empty());
+}
+
+static void test_arena_wave_holds_union() {
+    // 4 slots full of {0,1,2,3}; 0 and 1 are the LRU-oldest. A wave over {0,1,8,9} must evict
+    // 2 and 3 (not the union members 0 / 1): resident members are held before misses claim.
+    // (A fetch loop in ascending id order would evict 2,3 as well here, but a prefetch or a
+    // later id could take 0 / 1 -- see the prefetch-between check below.)
+    const Synth& s = *g_s;
+    ExpertArena a(cfg_slots(s, 4), resolver(s), std::make_shared<PreadReader>(g_synth));
+    for (int e = 0; e < 4; ++e) a.fetch(1, e);
+    ExpertWave w;
+    a.wave_begin(1, {8, 9, 0, 1}, w);       // misses first in request order: still must not evict 0/1
+    CHECK(w.misses == 2 && w.ids.size() == 4);
+    // a prefetch issued while the wave is open cannot evict the held union either
+    CHECK(a.prefetch(5, {0, 1, 2}) == 0 && a.stats().prefetch_skipped == 3);
+    std::vector<const uint8_t*> ptrs;
+    CHECK(a.wave_finish(w, ptrs));
+    CHECK(a.resident(1, 0) && a.resident(1, 1) && a.resident(1, 8) && a.resident(1, 9));
+    CHECK(!a.resident(1, 2) && !a.resident(1, 3));
+    CHECK(bytes_match(s, 1, 0, ptrs[2]) && bytes_match(s, 1, 9, ptrs[1]));
+    CHECK(a.stats().misses == 4 + 2);       // 4 fills + the 2 wave misses; 0/1 never re-read
+    for (int e : w.ids) a.release(1, e);
+    CHECK(a.check_invariants().empty() && a.pinned_slots() == 0);
+}
+
+static void test_arena_wave_exhaustion() {
+    // Union larger than what the arena can hold: the wave takes what fits, defers the rest;
+    // after release the deferred part goes in a second wave. Pinned slots are never taken.
+    const Synth& s = *g_s;
+    ExpertArena a(cfg_slots(s, 5), resolver(s), std::make_shared<ThreadedPreadReader>(g_synth, 3));
+    CHECK(a.fetch(9, 20, /*pin=*/true) != nullptr);   // e.g. the previous layer's pins
+    CHECK(a.fetch(9, 21, /*pin=*/true) != nullptr);
+    std::vector<int> want = {0, 1, 2, 3, 4, 5, 6};
+    std::vector<int> done;
+    int waves = 0;
+    std::vector<const uint8_t*> ptrs;
+    bool bytes = true;
+    ExpertWave w;
+    a.wave_begin(1, want, w);
+    CHECK(w.ids.size() == 3 && w.deferred.size() == 4 && a.stats().exhausted == 4);
+    CHECK(a.wave_finish(w, ptrs));
+    ++waves;
+    for (size_t i = 0; i < w.ids.size(); ++i) bytes = bytes && bytes_match(s, 1, w.ids[i], ptrs[i]);
+    CHECK(a.resident(9, 20) && a.resident(9, 21));   // pinned: untouched
+    for (int e : w.ids) { done.push_back(e); a.release(1, e); }
+    a.release(9, 20);
+    a.release(9, 21);
+    std::vector<int> rest = w.deferred;
+    while (!rest.empty()) {
+        ExpertWave x;
+        a.wave_begin(1, rest, x);
+        CHECK(!x.ids.empty());
+        CHECK(a.wave_finish(x, ptrs));
+        ++waves;
+        for (size_t i = 0; i < x.ids.size(); ++i) bytes = bytes && bytes_match(s, 1, x.ids[i], ptrs[i]);
+        for (int e : x.ids) { done.push_back(e); a.release(1, e); }
+        rest = x.deferred;
+    }
+    std::sort(done.begin(), done.end());
+    CHECK(done == want && bytes && waves == 2);   // 3 slots free at first, then all 5: 3 + 4
+    CHECK(a.pinned_slots() == 0 && a.check_invariants().empty());
+    std::printf("       7 experts through 5 slots (2 pinned at first): %d waves, %llu ids deferred in total\n", waves,
+                (unsigned long long)a.stats().exhausted);
+}
+
+static void test_arena_wave_errors() {
+    // Unknown / oversize ids are reported, not claimed; a failed read fails the whole wave
+    // with nothing pinned and every slot back on the free list.
+    Synth bad = *g_s;
+    bad.spans[{9, 50}] = {bad.file_size - 100, 1000};  // runs past EOF
+    bad.spans[{9, 51}] = {0, 20000};                   // larger than a slot
+    ExpertArena a(cfg_slots(bad, 6), resolver(bad), std::make_shared<ThreadedPreadReader>(g_synth, 2));
+    ExpertWave w;
+    a.wave_begin(9, {1, 999, 51, 2}, w);
+    CHECK(w.unknown.size() == 2 && w.ids.size() == 2);
+    std::vector<const uint8_t*> ptrs;
+    a.wave_abort(w);                                    // error path: drop holds, pin nothing
+    CHECK(a.pinned_slots() == 0 && a.check_invariants().empty());
+    CHECK(a.resident(9, 1) && a.resident(9, 2));        // the reads still landed (cached, unpinned)
+    a.wave_begin(9, {3, 50, 4}, w);
+    CHECK(!a.wave_finish(w, ptrs) && ptrs.empty());
+    CHECK(a.stats().io_errors == 1 && a.pinned_slots() == 0);
+    CHECK(!a.resident(9, 50) && !a.loading(9, 50));
+    CHECK(a.check_invariants().empty());
+    a.wave_abort(w);                                    // not open: no-op
+    // still healthy
+    a.wave_begin(9, {3, 5}, w);
+    CHECK(a.wave_finish(w, ptrs) && bytes_match(bad, 9, 5, ptrs[1]));
+    a.release(9, 3);
+    a.release(9, 5);
+    CHECK(a.pinned_slots() == 0 && a.check_invariants().empty() && a.used_slots() <= a.slot_count());
+    bool threw = false;
+    ExpertWave o;
+    a.wave_begin(9, {6}, o);
+    try { a.wave_begin(9, {7}, o); } catch (const std::logic_error&) { threw = true; }   // still open
+    CHECK(threw);
+    a.wave_abort(o);
+    CHECK(a.check_invariants().empty());
 }
 
 int main(int argc, char** argv) {
@@ -964,6 +1097,10 @@ int main(int argc, char** argv) {
     run("request(): demand warm-up counts misses; guards", test_arena_request_sync);
     run("request(): parallel demand reads, promotion, cap", test_arena_request_async);
     run("end_layer(): unused prefetch demoted to LRU end", test_arena_demote_unused);
+    run("wave: all misses in flight before any wait; superset re-wave", test_arena_wave_parallel);
+    run("wave: resident union held (no self / prefetch eviction)", test_arena_wave_holds_union);
+    run("wave: union > arena -> deferred waves; pins respected", test_arena_wave_exhaustion);
+    run("wave: unknown / oversize / io error / abort", test_arena_wave_errors);
 
     std::printf("%d/%d tests passed, %d checks, %d failed checks\n", g_tests - g_tests_failed, g_tests, g_checks,
                 g_fail);

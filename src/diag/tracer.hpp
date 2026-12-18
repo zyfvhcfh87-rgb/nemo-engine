@@ -55,8 +55,11 @@ public:
     void layer_end(int block, int layer_id, LayerKind k, int n, double us) override;
     void attribute_begin(int layer_id, LayerKind k) override;
     void attribute_end() override;
+    void moe_wave(const MoeWaveInfo& info) override;
 
 private:
+    MoeWaveInfo wave_;                    // attached to the next moe layer event
+    bool wave_set_ = false;
     EventLog& log_;
     const char* phase_ = "init";
     uint64_t fwd_ = 0;
@@ -88,6 +91,7 @@ public:
     void register_region(const void* base, size_t len) override { in_->register_region(base, len); }
     void register_const(const void* p, size_t len) override { in_->register_const(p, len); }
     void check_dims(const ref::GdpDims& g, const ref::DsaDims& d) const override { in_->check_dims(g, d); }
+    std::vector<Residency> make_resident(const void* only = nullptr) override { return in_->make_resident(only); }
     int expert_batch() const override { return in_->expert_batch(); }
     void set_deferred(bool on) override { in_->set_deferred(on); }
     bool deferred() const override { return in_->deferred(); }

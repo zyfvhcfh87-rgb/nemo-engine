@@ -168,6 +168,12 @@ def test_bench_schema():
     kinds = {e["kind"] for e in layers}
     CHECK({"gdp", "dsa", "moe", "dense", "readout", "mtp"} <= kinds, f"layer kinds complete ({kinds})")
     CHECK(all(isinstance(e["us"], int) and e["us"] >= 0 and isinstance(e["id"], int) for e in layers), "layer us/id ints")
+    moe = [e for e in layers if e["kind"] == "moe"]
+    wave_keys = ("union", "calls", "miss", "waves", "route_us", "io_us")
+    CHECK(moe and all(all(k in e for k in wave_keys) and e["calls"] >= e["union"] >= 1 and e["waves"] >= 1 and
+                      e["route_us"] + e["io_us"] <= e["us"] + 1 for e in moe),
+          "moe layer events carry union/calls/miss/waves/route_us/io_us (calls >= union, waits within the layer)")
+    CHECK(not any("union" in e for e in layers if e["kind"] != "moe"), "wave fields only on moe layer events")
     gdp_ids = {e["id"] for e in layers if e["kind"] == "gdp"}
     dsa_ids = {e["id"] for e in layers if e["kind"] == "dsa"}
     CHECK(len(gdp_ids) == 32 and dsa_ids == {5, 12, 21, 30, 39, 48, 57, 64}, "layer ids: 32 GDP, DSA @5..64")

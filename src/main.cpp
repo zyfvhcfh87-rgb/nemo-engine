@@ -85,6 +85,9 @@ struct Opts {
     bool demand_request = true;
     bool demote_unused = false;
     bool io_nocache = false;
+    bool expert_waves = true, grouped_experts = true, tile_dense = true;   // prefill expert-union batching (ablation switches)
+    int warm_threads = 8;                 // dense.bin prefault threads at load (0 = off)
+    bool resident_at_load = true;         // metal: make the registered regions resident at load
     float temp = 1.0f, top_p = 1.0f, min_p = 0.005f;
     uint64_t seed = 1234;
     double stall_factor = 3.0;
@@ -119,6 +122,13 @@ const char* kUsage =
     "  --no-demand-request        fetch a layer's missing experts one blocking read at a time\n"
     "  --demote-unused-prefetch   evict mispredicted prefetches first (default off: plain LRU)\n"
     "  --io-nocache               F_NOCACHE on expert reads (bypass the page cache; default off)\n"
+    "  --dense-warm-threads N     prefault dense.bin on N threads during load, joined by the first forward\n"
+    "                             (default 8, 0 = off; else the first forward pays the page-in)\n"
+    "  --resident-at-load on|off  metal: make weights/arena/caches GPU-resident during load (default on;\n"
+    "                             off: the first forward pays it inside a MoE router wait)\n"
+    "  --expert-waves on|off      metal: fetch a chunk's expert union as arena-bounded IO waves (default on)\n"
+    "  --grouped-experts on|off   metal: one weight read per expert for all its tokens (default on)\n"
+    "  --tiled-dense on|off       metal: dense projections read each weight once per 8 tokens (default on)\n"
     "  --mtp auto|on|off          MTP self-speculative decode (default off; on natural text ~56% depth-1\n"
     "                             acceptance, still slower than off on this engine -- REPORT-mtp.md)\n"
     "  --mtp-depth N              drafts per MTP step, 1..3 (default 3)\n"
@@ -152,6 +162,12 @@ double to_f64(const std::string& flag, const std::string& v) {
     return x;
 }
 
+bool on_off(const std::string& flag, const std::string& v) {
+    if (v == "on") return true;
+    if (v == "off") return false;
+    throw UsageError(flag + " must be on or off");
+}
+
 // Fills o as far as it gets before throwing, so an error can still use --log-file etc.
 void parse_args(int argc, char** argv, Opts& o) {
     if (argc < 2) throw UsageError("missing command");
@@ -182,6 +198,11 @@ void parse_args(int argc, char** argv, Opts& o) {
             else if (a == "--no-demand-request") o.demand_request = false;
             else if (a == "--demote-unused-prefetch") o.demote_unused = true;
             else if (a == "--io-nocache") o.io_nocache = true;
+            else if (a == "--dense-warm-threads") o.warm_threads = int(to_i64(a, val()));
+            else if (a == "--resident-at-load") o.resident_at_load = on_off(a, val());
+            else if (a == "--expert-waves") o.expert_waves = on_off(a, val());
+            else if (a == "--grouped-experts") o.grouped_experts = on_off(a, val());
+            else if (a == "--tiled-dense") o.tile_dense = on_off(a, val());
             else if (a == "--mtp") o.mtp = val();
             else if (a == "--mtp-probe") o.mtp_probe = true;
             else if (a == "--prompt-file") o.prompt_file = val();
@@ -216,7 +237,7 @@ void parse_args(int argc, char** argv, Opts& o) {
         throw UsageError("--kernel-events must be auto, on or off");
     if (o.mtp != "auto" && o.mtp != "on" && o.mtp != "off") throw UsageError("--mtp must be auto, on or off");
     if (o.mtp_depth < 1 || o.mtp_depth > kMtpDepth) throw UsageError("--mtp-depth must be 1..3");
-    if (o.chunk <= 0 || o.ctx <= 0 || o.arena_mb <= 0 || o.io_threads < 0) throw UsageError("sizes must be positive");
+    if (o.chunk <= 0 || o.ctx <= 0 || o.arena_mb <= 0 || o.io_threads < 0 || o.warm_threads < 0) throw UsageError("sizes must be positive");
     if (o.prefetch_depth < 1 || o.prefetch_depth > 2) throw UsageError("--prefetch-depth must be 1 or 2");
     if (o.prefetch_width < 0) throw UsageError("--prefetch-width must be >= 0");
     if (o.cmd == "bench" && (o.tokens <= 0 || o.prompt <= 0)) throw UsageError("--tokens and --prompt must be > 0");
@@ -482,6 +503,11 @@ void load(Engine& E) {
     cfg.demand_request = o.demand_request;
     cfg.demote_unused_prefetch = o.demote_unused;
     cfg.io_nocache = o.io_nocache;
+    cfg.expert_waves = o.expert_waves;
+    cfg.warm_threads = o.warm_threads;
+    cfg.resident_at_load = o.resident_at_load;
+    cfg.backend_opts.group_experts = o.grouped_experts;
+    cfg.backend_opts.tile_dense = o.tile_dense;
     cfg.backend = o.backend == "metal" ? BackendKind::Metal : BackendKind::Cpu;
     cfg.backend_opts.source_root = o.kernels_dir;
     const bool kev = o.kernel_events == "on" || (o.kernel_events == "auto" && o.backend == "metal");
@@ -530,7 +556,8 @@ void load(Engine& E) {
         ar.u64("budget_bytes", cfg.arena_budget).u64("capacity_bytes", a.capacity_bytes()).u64("slots", a.slot_count())
             .u64("slot_bytes", a.slot_bytes()).u64("expert_span_bytes", E.m->expert_layout().span)
             .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).i64("prefetch_depth", o.prefetch_depth).i64("prefetch_width", o.prefetch_width)
-            .b("demand_request", o.demand_request).b("demote_unused_prefetch", o.demote_unused).b("reader_nocache", o.io_nocache);
+            .b("demand_request", o.demand_request).b("demote_unused_prefetch", o.demote_unused).b("reader_nocache", o.io_nocache)
+            .b("expert_waves", o.expert_waves).b("grouped_experts", o.grouped_experts).b("tiled_dense", o.tile_dense);
     } else {
         ar.u64("budget_bytes", 0).u64("slots", 0);
     }
@@ -559,6 +586,20 @@ void load(Engine& E) {
         .obj("params", pj).obj("sampler", smp).i64("prefill_chunk", o.chunk)
         .b("kernel_events", kev).b("tokenizer", bool(E.tok)).u64("hw_memsize", sysctl_u64("hw.memsize"))
         .u64("rss", pm.rss).u64("footprint", pm.footprint).num("init_us", init_us);
+    {
+        // load-time residency (EngineConfig::resident_at_load): the 4 largest regions + total
+        Json rj;
+        double tot = 0;
+        size_t i = 0;
+        std::string top;
+        for (const auto& r : E.m->residency()) {
+            tot += r.us;
+            if (i++ < 4) top += (top.empty() ? "" : " ") + std::to_string(r.bytes >> 20) + "MB:" + std::to_string(int64_t(r.us / 1000)) + "ms";
+        }
+        rj.b("at_load", o.resident_at_load).u64("regions", E.m->residency().size()).num("us", tot).str("largest", top)
+            .i64("warm_threads", o.warm_threads).num("warm_us", E.m->dense_warm_us());
+        j.obj("residency", rj);
+    }
     E.log.emit(Level::Info, "init", j);
     for (const std::string& n : sc.notes) E.log.warn("schedule note", Json().str("note", n));
 
@@ -1111,7 +1152,10 @@ int main(int argc, char** argv) {
         E.log.emit(Level::Info, "residency",
                    Json().num("dense_resident_frac_start", E.init_dense_res).num("dense_resident_frac_end", resident_frac(dm.first, dm.second))
                        .num("experts_resident_frac_start", E.init_experts_res)
-                       .num("experts_resident_frac_end", resident_frac(xm.first, xm.second)));
+                       .num("experts_resident_frac_end", resident_frac(xm.first, xm.second))
+                       .i64("dense_warm_threads", E.o.warm_threads)
+                       .num("dense_warm_us", E.m ? E.m->dense_warm_us() : -1.0)
+                       .num("dense_warm_wait_us", E.m ? E.m->dense_warm_wait_us() : 0.0));
     }
     write_summary(E);
     return E.exit_code;

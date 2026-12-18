@@ -42,15 +42,25 @@ void Tracer::layer_end(int block, int layer_id, LayerKind k, int n, double us) {
     ++tot_.calls[ki];
     cur_id_ = -1;
     cur_kind_ = "none";
+    const bool wave = wave_set_ && k == LayerKind::Moe;
+    wave_set_ = false;
     if (!log_.enabled(Level::Debug) || std::uncaught_exceptions() > 0) return;
     try {
         Json j;
         j.u64("fwd", fwd_).str("phase", phase_).i64("blk", block).i64("id", layer_id).str("kind", layer_kind_name(k))
             .i64("n", n).i64("us", rnd(us));
+        if (wave)
+            j.i64("union", wave_.n_union).i64("calls", wave_.n_calls).i64("miss", wave_.misses).i64("waves", wave_.waves)
+                .i64("route_us", rnd(wave_.route_wait_us)).i64("io_us", rnd(wave_.io_wait_us));
         log_.emit(Level::Debug, "layer", j);
     } catch (...) {
         // out of memory while logging: drop the event rather than terminate
     }
+}
+
+void Tracer::moe_wave(const MoeWaveInfo& info) {
+    wave_ = info;
+    wave_set_ = true;
 }
 
 void Tracer::attribute_begin(int layer_id, LayerKind k) {
