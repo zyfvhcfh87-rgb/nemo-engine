@@ -196,9 +196,12 @@ static void write_signal_record(const char* what, int sig) {
     if (g_log_fd >= 0 && n > 0) (void)!write(g_log_fd, buf, size_t(n));
 }
 
+void (*volatile g_signal_exit_hook)() = nullptr;
+
 static void on_stop(int sig) {
     if (g_stop.fetch_add(1) > 0) {   // second signal: record it, then die now
         write_signal_record("second stop signal, exiting without summary: signal", sig);
+        if (g_signal_exit_hook) g_signal_exit_hook();
         std::signal(sig, SIG_DFL);
         std::raise(sig);
     }
@@ -216,6 +219,7 @@ static void on_crash(int sig) {
     const int n = std::snprintf(buf, sizeof buf, "{\"status\":\"crash\",\"cmd\":\"%s\",\"signal\":%d,\"phase\":\"%s\",\"exit_code\":%d}\n",
                       g_cmd, sig, g_phase, 128 + sig);
     if (n > 0) (void)!write(1, buf, size_t(n));
+    if (g_signal_exit_hook) g_signal_exit_hook();
     std::signal(sig, SIG_DFL);
     std::raise(sig);
 }
@@ -330,21 +334,24 @@ uint64_t Engine::kv_bytes() const {
     if (!m) return 0;
     uint64_t b = 0;
     const KVCache& kv = m->kv();
-    for (int l = 0; l < kv.n_layers(); ++l) b += uint64_t(kv.length(l, 0)) * kv.row_bytes() * 2;
-    if (m->schedule().n_indexer > 0) {
-        const IndexerCache& ic = m->indexer();
-        for (int l = 0; l < ic.n_layers(); ++l) b += uint64_t(ic.length(l, 0)) * (ic.key_row_bytes() + 4);
-    }
-    if (m->has_mtp()) {
-        const ref::DsaDims& d = m->params().mtp_dsa;
-        b += uint64_t(m->mtp_len(0)) * uint64_t(2 * d.kv_plane_row_bytes() + d.DI + 4);
+    const int ns = std::max(1, n_slots);   // every slot's rows (serve --slots 2)
+    for (int s = 0; s < ns; ++s) {
+        for (int l = 0; l < kv.n_layers(); ++l) b += uint64_t(kv.length(l, s)) * kv.row_bytes() * 2;
+        if (m->schedule().n_indexer > 0) {
+            const IndexerCache& ic = m->indexer();
+            for (int l = 0; l < ic.n_layers(); ++l) b += uint64_t(ic.length(l, s)) * (ic.key_row_bytes() + 4);
+        }
+        if (m->has_mtp()) {
+            const ref::DsaDims& d = m->params().mtp_dsa;
+            b += uint64_t(m->mtp_len(s)) * uint64_t(2 * d.kv_plane_row_bytes() + d.DI + 4);
+        }
     }
     return b;
 }
 
 // serve: /admin/reset-cache, error recovery.
 void Engine::reset_cache() {
-    if (m) m->reset(0);
+    if (m) m->reset(slot);
     cached.clear();
     cached_emb.clear();
     snap = Snapshot{};
@@ -555,7 +562,7 @@ void load(Engine& E) {
     tp("params", t1);
     t1 = Clock::now();
     EngineConfig cfg;
-    cfg.n_slots = 1;
+    cfg.n_slots = std::max(1, E.n_slots);
     cfg.capacity = o.ctx;
     cfg.prefill_chunk = o.chunk;
     cfg.arena_budget = uint64_t(o.arena_mb) << 20;
@@ -941,14 +948,14 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
     int32_t first;
     last_path_ = 's';
     if (E.spec == "auto") {
-        asess_ = std::make_unique<AutoSession>(m, 0, sp_, seed_ ^ 0x9E3779B97F4A7C15ull, seed_ + 1,
+        asess_ = std::make_unique<AutoSession>(m, E.slot, sp_, seed_ ^ 0x9E3779B97F4A7C15ull, seed_ + 1,
                                                E.spec_depth, E.o.lookup_ngram, E.o.lookup_min_ngram, 64,
                                                E.o.mtp2_thresh, E.o.mtp2_q2_thresh);
         seq_ = asess_->start(prompt, sampler_);
         first = seq_.back();
         E.mtp_last = MtpStats{};
     } else if (E.spec == "mtp") {
-        sess_ = std::make_unique<MtpSession>(m, 0, sp_, seed_ ^ 0x9E3779B97F4A7C15ull);
+        sess_ = std::make_unique<MtpSession>(m, E.slot, sp_, seed_ ^ 0x9E3779B97F4A7C15ull);
         MtpSession* s = sess_.get();
         phased_ = std::make_unique<PhasedSession>(*sess_, [s] { return s->reforwards(); }, E);
         dec_ = std::make_unique<MtpDecoder>(*phased_, m.vocab(), seed_ + 1, E.spec_depth);
@@ -956,7 +963,7 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
         first = seq_.back();
         E.mtp_last = MtpStats{};
     } else if (E.spec == "lookup") {
-        lsess_ = std::make_unique<LookupSession>(m, 0, sp_, E.o.lookup_ngram, E.o.lookup_min_ngram);
+        lsess_ = std::make_unique<LookupSession>(m, E.slot, sp_, E.o.lookup_ngram, E.o.lookup_min_ngram);
         LookupSession* s = lsess_.get();
         phased_ = std::make_unique<PhasedSession>(*lsess_, [s] { return s->reforwards(); }, E);
         dec_ = std::make_unique<MtpDecoder>(*phased_, m.vocab(), seed_ + 1, E.spec_depth);
@@ -977,13 +984,13 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
                     if (emb_at(E.snap.emb, i) != emb_at(emb, i)) return false;
                 return true;
             };
-            if (E.prefix_rollback && E.snap.valid && L > 0 && prompt.size() >= L && E.cached.size() >= L && m.pos(0) >= int64_t(L) &&
+            if (E.prefix_rollback && E.snap.valid && L > 0 && prompt.size() >= L && E.cached.size() >= L && m.pos(E.slot) >= int64_t(L) &&
                 std::equal(E.snap.ids.begin(), E.snap.ids.end(), prompt.begin()) && snap_emb_match()) {
                 // serve, path B: roll back to the snapshot taken right after the previous prefill.
                 E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(reuse))
                                                      .str("action", "rollback").i64("to", int64_t(L)));
-                m.truncate(0, int64_t(L));
-                m.restore_gdp(0);
+                m.truncate(E.slot, int64_t(L));
+                m.restore_gdp(E.slot);
                 E.cached.resize(L);
                 if (!E.cached_emb.empty()) E.cached_emb.resize(L);
                 reuse = L;
@@ -993,7 +1000,7 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
                     E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(reuse))
                                                          .str("action", "reset"));
                 reuse = 0;
-                m.reset(0);
+                m.reset(E.slot);
                 E.cached.clear();
                 E.cached_emb.clear();
                 E.snap.valid = false;
@@ -1010,12 +1017,12 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
             // Overrides at the absolute positions being forwarded: emb[reuse..] (path a: the new
             // tail; b: from the snapshot length L; c: everything from 0).
             const std::vector<float>& lg =
-                emb.empty() ? m.prefill(rest, 0)
-                            : m.prefill(rest, 0, std::vector<const float*>(emb.begin() + std::ptrdiff_t(reuse), emb.end()));
+                emb.empty() ? m.prefill(rest, E.slot)
+                            : m.prefill(rest, E.slot, std::vector<const float*>(emb.begin() + std::ptrdiff_t(reuse), emb.end()));
             lm_head_check(E, lg, sp_);
             first = logits_tap(E, lg, sp_, sampler_.sample(lg.data(), m.vocab()));
             if (E.prefix_rollback) {   // serve: the rollback point for the next request
-                m.snapshot_gdp(0);
+                m.snapshot_gdp(E.slot);
                 E.snap.ids = prompt;
                 E.snap.logits = lg;
                 E.snap.emb = emb;
@@ -1064,7 +1071,7 @@ std::vector<int32_t> Generator::step() {
         dec_->step(seq_);
         out.assign(seq_.begin() + std::ptrdiff_t(before), seq_.end());
     } else {
-        const std::vector<float>& lg = m.decode_step(0, next_);
+        const std::vector<float>& lg = m.decode_step(E.slot, next_);
         lm_head_check(E, lg, sp_);
         E.cached.push_back(next_);
         if (!E.cached_emb.empty()) E.cached_emb.push_back(nullptr);   // decoded tokens: own embeddings
@@ -1142,7 +1149,7 @@ std::vector<int32_t> Generator::step() {
         return out;
     }
     Json j;
-    j.i64("step", s.steps).str("phase", "decode").i64("pos", m.pos(0)).i64("emitted", int64_t(out.size())).ints("ids", out)
+    j.i64("step", s.steps).str("phase", "decode").i64("pos", m.pos(E.slot)).i64("emitted", int64_t(out.size())).ints("ids", out)
         .i64("us", int64_t(us)).num("us_per_tok", per).u64("fwd0", fwd0).u64("fwd1", fwd1).obj("arena", aj)
         .u64("hits_total", a.hits).u64("misses_total", a.misses).obj("mtp", mj).u64("kv_bytes", kvb)
         .u64("gdp_bytes", E.gdp_bytes()).u64("rss", pm.rss).u64("footprint", pm.footprint);
@@ -1290,6 +1297,7 @@ bool unload(Engine& E, bool save) {
     E.cached.clear();
     E.cached_emb.clear();
     E.snap = Engine::Snapshot{};
+    E.slot = 0;
     const Clock::time_point td = Clock::now();
     E.m.reset();
     E.ws.reset();

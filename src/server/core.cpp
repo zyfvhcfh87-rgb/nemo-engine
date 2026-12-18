@@ -3,7 +3,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 #include "server/sse.hpp"
 
@@ -104,9 +108,17 @@ double ms_since(std::chrono::steady_clock::time_point t) {
 }
 }  // namespace
 
-Core::Core(ServeConfig cfg, app::Engine& E) : E_(E), session_(E), cfg_(cfg), next_(std::move(cfg)) {}
+Core::Core(ServeConfig cfg, app::Engine& E) : E_(E), session_(E), cfg_(cfg), next_(std::move(cfg)) {
+    // test aid (tests/test_serve.py t_idle): stretch every load so a request waiting for its
+    // autoload can be observed (SSE keep-alives); never set in production
+    if (const char* d = std::getenv("NEMO_TEST_LOAD_DELAY_MS")) test_load_delay_ms_ = std::max(0, std::min(60000, std::atoi(d)));
+}
 
-Core::~Core() { stop(); }
+Core::~Core() {
+    stop();
+    release_dev_lock(false);   // after the model teardown (app::finish runs before the Core goes away; the
+                               // summary is already the last log line)
+}
 
 ServeConfig Core::config() const {
     std::lock_guard<std::mutex> g(mu_);
@@ -122,6 +134,7 @@ ConfigReport Core::put_config(const Value& doc) {
         pending_reload_ = r.needs_reload;
         pending_restart_ = r.needs_restart;
         if (!r.applied.empty()) session_.clear_record();   // harmless; keeps splice honest after policy changes
+        cv_.notify_all();   // idle.minutes may have changed: the engine thread recomputes its deadline
     }
     return r;
 }
@@ -132,13 +145,15 @@ void Core::set_listen(const std::string& host, int port) {
     listen_port_ = port;
 }
 
-void Core::set_state(State s, const char* reason) {
-    {
-        std::lock_guard<std::mutex> g(mu_);
-        if (state_ == s && reason_ == (reason ? reason : "")) return;
-        state_ = s;
-        reason_ = reason ? reason : "";
-    }
+bool Core::set_state_locked(State s, const char* reason) {
+    const std::string r = reason ? reason : "";
+    if (state_ == s && reason_ == r) return false;
+    state_ = s;
+    reason_ = r;
+    return true;
+}
+
+void Core::announce_state(State s, const char* reason) {
     Value d = Value::object();
     d.set("state", state_name(s));
     d.set("reason", reason && *reason ? Value(reason) : Value());
@@ -153,6 +168,29 @@ void Core::set_state(State s, const char* reason) {
             std::fflush(stdout);
         }
     }
+}
+
+void Core::set_state(State s, const char* reason) {
+    bool changed;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        changed = set_state_locked(s, reason);
+    }
+    if (changed) announce_state(s, reason);
+}
+
+void Core::arm_idle_locked() {
+    idle_armed_ = true;
+    idle_since_ = Clock::now();
+}
+
+bool Core::idle_deadline_locked(Clock::time_point* dl) const {
+    const double s = idle_seconds(cfg_);
+    if (!idle_armed_ || s <= 0 || state_ != State::Ready || !queue_.empty() || active_ || want_load_ || want_unload_ ||
+        want_reset_ || stopping_.load())
+        return false;
+    *dl = idle_since_ + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(s));
+    return true;
 }
 
 void Core::start(bool load_now) {
@@ -173,6 +211,7 @@ void Core::start(bool load_now) {
     {
         std::lock_guard<std::mutex> g(mu_);
         want_load_ = load_now;
+        load_trigger_ = "startup";
     }
     if (load_now) set_state(State::Loading, nullptr);
     else set_state(State::Unloaded, "startup");
@@ -184,6 +223,7 @@ void Core::stop() {
     {
         std::lock_guard<std::mutex> g(mu_);
         stopping_.store(true);
+        idle_armed_ = false;
         if (active_) active_->request_cancel(Job::kShutdown);
         cv_.notify_all();
     }
@@ -191,19 +231,70 @@ void Core::stop() {
     bus_.close();
 }
 
-Core::Admit Core::submit(const std::shared_ptr<Job>& j, int* ahead) {
+namespace {
+double secs_since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
+}  // namespace
+
+Core::Admit Core::submit(const std::shared_ptr<Job>& j, int* ahead, bool* autoload) {
     std::lock_guard<std::mutex> g(mu_);
+    if (autoload) *autoload = false;
     if (stopping_.load() || state_ == State::Stopping) return kStopping;
-    if (!(state_ == State::Ready || state_ == State::Busy || state_ == State::Loading)) return kNotLoaded;
-    if (want_unload_) return kNotLoaded;
+    const bool live = (state_ == State::Ready || state_ == State::Busy || state_ == State::Loading) && !want_unload_;
+    if (!live) {
+        // design §3 reload-on-request (idle.autoload); `error`: one retry per kAutoloadRetryS
+        if (!cfg_.autoload) return kNotLoaded;
+        if (state_ == State::Error && load_failed_ && !want_load_ && secs_since(last_load_fail_) < kAutoloadRetryS)
+            return kNotLoaded;
+    }
     const int depth = int(queue_.size());
-    // --queue = how many requests may wait behind the active one (0: only an idle engine accepts)
-    const bool idle = !active_ && queue_.empty() && state_ == State::Ready;
+    // --queue = how many requests may wait behind the active one (0: only an idle engine accepts;
+    // an unloaded engine with nothing queued counts as idle: the request waits for its load)
+    const bool idle = !active_ && queue_.empty();
     if (!idle && depth >= cfg_.queue) return kFull;
     *ahead = depth + (active_ ? 1 : 0);
     queue_.push_back(j);
+    idle_armed_ = false;
+    if (!live) {
+        if (autoload) *autoload = !want_load_;
+        want_load_ = true;
+        load_trigger_ = "request";
+    }
     cv_.notify_all();
     return kAdmitted;
+}
+
+ApiError Core::not_loaded_error() const {
+    std::lock_guard<std::mutex> g(mu_);
+    if (state_ == State::Error && !facts_.error.empty()) {
+        std::string m = "model load failed: " + facts_.error;
+        if (cfg_.autoload) {
+            const double wait = std::max(0.0, kAutoloadRetryS - secs_since(last_load_fail_));
+            m += " (the next request retries the load";
+            if (wait > 0) m += " in " + std::to_string(int(std::ceil(wait))) + " s";
+            m += "; or POST /admin/load)";
+        } else {
+            m += " (POST /admin/load or the GUI retries it)";
+        }
+        return api_error(503, m, "model_not_loaded");
+    }
+    return api_error(503, "model unloaded: load it from the NemoEngine menu or POST /admin/load (idle.autoload is off)",
+                     "model_not_loaded");
+}
+
+bool Core::admissible(ApiError* e) const {
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (stopping_.load() || state_ == State::Stopping) {
+            *e = api_error(503, "server is shutting down", "server_shutting_down");
+            return false;
+        }
+        const bool live = (state_ == State::Ready || state_ == State::Busy || state_ == State::Loading) && !want_unload_;
+        if (live) return true;
+        if (cfg_.autoload && !(state_ == State::Error && load_failed_ && !want_load_ && secs_since(last_load_fail_) < kAutoloadRetryS))
+            return true;
+    }
+    *e = not_loaded_error();
+    return false;
 }
 
 bool Core::withdraw(const std::shared_ptr<Job>& j) {
@@ -211,6 +302,8 @@ bool Core::withdraw(const std::shared_ptr<Job>& j) {
     const auto it = std::find(queue_.begin(), queue_.end(), j);
     if (it == queue_.end()) return false;
     queue_.erase(it);
+    if (queue_.empty() && !active_ && state_ == State::Ready) arm_idle_locked();
+    cv_.notify_all();
     return true;
 }
 
@@ -225,7 +318,7 @@ int Core::request_load(std::string* msg) {
         *msg = "server is stopping";
         return 409;
     }
-    if (state_ == State::Ready || state_ == State::Busy) {
+    if ((state_ == State::Ready || state_ == State::Busy) && !want_unload_) {
         *msg = "already loaded";
         return 200;
     }
@@ -234,6 +327,7 @@ int Core::request_load(std::string* msg) {
         return 202;
     }
     want_load_ = true;
+    load_trigger_ = "admin";
     cv_.notify_all();
     *msg = "loading";
     return 202;
@@ -259,6 +353,7 @@ int Core::request_unload(bool force, std::string* msg) {
     }
     want_unload_ = true;
     want_load_ = false;
+    idle_armed_ = false;
     cv_.notify_all();
     *msg = "unloading";
     return 202;
@@ -332,27 +427,89 @@ void Core::publish_model_facts() {
         f.kv_used = E_.kv_bytes();
         const LayerSchedule& sc = E_.m->schedule();
         f.kv_reserved = (sc.n_dsa > 0 ? E_.m->kv().reserved_bytes() : 0) + (sc.n_indexer > 0 ? E_.m->indexer().reserved_bytes() : 0);
-        f.slot0_tokens = int64_t(E_.cached.size());
+        f.slots = session_.slot_info();
+        f.slot0_tokens = f.slots.empty() ? int64_t(E_.cached.size()) : f.slots[0].tokens;
     }
     std::lock_guard<std::mutex> g(mu_);
     f.error = facts_.error;
     facts_ = std::move(f);
 }
 
+void Core::acquire_dev_lock(const ServeConfig& n) {
+    int port;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        port = listen_port_;
+    }
+    const std::string line = dev_lock_owner_line("nemo serve (port " + std::to_string(port) + ")");
+    std::string owner, err;
+    const DevLock::Result r = dev_lock_.acquire(n.dev_lock_dir, line, &owner, &err);
+    if (r == DevLock::kOk) {
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            dev_held_ = true;
+            dev_owner_ = dev_lock_.owner();
+            dev_dir_ = n.dev_lock_dir;
+        }
+        E_.log.emit(Level::Info, "dev_lock", diag::Json().str("action", "acquired").str("dir", n.dev_lock_dir).str("owner", line));
+        return;
+    }
+    if (r == DevLock::kHeld) {
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            dev_held_ = false;
+            dev_owner_ = owner;
+            dev_dir_ = n.dev_lock_dir;
+        }
+        E_.log.emit(Level::Info, "dev_lock", diag::Json().str("action", "refused").str("dir", n.dev_lock_dir).str("owner", owner));
+        throw std::runtime_error("dev lock held by '" + (owner.empty() ? std::string("unknown owner") : owner) + "' (" +
+                                 n.dev_lock_dir + "): a development real-weight run is using the memory; load again when it " +
+                                 "is done (model.respect_dev_lock)");
+    }
+    throw std::runtime_error("dev lock: " + err);
+}
+
+void Core::release_dev_lock(bool log) {
+    if (!dev_lock_.held()) return;
+    const std::string dir = dev_lock_.dir();
+    dev_lock_.release();
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        dev_held_ = false;
+        dev_owner_.clear();
+    }
+    if (log) E_.log.emit(Level::Info, "dev_lock", diag::Json().str("action", "released").str("dir", dir));
+}
+
 void Core::do_load() {
     ServeConfig n;
+    std::string trigger;
+    int waiting;
     {
         std::lock_guard<std::mutex> g(mu_);
         n = next_;
         facts_.error.clear();
+        trigger = load_trigger_;
+        load_trigger_ = "admin";
+        waiting = int(queue_.size());
     }
     set_state(State::Loading, nullptr);
+    const char* fail_reason = "load_failed";
     try {
+        if (n.respect_dev_lock) {
+            fail_reason = "dev_lock";
+            acquire_dev_lock(n);
+            fail_reason = "load_failed";
+        } else {
+            release_dev_lock();
+        }
+        if (test_load_delay_ms_ > 0) std::this_thread::sleep_for(std::chrono::milliseconds(test_load_delay_ms_));
         app::Opts o = n.eng;
-        if (n.arena_auto) o.arena_mb = auto_arena_mb(o.weights_dir, o.ctx);
+        if (n.arena_auto) o.arena_mb = auto_arena_mb(o.weights_dir, o.ctx, n.slots);
         // the engine's log/sink and stop hooks stay; only the model options change
         o.cmd = "serve";
         E_.o = o;
+        E_.n_slots = n.slots;
         app::load(E_);
         E_.prefix_rollback = E_.spec == "off";
         app::emit_model_phases(E_);
@@ -362,40 +519,101 @@ void Core::do_load() {
             cfg_.arena_auto = n.arena_auto;
             cfg_.aliases = n.aliases;
             cfg_.accept_any_model = n.accept_any_model;
+            cfg_.slots = n.slots;
+            cfg_.respect_dev_lock = n.respect_dev_lock;
             pending_reload_.clear();
+            load_failed_ = false;
         }
-        session_.clear_record();
+        session_.reset_slots(n.slots);
         publish_model_facts();
         last_save_ = std::chrono::steady_clock::now();
-        set_state(State::Ready, nullptr);
+        arena_dirty_ = false;   // nothing ran on this arena yet (an unload before any request writes nothing)
+        E_.log.emit(Level::Info, "model_load", diag::Json().str("trigger", trigger).num("ms", E_.load_ms).i64("slots", n.slots)
+                                                   .i64("waiting", waiting));
+        bool changed;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            changed = set_state_locked(State::Ready, nullptr);
+            if (queue_.empty() && !active_) arm_idle_locked();   // the idle period starts when the load completes
+        }
+        if (changed) announce_state(State::Ready, nullptr);
     } catch (const std::exception& e) {
         E_.log.error(std::string("load failed: ") + e.what(), diag::Json().str("phase", app::g_phase));
         try {
             app::unload(E_, false);
         } catch (...) {
         }
+        release_dev_lock();
+        session_.reset_slots(1);
         {
             std::lock_guard<std::mutex> g(mu_);
             facts_ = Facts{};
             facts_.error = e.what();
+            load_failed_ = true;
+            last_load_fail_ = Clock::now();
         }
         Value d = Value::object();
         d.set("message", std::string("load failed: ") + e.what());
         bus_.publish("warn", d);
-        set_state(State::Error, "load_failed");
+        set_state(State::Error, fail_reason);
     }
 }
 
-void Core::do_unload() {
+void Core::do_unload(const char* reason) {
+    double idle_s = 0, minutes = 0;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        idle_s = secs_since(idle_since_);
+        minutes = cfg_.idle_min;
+        idle_armed_ = false;
+    }
     set_state(State::Unloading, nullptr);
+    // the arena snapshot (warm start of the next load): written unless --arena-warm is off, or the
+    // --arena-warm-interval save after the last request already holds this arena ("current")
+    const bool want_save = E_.m && E_.o.arena_warm && E_.o.arena_warm_save;
+    const bool write = want_save && arena_dirty_;
+    bool saved = true;
+    const Clock::time_point t0 = Clock::now();
     try {
-        app::unload(E_, true);
+        saved = app::unload(E_, write);
+        arena_dirty_ = false;
     } catch (const std::exception& e) {
+        saved = false;
         E_.log.error(std::string("unload: ") + e.what());
     }
-    session_.clear_record();
+    release_dev_lock();
+    session_.reset_slots(1);
     publish_model_facts();
-    set_state(State::Unloaded, "manual");
+    if (std::strcmp(reason, "idle") == 0)
+        E_.log.emit(Level::Info, "idle_unload", diag::Json().num("idle_s", idle_s).num("minutes", minutes).num("unload_ms", ms_since(t0))
+                                                    .str("snapshot", !want_save ? "off" : !write ? "current" : saved ? "saved" : "failed"));
+    E_.log.flush();
+    {
+        // requests admitted meanwhile (idle.autoload) load the model again
+        std::lock_guard<std::mutex> g(mu_);
+        if (!queue_.empty() && !want_load_) {
+            want_load_ = true;
+            load_trigger_ = "request";
+        }
+    }
+    set_state(State::Unloaded, reason);
+}
+
+void Core::fail_queued(const ApiError& e) {
+    std::deque<std::shared_ptr<Job>> drop;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        drop.swap(queue_);
+    }
+    for (auto& j : drop) {
+        JobResult r;
+        r.ok = false;
+        r.error = e;
+        r.queue_ms = ms_since(j->spec.t_received);
+        r.total_ms = r.queue_ms;
+        j->finish(std::move(r));
+        on_job_end(*j);
+    }
 }
 
 void Core::on_job_end(Job& j) {
@@ -405,7 +623,7 @@ void Core::on_job_end(Job& j) {
     ev.str("id", s.request_id).str("api", api_name(s.api)).str("model", s.model)
         .b("stream", s.stream).i64("prompt_tokens", r.usage.prompt).i64("cached_tokens", r.usage.cached)
         .i64("generated", r.usage.completion).i64("reasoning_tokens", r.usage.reasoning)
-        .str("path", std::string(1, r.path)).num("queue_ms", r.queue_ms).num("ttft_ms", r.ttft_ms)
+        .str("path", std::string(1, r.path)).i64("slot", r.slot).num("queue_ms", r.queue_ms).num("ttft_ms", r.ttft_ms)
         .num("prefill_ms", r.prefill_ms).num("prefill_tok_s", r.prefill_tok_s).num("decode_tok_s", r.decode_tok_s)
         .num("total_ms", r.total_ms).num("host_us", r.host_us).b("spliced", s.spliced).b("substituted", s.substituted)
         .i64("tool_calls", r.tool_calls).str("finish", r.ok ? r.finish : r.cancelled ? "cancelled" : "error");
@@ -431,60 +649,97 @@ void Core::on_job_end(Job& j) {
 void Core::engine_main() {
     for (;;) {
         std::shared_ptr<Job> job;
-        enum { kNone, kLoad, kUnload, kReset, kJob, kExit } what = kNone;
+        enum { kNone, kLoad, kUnload, kIdle, kReset, kJob, kExit } what = kNone;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] {
-                return stopping_.load() || want_unload_ || want_load_ || want_reset_ ||
-                       (!queue_.empty() && (state_ == State::Ready || state_ == State::Busy));
-            });
-            if (stopping_.load()) what = kExit;
-            else if (want_unload_) { what = kUnload; want_unload_ = false; }
-            else if (want_load_) { what = kLoad; want_load_ = false; }
-            else if (want_reset_) { what = kReset; want_reset_ = false; }
-            else {
-                job = queue_.front();
-                queue_.pop_front();
-                active_ = job;
-                what = kJob;
+            for (;;) {
+                if (stopping_.load()) { what = kExit; break; }
+                if (want_unload_) { what = kUnload; want_unload_ = false; break; }
+                if (want_load_) { what = kLoad; want_load_ = false; break; }
+                if (want_reset_) { what = kReset; want_reset_ = false; break; }
+                if (!queue_.empty() && (state_ == State::Ready || state_ == State::Busy)) {
+                    job = queue_.front();
+                    queue_.pop_front();
+                    active_ = job;
+                    what = kJob;
+                    break;
+                }
+                Clock::time_point dl;
+                if (idle_deadline_locked(&dl)) {
+                    if (Clock::now() >= dl) {
+                        // decided under the admission lock: from here on a request sees "unloading"
+                        // (autoload: it queues and reloads after the unload; else 503)
+                        what = kIdle;
+                        idle_armed_ = false;
+                        set_state_locked(State::Unloading, nullptr);
+                        break;
+                    }
+                    cv_.wait_until(lk, dl);
+                } else {
+                    cv_.wait(lk);
+                }
             }
         }
         if (what == kExit) break;
+        if (what == kIdle) {
+            announce_state(State::Unloading, nullptr);
+            do_unload("idle");
+            continue;
+        }
         if (what == kUnload) {
-            // force: queued jobs were cancelled; fail them now
+            // force: the jobs queued at the request were cancelled; fail them now. Jobs admitted
+            // afterwards (idle.autoload) stay queued and load the model again after the unload.
             std::deque<std::shared_ptr<Job>> drop;
             {
                 std::lock_guard<std::mutex> g(mu_);
-                drop.swap(queue_);
+                std::deque<std::shared_ptr<Job>> keep;
+                for (auto& j : queue_) (j->cancel.load() != Job::kNone ? drop : keep).push_back(j);
+                queue_.swap(keep);
             }
             for (auto& j : drop) {
-                j->request_cancel(Job::kUnload);
                 session_.run(*j);   // returns immediately: cancelled
                 on_job_end(*j);
             }
-            if (E_.m) do_unload();
-            else set_state(State::Unloaded, "manual");
+            if (E_.m) {
+                do_unload("manual");
+            } else {
+                release_dev_lock();
+                {
+                    std::lock_guard<std::mutex> g(mu_);
+                    if (!queue_.empty() && !want_load_) {
+                        want_load_ = true;
+                        load_trigger_ = "request";
+                    }
+                }
+                set_state(State::Unloaded, "manual");
+            }
             continue;
         }
         if (what == kLoad) {
-            if (!E_.m) do_load();
-            else set_state(State::Ready, nullptr);
-            if (!E_.m) {   // failed: queued requests cannot run
-                std::deque<std::shared_ptr<Job>> drop;
+            if (!E_.m) {
+                do_load();
+            } else {
+                bool changed;
                 {
                     std::lock_guard<std::mutex> g(mu_);
-                    drop.swap(queue_);
+                    changed = set_state_locked(State::Ready, nullptr);
+                    if (queue_.empty() && !active_ && !idle_armed_) arm_idle_locked();
                 }
-                for (auto& j : drop) {
-                    session_.run(*j);   // model_not_loaded
-                    on_job_end(*j);
+                if (changed) announce_state(State::Ready, nullptr);
+            }
+            if (!E_.m) {   // failed: the requests waiting for this load cannot run
+                std::string err;
+                {
+                    std::lock_guard<std::mutex> g(mu_);
+                    err = facts_.error;
                 }
+                fail_queued(api_error(503, "model load failed: " + err, "model_not_loaded"));
             }
             continue;
         }
         if (what == kReset) {
             if (E_.m) {
-                E_.reset_cache();
+                session_.reset_all();
                 E_.log.emit(Level::Info, "prefix", diag::Json().str("action", "reset").str("trigger", "admin"));
             }
             session_.clear_record();
@@ -508,6 +763,7 @@ void Core::engine_main() {
         g_active_job.store(job.get());
         session_.run(*job);
         g_active_job.store(nullptr);
+        arena_dirty_ = true;
         on_job_end(*job);
         publish_model_facts();
         bool idle;
@@ -515,6 +771,7 @@ void Core::engine_main() {
             std::lock_guard<std::mutex> g(mu_);
             active_.reset();
             idle = queue_.empty();
+            if (idle) arm_idle_locked();   // the last generation finished: the idle period starts
         }
         if (idle) {
             set_state(State::Ready, nullptr);
@@ -522,7 +779,7 @@ void Core::engine_main() {
             const app::Opts& o = E_.o;
             if (E_.m && o.arena_warm && o.arena_warm_save && o.arena_warm_interval > 0 &&
                 ms_since(last_save_) >= 1000.0 * o.arena_warm_interval) {
-                app::save_snapshot(E_, "interval");
+                if (app::save_snapshot(E_, "interval")) arena_dirty_ = false;
                 last_save_ = std::chrono::steady_clock::now();
             }
         }
@@ -586,6 +843,7 @@ Value Core::status_json() const {
     m.set("ctx", facts_.loaded ? Value(facts_.ctx) : Value(cfg_.eng.ctx));
     m.set("backend", facts_.loaded ? facts_.backend : cfg_.eng.backend);
     m.set("spec", facts_.loaded ? facts_.spec : std::string(cfg_.eng.spec.empty() ? "off" : cfg_.eng.spec));
+    m.set("slots", int64_t(facts_.loaded ? int64_t(facts_.slots.size()) : int64_t(cfg_.slots)));
     m.set("load_ms", facts_.loaded ? Value(facts_.load_ms) : Value());
     Value w = Value::object();
     w.set("ok", facts_.warm_ok);
@@ -606,12 +864,41 @@ Value Core::status_json() const {
     s.set("memory", mem);
     Value c = Value::object();
     c.set("slot0_tokens", facts_.slot0_tokens);
+    Value sl = Value::array();
+    for (const SlotInfo& si : facts_.slots) {
+        Value x = Value::object();
+        x.set("slot", int64_t(si.slot));
+        x.set("tokens", si.tokens);
+        x.set("requests", si.requests);
+        x.set("last_used_at", si.last_used_unix > 0 ? Value(si.last_used_unix) : Value());
+        sl.push(std::move(x));
+    }
+    c.set("slots", sl);
     s.set("cache", c);
     Value idle = Value::object();
-    idle.set("minutes", cfg_.idle_min);
-    idle.set("unload_at", Value());
-    idle.set("timer", "not_implemented");   // P4
+    const double isec = idle_seconds(cfg_);
+    idle.set("minutes", int64_t(std::ceil(cfg_.idle_min)));
+    idle.set("seconds", isec);
+    idle.set("autoload", cfg_.autoload);
+    idle.set("load_on_start", cfg_.load_on_start);
+    Clock::time_point dl;
+    if (idle_deadline_locked(&dl)) {
+        // unix seconds (integer, rounded up) of the scheduled unload
+        const double left = std::chrono::duration<double>(dl - Clock::now()).count();
+        const double now_unix =
+            std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+        idle.set("unload_at", int64_t(std::ceil(now_unix + std::max(0.0, left))));
+    } else {
+        idle.set("unload_at", Value());
+    }
+    idle.set("timer", isec > 0 ? "active" : "off");
     s.set("idle", idle);
+    Value dv = Value::object();
+    dv.set("respect", (facts_.loaded ? cfg_ : next_).respect_dev_lock);
+    dv.set("held", dev_held_);
+    dv.set("owner", dev_owner_.empty() ? Value() : Value(dev_owner_));
+    dv.set("path", dev_dir_.empty() ? next_.dev_lock_dir : dev_dir_);
+    s.set("dev_lock", dv);
     Value q = Value::object();
     q.set("depth", int64_t(queue_.size()));
     q.set("max", cfg_.queue);

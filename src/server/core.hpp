@@ -6,6 +6,22 @@
 // and submit Jobs; only the engine thread touches app::Engine (model, KV, sampler, log fields).
 // Values the connection threads need (state, ctx, model facts, memory) are published into a
 // mutex-guarded snapshot by the engine thread after each transition / request.
+//
+// P4 (design §3): auto-idle + reload-on-request.
+//   * Idle timer: armed when the model is loaded, nothing is active or queued, and the last
+//     generation finished (or the load completed); deadline = then + idle.minutes. Only job
+//     admission disarms it -- /admin/*, /health, /v1/models and count_tokens never reach the
+//     core's job path, so they neither reset it nor load. On expiry the engine thread (which
+//     decides under the lock that also guards admission, so no request can slip in) saves the
+//     arena snapshot (skipped when the --arena-warm-interval save after the last request already
+//     holds it: snapshot "current"), destroys model + weight store (app::unload; tokenizer / template stay),
+//     releases the dev lock and goes `unloaded` (reason "idle"; diag event idle_unload).
+//   * Autoload: with idle.autoload on, a generation request while unloaded (or unloading, or
+//     in `error` after a failed load, at most one retry per 5 s) is queued and starts a load;
+//     the request waits in the queue (streams already have headers + keep-alives). A failed
+//     load fails the waiting requests with 503. Autoload off: 503 model_not_loaded.
+//   * Dev lock (model.respect_dev_lock): taken (non-blocking) right before a load, released at
+//     unload / shutdown; a held lock fails the load at once with the owner line.
 #pragma once
 #include <condition_variable>
 #include <cstdint>
@@ -19,6 +35,7 @@
 #include "app/engine_host.hpp"
 #include "server/config.hpp"
 #include "server/json.hpp"
+#include "server/locks.hpp"
 #include "server/session.hpp"
 
 namespace nemo {
@@ -83,7 +100,14 @@ public:
 
     // ---- admission (connection threads) -------------------------------------------------
     enum Admit { kAdmitted, kFull, kNotLoaded, kStopping };
-    Admit submit(const std::shared_ptr<Job>& j, int* ahead);
+    // kAdmitted while loaded / loading, and while unloaded with idle.autoload on (then the job
+    // waits for the load it triggers). *autoload: this admission started a load.
+    Admit submit(const std::shared_ptr<Job>& j, int* ahead, bool* autoload = nullptr);
+    // Would a generation request be admitted now (before building its prompt)? false: *e is the
+    // answer (503 shutting down / model not loaded with the reason).
+    bool admissible(ApiError* e) const;
+    // The 503 for kNotLoaded (autoload off, or a recent load failure).
+    ApiError not_loaded_error() const;
     // Removes a job that is still queued (client went away). Returns true if it was queued.
     bool withdraw(const std::shared_ptr<Job>& j);
     int queued() const;
@@ -103,6 +127,7 @@ public:
     int64_t ctx() const;               // context of the loaded model (0 when unloaded)
     json::Value status_json() const;
     TurnRecord turn_record() const { return session_.record(); }
+    std::vector<TurnRecord> turn_records() const { return session_.records(); }
     EventBus& bus() { return bus_; }
     LogRing& logs() { return logs_; }
     // Periodic tick from the main thread: request_progress events.
@@ -114,13 +139,24 @@ public:
     std::shared_ptr<const NemoTokenizer> tok;
     std::shared_ptr<const chat::ChatTemplate> tmpl;
 
+    // Seconds of the idle timer (fractional --idle-min allowed; 0 = off).
+    static double idle_seconds(const ServeConfig& c) { return c.idle_min > 0 ? c.idle_min * 60.0 : 0.0; }
+
 private:
     void engine_main();
     void do_load();
-    void do_unload();
+    void do_unload(const char* reason);
     void set_state(State s, const char* reason);
+    bool set_state_locked(State s, const char* reason);   // under mu_; true if it changed
+    void announce_state(State s, const char* reason);     // events + stdout line (not under mu_)
     void publish_model_facts();   // engine thread: refresh the snapshot of model facts
     void on_job_end(Job& j);
+    void arm_idle_locked();       // an idle period starts now
+    // The idle deadline (under mu_): false when the timer is not running.
+    bool idle_deadline_locked(Clock::time_point* dl) const;
+    void fail_queued(const ApiError& e);   // engine thread: fail every queued job with e
+    void acquire_dev_lock(const ServeConfig& n);   // engine thread; throws on a held lock
+    void release_dev_lock(bool log = true);
 
     app::Engine& E_;
     Session session_;
@@ -135,9 +171,22 @@ private:
     std::string reason_ = "init";
     int printed_ = -1;                // last state printed on stdout
     bool want_load_ = false, want_unload_ = false, want_reset_ = false;
+    std::string load_trigger_ = "startup";   // startup | admin | request (diag)
     uint64_t reset_seq_ = 0, reset_done_ = 0;
     std::atomic<bool> stopping_{false};
     std::thread th_;
+    // idle timer (design §3)
+    bool idle_armed_ = false;
+    Clock::time_point idle_since_{};
+    Clock::time_point last_load_fail_{};
+    bool load_failed_ = false;
+    static constexpr double kAutoloadRetryS = 5.0;   // error state: one autoload retry per 5 s
+    bool arena_dirty_ = false;        // engine thread: a request ran since the last snapshot save
+    int test_load_delay_ms_ = 0;      // env NEMO_TEST_LOAD_DELAY_MS (tests only): sleep before each load
+    // dev lock (engine thread mutates; status reads under mu_)
+    DevLock dev_lock_;
+    bool dev_held_ = false;
+    std::string dev_owner_, dev_dir_;   // ours while held, else the foreign owner of the last refusal
     // published model facts (engine thread writes, under mu_)
     struct Facts {
         bool loaded = false;
@@ -149,6 +198,7 @@ private:
         uint64_t dense = 0, arena_capacity = 0, arena_used = 0, kv_used = 0, kv_reserved = 0;
         bool arena_clamped = false;
         int64_t slot0_tokens = 0;
+        std::vector<SlotInfo> slots;
         std::string error;
     } facts_;
     int64_t totals_requests_ = 0, totals_generated_ = 0, totals_errors_ = 0;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <ctime>
 
 #include "server/pyjson.hpp"
 
@@ -52,9 +53,10 @@ SpecialIds special_ids(const NemoTokenizer& tok) {
     return s;
 }
 
-PromptBuild build_chat_prompt(const chat::ChatTemplate& tmpl, const NemoTokenizer& tok, const std::vector<chat::Message>& msgs,
-                              const std::string& effort, const std::string& json_schema, bool splice, const TurnRecord& rec,
-                              const std::string& tools_json) {
+namespace {
+PromptBuild build_prompt_any(const chat::ChatTemplate& tmpl, const NemoTokenizer& tok, const std::vector<chat::Message>& msgs,
+                             const std::string& effort, const std::string& json_schema, bool splice,
+                             const std::vector<const TurnRecord*>& recs, const std::string& tools_json) {
     PromptBuild pb;
     auto encode = [&](std::vector<chat::Message> m) {
         chat::Request r;
@@ -67,22 +69,41 @@ PromptBuild build_chat_prompt(const chat::ChatTemplate& tmpl, const NemoTokenize
     };
     pb.ids = encode(msgs);   // also validates the request (throws std::invalid_argument)
     if (!splice) return pb;
-    // Tools sit in the first user message ([AVAILABLE_TOOLS], V13+), so encode(head) is a prefix of
-    // encode(msgs) with tools too; splice_ids verifies that on the ids and falls back otherwise.
-    const int k = match_last_turn(msgs, effort, json_schema, rec, tools_json);
-    if (k < 0) return pb;
-    std::vector<int32_t> head;
-    try {
-        head = encode(std::vector<chat::Message>(msgs.begin(), msgs.begin() + k));
-    } catch (const std::exception&) {
+    for (const TurnRecord* rp : recs) {
+        const TurnRecord& rec = *rp;
+        // Tools sit in the first user message ([AVAILABLE_TOOLS], V13+), so encode(head) is a prefix of
+        // encode(msgs) with tools too; splice_ids verifies that on the ids and falls back otherwise.
+        const int k = match_last_turn(msgs, effort, json_schema, rec, tools_json);
+        if (k < 0) continue;
+        std::vector<int32_t> head;
+        try {
+            head = encode(std::vector<chat::Message>(msgs.begin(), msgs.begin() + k));
+        } catch (const std::exception&) {
+            continue;
+        }
+        std::vector<int32_t> out;
+        if (!splice_ids(head, pb.ids, rec, int32_t(tok.eos_id()), &out)) continue;
+        pb.substituted = out != pb.ids;
+        pb.spliced = rec.has_think;
+        pb.ids.swap(out);
         return pb;
     }
-    std::vector<int32_t> out;
-    if (!splice_ids(head, pb.ids, rec, int32_t(tok.eos_id()), &out)) return pb;
-    pb.substituted = out != pb.ids;
-    pb.spliced = rec.has_think;
-    pb.ids.swap(out);
     return pb;
+}
+}  // namespace
+
+PromptBuild build_chat_prompt(const chat::ChatTemplate& tmpl, const NemoTokenizer& tok, const std::vector<chat::Message>& msgs,
+                              const std::string& effort, const std::string& json_schema, bool splice, const TurnRecord& rec,
+                              const std::string& tools_json) {
+    return build_prompt_any(tmpl, tok, msgs, effort, json_schema, splice, {&rec}, tools_json);
+}
+
+PromptBuild build_chat_prompt(const chat::ChatTemplate& tmpl, const NemoTokenizer& tok, const std::vector<chat::Message>& msgs,
+                              const std::string& effort, const std::string& json_schema, bool splice,
+                              const std::vector<TurnRecord>& recs, const std::string& tools_json) {
+    std::vector<const TurnRecord*> rp;
+    for (const TurnRecord& r : recs) rp.push_back(&r);
+    return build_prompt_any(tmpl, tok, msgs, effort, json_schema, splice, rp, tools_json);
 }
 
 // ---- Job ---------------------------------------------------------------------------
@@ -122,14 +143,109 @@ std::vector<OutputStream::Delta> Job::wait(int timeout_ms, bool* done) {
 }
 
 // ---- Session -----------------------------------------------------------------------
+Session::Session(app::Engine& E) : E_(E), slots_(1), recs_(1) {}
+
 TurnRecord Session::record() const {
     std::lock_guard<std::mutex> g(rec_mu_);
-    return rec_;
+    return mru_ < int(recs_.size()) ? recs_[size_t(mru_)] : TurnRecord{};
+}
+
+std::vector<TurnRecord> Session::records() const {
+    std::lock_guard<std::mutex> g(rec_mu_);
+    std::vector<TurnRecord> out;
+    if (mru_ < int(recs_.size()) && recs_[size_t(mru_)].valid) out.push_back(recs_[size_t(mru_)]);
+    for (size_t k = 0; k < recs_.size(); ++k)
+        if (int(k) != mru_ && recs_[k].valid) out.push_back(recs_[k]);
+    return out;
 }
 
 void Session::clear_record() {
     std::lock_guard<std::mutex> g(rec_mu_);
-    rec_ = TurnRecord{};
+    for (TurnRecord& r : recs_) r = TurnRecord{};
+}
+
+void Session::reset_slots(int n) {
+    n = std::max(1, n);
+    slots_.assign(size_t(n), Slot{});
+    active_ = 0;
+    use_seq_ = 0;
+    E_.slot = 0;
+    E_.cached.clear();
+    E_.cached_emb.clear();
+    E_.snap = app::Engine::Snapshot{};
+    std::lock_guard<std::mutex> g(rec_mu_);
+    recs_.assign(size_t(n), TurnRecord{});
+    mru_ = 0;
+}
+
+void Session::reset_all() {
+    for (int k = 0; k < int(slots_.size()); ++k) {
+        if (k == active_) continue;
+        if (E_.m) E_.m->reset(k);
+        Slot& s = slots_[size_t(k)];
+        s.cached.clear();
+        s.cached_emb.clear();
+        s.snap = app::Engine::Snapshot{};
+    }
+    E_.reset_cache();   // the active slot
+}
+
+std::vector<SlotInfo> Session::slot_info() const {
+    std::vector<SlotInfo> v;
+    for (int k = 0; k < int(slots_.size()); ++k) {
+        const Slot& s = slots_[size_t(k)];
+        SlotInfo i;
+        i.slot = k;
+        i.tokens = int64_t(k == active_ ? E_.cached.size() : s.cached.size());
+        i.requests = s.requests;
+        i.last_used_unix = s.used_unix;
+        v.push_back(i);
+    }
+    return v;
+}
+
+int Session::route(const std::vector<int32_t>& prompt) const {
+    const int n = int(slots_.size());
+    if (n <= 1 || !E_.m) return active_;
+    int best = -1;
+    size_t best_reuse = 0;
+    for (int k = 0; k < n; ++k) {
+        const std::vector<int32_t>& C = k == active_ ? E_.cached : slots_[size_t(k)].cached;
+        const app::Engine::Snapshot& S = k == active_ ? E_.snap : slots_[size_t(k)].snap;
+        size_t reuse = 0;
+        if (!C.empty() && C.size() < prompt.size() && std::equal(C.begin(), C.end(), prompt.begin())) {
+            reuse = C.size();   // path a: strict extension of what the slot holds
+        } else if (E_.prefix_rollback && S.valid && !S.ids.empty() && S.ids.size() <= prompt.size() && C.size() >= S.ids.size() &&
+                   E_.m->pos(k) >= int64_t(S.ids.size()) && std::equal(S.ids.begin(), S.ids.end(), prompt.begin())) {
+            reuse = S.ids.size();   // path b: rollback to the slot's last prompt
+        }
+        if (reuse > best_reuse || (reuse > 0 && reuse == best_reuse && slots_[size_t(k)].used > slots_[size_t(best)].used)) {
+            best = k;
+            best_reuse = reuse;
+        }
+    }
+    if (best >= 0) return best;
+    int lru = 0;   // nothing reusable: the least recently used slot (an empty one first)
+    for (int k = 1; k < n; ++k)
+        if (slots_[size_t(k)].used < slots_[size_t(lru)].used) lru = k;
+    return lru;
+}
+
+void Session::activate(int k) {
+    if (k == active_ || k < 0 || k >= int(slots_.size())) return;
+    Slot& a = slots_[size_t(active_)];
+    a.cached = std::move(E_.cached);
+    a.cached_emb = std::move(E_.cached_emb);
+    a.snap = std::move(E_.snap);
+    Slot& b = slots_[size_t(k)];
+    E_.cached = std::move(b.cached);
+    E_.cached_emb = std::move(b.cached_emb);
+    E_.snap = std::move(b.snap);
+    b.cached.clear();
+    b.cached_emb.clear();
+    b.snap = app::Engine::Snapshot{};
+    E_.slot = k;
+    active_ = k;
 }
 
 void Session::run(Job& job) {
@@ -161,6 +277,16 @@ void Session::run(Job& job) {
         done(res);
         return;
     }
+    // KV slot: the one holding the longest reusable prefix, else the least recently used
+    const int slot = route(s.prompt);
+    activate(slot);
+    res.slot = slot;
+    {
+        Slot& sl = slots_[size_t(slot)];
+        ++sl.requests;
+        sl.used = ++use_seq_;
+        sl.used_unix = int64_t(std::time(nullptr));
+    }
     if (int64_t(s.prompt.size()) + kMaxDraft + 1 >= E.o.ctx) {   // ctx may have changed since admission
         res.error = api_error(400, "prompt does not fit the loaded context window", "context_length_exceeded", "messages");
         done(res);
@@ -186,7 +312,7 @@ void Session::run(Job& job) {
     } catch (const diag::Interrupted&) {
         if (job.cancel.load() == Job::kNone) job.request_cancel(Job::kShutdown);   // SIGTERM / SIGINT
         // KV holds the forwarded prefix of the prompt: keep it reusable.
-        const int64_t p = E.m ? E.m->pos(0) : 0;
+        const int64_t p = E.m ? E.m->pos(E.slot) : 0;
         if (E.spec == "off" && p >= 0 && size_t(p) <= s.prompt.size()) {
             E.cached.assign(s.prompt.begin(), s.prompt.begin() + std::ptrdiff_t(p));
             E.cached_emb.clear();   // serve prompts carry no embedding overrides (images: not in P1)
@@ -331,9 +457,12 @@ void Session::run(Job& job) {
                 r.tool_calls.push_back(std::move(tc));
             }
         std::lock_guard<std::mutex> lk(rec_mu_);
-        rec_ = std::move(r);
+        if (size_t(slot) < recs_.size()) recs_[size_t(slot)] = std::move(r);
+        mru_ = slot;
     } else if (s.record_turn) {
-        clear_record();
+        std::lock_guard<std::mutex> lk(rec_mu_);
+        if (size_t(slot) < recs_.size()) recs_[size_t(slot)] = TurnRecord{};
+        mru_ = slot;
     }
     res.gen = std::move(gen);
     done(res);

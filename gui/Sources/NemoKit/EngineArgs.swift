@@ -2,10 +2,10 @@ import Foundation
 
 /// config → argv for `nemo serve` (design §6 "Process management"): `serve --config <path>`
 /// carries every setting the server reads from the document; flags are used only for what the
-/// document cannot express (the kernel root of the bundle, the log file, and the Advanced engine
-/// knobs beyond model.advanced.{io_threads,prefetch,prefetch_depth,prefetch_width,dense_skip}).
-/// Precedence on the server is flags > config file > defaults, so a flag is only emitted when it
-/// differs from the engine default — the document stays the single source of truth for the rest.
+/// document cannot express (the kernel root of the bundle, the log file) plus the Advanced engine
+/// knobs that differ from the engine default (`advancedFlags`; since P4 the server also reads every
+/// model.advanced.* key from the document and applies it at the next load, so these flags only
+/// set the same values at startup). Precedence on the server is flags > config file > defaults.
 ///
 /// Secrets never go on argv: the API key travels in env NEMO_API_KEY, the admin token in env
 /// NEMO_ADMIN_TOKEN (`validate` rejects `--api-key`).
@@ -17,6 +17,8 @@ public enum EngineArgs {
         "--reasoning-history": true, "--reasoning-expose": true, "--sampling-policy": true,
         "--accept-any-model": true, "--alias": true, "--cors-origin": true, "--load-on-start": true,
         "--idle-min": true, "--autoload": true, "--arena-mb": true,
+        // P4
+        "--slots": true, "--respect-dev-lock": true, "--dev-lock-dir": true, "--lock-file": true,
     ]
 
     /// Flags of `app::parse_common_option` (src/app/engine_host.cpp), shared with chat / bench.
@@ -41,16 +43,14 @@ public enum EngineArgs {
     /// Never on argv (design §8: secrets by environment only).
     public static let forbiddenFlags: Set<String> = ["--api-key"]
 
-    /// `model.advanced.*` keys the server does not read from config.json: the GUI passes them as argv flags
-    /// (`advancedFlags`), so a change needs a process restart, not a model reload.
-    public static let flagOnlyConfigKeys: Set<String> = Set([
-        "dense_warm_threads", "resident_at_load", "sw_dense", "mma_dense", "mma_xs", "spec_depth", "lookup_ngram",
-        "lookup_min_ngram", "mtp2_thresh", "mtp2_q2_thresh", "arena_warm_file", "arena_warm_interval", "kernels_dir",
-        "tekken", "stall_factor",
-    ].map { "model.advanced." + $0 })
+    /// `model.advanced.*` keys the server does not read from config.json (a change would need a process
+    /// restart, not a model reload). Empty since P4: config.cpp reads every Advanced key (the server itself
+    /// reports `model.advanced.tekken` as restart tier).
+    public static let flagOnlyConfigKeys: Set<String> = []
 
-    /// `model.*` keys the GUI stores for a later phase; nothing reads them yet (no reload or restart applies them).
-    public static let storedOnlyConfigKeys: Set<String> = ["model.respect_dev_lock"]
+    /// `model.*` keys the GUI stores that nothing reads. Empty since P4 (`model.respect_dev_lock` and
+    /// `model.slots` are read and applied at the next load).
+    public static let storedOnlyConfigKeys: Set<String> = []
 
     public struct Error: Swift.Error, Equatable, CustomStringConvertible {
         public let message: String

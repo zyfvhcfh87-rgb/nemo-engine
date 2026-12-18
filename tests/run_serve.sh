@@ -2,12 +2,14 @@
 # nemo serve tests (docs/design-gui-app.md P1):
 #   1. opt: build/test_serve (-O2) unit tests + build/nemo -> tests/test_serve.py (HTTP integration)
 #   2. san: the same with build/test_serve_san + build/nemo_san (ASan + UBSan)
+#   3. fuzz: tests/run_fuzz.sh (P4: unit + black-box HTTP fuzz under ASan/UBSan, leak check;
+#      NEMO_FUZZ_SECONDS, default 20; 0 skips)
 # SYNTHETIC mini-models only: test_serve writes its own under build/serve/<tag>/model and
 # build/diag_synth writes the one the server loads (build/serve/<tag>/cpu); nothing opens
 # weights/** or ~/Downloads/**. Root Makefile untouched.
 # Parent wiring at merge:  test-serve: ; tests/run_serve.sh
 #
-# usage: tests/run_serve.sh [opt|san|all]     (default: all)
+# usage: tests/run_serve.sh [opt|san|fuzz|all]     (default: all)
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD="$ROOT/build"
@@ -34,6 +36,7 @@ run() {   # tag test-binary-target nemo-target test-binary nemo-binary [py args]
 case "$MODE" in
   opt) run opt test-serve-bin nemo test_serve nemo ;;
   san) run san test-serve-san-bin nemo-san test_serve_san nemo_san ;;
-  all) "$0" opt && "$0" san ;;
-  *) echo "usage: $0 [opt|san|all]" >&2; exit 2 ;;
+  fuzz) "$ROOT/tests/run_fuzz.sh" all ;;
+  all) "$0" opt && "$0" san && "$0" fuzz ;;
+  *) echo "usage: $0 [opt|san|fuzz|all]" >&2; exit 2 ;;
 esac

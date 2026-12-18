@@ -58,11 +58,12 @@ final class AdminClientTests: XCTestCase {
         XCTAssertEqual(ok.needsReload, ["model.ctx"])
         XCTAssertEqual(ok.engineRestartKeys, ["network.port", "app.log_level"], "GUI-only app.* keys need no server restart")
         XCTAssertEqual(ok.engineReloadKeys, ["model.ctx"])
-        // the server tiers every model.* key as reload; argv-flag knobs need a restart, stored-only keys neither
+        // P4: the server reads every model.advanced.* key and model.respect_dev_lock (reload tier) and reports
+        // model.advanced.tekken as restart itself, so the GUI shows its tiers as they are
         let adv = try JSONDecoder().decode(ConfigPutResult.self, from: Data(
-            #"{"needs_reload":["model.advanced.io_threads","model.advanced.stall_factor","model.respect_dev_lock"],"needs_restart":[]}"#.utf8))
-        XCTAssertEqual(adv.engineReloadKeys, ["model.advanced.io_threads"])
-        XCTAssertEqual(adv.engineRestartKeys, ["model.advanced.stall_factor"])
+            #"{"needs_reload":["model.advanced.io_threads","model.advanced.stall_factor","model.respect_dev_lock"],"needs_restart":["model.advanced.tekken"]}"#.utf8))
+        XCTAssertEqual(adv.engineReloadKeys, ["model.advanced.io_threads", "model.advanced.stall_factor", "model.respect_dev_lock"])
+        XCTAssertEqual(adv.engineRestartKeys, ["model.advanced.tekken"])
         let bad = try JSONDecoder().decode(ConfigPutResult.self, from: Data(
             #"{"applied":[],"needs_reload":[],"needs_restart":[],"errors":[{"key":"model.ctx","message":"must be in 2048..1048576"}]}"#.utf8))
         XCTAssertEqual(bad.errors, [.init(key: "model.ctx", message: "must be in 2048..1048576")])

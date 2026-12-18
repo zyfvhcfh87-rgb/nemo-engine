@@ -2,11 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <iterator>
 #include <map>
+
+#include "server/locks.hpp"
 
 namespace nemo {
 namespace server {
@@ -22,7 +25,7 @@ const char* const kServeUsage =
     "  API (/admin/*) on one port. Tool calling on both APIs (tools / tool_choice auto|none; required / any /\n"
     "  a named tool -> 400: no constrained decoding). Prints {\"ev\":\"listening\",...} on stdout once bound;\n"
     "  the last stdout line is the exit summary. Exit codes: 0 ok (SIGTERM / SIGINT / POST /admin/shutdown),\n"
-    "  1 error, 2 usage, 3 port in use.\n"
+    "  1 error, 2 usage, 3 port in use, 4 another nemo serve holds the server lock.\n"
     "serve options (precedence: flags > --config file > defaults):\n"
     "  --config PATH              config.json (design shape: network.* model.* gen.* reasoning.* idle.* app.*)\n"
     "  --host H                   bind address (default 127.0.0.1)\n"
@@ -41,8 +44,22 @@ const char* const kServeUsage =
     "  --accept-any-model on|off  any model name maps to the model (default on; off -> 404 model_not_found)\n"
     "  --alias NAME               extra model alias (repeatable; canonical nemochonk-nano + mistral-5-nano, nemo)\n"
     "  --cors-origin O            allowed browser Origin (repeatable; default none = no CORS headers)\n"
-    "  --load-on-start eager|lazy load the model at startup (default eager) or on POST /admin/load\n"
-    "  --idle-min N --autoload on|off   accepted; the idle-unload timer is not implemented yet (P4)\n"
+    "  --load-on-start eager|lazy load the model at startup (default eager) or on the first request /\n"
+    "                             POST /admin/load (lazy: listen at once, state unloaded)\n"
+    "  --idle-min N               unload the model after N idle minutes (default 15, 0 = never; 0..720,\n"
+    "                             fractions >= 0.016 allowed for tests). The timer runs while the model is\n"
+    "                             loaded and no request is active or queued; /admin/*, /health, /v1/models\n"
+    "                             and count_tokens neither reset it nor load the model\n"
+    "  --autoload on|off          a generation request while unloaded loads the model and waits for it\n"
+    "                             (streams get headers + keep-alives at once) (default on; off -> 503)\n"
+    "  --slots N                  KV slots 1..2 (default 1; 2 = a side request does not evict the main\n"
+    "                             conversation's prefix cache; each slot reserves a full window, ctx <= 262144)\n"
+    "  --respect-dev-lock on|off  hold the dev real-run lock while a model is loaded; a held lock fails the\n"
+    "                             load at once with its owner (default on)\n"
+    "  --dev-lock-dir DIR         the real-run lockdir (default ~/nemo-engine/.realrun.lockdir; env\n"
+    "                             NEMO_DEV_LOCK_DIR)\n"
+    "  --lock-file PATH           single-instance lock (default ~/Library/Application Support/NemoEngine/\n"
+    "                             server.lock; env NEMO_LOCK_FILE). Held by a live server -> exit 4\n"
     "engine options: the common options of `nemo help` with the same meaning; serve defaults differ:\n"
     "  --backend metal  --ctx 1048576  --arena-mb auto (min(24 GiB, 60% RAM - dense - planned KV), floor 8 GiB)\n"
     "  --temp 1.0 --top-p 1.0 --min-p 0.005 --seed (random per request unless set)\n"
@@ -79,12 +96,13 @@ bool ServeConfig::known_model(const std::string& m) const {
     return std::find(ids.begin(), ids.end(), m) != ids.end();
 }
 
-int64_t auto_arena_mb(const std::string& weights_dir, int64_t ctx) {
+int64_t auto_arena_mb(const std::string& weights_dir, int64_t ctx, int slots) {
     const double gib = double(1ull << 30);
     const uint64_t ram = app::sysctl_u64("hw.memsize");
     if (!ram) return 24576;
     const double dense = double(app::file_size(weights_dir + "/dense.bin"));
-    const double planned = double(ctx) * 5940.0 + 60.0 * double(1 << 20);   // KV + indexer + MTP rows, GDP
+    // per slot: KV + indexer + MTP rows, GDP state
+    const double planned = double(std::max(1, slots)) * (double(ctx) * 5940.0 + 60.0 * double(1 << 20));
     double a = std::floor((0.60 * double(ram) - dense - planned) / gib);
     a = std::max(8.0, std::min(24.0, a));
     return int64_t(a) * 1024;
@@ -144,6 +162,26 @@ std::function<bool(const Value&, std::string*)> one_of(std::vector<std::string> 
         return true;
     };
 }
+std::function<bool(const Value&, std::string*)> number_in(double lo, double hi, std::function<void(double)> set) {
+    return [lo, hi, set](const Value& v, std::string* m) {
+        if (!v.is_number()) { *m = "must be a number"; return false; }
+        const double x = v.as_number();
+        if (!(x >= lo && x <= hi)) {
+            *m = "must be in " + json::dump(Value(lo)) + ".." + json::dump(Value(hi));
+            return false;
+        }
+        set(x);
+        return true;
+    };
+}
+// A path knob: "" = the startup value (flag or engine default); "~" expanded.
+std::function<bool(const Value&, std::string*)> path_or_start(const std::string& start, std::function<void(const std::string&)> set) {
+    return [start, set](const Value& v, std::string* m) {
+        if (!v.is_string()) { *m = "must be a string (\"\" = default)"; return false; }
+        set(v.as_string().empty() ? start : expand_home(v.as_string()));
+        return true;
+    };
+}
 std::function<bool(const Value&, std::string*)> string_list(size_t max_n, std::function<void(std::vector<std::string>)> set) {
     return [max_n, set](const Value& v, std::string* m) {
         if (!v.is_array()) { *m = "must be an array of strings"; return false; }
@@ -156,6 +194,16 @@ std::function<bool(const Value&, std::string*)> string_list(size_t max_n, std::f
         set(std::move(out));
         return true;
     };
+}
+
+// The shortest decimal that reads back as the same float (0.6f -> 0.6, not 0.6000000238...).
+double float_json(float f) {
+    char buf[32];
+    for (int prec = 1; prec <= 9; ++prec) {
+        std::snprintf(buf, sizeof buf, "%.*g", prec, double(f));
+        if (std::strtof(buf, nullptr) == f) return std::strtod(buf, nullptr);
+    }
+    return double(f);
 }
 
 }  // namespace
@@ -181,7 +229,7 @@ json::Value ConfigReport::to_json() const {
     return o;
 }
 
-ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c) {
+ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross) {
     ConfigReport r;
     Doc d{&r};
     if (!doc.is_object()) {
@@ -226,25 +274,43 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c) {
         d.field(mo, "model", "spec", one_of({"off", "auto", "mtp", "lookup"}, [c](const std::string& s) { c->eng.spec = s; }));
         d.field(mo, "model", "chunk", int_in(16, 256, [c](int64_t x) { c->eng.chunk = int(x); }));
         d.field(mo, "model", "warm_start", boolean([c](bool b) { c->eng.arena_warm = b; }));
-        d.field(mo, "model", "slots", [](const Value& v, std::string* m) {
-            if (!v.is_integral() || v.as_int() != 1) { *m = "only 1 slot is supported (2 slots land in P4)"; return false; }
-            return true;
-        });
+        d.field(mo, "model", "slots", int_in(1, 2, [c](int64_t x) { c->slots = int(x); }));
+        d.field(mo, "model", "respect_dev_lock", boolean([c](bool b) { c->respect_dev_lock = b; }));
         d.field(mo, "model", "aliases", string_list(32, [c](std::vector<std::string> v) { c->aliases = std::move(v); }));
         d.field(mo, "model", "accept_any_model_name", boolean([c](bool b) { c->accept_any_model = b; }));
         if (const Value* adv = mo->find("advanced")) {
             if (!adv->is_object()) {
                 d.err("model.advanced", "must be an object");
             } else {
-                d.field(adv, "model.advanced", "io_threads", int_in(0, 64, [c](int64_t x) { c->eng.io_threads = int(x); }));
-                d.field(adv, "model.advanced", "prefetch", boolean([c](bool b) { c->eng.prefetch = b; }));
-                d.field(adv, "model.advanced", "prefetch_depth", int_in(1, 2, [c](int64_t x) { c->eng.prefetch_depth = int(x); }));
-                d.field(adv, "model.advanced", "prefetch_width", int_in(0, 512, [c](int64_t x) { c->eng.prefetch_width = int(x); }));
-                d.field(adv, "model.advanced", "dense_skip", [c](const Value& v, std::string* m) {
+                // design §4 "Advanced (collapsed, all reload)"; names as gui/Sources/NemoKit/Config.swift writes them
+                app::Opts& e = c->eng;
+                d.field(adv, "model.advanced", "io_threads", int_in(0, 64, [&e](int64_t x) { e.io_threads = int(x); }));
+                d.field(adv, "model.advanced", "prefetch", boolean([&e](bool b) { e.prefetch = b; }));
+                d.field(adv, "model.advanced", "prefetch_depth", int_in(1, 2, [&e](int64_t x) { e.prefetch_depth = int(x); }));
+                d.field(adv, "model.advanced", "prefetch_width", int_in(0, 512, [&e](int64_t x) { e.prefetch_width = int(x); }));
+                d.field(adv, "model.advanced", "dense_skip", [&e](const Value& v, std::string* m) {
                     if (!v.is_string()) { *m = "must be a string"; return false; }
-                    c->eng.dense_skip = v.as_string();
+                    e.dense_skip = v.as_string();
                     return true;
                 });
+                d.field(adv, "model.advanced", "dense_warm_threads", int_in(0, 64, [&e](int64_t x) { e.warm_threads = int(x); }));
+                d.field(adv, "model.advanced", "resident_at_load", boolean([&e](bool b) { e.resident_at_load = b; }));
+                d.field(adv, "model.advanced", "sw_dense", one_of({"off", "multi", "all"}, [&e](const std::string& s) { e.sw_dense = s; }));
+                d.field(adv, "model.advanced", "mma_dense", int_in(0, 65536, [&e](int64_t x) { e.mma_dense = int(x); }));   // 0 = off
+                d.field(adv, "model.advanced", "mma_xs", boolean([&e](bool b) { e.mma_xs = b; }));
+                d.field(adv, "model.advanced", "spec_depth", int_in(0, kMaxDraft, [&e](int64_t x) { e.spec_depth = int(x); }));   // 0 = auto
+                d.field(adv, "model.advanced", "lookup_ngram", int_in(1, 64, [&e](int64_t x) { e.lookup_ngram = int(x); }));
+                d.field(adv, "model.advanced", "lookup_min_ngram", int_in(1, 64, [&e](int64_t x) { e.lookup_min_ngram = int(x); }));
+                d.field(adv, "model.advanced", "mtp2_thresh", number_in(0, 1, [&e](double x) { e.mtp2_thresh = float(x); }));
+                d.field(adv, "model.advanced", "mtp2_q2_thresh", number_in(0, 1, [&e](double x) { e.mtp2_q2_thresh = float(x); }));
+                d.field(adv, "model.advanced", "arena_warm_file", path_or_start(c->start_arena_warm_file, [&e](const std::string& s) { e.arena_warm_file = s; }));
+                d.field(adv, "model.advanced", "arena_warm_interval", number_in(0, 86400, [&e](double x) {
+                    e.arena_warm_interval = x;
+                    e.arena_warm_interval_set = true;
+                }));
+                d.field(adv, "model.advanced", "kernels_dir", path_or_start(c->start_kernels_dir, [&e](const std::string& s) { e.kernels_dir = s; }));
+                d.field(adv, "model.advanced", "tekken", path_or_start(c->start_tekken, [&e](const std::string& s) { e.tekken = s; }));
+                d.field(adv, "model.advanced", "stall_factor", number_in(1, 1000, [&e](double x) { e.stall_factor = x; }));
             }
         }
     }
@@ -282,7 +348,7 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c) {
         d.field(re, "reasoning", "history", one_of({"splice", "verbatim"}, [c](const std::string& s) { c->history = s; }));
     }
     if (const Value* id = d.section(doc, "idle")) {
-        d.field(id, "idle", "minutes", int_in(0, 720, [c](int64_t x) { c->idle_min = int(x); }));
+        d.field(id, "idle", "minutes", int_in(0, 720, [c](int64_t x) { c->idle_min = double(x); }));
         d.field(id, "idle", "autoload", boolean([c](bool b) { c->autoload = b; }));
         d.field(id, "idle", "load_on_start", one_of({"eager", "lazy"}, [c](const std::string& s) { c->load_on_start = s; }));
         d.field(id, "idle", "on_memory_pressure", boolean([](bool) {}));
@@ -291,8 +357,19 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c) {
         d.field(ap, "app", "log_level", one_of({"warn", "info", "debug"}, [c](const std::string& s) { c->eng.log_level = s; }));
     }
     // gen.max_tokens_default > model.ctx is fine: every request is clamped to ctx - prompt - 9
+    if (r.errors.empty() && cross) check_cross(*c, &r);
     if (r.errors.empty()) c->doc = doc;
     return r;
+}
+
+void check_cross(const ServeConfig& c, ConfigReport* r) {
+    if (c.slots > 1 && c.eng.ctx > kMaxCtxTwoSlots)
+        r->errors.emplace_back("model.slots", "2 slots need model.ctx <= " + std::to_string(kMaxCtxTwoSlots) +
+                                                  " (each slot reserves a full context window)");
+    if (c.eng.lookup_ngram < c.eng.lookup_min_ngram)
+        r->errors.emplace_back("model.advanced.lookup_ngram", "must be >= model.advanced.lookup_min_ngram");
+    if (c.eng.spec == "mtp" && c.eng.spec_depth > kMtpDepth)
+        r->errors.emplace_back("model.advanced.spec_depth", "spec mtp: must be 0..3");
 }
 
 // Effective configuration (design §4 shape), merged over the last document so unknown keys stay.
@@ -326,16 +403,34 @@ json::Value config_json(const ServeConfig& c) {
     mo.set("spec", c.eng.spec.empty() ? std::string("off") : c.eng.spec);
     mo.set("chunk", int64_t(c.eng.chunk));
     mo.set("warm_start", c.eng.arena_warm);
-    mo.set("slots", 1);
+    mo.set("slots", int64_t(c.slots));
     mo.set("aliases", strs(c.aliases));
     mo.set("accept_any_model_name", c.accept_any_model);
+    mo.set("respect_dev_lock", c.respect_dev_lock);
     Value* adv = mo.find("advanced");
     if (!adv || !adv->is_object()) adv = &mo.set("advanced", Value::object());
-    adv->set("io_threads", int64_t(c.eng.io_threads));
-    adv->set("prefetch", c.eng.prefetch);
-    adv->set("prefetch_depth", int64_t(c.eng.prefetch_depth));
-    adv->set("prefetch_width", int64_t(c.eng.prefetch_width));
-    adv->set("dense_skip", c.eng.dense_skip);
+    const app::Opts& e = c.eng;
+    adv->set("io_threads", int64_t(e.io_threads));
+    adv->set("prefetch", e.prefetch);
+    adv->set("prefetch_depth", int64_t(e.prefetch_depth));
+    adv->set("prefetch_width", int64_t(e.prefetch_width));
+    adv->set("dense_skip", e.dense_skip);
+    adv->set("dense_warm_threads", int64_t(e.warm_threads));
+    adv->set("resident_at_load", e.resident_at_load);
+    adv->set("sw_dense", e.sw_dense);
+    adv->set("mma_dense", int64_t(e.mma_dense));
+    adv->set("mma_xs", e.mma_xs);
+    adv->set("spec_depth", int64_t(e.spec_depth));
+    adv->set("lookup_ngram", int64_t(e.lookup_ngram));
+    adv->set("lookup_min_ngram", int64_t(e.lookup_min_ngram));
+    adv->set("mtp2_thresh", float_json(e.mtp2_thresh));
+    adv->set("mtp2_q2_thresh", float_json(e.mtp2_q2_thresh));
+    // path knobs: "" while they are the startup value (flag or engine default), as the GUI writes them
+    adv->set("arena_warm_file", e.arena_warm_file == c.start_arena_warm_file ? std::string() : e.arena_warm_file);
+    adv->set("arena_warm_interval", e.arena_warm_interval);
+    adv->set("kernels_dir", e.kernels_dir == c.start_kernels_dir ? std::string() : e.kernels_dir);
+    adv->set("tekken", e.tekken == c.start_tekken ? std::string() : e.tekken);
+    adv->set("stall_factor", e.stall_factor);
     Value& g = sec("gen");
     g.set("temperature", c.gen.temperature);
     g.set("top_p", c.gen.top_p);
@@ -350,7 +445,8 @@ json::Value config_json(const ServeConfig& c) {
     re.set("expose", c.expose);
     re.set("history", c.history);
     Value& id = sec("idle");
-    id.set("minutes", int64_t(c.idle_min));
+    if (c.idle_min == std::floor(c.idle_min)) id.set("minutes", int64_t(c.idle_min));
+    else id.set("minutes", c.idle_min);   // a fractional --idle-min (tests)
     id.set("autoload", c.autoload);
     id.set("load_on_start", c.load_on_start);
     Value& ap = sec("app");
@@ -367,6 +463,7 @@ static void flatten(const Value& v, const std::string& prefix, std::map<std::str
 }
 
 static int tier_of(const std::string& k) {   // 0 live, 1 reload, 2 restart, -1 not reported
+    if (k == "model.advanced.tekken") return 2;   // the tokenizer + template load once at startup
     if (k.compare(0, 6, "model.") == 0) return 1;
     if (k == "network.host" || k == "network.port" || k == "network.api_key_enabled" || k.compare(0, 4, "app.") == 0) return 2;
     if (k.compare(0, 8, "network.") == 0 || k.compare(0, 4, "gen.") == 0 || k.compare(0, 10, "reasoning.") == 0 ||
@@ -427,7 +524,7 @@ void parse_serve_args(int argc, char** argv, ServeConfig* c) {
         Value doc;
         std::string err;
         if (!json::parse(text, &doc, &err)) throw app::UsageError("--config " + c->config_path + ": " + err);
-        const ConfigReport r = apply_config_doc(doc, c);
+        const ConfigReport r = apply_config_doc(doc, c, false);   // cross-key rules: after the flags
         if (!r.errors.empty())
             throw app::UsageError("--config " + c->config_path + ": " + r.errors[0].first + ": " + r.errors[0].second);
     }
@@ -491,11 +588,22 @@ void parse_serve_args(int argc, char** argv, ServeConfig* c) {
                 if (x != "eager" && x != "lazy") throw app::UsageError("--load-on-start must be eager or lazy");
                 c->load_on_start = x;
             } else if (a == "--idle-min") {
-                const int64_t m = app::to_i64(a, val());
-                if (m < 0 || m > 720) throw app::UsageError("--idle-min must be 0..720");
-                c->idle_min = int(m);
+                const double m = app::to_f64(a, val());
+                if (!(m == 0 || (m >= 0.016 && m <= 720))) throw app::UsageError("--idle-min must be 0 (never) or 0.016..720");
+                c->idle_min = m;
             } else if (a == "--autoload") c->autoload = app::on_off(a, val());
-            else if (a == "--arena-mb") {
+            else if (a == "--slots") {
+                const int64_t s = app::to_i64(a, val());
+                if (s < 1 || s > 2) throw app::UsageError("--slots must be 1 or 2");
+                c->slots = int(s);
+            } else if (a == "--respect-dev-lock") c->respect_dev_lock = app::on_off(a, val());
+            else if (a == "--dev-lock-dir") {
+                c->dev_lock_dir = val();
+                if (c->dev_lock_dir.empty()) throw app::UsageError("--dev-lock-dir must not be empty");
+            } else if (a == "--lock-file") {
+                c->lock_file = val();
+                if (c->lock_file.empty()) throw app::UsageError("--lock-file must not be empty");
+            } else if (a == "--arena-mb") {
                 const std::string v = val();
                 if (v == "auto") {
                     c->arena_auto = true;
@@ -535,8 +643,28 @@ void parse_serve_args(int argc, char** argv, ServeConfig* c) {
     }
     if (c->api_key.empty())
         if (const char* k = std::getenv("NEMO_API_KEY")) c->api_key = k;
+    // process locks: flag > env > default
+    if (c->lock_file.empty()) {
+        const char* v = std::getenv("NEMO_LOCK_FILE");
+        c->lock_file = v && *v ? std::string(v) : default_server_lock_path();
+    }
+    if (c->dev_lock_dir.empty()) {
+        const char* v = std::getenv("NEMO_DEV_LOCK_DIR");
+        c->dev_lock_dir = v && *v ? std::string(v) : default_dev_lock_dir();
+    }
+    c->lock_file = expand_home(c->lock_file);
+    c->dev_lock_dir = expand_home(c->dev_lock_dir);
+    // what a "" in model.advanced.{kernels_dir,tekken,arena_warm_file} means from now on
+    c->start_kernels_dir = seen.count("--kernels-dir") ? c->eng.kernels_dir : std::string();
+    c->start_tekken = seen.count("--tekken") ? c->eng.tekken : std::string();
+    c->start_arena_warm_file = seen.count("--arena-warm-file") ? c->eng.arena_warm_file : std::string();
     c->eng.cmd = "serve";
     c->eng.weights_dir = expand_home(c->eng.weights_dir);
+    {
+        ConfigReport cr;
+        check_cross(*c, &cr);
+        if (!cr.errors.empty()) throw app::UsageError(cr.errors[0].first + ": " + cr.errors[0].second);
+    }
     app::validate_opts(c->eng);
     if (c->gen.temperature < 0 || c->gen.temperature > 2) throw app::UsageError("--temp must be 0..2");
     if (!(c->gen.top_p > 0 && c->gen.top_p <= 1)) throw app::UsageError("--top-p must be in (0, 1]");

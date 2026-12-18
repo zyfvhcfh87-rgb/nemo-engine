@@ -24,6 +24,9 @@ SMOKE="$(swift build -c release --package-path "$ROOT/gui" --show-bin-path)/nemo
 SCR="$BUILD/gui_smoke"
 rm -rf "$SCR"
 mkdir -p "$SCR/run"
+# P4: the spawned servers inherit these: a private server.lock + dev lockdir, never the app's
+# ~/Library/Application Support/NemoEngine/server.lock or ~/nemo-engine/.realrun.lockdir
+export NEMO_LOCK_FILE="$SCR/run/server.lock" NEMO_DEV_LOCK_DIR="$SCR/run/devlock.lockdir"
 "$BUILD/diag_synth" cpu "$SCR/cpu" >/dev/null
 EXTRA=()
 if [ -d "$BUILD/NemoEngine.app" ]; then

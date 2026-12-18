@@ -40,12 +40,21 @@ def out(name):
     return os.path.join(ARGS.scratch, f"{ARGS.tag}_{name}")
 
 
+LOCK_SEQ = [0]
+
+
 def env_base(extra=None):
+    """The child environment. P4: every server gets its own server.lock and dev lockdir under the
+    scratch dir (never ~/Library/Application Support/NemoEngine or ~/nemo-engine/.realrun.lockdir);
+    tests of the locks pass the same paths explicitly."""
     e = dict(os.environ)
     e.setdefault("ASAN_OPTIONS", "abort_on_error=1:detect_leaks=0")
     e.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
     e.pop("NEMO_API_KEY", None)
     e.pop("NEMO_ADMIN_TOKEN", None)
+    LOCK_SEQ[0] += 1
+    e["NEMO_LOCK_FILE"] = out(f"server{LOCK_SEQ[0]}.lock")
+    e["NEMO_DEV_LOCK_DIR"] = out(f"devlock{LOCK_SEQ[0]}.lockdir")
     if extra:
         e.update(extra)
     return e
@@ -63,6 +72,7 @@ class Server:
         e = env_base(env)
         if admin:
             e["NEMO_ADMIN_TOKEN"] = TOKEN
+        self.env = e
         self.p = subprocess.Popen(self.cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                   encoding="utf-8", errors="replace", env=e)
         self.lines, self.err = [], []
@@ -764,7 +774,7 @@ def t_admin(S):
     CHECK("model.ctx" in st["config_pending"]["needs_reload"], "pending reload surfaced in status")
     code, _, cfg = admin(S.port, "GET", "/admin/config")
     CHECK(cfg["gen"]["temperature"] == 0.5 and cfg["model"]["ctx"] == 256, "live field applied, reload field waits")
-    code, _, rep = admin(S.port, "PUT", "/admin/config", {"gen": {"temperature": 9, "top_p": "x"}, "model": {"slots": 2}})
+    code, _, rep = admin(S.port, "PUT", "/admin/config", {"gen": {"temperature": 9, "top_p": "x"}, "model": {"slots": 3}})
     CHECK(code == 400 and len(rep["errors"]) >= 3 and all(set(e) == {"key", "message"} for e in rep["errors"]),
           f"PUT validation errors ({code} {rep})")
     code, _, rep = admin(S.port, "PUT", "/admin/config", raw=b"nope")
@@ -856,7 +866,8 @@ def busy(S):
 
 def t_lifecycle():
     """Busy-state behaviour on a larger context (long generations to act on)."""
-    S = Server("life", ctx=8192, env={"NEMO_SERVE_KEEPALIVE_MS": "200"})
+    # --autoload off: step 3 asserts the P1 503-until-load contract (autoload is covered by t_idle)
+    S = Server("life", ctx=8192, extra=["--autoload", "off"], env={"NEMO_SERVE_KEEPALIVE_MS": "200"})
     try:
         # events: subscribe first
         evbuf = {"b": b""}
@@ -1015,7 +1026,7 @@ def t_http_raw(S):
 
 
 def t_lazy_and_cli():
-    S = Server("lazy", extra=["--load-on-start", "lazy"], wait_ready=False)
+    S = Server("lazy", extra=["--load-on-start", "lazy", "--autoload", "off"], wait_ready=False)
     try:
         S.wait_state("unloaded")
         code, _, st = admin(S.port, "GET", "/admin/status")
@@ -1103,6 +1114,475 @@ def t_sigterm():
     CHECK(any(e["ev"] == "shutdown" and e.get("trigger") == "signal" for e in evs), "shutdown event (signal)")
 
 
+# =====================================================================================
+# P4 (design §3, §10.3-10.5): auto-idle + reload-on-request, server.lock, the dev real-run
+# lock, model.advanced.* through PUT + reload, KV slots
+# =====================================================================================
+IDLE_MIN = "0.02"     # 1.2 s (--idle-min takes fractions >= 0.016 for tests)
+IDLE_S = 1.2
+
+
+def status(S):
+    return admin(S.port, "GET", "/admin/status")[2]
+
+
+def state_of(S):
+    code, _, b = req(S.port, "GET", "/health")
+    return json.loads(b)["state"] if code == 200 else None
+
+
+def events(S, ev):
+    return [e for e in S.log_events() if e.get("ev") == ev]
+
+
+def read_owner(d):
+    try:
+        with open(os.path.join(d, "owner"), encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def make_lockdir(d, owner):
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "owner"), "w", encoding="utf-8") as f:
+        f.write(owner + "\n")
+
+
+def rm_lockdir(d):
+    try:
+        os.remove(os.path.join(d, "owner"))
+    except OSError:
+        pass
+    try:
+        os.rmdir(d)
+    except OSError:
+        pass
+
+
+def t_idle():
+    """Idle timer -> unload -> a request reloads it (streams get keep-alives while it loads)."""
+    # every load takes >= 1 s (NEMO_TEST_LOAD_DELAY_MS) so a request waiting for its autoload is observable
+    S = Server("idle", ctx=8192, extra=["--idle-min", IDLE_MIN],
+               env={"NEMO_SERVE_KEEPALIVE_MS": "200", "NEMO_TEST_LOAD_DELAY_MS": "1000"})
+    dl = S.env["NEMO_DEV_LOCK_DIR"]
+    try:
+        st = status(S)
+        idle = st["idle"]
+        CHECK(idle["timer"] == "active" and idle["autoload"] is True and idle["load_on_start"] == "eager"
+              and idle["minutes"] == 1 and abs(idle["seconds"] - IDLE_S) < 1e-9, f"status.idle {idle}")
+        CHECK(isinstance(idle["unload_at"], int) and time.time() - 1 <= idle["unload_at"] <= time.time() + IDLE_S + 2,
+              f"idle.unload_at: unix seconds while loaded + idle ({idle['unload_at']} vs now {time.time():.0f})")
+        dv = st["dev_lock"]
+        CHECK(dv["held"] and dv["respect"] and dv["path"] == dl and f"pid={S.p.pid} nemo serve (port {S.port})" in (dv["owner"] or ""),
+              f"status.dev_lock while loaded {dv}")
+        CHECK(read_owner(dl) == dv["owner"], "the dev lockdir's owner file is ours")
+        # /admin/*, /health, /v1/models and count_tokens neither reset the timer nor load
+        u0 = idle["unload_at"]
+        for _ in range(3):
+            req(S.port, "GET", "/health")
+            req(S.port, "GET", "/v1/models")
+            admin(S.port, "GET", "/admin/config")
+            jreq(S.port, "POST", "/v1/messages/count_tokens", {"messages": [{"role": "user", "content": "x"}]})
+            time.sleep(0.1)
+        u1 = status(S)["idle"]["unload_at"]
+        CHECK(u1 is not None and 0 <= u1 - u0 <= 1, f"non-generation traffic does not move unload_at ({u0} -> {u1})")
+        # expiry
+        CHECK(wait_for(lambda: state_of(S) == "unloaded", timeout=15), "idle expiry -> unloaded")
+        st = status(S)
+        CHECK(st["reason"] == "idle" and not st["model"]["loaded"] and st["idle"]["unload_at"] is None
+              and st["idle"]["timer"] == "active", f"unloaded status (reason idle, unload_at null) {st['reason']} {st['idle']}")
+        CHECK(not st["dev_lock"]["held"] and not os.path.exists(dl), "idle unload releases the dev lock")
+        iu = events(S, "idle_unload")
+        CHECK(len(iu) == 1 and iu[0]["minutes"] == 0.02 and iu[0]["idle_s"] >= IDLE_S * 0.9 and iu[0]["snapshot"] == "off",
+              f"diag idle_unload event {iu}")
+        # nothing but a generation request loads
+        for _ in range(2):
+            req(S.port, "GET", "/health")
+            req(S.port, "GET", "/v1/models")
+            admin(S.port, "GET", "/admin/status")
+            code, _, ct = jreq(S.port, "POST", "/v1/messages/count_tokens", {"messages": [{"role": "user", "content": "hi"}]})
+            CHECK(code == 200 and ct["input_tokens"] > 0, "count_tokens while unloaded")
+        time.sleep(0.3)
+        CHECK(state_of(S) == "unloaded", "health / models / admin / count_tokens never trigger a load")
+        # an OpenAI stream while unloaded: headers + ': loading' keep-alives at once, then the answer
+        a = Streamer(S.port, {"messages": [{"role": "user", "content": "hello"}], "temperature": 0, "max_tokens": 6, "stream": True})
+        t0 = time.time()
+        a.start()
+        CHECK(wait_for(lambda: a.buf.startswith(b"HTTP/1.1 200") and b": loading" in a.buf, timeout=5),
+              f"autoload stream: 200 headers + ': loading' before the model is up ({a.buf[:160]!r})")
+        CHECK(time.time() - t0 < 0.9, "the headers did not wait for the load")
+        st = status(S)
+        CHECK(st["state"] == "loading" and st["queue"]["depth"] == 1, f"status while the request waits ({st['state']} {st['queue']})")
+        CHECK(a.done.wait(60) and b"data: [DONE]" in a.buf, "autoload stream completes")
+        body = a.buf.split(b"\r\n\r\n", 1)[1]
+        # the role preamble chunk goes out with the headers; the first generated chunk is the 2nd data frame
+        first_gen = body.find(b"data: {", body.find(b"data: {") + 1)
+        CHECK(body.count(b": loading") >= 3 and body.rfind(b": loading") < first_gen,
+              f"keep-alives every ~200 ms while loading ({body.count(b': loading')}), all before the first token {body[:400]!r}")
+        CHECK(any(e.get("trigger") == "request" and e.get("waiting") == 1 for e in events(S, "model_load")),
+              "model_load event: trigger request, 1 waiting")
+        CHECK(status(S)["dev_lock"]["held"] and os.path.exists(dl), "the reload takes the dev lock again")
+        # idle again -> a non-streaming Anthropic request waits for the reload and answers
+        CHECK(wait_for(lambda: state_of(S) == "unloaded", timeout=15), "second idle unload")
+        t0 = time.time()
+        code, h, j = jreq(S.port, "POST", "/v1/messages", msg_body("hi", max_tokens=5))
+        CHECK(code == 200 and j["type"] == "message" and j["usage"]["output_tokens"] > 0 and time.time() - t0 >= 0.9,
+              f"non-streaming /v1/messages waits for the autoload ({code} {time.time() - t0:.2f} s)")
+        # idle again -> an Anthropic stream gets message_start + pings while it loads
+        CHECK(wait_for(lambda: state_of(S) == "unloaded", timeout=15), "third idle unload")
+        m = Streamer(S.port, msg_body("hi", max_tokens=5, stream=True), path="/v1/messages")
+        m.start()
+        CHECK(m.done.wait(60) and b"event: message_stop" in m.buf, "autoload Anthropic stream completes")
+        mb = m.buf.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in m.buf else b""
+        CHECK(mb.find(b"event: message_start") < mb.find(b"event: ping") and mb.count(b"event: ping") >= 3
+              and mb.rfind(b"event: ping") < mb.find(b"event: content_block_start"),
+              f"message_start + pings while loading ({mb.count(b'event: ping')} pings)")
+        # never fires while a request is active or queued: a generation longer than the idle period
+        CHECK(wait_for(lambda: state_of(S) == "ready", timeout=30), "ready after the reload")
+        n_unload = len(events(S, "idle_unload"))
+        g = Streamer(S.port, long_body(1500))
+        g.start()
+        CHECK(wait_for(lambda: busy(S), timeout=30), "busy with a long generation")
+        q = Streamer(S.port, {"messages": [{"role": "user", "content": "queued"}], "temperature": 0, "max_tokens": 3, "stream": True})
+        q.start()
+        CHECK(wait_for(lambda: b": queued 1" in q.buf, timeout=20), "a second request queued behind it")
+        t_busy = time.time()
+        CHECK(g.done.wait(120) and b"data: [DONE]" in g.buf, "the long generation completes (no unload under it)")
+        CHECK(q.done.wait(60) and b"data: [DONE]" in q.buf, "the queued request completes")
+        t_end = time.time()
+        busy_s = t_end - t_busy
+        print(f"    busy {busy_s:.2f} s (idle period {IDLE_S} s)", flush=True)
+        CHECK(len(events(S, "idle_unload")) == n_unload, "no idle unload while active / queued")
+        CHECK(wait_for(lambda: state_of(S) == "unloaded", timeout=15), "idle unload after the last request")
+        CHECK(time.time() - t_end >= IDLE_S * 0.8, f"... a full idle period after it ({time.time() - t_end:.2f} s)")
+        # a live PUT of idle.minutes 0 turns the timer off
+        code, _, rep = admin(S.port, "PUT", "/admin/config", {"idle": {"minutes": 0}})
+        CHECK(code == 200 and "idle.minutes" in rep["applied"], f"idle.minutes is live ({rep})")
+        code, _, _ = admin(S.port, "POST", "/admin/load")
+        CHECK(code == 202 and wait_for(lambda: state_of(S) == "ready", timeout=30), "admin load")
+        st = status(S)
+        CHECK(st["idle"]["timer"] == "off" and st["idle"]["unload_at"] is None and st["idle"]["minutes"] == 0, f"timer off {st['idle']}")
+        time.sleep(IDLE_S + 0.3)
+        CHECK(state_of(S) == "ready", "minutes 0: never unloads")
+    finally:
+        rc = S.stop()
+    CHECK(rc == 0 and not os.path.exists(dl), f"exit 0, dev lock released ({rc})")
+    states = [json.loads(l)["state"] for l in S.lines if l.startswith("{\"ev\":\"state\"")]
+    CHECK(states.count("unloaded") >= 4 and states.count("loading") >= 5, f"lifecycle lines on stdout {states}")
+
+
+def t_autoload_off():
+    S = Server("noauto", extra=["--idle-min", "0.016", "--autoload", "off"])
+    try:
+        CHECK(status(S)["idle"]["autoload"] is False, "status.idle.autoload false")
+        CHECK(wait_for(lambda: state_of(S) == "unloaded", timeout=15), "idle unload (~1 s)")
+        code, h, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body())
+        CHECK(code == 503 and j["error"]["code"] == "model_not_loaded" and h.get("retry-after") == "5"
+              and "autoload" in j["error"]["message"], f"autoload off -> 503 model_not_loaded + retry-after 5 ({code} {j})")
+        code, h, j = jreq(S.port, "POST", "/v1/messages", msg_body())
+        CHECK(anth_error(j, h, "api_error", 503, code) and h.get("retry-after") == "5", f"... Anthropic shape ({code} {j})")
+        code, h, b = req(S.port, "POST", "/v1/chat/completions", chat_body(stream=True))
+        CHECK(code == 503 and h.get("content-type", "").startswith("application/json"), f"... a stream gets a plain 503 ({code})")
+        time.sleep(0.2)
+        CHECK(state_of(S) == "unloaded", "no load was started")
+        # idle.autoload is live: turning it on makes the next request load
+        code, _, rep = admin(S.port, "PUT", "/admin/config", {"idle": {"autoload": True}})
+        CHECK(code == 200 and "idle.autoload" in rep["applied"], f"PUT idle.autoload (live) {rep}")
+        code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body())
+        CHECK(code == 200 and j["choices"][0]["message"]["content"] is not None, f"then the request autoloads ({code})")
+    finally:
+        rc = S.stop()
+    CHECK(rc == 0, "exit 0")
+
+
+def t_lazy_autoload():
+    S = Server("lazyauto", extra=["--load-on-start", "lazy", "--idle-min", "0"], wait_ready=False)
+    dl = S.env["NEMO_DEV_LOCK_DIR"]
+    try:
+        S.wait_state("unloaded")
+        st = status(S)
+        CHECK(st["reason"] == "startup" and st["idle"]["load_on_start"] == "lazy" and st["idle"]["timer"] == "off"
+              and st["idle"]["unload_at"] is None, f"lazy: unloaded (startup) at once {st['reason']} {st['idle']}")
+        CHECK(not st["dev_lock"]["held"] and not os.path.exists(dl), "lazy: no dev lock before the load")
+        code, _, ct = jreq(S.port, "POST", "/v1/messages/count_tokens", {"messages": [{"role": "user", "content": "hi"}]})
+        CHECK(code == 200 and state_of(S) == "unloaded", "count_tokens does not load")
+        code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body())
+        CHECK(code == 200 and j["usage"]["completion_tokens"] > 0, f"the first request loads + answers ({code})")
+        st = status(S)
+        CHECK(st["state"] == "ready" and st["model"]["loaded"] and st["dev_lock"]["held"] and st["idle"]["unload_at"] is None,
+              "loaded; minutes 0 -> no unload_at")
+        ml = events(S, "model_load")
+        CHECK(len(ml) == 1 and ml[0]["trigger"] == "request", f"model_load trigger request {ml}")
+    finally:
+        rc = S.stop()
+    CHECK(rc == 0 and not os.path.exists(dl), "exit 0, dev lock released")
+
+
+def lock_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.loads(f.read())
+
+
+def t_server_lock():
+    lp = out("nest/a/b/server.lock")   # parent dirs are created
+    if os.path.exists(lp):
+        os.remove(lp)
+    dl = out("srvlock_dev.lockdir")
+    rm_lockdir(dl)
+    env = {"NEMO_LOCK_FILE": lp, "NEMO_DEV_LOCK_DIR": dl}
+    S = Server("lock1", env=env)
+    try:
+        st = os.stat(lp)
+        CHECK(st.st_mode & 0o777 == 0o600, f"server.lock mode 0600 ({oct(st.st_mode & 0o777)})")
+        j = lock_json(lp)
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "VERSION"), encoding="utf-8") as f:
+            version = f.read().strip()
+        CHECK(list(j)[:6] == ["pid", "host", "port", "started_at", "version", "admin_token"], f"server.lock keys {list(j)}")
+        CHECK(j["pid"] == S.p.pid and j["host"] == "127.0.0.1" and j["port"] == S.port and j["admin_token"] == TOKEN
+              and j["version"] == version and isinstance(j["started_at"], int) and abs(j["started_at"] - time.time()) < 120,
+              f"server.lock contents {j}")
+        # a second server on the same lock: exit 4 with the holder named
+        p = subprocess.run([ARGS.nemo, "serve", "--weights-dir", ARGS.model, "--backend", "cpu", *SMALL, "--port", "0",
+                            "--arena-warm", "off"], capture_output=True, text=True, env=env_base(env), timeout=60)
+        last = json.loads(p.stdout.strip().splitlines()[-1])
+        CHECK(p.returncode == 4 and last["exit_code"] == 4 and last["status"] == "error",
+              f"second instance -> exit 4 ({p.returncode} {last})")
+        CHECK(f"another nemo serve is running (pid {S.p.pid}, port {S.port}" in p.stderr, f"stderr names the holder ({p.stderr.strip()})")
+        CHECK(lock_json(lp)["pid"] == S.p.pid, "the holder's lock file is untouched")
+        # the admin token is "" without NEMO_ADMIN_TOKEN: checked on the next instance below
+    finally:
+        rc = S.stop()
+    CHECK(rc == 0 and not os.path.exists(lp), f"clean exit removes server.lock ({rc})")
+    # SIGKILL: server.lock + the dev lockdir stay behind (stale), the next instance takes both over
+    S2 = Server("lock2", env=env, admin=False)
+    pid2 = S2.p.pid
+    CHECK(lock_json(lp)["admin_token"] == "" and read_owner(dl) and f"pid={pid2} " in read_owner(dl),
+          "admin_token '' without NEMO_ADMIN_TOKEN; dev lock held")
+    S2.p.kill()
+    S2.p.wait(30)
+    CHECK(os.path.exists(lp) and lock_json(lp)["pid"] == pid2 and os.path.exists(dl), "SIGKILL leaves stale locks")
+    S3 = Server("lock3", env=env)
+    try:
+        CHECK(lock_json(lp)["pid"] == S3.p.pid and lock_json(lp)["port"] == S3.port, "stale server.lock taken over")
+        st = status(S3)
+        CHECK(st["state"] == "ready" and st["dev_lock"]["held"] and f"pid={S3.p.pid} " in read_owner(dl),
+              f"stale dev lockdir (dead pid) taken over {st['dev_lock']}")
+    finally:
+        rc = S3.stop()
+    CHECK(rc == 0 and not os.path.exists(lp) and not os.path.exists(dl), "clean exit removes both")
+    # --lock-file beats the env
+    lp2 = out("flag.lock")
+    S4 = Server("lock4", extra=["--lock-file", lp2], env=env)
+    try:
+        CHECK(os.path.exists(lp2) and not os.path.exists(lp), "--lock-file overrides NEMO_LOCK_FILE")
+    finally:
+        S4.stop()
+    CHECK(not os.path.exists(lp2), "removed on exit")
+
+
+def t_dev_lock():
+    dl = out("dev_t.lockdir")
+    rm_lockdir(dl)
+    foreign = time.strftime("%H:%M:%S") + f" pid={os.getpid()} bench_real.sh (test_serve.py)"
+    make_lockdir(dl, foreign)
+    S = Server("devlock", env={"NEMO_DEV_LOCK_DIR": dl}, wait_ready=False)
+    try:
+        t0 = time.time()
+        S.wait_state("error", timeout=10)
+        CHECK(time.time() - t0 < 3, "a held dev lock fails the load fast")
+        st = status(S)
+        CHECK(st["reason"] == "dev_lock" and st["model"]["error"].startswith(f"dev lock held by '{foreign}'"),
+              f"state error, reason dev_lock, model.error names the owner ({st['reason']} {st['model']['error']})")
+        CHECK(st["dev_lock"] == {"respect": True, "held": False, "owner": foreign, "path": dl}, f"status.dev_lock {st['dev_lock']}")
+        CHECK(read_owner(dl) == foreign, "the foreign lock is untouched")
+        code, h, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body())
+        CHECK(code == 503 and j["error"]["code"] == "model_not_loaded" and "dev lock held" in j["error"]["message"],
+              f"requests: 503 with the reason (autoload backs off) ({code} {j})")
+        CHECK(any(e.get("action") == "refused" and e.get("owner") == foreign for e in events(S, "dev_lock")), "dev_lock refused event")
+        rm_lockdir(dl)   # the dev run ends
+        code, _, _ = admin(S.port, "POST", "/admin/load")
+        CHECK(code == 202, "load")
+        S.wait_state("ready")
+        st = status(S)
+        CHECK(st["dev_lock"]["held"] and st["dev_lock"]["owner"] == read_owner(dl)
+              and st["dev_lock"]["owner"].endswith(f"pid={S.p.pid} nemo serve (port {S.port})") and st["model"]["error"] is None,
+              f"loaded: we hold it, owner line in the realrun_lock.sh format {st['dev_lock']}")
+        CHECK(len(st["dev_lock"]["owner"].split(" ")[0]) == 8, "owner line starts with HH:MM:SS")
+        admin(S.port, "POST", "/admin/unload")
+        S.wait_state("unloaded")
+        CHECK(not os.path.exists(dl) and not status(S)["dev_lock"]["held"], "unload releases it")
+        admin(S.port, "POST", "/admin/load")
+        S.wait_state("ready")
+        CHECK(os.path.exists(dl), "load takes it again")
+        acts = [e["action"] for e in events(S, "dev_lock")]
+        CHECK(acts[:4] == ["refused", "acquired", "released", "acquired"], f"dev_lock events {acts}")
+    finally:
+        rc = S.stop()
+    CHECK(rc == 0 and not os.path.exists(dl), "shutdown releases it")
+    # respect_dev_lock off: loads beside a held lock; turning it on applies at the next load (reload tier)
+    make_lockdir(dl, foreign)
+    S = Server("devlock_off", extra=["--respect-dev-lock", "off"], env={"NEMO_DEV_LOCK_DIR": dl})
+    try:
+        st = status(S)
+        CHECK(st["state"] == "ready" and st["dev_lock"]["respect"] is False and not st["dev_lock"]["held"],
+              f"--respect-dev-lock off: loads beside the held lock {st['dev_lock']}")
+        code, _, rep = admin(S.port, "PUT", "/admin/config", {"model": {"respect_dev_lock": True}})
+        CHECK(code == 200 and rep["needs_reload"] == ["model.respect_dev_lock"], f"respect_dev_lock is reload tier {rep}")
+        admin(S.port, "POST", "/admin/unload")
+        S.wait_state("unloaded")
+        admin(S.port, "POST", "/admin/load")
+        S.wait_state("error")
+        CHECK(status(S)["reason"] == "dev_lock", "after the reload it is respected")
+    finally:
+        S.stop()
+    CHECK(read_owner(dl) == foreign, "someone else's lock is never removed")
+    # an autoload that fails: the waiting requests get 503 (a stream: its error frame), state error
+    S = Server("devlock_lazy", extra=["--load-on-start", "lazy"], env={"NEMO_DEV_LOCK_DIR": dl}, wait_ready=False)
+    try:
+        S.wait_state("unloaded")
+        a = Streamer(S.port, {"messages": [{"role": "user", "content": "hi"}], "temperature": 0, "max_tokens": 4, "stream": True})
+        a.start()
+        CHECK(a.done.wait(30), "the waiting stream ends")
+        body = a.buf.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in a.buf else b""
+        errs = [json.loads(f) for f in sse_frames(body.replace(b"\r\n", b"\n")) if f.startswith("{\"error\"")]
+        CHECK(a.buf.startswith(b"HTTP/1.1 200") and b": loading" in body and errs
+              and "model load failed" in errs[-1]["error"]["message"] and "dev lock held" in errs[-1]["error"]["message"],
+              f"autoload failure: the stream had headers + ': loading', then an error frame ({errs})")
+        CHECK(state_of(S) == "error" and status(S)["reason"] == "dev_lock", "state error (dev_lock)")
+        code, h, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body())
+        CHECK(code == 503 and "dev lock held" in j["error"]["message"] and "retries the load in" in j["error"]["message"],
+              f"within the 5 s backoff: 503 at once, no load storm ({code} {j})")
+    finally:
+        S.stop()
+    S = Server("devlock_lazy2", extra=["--load-on-start", "lazy"], env={"NEMO_DEV_LOCK_DIR": dl}, wait_ready=False)
+    try:
+        S.wait_state("unloaded")
+        code, h, j = jreq(S.port, "POST", "/v1/messages", msg_body())
+        CHECK(anth_error(j, h, "api_error", 503, code) and "model load failed" in j["error"]["message"],
+              f"autoload failure: a waiting non-streaming request gets 503 ({code} {j})")
+    finally:
+        S.stop()
+    rm_lockdir(dl)
+
+
+def t_config_advanced():
+    w1, w2 = out("adv_w1.bin"), out("adv_w2.bin")
+    for p in (w1, w2):
+        if os.path.exists(p):
+            os.remove(p)
+    S = Server("cfgadv", extra=["--arena-warm", "on", "--arena-warm-file", w1, "--arena-warm-interval", "0"])
+    try:
+        code, _, cfg = admin(S.port, "GET", "/admin/config")
+        a0 = cfg["model"]["advanced"]
+        CHECK(code == 200 and a0["io_threads"] == 4 and a0["arena_warm_file"] == "" and a0["mtp2_thresh"] == 0.6
+              and cfg["model"]["slots"] == 1 and cfg["model"]["respect_dev_lock"] is True,
+              f"GET config: advanced + slots + respect_dev_lock ({a0})")
+        new = {"io_threads": 2, "prefetch_width": 8, "mtp2_thresh": 0.5, "mtp2_q2_thresh": 0.3, "arena_warm_file": w2,
+               "stall_factor": 5, "dense_warm_threads": 0, "lookup_ngram": 4}
+        code, _, rep = admin(S.port, "PUT", "/admin/config", {"model": {"advanced": new, "respect_dev_lock": False}})
+        want = sorted(["model.advanced." + k for k in new] + ["model.respect_dev_lock"])
+        CHECK(code == 200 and sorted(rep["needs_reload"]) == want and rep["errors"] == [], f"PUT advanced -> reload tier ({rep})")
+        st = status(S)
+        CHECK(sorted(st["config_pending"]["needs_reload"]) == want, "pending in status")
+        code, _, cfg = admin(S.port, "GET", "/admin/config")
+        CHECK(cfg["model"]["advanced"]["io_threads"] == 4, "not applied before the reload")
+        code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body())   # a request: the arena changed
+        CHECK(code == 200, "a request before the reload")
+        # reload: the unload saves the snapshot to the OLD file, the next unload to the new one
+        admin(S.port, "POST", "/admin/unload")
+        S.wait_state("unloaded")
+        CHECK(os.path.exists(w1) and not os.path.exists(w2), "unload saves to the startup arena_warm_file")
+        admin(S.port, "POST", "/admin/load")
+        S.wait_state("ready")
+        code, _, cfg = admin(S.port, "GET", "/admin/config")
+        a = cfg["model"]["advanced"]
+        CHECK(all(a[k] == v for k, v in new.items()) and cfg["model"]["respect_dev_lock"] is False,
+              f"after the reload the advanced keys are applied + round-trip ({a})")
+        CHECK(json.dumps(a["mtp2_thresh"]) == "0.5" and json.dumps(a["mtp2_q2_thresh"]) == "0.3", "floats in shortest form")
+        st = status(S)
+        CHECK(st["config_pending"]["needs_reload"] == [] and st["dev_lock"]["respect"] is False and not st["dev_lock"]["held"],
+              "nothing pending; dev lock not taken (respect off)")
+        code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body())
+        CHECK(code == 200, "serves after the reload")
+        admin(S.port, "POST", "/admin/unload")
+        S.wait_state("unloaded")
+        CHECK(os.path.exists(w2), "the reloaded engine uses the new arena_warm_file")
+        # "" = back to the startup value (the --arena-warm-file flag)
+        code, _, rep = admin(S.port, "PUT", "/admin/config", {"model": {"advanced": {"arena_warm_file": ""}}})
+        CHECK(code == 200 and rep["needs_reload"] == ["model.advanced.arena_warm_file"], f"'' path {rep}")
+        admin(S.port, "POST", "/admin/load")
+        S.wait_state("ready")
+        code, _, cfg = admin(S.port, "GET", "/admin/config")
+        CHECK(cfg["model"]["advanced"]["arena_warm_file"] == "", "'' round-trips")
+        # tekken is restart tier; validation errors name the key
+        code, _, rep = admin(S.port, "PUT", "/admin/config", {"model": {"advanced": {"tekken": "/tmp/other.json"}}})
+        CHECK(code == 200 and rep["needs_restart"] == ["model.advanced.tekken"], f"tekken -> restart ({rep})")
+        code, _, rep = admin(S.port, "PUT", "/admin/config", {"model": {"advanced": {"io_threads": 99, "sw_dense": "x",
+                                                                                     "mtp2_thresh": 2}}})
+        keys = sorted(e["key"] for e in rep["errors"])
+        CHECK(code == 400 and keys == ["model.advanced.io_threads", "model.advanced.mtp2_thresh", "model.advanced.sw_dense"],
+              f"validation ({code} {keys})")
+        code, _, rep = admin(S.port, "PUT", "/admin/config", {"model": {"slots": 2, "ctx": 524288}})
+        CHECK(code == 400 and [e["key"] for e in rep["errors"]] == ["model.slots"] and "262144" in rep["errors"][0]["message"],
+              f"slots 2 with ctx > 262144 rejected ({rep})")
+        code, _, rep = admin(S.port, "PUT", "/admin/config", {"model": {"slots": 2}})
+        CHECK(code == 200 and rep["needs_reload"] == ["model.slots"], f"slots 2 at ctx 256: reload tier ({rep})")
+        admin(S.port, "POST", "/admin/unload")
+        S.wait_state("unloaded")
+        admin(S.port, "POST", "/admin/load")
+        S.wait_state("ready")
+        st = status(S)
+        CHECK(st["model"]["slots"] == 2 and len(st["cache"]["slots"]) == 2, f"slots applied by the reload {st['cache']}")
+    finally:
+        rc = S.stop()
+    CHECK(rc == 0, "exit 0")
+
+
+def t_slots():
+    """--slots 2: a side request does not evict the main conversation's KV."""
+    def conv(S, side=True):
+        """main turn, [side request], main follow-up -> the follow-up's status, body, request event, text."""
+        code, _, j1 = jreq(S.port, "POST", "/v1/chat/completions", chat_body("tell me about foxes", max_tokens=8))
+        a1 = j1["choices"][0]["message"]["content"]
+        if side:
+            code, _, js = jreq(S.port, "POST", "/v1/chat/completions", chat_body("write a title", max_tokens=4))
+        msgs = [{"role": "user", "content": "tell me about foxes"}, {"role": "assistant", "content": a1},
+                {"role": "user", "content": "and wolves?"}]
+        code, h, j2 = jreq(S.port, "POST", "/v1/chat/completions", {"messages": msgs, "temperature": 0, "max_tokens": 6})
+        ev = request_event(S, h.get("x-request-id"))
+        return code, j2, ev, j2["choices"][0]["message"]["content"]
+
+    S = Server("slots2", ctx=1024, extra=["--slots", "2"])
+    try:
+        st = status(S)
+        CHECK(st["model"]["slots"] == 2 and len(st["cache"]["slots"]) == 2, f"status: 2 slots {st['cache']}")
+        code, j2, ev, txt2 = conv(S)
+        CHECK(code == 200 and ev and ev.get("path") == "a" and j2["usage"]["prompt_tokens_details"]["cached_tokens"] > 0,
+              f"2 slots: the follow-up reuses its slot after a side request (path {ev and ev.get('path')})")
+        sl = status(S)["cache"]["slots"]
+        CHECK([s["requests"] for s in sl] == [2, 1]
+              and all(s["tokens"] > 0 and isinstance(s["last_used_at"], int) and abs(s["last_used_at"] - time.time()) < 120 for s in sl),
+              f"status.cache.slots {sl}")
+        code, _, cfg = admin(S.port, "GET", "/admin/config")
+        CHECK(cfg["model"]["slots"] == 2, "config model.slots")
+    finally:
+        S.stop()
+    S = Server("slots1", ctx=1024)
+    try:
+        code, j2, ev, txt1 = conv(S, side=False)
+        CHECK(code == 200 and ev and ev.get("path") == "a" and txt1 == txt2,
+              f"1 slot without the side request: path a and the same greedy answer as 2 slots with it ({ev and ev.get('path')})")
+        code, j2, ev, _ = conv(S)
+        CHECK(code == 200 and ev and ev.get("path") in ("c", "b") and status(S)["model"]["slots"] == 1,
+              f"1 slot: the side request evicted it (path {ev and ev.get('path')})")
+    finally:
+        S.stop()
+    p = subprocess.run([ARGS.nemo, "serve", "--weights-dir", ARGS.model, "--backend", "cpu", "--slots", "2", "--ctx", "300000",
+                        "--port", "0"], capture_output=True, text=True, env=env_base(), timeout=60)
+    CHECK(p.returncode == 2 and "262144" in p.stderr + p.stdout, f"--slots 2 with ctx > 262144 -> exit 2 ({p.returncode})")
+
+
 def main():
     global ARGS
     ap = argparse.ArgumentParser()
@@ -1110,12 +1590,19 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--scratch", required=True)
     ap.add_argument("--tag", default="opt")
+    ap.add_argument("--only", default="", help="comma list of test names (default: all)")
     ARGS = ap.parse_args()
     os.makedirs(ARGS.scratch, exist_ok=True)
     t0 = time.time()
     S = Server("main")
     shared = [t_basic, t_chat, t_stream, t_parity, t_errors, t_stop, t_reuse, t_messages, t_tools, t_admin, t_http_raw]
-    alone = [t_auth, t_guards, t_lifecycle, t_lazy_and_cli, t_port_in_use, t_sigterm]
+    alone = [t_auth, t_guards, t_lifecycle, t_lazy_and_cli, t_port_in_use, t_sigterm,
+             # P4
+             t_idle, t_autoload_off, t_lazy_autoload, t_server_lock, t_dev_lock, t_config_advanced, t_slots]
+    if ARGS.only:
+        keep = set(ARGS.only.split(","))
+        shared = [t for t in shared if t.__name__ in keep]
+        alone = [t for t in alone if t.__name__ in keep]
     failed_tests = 0
     try:
         for t in shared:

@@ -7,6 +7,7 @@ DIAG_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
 CXX ?= clang++
 DIAG_BUILD = $(DIAG_ROOT)/build
 DIAG_GIT := $(shell git -C $(DIAG_ROOT) rev-parse --short HEAD 2>/dev/null || echo unknown)
+DIAG_VERSION := $(shell tr -d '[:space:]' < $(DIAG_ROOT)/VERSION 2>/dev/null || echo 0.0.0)
 
 DIAG_CORE = src/core/weights.cpp src/core/router.cpp src/core/arena.cpp src/core/kvcache.cpp \
             src/core/sampler.cpp src/core/mtp.cpp src/core/cpu_ops.cpp src/core/schedule.cpp \
@@ -17,14 +18,14 @@ DIAG_CORE = src/core/weights.cpp src/core/router.cpp src/core/arena.cpp src/core
 # nemo serve (docs/design-gui-app.md P1): HTTP core, JSON, SSE, OpenAI + admin APIs.
 SERVE_CORE = src/server/json.cpp src/server/http.cpp src/server/sse.cpp src/server/textstream.cpp \
              src/server/pyjson.cpp src/server/api_openai.cpp src/server/api_anthropic.cpp src/server/config.cpp \
-             src/server/session.cpp src/server/core.cpp src/server/serve.cpp
+             src/server/session.cpp src/server/locks.cpp src/server/core.cpp src/server/serve.cpp
 DIAG_SRC = $(addprefix $(DIAG_ROOT)/,$(DIAG_CORE)) $(DIAG_ROOT)/src/core/backend_metal.mm $(DIAG_ROOT)/src/core/image_io.mm
 DIAG_HDR = $(wildcard $(DIAG_ROOT)/src/core/*.hpp $(DIAG_ROOT)/src/diag/*.hpp $(DIAG_ROOT)/src/tokenizer/*.hpp \
                       $(DIAG_ROOT)/src/app/*.hpp $(DIAG_ROOT)/src/server/*.hpp)
 # -ffp-contract=off: same CPU rounding as the orchestrator / metal suites.
 # NEMO_SOURCE_ROOT: default kernel source root for the Metal backend (--kernels-dir overrides).
 DIAG_FLAGS = -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Werror -ffp-contract=off -pthread -fobjc-arc \
-             -DNEMO_METAL '-DNEMO_SOURCE_ROOT="$(DIAG_ROOT)"' '-DNEMO_BUILD_ID="$(DIAG_GIT)"' \
+             -DNEMO_METAL '-DNEMO_SOURCE_ROOT="$(DIAG_ROOT)"' '-DNEMO_BUILD_ID="$(DIAG_GIT)"' '-DNEMO_VERSION="$(DIAG_VERSION)"' \
              -I$(DIAG_ROOT)/src -framework Foundation -framework Metal -framework ImageIO -framework CoreGraphics
 
 .PHONY: nemo nemo-san diag-synth test-diag

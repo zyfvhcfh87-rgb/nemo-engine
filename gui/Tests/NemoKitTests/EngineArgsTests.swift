@@ -106,7 +106,7 @@ final class EngineArgsTests: XCTestCase {
     /// `flagOnlyConfigKeys` = the Advanced keys the GUI writes that config.cpp does not read; each one has an argv flag.
     func testFlagOnlyKeysMatchTheServer() throws {
         let src = try Repo.text("src/server/config.cpp")
-        let re = try NSRegularExpression(pattern: #"d\.field\(adv, "model\.advanced", "([a-z_]+)""#)
+        let re = try NSRegularExpression(pattern: #"d\.field\(adv, "model\.advanced", "([a-z0-9_]+)""#)
         let ns = src as NSString
         let serverRead = Set(re.matches(in: src, range: NSRange(location: 0, length: ns.length)).map {
             "model.advanced." + ns.substring(with: $0.range(at: 1))

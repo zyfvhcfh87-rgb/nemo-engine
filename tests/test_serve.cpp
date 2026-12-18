@@ -17,17 +17,32 @@
 //               Anthropic mapper / errors / responses / SSE event sequences, the tool-call state
 //               machine (+ malformed JSON), OpenAI tool_calls deltas, splice with tools, Session
 //               multi-turn tool conversations on reuse path A
+//   P4          config_p4 (model.advanced.* / slots / respect_dev_lock / idle keys: GUI default doc,
+//               round trip, tiers, validation + cross rules, new flags, lock paths flag > env >
+//               default), locks (server.lock flock contention / 0600 / stale takeover / release
+//               only if ours; dev lockdir held / stale pid / signal cleanup), core_idle (Core on
+//               the synthetic model: idle unload -> autoload -> timer restart, autoload off, timer
+//               off, lazy, dev lock fail-fast + backoff), slots (2 KV slots: routing, paths a/b
+//               across switches, bitwise equal to one-slot engines, LRU, reset), fuzz (request
+//               parser + JSON / pyjson + API mappers on 6000 deterministic random / mutated inputs)
 //
 // usage: test_serve <scratch dir> [test name ...]     (tests/run_serve.sh passes build/serve/<tag>/unit)
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
+#include <iterator>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,8 +56,10 @@
 #include "server/api_anthropic.hpp"
 #include "server/api_openai.hpp"
 #include "server/config.hpp"
+#include "server/core.hpp"
 #include "server/http.hpp"
 #include "server/json.hpp"
+#include "server/locks.hpp"
 #include "server/pyjson.hpp"
 #include "server/session.hpp"
 #include "server/sse.hpp"
@@ -737,7 +754,7 @@ static void test_config() {
     CHECK(rj.find("\"applied\":[") == 1 && rj.find("\"needs_reload\":[\"model.ctx\"]") != std::string::npos);
     // validation: all errors reported, nothing applied
     ServeConfig before = cur;
-    r = put_config(P(R"({"gen":{"temperature":5,"top_p":"x"},"model":{"slots":2},"network":{"queue_depth":-1}})"), &cur, &next);
+    r = put_config(P(R"({"gen":{"temperature":5,"top_p":"x"},"model":{"slots":3},"network":{"queue_depth":-1}})"), &cur, &next);
     CHECK(r.errors.size() >= 4);
     CHECK(cur.gen.temperature == before.gen.temperature && cur.queue == before.queue);
     bool keyed = false;
@@ -2522,6 +2539,907 @@ static void test_session_tools() {
     }
 }
 
+// =====================================================================================
+// P4: config (model.advanced.*, slots, respect_dev_lock, idle, new flags), server.lock + dev
+// lock, the idle timer / autoload / dev lock in Core, KV slots, a deterministic parser fuzz
+// =====================================================================================
+static Value P4J(const std::string& s) {
+    Value v;
+    std::string err;
+    if (!json::parse(s, &v, &err)) throw std::runtime_error("test JSON: " + err);
+    return v;
+}
+
+// Equal JSON values, object members in any order.
+static bool same_json(const Value& a, const Value& b) {
+    if (a.is_object() != b.is_object()) return false;
+    if (!a.is_object()) return json::dump(a) == json::dump(b);
+    if (a.members().size() != b.members().size()) return false;
+    for (const auto& m : a.members()) {
+        const Value* o = b.find(m.first);
+        if (!o || !same_json(m.second, *o)) return false;
+    }
+    return true;
+}
+
+static bool has_err(const ConfigReport& r, const std::string& key) {
+    for (const auto& e : r.errors)
+        if (e.first == key) return true;
+    return false;
+}
+
+static bool contains(const std::vector<std::string>& v, const std::string& s) {
+    return std::find(v.begin(), v.end(), s) != v.end();
+}
+
+static std::string slurp(const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+static void spit(const std::string& p, const std::string& s) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << s;
+}
+
+static bool exists(const std::string& p) {
+    struct stat st;
+    return ::stat(p.c_str(), &st) == 0;
+}
+
+static void rm_lockdir(const std::string& d) {
+    ::unlink((d + "/owner").c_str());
+    ::rmdir(d.c_str());
+}
+
+// The document gui/Sources/NemoKit/Config.swift writes for NemoConfig() (key names + order).
+static const char* const kGuiDefaultDoc = R"({"version":1,
+  "network":{"host":"127.0.0.1","port":6366,"api_key_enabled":false,"cors_origins":[],"max_body_mb":64,"queue_depth":4},
+  "model":{"weights_dir":"~/nemo-engine/weights","backend":"metal","ctx":1048576,"arena_mb":"auto","dense":"int8",
+           "lm_head":"int8","spec":"off","chunk":64,"warm_start":true,"slots":1,"aliases":["mistral-5-nano","nemo"],
+           "accept_any_model_name":true,
+           "advanced":{"io_threads":4,"prefetch":true,"prefetch_depth":1,"prefetch_width":0,"dense_skip":"router",
+                       "dense_warm_threads":8,"resident_at_load":true,"sw_dense":"multi","mma_dense":16,"mma_xs":false,
+                       "spec_depth":0,"lookup_ngram":3,"lookup_min_ngram":2,"mtp2_thresh":0.6,"mtp2_q2_thresh":0.35,
+                       "arena_warm_file":"","arena_warm_interval":60.0,"kernels_dir":"","tekken":"","stall_factor":3.0},
+           "respect_dev_lock":true},
+  "gen":{"temperature":1.0,"top_p":1.0,"min_p":0.005,"seed":null,"max_tokens_default":4096,"stop":[],"sampling_policy":"client"},
+  "reasoning":{"default":"high","policy":"client","expose":"separate","history":"splice"},
+  "tools":{"enabled":true},
+  "idle":{"minutes":15,"autoload":true,"load_on_start":"eager","on_memory_pressure":true},
+  "app":{"launch_at_login":false,"start_server_on_launch":true,"log_level":"info","log_retention_days":7,"log_prompts":false,
+         "notifications":{"crash":true,"load_failed":true,"port_busy":true,"clamped":true,"idle_unload":false},
+         "engine_path":""}})";
+
+static void test_config_p4() {
+    // 1. the GUI's default document: no errors, and the engine options keep their defaults
+    {
+        ServeConfig c = serve_defaults();
+        const app::Opts d0 = c.eng;
+        const ConfigReport r = apply_config_doc(P4J(kGuiDefaultDoc), &c);
+        CHECK(r.errors.empty());
+        for (const auto& e : r.errors) std::fprintf(stderr, "      %s: %s\n", e.first.c_str(), e.second.c_str());
+        CHECK(c.slots == 1 && c.respect_dev_lock && c.idle_min == 15 && c.autoload && c.load_on_start == "eager");
+        CHECK(c.eng.io_threads == d0.io_threads && c.eng.prefetch == d0.prefetch && c.eng.prefetch_depth == d0.prefetch_depth);
+        CHECK(c.eng.prefetch_width == d0.prefetch_width && c.eng.dense_skip == d0.dense_skip && c.eng.warm_threads == d0.warm_threads);
+        CHECK(c.eng.resident_at_load == d0.resident_at_load && c.eng.sw_dense == d0.sw_dense && c.eng.mma_dense == d0.mma_dense);
+        CHECK(c.eng.mma_xs == d0.mma_xs && c.eng.spec_depth == d0.spec_depth && c.eng.lookup_ngram == d0.lookup_ngram);
+        CHECK(c.eng.lookup_min_ngram == d0.lookup_min_ngram && c.eng.mtp2_thresh == d0.mtp2_thresh &&
+              c.eng.mtp2_q2_thresh == d0.mtp2_q2_thresh && c.eng.stall_factor == d0.stall_factor);
+        CHECK(c.eng.kernels_dir == d0.kernels_dir && c.eng.tekken == d0.tekken && c.eng.arena_warm_file == d0.arena_warm_file);
+        CHECK(c.eng.arena_warm_interval == 60.0 && c.eng.arena_warm_interval_set);
+        // config_json writes the GUI's values back (floats in their shortest form)
+        const Value j = config_json(c);
+        const Value& a = *j.find("model")->find("advanced");
+        CHECK_STR(json::dump(*a.find("mtp2_thresh")), "0.6");
+        CHECK_STR(json::dump(*a.find("mtp2_q2_thresh")), "0.35");
+        CHECK(a.find("kernels_dir")->as_string().empty() && a.find("tekken")->as_string().empty() &&
+              a.find("arena_warm_file")->as_string().empty());
+        CHECK(j.find("model")->find("slots")->as_int() == 1 && j.find("model")->find("respect_dev_lock")->as_bool());
+        CHECK(j.find("idle")->find("minutes")->is_integral() && j.find("idle")->find("minutes")->as_int() == 15);
+        // unknown GUI keys survive (app.*, idle.on_memory_pressure, tools)
+        CHECK(j.find("app")->find("notifications") && j.find("idle")->find("on_memory_pressure") && j.find("tools"));
+    }
+    // 2. every advanced key maps onto the engine options and round-trips through config_json
+    const std::string adv = R"({"model":{"ctx":65536,"slots":2,"respect_dev_lock":false,"advanced":{
+        "io_threads":2,"prefetch":false,"prefetch_depth":2,"prefetch_width":16,"dense_skip":"none","dense_warm_threads":0,
+        "resident_at_load":false,"sw_dense":"all","mma_dense":0,"mma_xs":true,"spec_depth":5,"lookup_ngram":5,
+        "lookup_min_ngram":3,"mtp2_thresh":0.7,"mtp2_q2_thresh":0.25,"arena_warm_file":"/tmp/p4w.bin",
+        "arena_warm_interval":5,"kernels_dir":"~/p4k","tekken":"/tmp/p4t.json","stall_factor":4.5}},
+        "idle":{"minutes":0,"autoload":false,"load_on_start":"lazy"}})";
+    const char* home = std::getenv("HOME");
+    const std::string H = home ? home : "";
+    {
+        ServeConfig c = serve_defaults();
+        c.eng.weights_dir = "/w";
+        const ConfigReport r = apply_config_doc(P4J(adv), &c);
+        CHECK(r.errors.empty());
+        const app::Opts& e = c.eng;
+        CHECK(c.slots == 2 && !c.respect_dev_lock && c.eng.ctx == 65536);
+        CHECK(e.io_threads == 2 && !e.prefetch && e.prefetch_depth == 2 && e.prefetch_width == 16 && e.dense_skip == "none");
+        CHECK(e.warm_threads == 0 && !e.resident_at_load && e.sw_dense == "all" && e.mma_dense == 0 && e.mma_xs);
+        CHECK(e.spec_depth == 5 && e.lookup_ngram == 5 && e.lookup_min_ngram == 3);
+        CHECK(e.mtp2_thresh == 0.7f && e.mtp2_q2_thresh == 0.25f && e.stall_factor == 4.5);
+        CHECK(e.arena_warm_file == "/tmp/p4w.bin" && e.arena_warm_interval == 5 && e.arena_warm_interval_set);
+        CHECK_STR(e.kernels_dir, H + "/p4k");   // ~ expanded
+        CHECK(e.tekken == "/tmp/p4t.json");
+        CHECK(c.idle_min == 0 && !c.autoload && c.load_on_start == "lazy");
+        // round trip: config_json -> a fresh config -> the same options
+        const Value j = config_json(c);
+        ServeConfig c2 = serve_defaults();
+        CHECK(apply_config_doc(j, &c2).errors.empty());
+        const app::Opts& f = c2.eng;
+        CHECK(c2.slots == 2 && !c2.respect_dev_lock && f.io_threads == 2 && !f.prefetch && f.prefetch_depth == 2);
+        CHECK(f.prefetch_width == 16 && f.dense_skip == "none" && f.warm_threads == 0 && !f.resident_at_load);
+        CHECK(f.sw_dense == "all" && f.mma_dense == 0 && f.mma_xs && f.spec_depth == 5 && f.lookup_ngram == 5);
+        CHECK(f.lookup_min_ngram == 3 && f.mtp2_thresh == 0.7f && f.mtp2_q2_thresh == 0.25f && f.stall_factor == 4.5);
+        CHECK(f.arena_warm_file == e.arena_warm_file && f.kernels_dir == e.kernels_dir && f.tekken == e.tekken);
+        CHECK(c2.idle_min == 0 && !c2.autoload && c2.load_on_start == "lazy");
+        CHECK(same_json(config_json(c2), j));
+        CHECK_STR(json::dump(*j.find("model")->find("advanced")->find("mtp2_thresh")), "0.7");
+    }
+    // 3. "" path knobs = the startup value (the flag), so the GUI's "" never clobbers --kernels-dir
+    {
+        ServeConfig c = serve_defaults();
+        parse_args({"--weights-dir", "/w", "--kernels-dir", "/bundle/Resources", "--tekken", "/bundle/tekken.json"}, &c);
+        CHECK(c.start_kernels_dir == "/bundle/Resources" && c.eng.kernels_dir == "/bundle/Resources");
+        CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"kernels_dir":"","tekken":""}}})"), &c).errors.empty());
+        CHECK(c.eng.kernels_dir == "/bundle/Resources" && c.eng.tekken == "/bundle/tekken.json");
+        Value j = config_json(c);
+        CHECK(j.find("model")->find("advanced")->find("kernels_dir")->as_string().empty());
+        CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"kernels_dir":"/other/k"}}})"), &c).errors.empty());
+        CHECK(c.eng.kernels_dir == "/other/k");
+        j = config_json(c);
+        CHECK(j.find("model")->find("advanced")->find("kernels_dir")->as_string() == "/other/k");
+        CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"kernels_dir":""}}})"), &c).errors.empty());
+        CHECK(c.eng.kernels_dir == "/bundle/Resources");   // back to the startup value
+    }
+    // 4. tiers: model.advanced.* / slots / respect_dev_lock reload, tekken restart, idle.* live
+    {
+        ServeConfig cur = serve_defaults();
+        cur.eng.ctx = 65536;
+        ServeConfig next;
+        ConfigReport r = put_config(P4J(R"({"model":{"slots":2,"respect_dev_lock":false,
+            "advanced":{"io_threads":2,"mtp2_thresh":0.5,"tekken":"/tmp/x.json","stall_factor":2}},
+            "idle":{"minutes":30,"autoload":false}})"), &cur, &next);
+        CHECK(r.errors.empty());
+        CHECK(contains(r.needs_reload, "model.slots") && contains(r.needs_reload, "model.respect_dev_lock"));
+        CHECK(contains(r.needs_reload, "model.advanced.io_threads") && contains(r.needs_reload, "model.advanced.mtp2_thresh"));
+        CHECK(contains(r.needs_reload, "model.advanced.stall_factor"));
+        CHECK(contains(r.needs_restart, "model.advanced.tekken") && !contains(r.needs_reload, "model.advanced.tekken"));
+        CHECK(contains(r.applied, "idle.minutes") && contains(r.applied, "idle.autoload"));
+        // live fields land in cur at once; reload fields wait in next
+        CHECK(cur.idle_min == 30 && !cur.autoload && cur.slots == 1 && cur.respect_dev_lock && cur.eng.io_threads == 4);
+        CHECK(next.slots == 2 && !next.respect_dev_lock && next.eng.io_threads == 2 && next.eng.mtp2_thresh == 0.5f);
+        // an unchanged value is not reported
+        ServeConfig n2;
+        r = put_config(P4J(R"({"model":{"advanced":{"io_threads":4}},"idle":{"minutes":30}})"), &cur, &n2);
+        CHECK(r.errors.empty() && r.needs_reload.empty() && r.applied.empty());
+    }
+    // 5. validation, incl. the cross-key rules
+    {
+        ServeConfig c = serve_defaults();
+        ConfigReport r = apply_config_doc(P4J(R"({"model":{"slots":3,"respect_dev_lock":"yes","advanced":{
+            "io_threads":65,"prefetch":1,"prefetch_depth":3,"prefetch_width":-1,"dense_skip":7,"dense_warm_threads":65,
+            "sw_dense":"wide","mma_dense":-1,"spec_depth":99,"lookup_ngram":0,"mtp2_thresh":1.5,"mtp2_q2_thresh":"x",
+            "arena_warm_file":3,"arena_warm_interval":-1,"kernels_dir":false,"stall_factor":0.5}},
+            "idle":{"minutes":721,"autoload":"on","load_on_start":"later"}})"), &c);
+        for (const char* k : {"model.slots", "model.respect_dev_lock", "model.advanced.io_threads", "model.advanced.prefetch",
+                              "model.advanced.prefetch_depth", "model.advanced.prefetch_width", "model.advanced.dense_skip",
+                              "model.advanced.dense_warm_threads", "model.advanced.sw_dense", "model.advanced.mma_dense",
+                              "model.advanced.spec_depth", "model.advanced.lookup_ngram", "model.advanced.mtp2_thresh",
+                              "model.advanced.mtp2_q2_thresh", "model.advanced.arena_warm_file",
+                              "model.advanced.arena_warm_interval", "model.advanced.kernels_dir", "model.advanced.stall_factor",
+                              "idle.minutes", "idle.autoload", "idle.load_on_start"}) {
+            if (!has_err(r, k)) std::fprintf(stderr, "      missing error for %s\n", k);
+            CHECK(has_err(r, k));
+        }
+        c = serve_defaults();   // ctx 1048576
+        r = apply_config_doc(P4J(R"({"model":{"slots":2}})"), &c);
+        CHECK(has_err(r, "model.slots") && r.errors.size() == 1);
+        c = serve_defaults();
+        CHECK(apply_config_doc(P4J(R"({"model":{"slots":2,"ctx":262144}})"), &c).errors.empty());
+        c = serve_defaults();
+        r = apply_config_doc(P4J(R"({"model":{"advanced":{"lookup_ngram":2,"lookup_min_ngram":3}}})"), &c);
+        CHECK(has_err(r, "model.advanced.lookup_ngram"));
+        c = serve_defaults();
+        r = apply_config_doc(P4J(R"({"model":{"spec":"mtp","advanced":{"spec_depth":5}}})"), &c);
+        CHECK(has_err(r, "model.advanced.spec_depth"));
+        c = serve_defaults();
+        CHECK(apply_config_doc(P4J(R"({"model":{"spec":"lookup","advanced":{"spec_depth":5}}})"), &c).errors.empty());
+        c = serve_defaults();
+        CHECK(has_err(apply_config_doc(P4J(R"({"idle":{"minutes":1.5}})"), &c), "idle.minutes"));   // config: integer minutes
+        c = serve_defaults();
+        CHECK(apply_config_doc(P4J(R"({"idle":{"minutes":720}})"), &c).errors.empty() && c.idle_min == 720);
+        // PUT: a cross error rejects the whole document (nothing applied)
+        ServeConfig cur = serve_defaults(), next;
+        r = put_config(P4J(R"({"model":{"slots":2},"idle":{"minutes":5}})"), &cur, &next);
+        CHECK(has_err(r, "model.slots") && cur.idle_min == 15);
+    }
+    // 6. flags: --idle-min (fractions for tests), --slots, --respect-dev-lock, lock paths (flag > env > default)
+    {
+        const char* old_lock = std::getenv("NEMO_LOCK_FILE");
+        const char* old_dev = std::getenv("NEMO_DEV_LOCK_DIR");
+        const std::string save_lock = old_lock ? old_lock : "", save_dev = old_dev ? old_dev : "";
+        ::unsetenv("NEMO_LOCK_FILE");
+        ::unsetenv("NEMO_DEV_LOCK_DIR");
+        ServeConfig c = serve_defaults();
+        parse_args({"--weights-dir", "/w"}, &c);
+        CHECK_STR(c.lock_file, H + "/Library/Application Support/NemoEngine/server.lock");
+        CHECK_STR(c.dev_lock_dir, H + "/nemo-engine/.realrun.lockdir");
+        CHECK_STR(default_server_lock_path(), c.lock_file);
+        CHECK_STR(default_dev_lock_dir(), c.dev_lock_dir);
+        CHECK(c.idle_min == 15 && c.autoload && c.slots == 1 && c.respect_dev_lock);
+        ::setenv("NEMO_LOCK_FILE", "/tmp/env.lock", 1);
+        ::setenv("NEMO_DEV_LOCK_DIR", "~/env.lockdir", 1);
+        c = serve_defaults();
+        parse_args({"--weights-dir", "/w"}, &c);
+        CHECK(c.lock_file == "/tmp/env.lock");
+        CHECK_STR(c.dev_lock_dir, H + "/env.lockdir");
+        c = serve_defaults();
+        parse_args({"--weights-dir", "/w", "--lock-file", "/tmp/flag.lock", "--dev-lock-dir", "/tmp/flag.lockdir", "--idle-min", "0.02",
+                    "--autoload", "off", "--slots", "2", "--ctx", "4096", "--respect-dev-lock", "off"}, &c);
+        CHECK(c.lock_file == "/tmp/flag.lock" && c.dev_lock_dir == "/tmp/flag.lockdir");
+        CHECK(c.idle_min == 0.02 && !c.autoload && c.slots == 2 && !c.respect_dev_lock);
+        CHECK(std::fabs(Core::idle_seconds(c) - 1.2) < 1e-9);
+        const Value j = config_json(c);
+        CHECK(j.find("idle")->find("minutes")->is_number() && !j.find("idle")->find("minutes")->is_integral());
+        ::unsetenv("NEMO_LOCK_FILE");
+        ::unsetenv("NEMO_DEV_LOCK_DIR");
+        if (old_lock) ::setenv("NEMO_LOCK_FILE", save_lock.c_str(), 1);
+        if (old_dev) ::setenv("NEMO_DEV_LOCK_DIR", save_dev.c_str(), 1);
+        c = serve_defaults();
+        parse_args({"--weights-dir", "/w", "--idle-min", "0"}, &c);
+        CHECK(c.idle_min == 0 && Core::idle_seconds(c) == 0);
+        auto usage = [](std::vector<std::string> a) {
+            a.insert(a.begin(), {"--weights-dir", "/w"});
+            ServeConfig x = serve_defaults();
+            try {
+                parse_args(std::move(a), &x);
+            } catch (const app::UsageError&) {
+                return true;
+            }
+            return false;
+        };
+        CHECK(usage({"--idle-min", "0.01"}) && usage({"--idle-min", "721"}) && usage({"--idle-min", "x"}));
+        CHECK(usage({"--slots", "3"}) && usage({"--slots", "0"}));
+        CHECK(usage({"--slots", "2"}));                         // default ctx 1048576 > 262144
+        CHECK(!usage({"--slots", "2", "--ctx", "262144"}));
+        CHECK(usage({"--respect-dev-lock", "maybe"}));
+        // the config file's cross rules are checked after the flags: file slots 2 + flag --ctx works
+        const std::string cfgp = g_dir + "/p4_config.json";
+        spit(cfgp, R"({"model":{"slots":2},"idle":{"minutes":7}})");
+        CHECK(usage({"--config", cfgp}));
+        c = serve_defaults();
+        parse_args({"--weights-dir", "/w", "--config", cfgp, "--ctx", "8192"}, &c);
+        CHECK(c.slots == 2 && c.eng.ctx == 8192 && c.idle_min == 7);
+        c = serve_defaults();
+        parse_args({"--weights-dir", "/w", "--config", cfgp, "--ctx", "8192", "--slots", "1", "--idle-min", "3"}, &c);   // flags > file
+        CHECK(c.slots == 1 && c.idle_min == 3);
+    }
+    // 7. arena auto plans one context window per slot
+    CHECK(auto_arena_mb("/nonexistent", 262144, 2) <= auto_arena_mb("/nonexistent", 262144, 1));
+}
+
+static void test_locks() {
+    const std::string base = g_dir + "/locks";
+    const std::string p = base + "/sub/server.lock";
+    ::unlink(p.c_str());
+    std::string err;
+    {
+        ServerLock a;
+        Value h;
+        CHECK(a.acquire(p, &h, &err) == ServerLock::kOk && a.held());
+        struct stat st;
+        CHECK(::stat(p.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+        CHECK(::stat((base + "/sub").c_str(), &st) == 0 && (st.st_mode & 0777) == 0700);
+        const std::string txt = server_lock_json(int(getpid()), "127.0.0.1", 6366, 1700000000, "0.1.0", "tok-1", "abc123");
+        CHECK(a.write(txt, &err));
+        Value j;
+        CHECK(json::parse(slurp(p), &j));
+        std::vector<std::string> keys;
+        for (const auto& m : j.members()) keys.push_back(m.first);
+        const std::vector<std::string> want = {"pid", "host", "port", "started_at", "version", "admin_token", "build"};
+        CHECK(keys == want);
+        CHECK(j.find("pid")->as_int() == getpid() && j.find("host")->as_string() == "127.0.0.1" && j.find("port")->as_int() == 6366);
+        CHECK(j.find("started_at")->as_int() == 1700000000 && j.find("version")->as_string() == "0.1.0");
+        CHECK(j.find("admin_token")->as_string() == "tok-1");
+        // contention: flock belongs to the open file description, so a second open in this process conflicts
+        ServerLock b;
+        Value h2;
+        CHECK(b.acquire(p, &h2, &err) == ServerLock::kHeld && !b.held());
+        CHECK(h2.is_object() && h2.find("pid") && h2.find("pid")->as_int() == getpid() && h2.find("port")->as_int() == 6366);
+        // a shorter rewrite leaves no tail of the old text; the lock moved to the new inode with it
+        struct stat s0;
+        CHECK(::stat(p.c_str(), &s0) == 0);
+        CHECK(a.write(server_lock_json(int(getpid()), "127.0.0.1", 1, 1, "0", "", "b"), &err));
+        CHECK(json::parse(slurp(p), &j) && j.find("port")->as_int() == 1 && j.find("admin_token")->as_string().empty());
+        CHECK(::stat(p.c_str(), &st) == 0 && st.st_ino != s0.st_ino && (st.st_mode & 0777) == 0600);   // renamed over
+        CHECK(b.acquire(p, &h2, &err) == ServerLock::kHeld && h2.find("port")->as_int() == 1);
+        CHECK(!exists(p + ".tmp." + std::to_string(getpid())));
+        a.release();
+        CHECK(!exists(p) && !a.held());
+        // released -> the second one gets it
+        CHECK(b.acquire(p, &h2, &err) == ServerLock::kOk);
+        b.release();
+    }
+    {
+        // stale: a file left behind by a dead holder (no flock on it) is taken over, mode reset to 0600
+        spit(p, R"({"pid":999999,"host":"127.0.0.1","port":1})");
+        ::chmod(p.c_str(), 0644);
+        ServerLock c;
+        Value h;
+        CHECK(c.acquire(p, &h, &err) == ServerLock::kOk);
+        struct stat st;
+        CHECK(::stat(p.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+        CHECK(c.write(server_lock_json(int(getpid()), "127.0.0.1", 7, 1, "0", "", "b"), &err));
+        Value j;
+        CHECK(json::parse(slurp(p), &j) && j.find("pid")->as_int() == getpid());
+        // release removes the path only while it is still our inode
+        spit(p + ".new", "{\"pid\":1}");
+        CHECK(::rename((p + ".new").c_str(), p.c_str()) == 0);
+        c.release();
+        CHECK(exists(p) && slurp(p) == "{\"pid\":1}");
+        ::unlink(p.c_str());
+    }
+    {
+        // a lock path under a regular file cannot be created
+        spit(base + "/plain", "x");
+        ServerLock d;
+        Value h;
+        CHECK(d.acquire(base + "/plain/server.lock", &h, &err) == ServerLock::kError && !err.empty());
+    }
+    // ---- dev lock (tools/realrun_lock.sh protocol) ----
+    const std::string dd = base + "/dev/.realrun.lockdir";
+    rm_lockdir(dd);
+    const std::string line = dev_lock_owner_line("nemo serve (port 6366)");
+    CHECK(line.size() > 9 && line[2] == ':' && line[5] == ':' && line[8] == ' ');
+    CHECK(line.find(" pid=" + std::to_string(getpid()) + " nemo serve (port 6366)") == 8);
+    CHECK(owner_pid(line) == getpid() && owner_pid("12:00:00 pid=42 x") == 42 && owner_pid("no pid") == 0);
+    std::string owner;
+    {
+        DevLock x;
+        CHECK(x.acquire(dd, line, &owner, &err) == DevLock::kOk && x.held());
+        CHECK(slurp(dd + "/owner") == line + "\n");
+        DevLock y;
+        CHECK(y.acquire(dd, dev_lock_owner_line("other"), &owner, &err) == DevLock::kHeld && !y.held());
+        CHECK(owner == line);
+        x.release();
+        CHECK(!exists(dd));
+    }
+    {
+        // a held lock owned by a live process (pid 1 = launchd) is respected
+        ::mkdir((base + "/dev").c_str(), 0755);
+        ::mkdir(dd.c_str(), 0755);
+        spit(dd + "/owner", "10:00:00 pid=1 bench_real.sh\n");
+        DevLock y;
+        CHECK(y.acquire(dd, line, &owner, &err) == DevLock::kHeld && owner == "10:00:00 pid=1 bench_real.sh");
+        CHECK(slurp(dd + "/owner") == "10:00:00 pid=1 bench_real.sh\n");
+        rm_lockdir(dd);
+    }
+    {
+        // stale: the owner's pid is gone (SIGKILL / crash) -> taken over
+        const pid_t k = ::fork();
+        if (k == 0) ::_exit(0);
+        int wst = 0;
+        ::waitpid(k, &wst, 0);
+        ::mkdir(dd.c_str(), 0755);
+        spit(dd + "/owner", "10:00:00 pid=" + std::to_string(k) + " bench_real.sh\n");
+        DevLock y;
+        CHECK(y.acquire(dd, line, &owner, &err) == DevLock::kOk && y.held());
+        CHECK(slurp(dd + "/owner") == line + "\n");
+        // release only while it is ours: someone replaced the owner -> left alone
+        spit(dd + "/owner", "10:00:01 pid=1 someone else\n");
+        y.release();
+        CHECK(exists(dd) && !y.held());
+        rm_lockdir(dd);
+    }
+    {
+        // the async-signal-safe cleanup (second signal / crash path) removes a held lockdir
+        DevLock z;
+        CHECK(z.acquire(dd, line, &owner, &err) == DevLock::kOk);
+        DevLock::signal_cleanup();
+        CHECK(!exists(dd));
+        DevLock::signal_cleanup();   // idempotent
+        z.release();                 // harmless after the cleanup
+        CHECK(!exists(dd));
+    }
+    {
+        // an empty owner file (the holder between its mkdir and its write) counts as held
+        ::mkdir(dd.c_str(), 0755);
+        DevLock y;
+        CHECK(y.acquire(dd, line, &owner, &err) == DevLock::kHeld && owner.empty());
+        rm_lockdir(dd);
+    }
+}
+
+namespace {
+struct Captured {
+    std::mutex mu;
+    std::vector<std::string> lines;   // "<ev> <json line>"
+    void add(const char* ev, const std::string& l) {
+        std::lock_guard<std::mutex> g(mu);
+        lines.push_back(std::string(ev) + " " + l);
+    }
+    // the first line of event ev containing all of `needles`
+    std::string find(const char* ev, std::initializer_list<const char*> needles = {}) {
+        std::lock_guard<std::mutex> g(mu);
+        for (const std::string& l : lines) {
+            if (l.compare(0, std::strlen(ev) + 1, std::string(ev) + " ") != 0) continue;
+            bool all = true;
+            for (const char* n : needles) all = all && l.find(n) != std::string::npos;
+            if (all) return l;
+        }
+        return "";
+    }
+    int count(const char* ev) {
+        std::lock_guard<std::mutex> g(mu);
+        int n = 0;
+        for (const std::string& l : lines) n += l.compare(0, std::strlen(ev) + 1, std::string(ev) + " ") == 0;
+        return n;
+    }
+};
+
+template <class F>
+bool wait_for(F f, double secs) {
+    const auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < secs) {
+        if (f()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return f();
+}
+
+double since(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+}
+
+// A Core over the synthetic model, set up the way serve_main does (tokenizer + template first,
+// the diag sink captured).
+struct CoreRig {
+    app::Engine E;
+    Captured cap;
+    std::unique_ptr<Core> core;
+    CoreRig(double idle_min, bool autoload, const std::string& devdir, bool respect = true, int slots = 1) {
+        E.log.set_stderr_mirror(false);
+        E.tok = std::make_shared<NemoTokenizer>(model_dir() + "/tekken.json");
+        chat::TemplateConfig tc;
+        E.tmpl = std::make_shared<chat::ChatTemplate>(*E.tok, tc);
+        ServeConfig c = serve_defaults();
+        c.eng.cmd = "serve";
+        c.eng.weights_dir = model_dir();
+        c.eng.backend = "cpu";
+        c.eng.ctx = 256;
+        c.eng.arena_mb = 1;
+        c.eng.chunk = 16;
+        c.eng.arena_warm = false;
+        c.eng.warm_threads = 0;
+        c.arena_auto = false;
+        c.idle_min = idle_min;
+        c.autoload = autoload;
+        c.respect_dev_lock = respect;
+        c.dev_lock_dir = devdir;
+        c.slots = slots;
+        E.o = c.eng;
+        core.reset(new Core(c, E));
+        core->tok = E.tok;
+        core->tmpl = E.tmpl;
+        E.log.set_sink([this](diag::Level, const char* ev, const std::string& l) { cap.add(ev, l); }, diag::Level::Info);
+    }
+    ~CoreRig() {
+        core.reset();
+        E.log.set_sink(nullptr, diag::Level::Info);
+    }
+    bool wait_state(State s, double secs = 30) {
+        return wait_for([&] { return core->state() == s; }, secs);
+    }
+    std::shared_ptr<Job> run(uint64_t seed, int max_tokens = 4) {
+        auto j = mkjob(cat({1}, ids_range(seed, 12)), max_tokens);
+        int ahead = 0;
+        bool autoload = false;
+        if (core->submit(j, &ahead, &autoload) != Core::kAdmitted) return nullptr;
+        if (!wait_for([&] { return j->done(); }, 60)) return nullptr;
+        return j;
+    }
+};
+}  // namespace
+
+static void test_core_idle() {
+    const std::string dl = g_dir + "/core_dev/.realrun.lockdir";
+    rm_lockdir(dl);
+    const std::string me = "pid=" + std::to_string(getpid()) + " ";
+    // ---- idle unload -> autoload -> the timer restarts at the end of each request ----
+    {
+        CoreRig R(0.005, true, dl);   // 0.3 s
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        Value st = R.core->status_json();
+        const Value* id = st.find("idle");
+        CHECK(id && id->find("timer")->as_string() == "active" && id->find("autoload")->as_bool());
+        CHECK(id->find("unload_at")->is_integral() && id->find("unload_at")->as_int() >= int64_t(std::time(nullptr)));
+        CHECK(std::fabs(id->find("seconds")->as_number() - 0.3) < 1e-9 && id->find("minutes")->as_int() == 1);
+        const Value* dv = st.find("dev_lock");
+        CHECK(dv && dv->find("held")->as_bool() && dv->find("respect")->as_bool() && dv->find("path")->as_string() == dl);
+        CHECK(dv->find("owner")->is_string() && dv->find("owner")->as_string().find(me + "nemo serve") != std::string::npos);
+        CHECK(slurp(dl + "/owner").find(me + "nemo serve") != std::string::npos);
+        // status reads do not move the deadline
+        const int64_t u1 = id->find("unload_at")->as_int();
+        for (int i = 0; i < 5; ++i) R.core->status_json();
+        const int64_t u2 = R.core->status_json().find("idle")->find("unload_at")->as_int();
+        CHECK(u2 - u1 <= 1 && u2 >= u1);
+        // expiry: unloaded (reason idle), dev lock released, tokenizer kept
+        CHECK(R.wait_state(State::Unloaded, 10));
+        st = R.core->status_json();
+        CHECK(st.find("reason")->as_string() == "idle" && !st.find("model")->find("loaded")->as_bool());
+        CHECK(st.find("idle")->find("unload_at")->is_null() && st.find("idle")->find("timer")->as_string() == "active");
+        CHECK(!st.find("dev_lock")->find("held")->as_bool() && !exists(dl));
+        CHECK(!R.E.m && R.E.tok && R.E.tmpl);
+        const std::string iu = R.cap.find("idle_unload", {"\"snapshot\":\"off\"", "\"minutes\":0.005"});
+        CHECK(!iu.empty());
+        CHECK(!R.cap.find("dev_lock", {"\"action\":\"released\""}).empty());
+        // autoload: the request starts the load and waits for it
+        auto j = mkjob(cat({1}, ids_range(31, 12)), 4);
+        int ahead = -1;
+        bool autoload = false;
+        ApiError e;
+        CHECK(R.core->admissible(&e));
+        CHECK(R.core->submit(j, &ahead, &autoload) == Core::kAdmitted && autoload && ahead == 0);
+        CHECK(wait_for([&] { return j->done(); }, 60));
+        CHECK(j->result().ok && j->result().usage.completion == 4);
+        CHECK(!R.cap.find("model_load", {"\"trigger\":\"request\"", "\"waiting\":1"}).empty());
+        CHECK(R.core->status_json().find("dev_lock")->find("held")->as_bool());
+        // a request in the middle of the idle period postpones the unload to a full period after it
+        CHECK(R.wait_state(State::Ready, 10));
+        std::this_thread::sleep_for(std::chrono::milliseconds(180));
+        CHECK(R.core->state() == State::Ready);
+        auto t_mid = std::chrono::steady_clock::now();
+        auto k = R.run(32);
+        CHECK(k && k->result().ok);
+        const auto t_end = std::chrono::steady_clock::now();
+        // (the synthetic unload takes well under a millisecond: watch for leaving ready)
+        CHECK(wait_for([&] { const State x = R.core->state(); return x == State::Unloading || x == State::Unloaded; }, 10));
+        const double after_end = since(t_end), after_mid = since(t_mid);
+        CHECK(after_end >= 0.27);
+        CHECK(after_mid >= 0.27);
+        if (after_end < 0.27) std::fprintf(stderr, "      unload %.3f s after the request end\n", after_end);
+        CHECK(R.wait_state(State::Unloaded, 10));
+        CHECK(R.cap.count("idle_unload") == 2);
+        R.core->stop();
+    }
+    CHECK(!exists(dl));
+    // ---- autoload off: 503 model_not_loaded; an admin load still works ----
+    {
+        CoreRig R(0.005, false, dl);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        CHECK(R.wait_state(State::Unloaded, 10));
+        auto j = mkjob(cat({1}, ids_range(33, 12)), 2);
+        int ahead = 0;
+        bool autoload = true;
+        CHECK(R.core->submit(j, &ahead, &autoload) == Core::kNotLoaded && !autoload);
+        ApiError e;
+        CHECK(!R.core->admissible(&e) && e.status == 503 && e.code == "model_not_loaded");
+        CHECK(e.message.find("autoload is off") != std::string::npos);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(R.core->state() == State::Unloaded);   // no load was started
+        std::string msg;
+        CHECK(R.core->request_load(&msg) == 202);
+        CHECK(R.wait_state(State::Ready));
+        R.core->stop();
+    }
+    // ---- idle.minutes 0: timer off ----
+    {
+        CoreRig R(0, true, dl);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        const Value st = R.core->status_json();
+        CHECK(st.find("idle")->find("timer")->as_string() == "off" && st.find("idle")->find("unload_at")->is_null());
+        CHECK(st.find("idle")->find("minutes")->as_int() == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        CHECK(R.core->state() == State::Ready);
+        // a live PUT turns it on: the engine thread picks up the new deadline
+        CHECK(R.core->put_config(P4J(R"({"idle":{"minutes":1}})")).errors.empty());
+        const Value s2 = R.core->status_json();
+        CHECK(s2.find("idle")->find("timer")->as_string() == "active" && s2.find("idle")->find("unload_at")->is_integral());
+        R.core->stop();
+    }
+    // ---- lazy start: unloaded (startup); the first request loads ----
+    {
+        CoreRig R(0, true, dl);
+        R.core->start(false);
+        CHECK(R.wait_state(State::Unloaded, 5));
+        CHECK(R.core->status_json().find("reason")->as_string() == "startup" && !exists(dl));
+        auto j = R.run(34);
+        CHECK(j && j->result().ok);
+        CHECK(R.core->loaded() && exists(dl));
+        R.core->stop();
+    }
+    CHECK(!exists(dl));
+    // ---- dev lock held by another run: the load fails fast with the owner; autoload backs off ----
+    {
+        ::mkdir((g_dir + "/core_dev").c_str(), 0755);
+        ::mkdir(dl.c_str(), 0755);
+        const std::string foreign = "09:30:00 " + me + "bench_real.sh --long";
+        spit(dl + "/owner", foreign + "\n");
+        CoreRig R(0.005, true, dl);
+        const auto t0 = std::chrono::steady_clock::now();
+        R.core->start(true);
+        CHECK(R.wait_state(State::Error, 10));
+        CHECK(since(t0) < 2.0);
+        Value st = R.core->status_json();
+        CHECK(st.find("reason")->as_string() == "dev_lock");
+        const std::string merr = st.find("model")->find("error")->as_string();
+        CHECK(merr.find("dev lock held by '" + foreign + "'") == 0 && merr.find("respect_dev_lock") != std::string::npos);
+        CHECK(!st.find("dev_lock")->find("held")->as_bool() && st.find("dev_lock")->find("owner")->as_string() == foreign);
+        CHECK(!R.cap.find("dev_lock", {"\"action\":\"refused\""}).empty());
+        CHECK(slurp(dl + "/owner") == foreign + "\n");   // not touched
+        // autoload within the 5 s backoff -> 503 with the load error (no load storm)
+        auto j = mkjob(cat({1}, ids_range(35, 12)), 2);
+        int ahead = 0;
+        CHECK(R.core->submit(j, &ahead) == Core::kNotLoaded);
+        ApiError e = R.core->not_loaded_error();
+        CHECK(e.status == 503 && e.message.find("dev lock held") != std::string::npos);
+        // the dev run ends -> an admin load succeeds and takes the lock
+        rm_lockdir(dl);
+        std::string msg;
+        CHECK(R.core->request_load(&msg) == 202);
+        CHECK(R.wait_state(State::Ready));
+        st = R.core->status_json();
+        CHECK(st.find("dev_lock")->find("held")->as_bool() && st.find("model")->find("error")->is_null());
+        CHECK(slurp(dl + "/owner").find(me + "nemo serve") != std::string::npos);
+        // admin unload releases it
+        CHECK(R.core->request_unload(false, &msg) == 202);
+        CHECK(R.wait_state(State::Unloaded));
+        CHECK(!exists(dl) && R.core->status_json().find("reason")->as_string() == "manual");
+        R.core->stop();
+    }
+    // ---- respect_dev_lock off: a held lockdir does not block the load ----
+    {
+        ::mkdir(dl.c_str(), 0755);
+        spit(dl + "/owner", "09:30:00 " + me + "bench_real.sh\n");
+        CoreRig R(0, true, dl, false);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        CHECK(!R.core->status_json().find("dev_lock")->find("held")->as_bool());
+        R.core->stop();
+        CHECK(exists(dl));   // someone else's: left alone
+        rm_lockdir(dl);
+    }
+    // ---- the lock is held until the Core goes away (shutdown releases it) ----
+    {
+        {
+            CoreRig R(0, true, dl);
+            R.core->start(true);
+            CHECK(R.wait_state(State::Ready));
+            CHECK(exists(dl));
+            R.core->stop();
+            app::unload(R.E, false);
+        }
+        CHECK(!exists(dl));
+    }
+}
+
+static void test_slots() {
+    const std::vector<int32_t> A1 = cat({1}, ids_range(41, 24));
+    const std::vector<int32_t> B1 = cat({1}, ids_range(42, 20));
+    app::Engine E;
+    E.n_slots = 2;
+    init_engine(E);
+    CHECK(E.m && E.m->config().n_slots == 2);
+    Session S(E);
+    S.reset_slots(2);
+    CHECK(S.slots() == 2 && E.slot == 0);
+    // A1 cold in slot 0 (both empty: LRU picks 0)
+    CHECK(S.route(A1) == 0);
+    auto a1 = mkjob(A1, 5);
+    S.run(*a1);
+    CHECK(a1->result().ok && a1->result().slot == 0 && a1->result().path == 'c');
+    // a side request (unrelated) goes to the empty slot and leaves slot 0 alone
+    CHECK(S.route(B1) == 1);
+    auto b1 = mkjob(B1, 5);
+    S.run(*b1);
+    CHECK(b1->result().ok && b1->result().slot == 1 && b1->result().path == 'c' && E.slot == 1);
+    // the main conversation continues on path a in slot 0
+    const std::vector<int32_t> A2 = cat(cat(A1, a1->result().gen), ids_range(43, 6));
+    CHECK(S.route(A2) == 0);
+    auto a2 = mkjob(A2, 5);
+    S.run(*a2);
+    CHECK(a2->result().ok && a2->result().slot == 0 && a2->result().path == 'a' &&
+          a2->result().usage.cached == int64_t(A1.size() + 4));
+    const std::vector<int32_t> B2 = cat(cat(B1, b1->result().gen), ids_range(44, 6));
+    CHECK(S.route(B2) == 1);
+    auto b2 = mkjob(B2, 5);
+    S.run(*b2);
+    CHECK(b2->result().ok && b2->result().slot == 1 && b2->result().path == 'a');
+    // path b (rollback to the slot's last prompt) in the slot that is not active
+    const std::vector<int32_t> A3 = cat(A2, ids_range(45, 3));
+    CHECK(S.route(A3) == 0);
+    auto a3 = mkjob(A3, 5);
+    S.run(*a3);
+    CHECK(a3->result().ok && a3->result().slot == 0 && a3->result().path == 'b' && a3->result().usage.cached == int64_t(A2.size()));
+    const std::vector<int32_t> B3 = cat(B2, ids_range(46, 3));
+    auto b3 = mkjob(B3, 5);
+    S.run(*b3);
+    CHECK(b3->result().ok && b3->result().slot == 1 && b3->result().path == 'b');
+    // independent state: each slot's greedy output equals a one-slot engine running only that conversation
+    {
+        app::Engine Ea;
+        init_engine(Ea);
+        Session Sa(Ea);
+        auto x1 = mkjob(A1, 5), x2 = mkjob(A2, 5), x3 = mkjob(A3, 5);
+        Sa.run(*x1);
+        Sa.run(*x2);
+        Sa.run(*x3);
+        CHECK(x1->result().gen == a1->result().gen && x2->result().gen == a2->result().gen && x3->result().gen == a3->result().gen);
+        CHECK(x2->result().path == 'a' && x3->result().path == 'b');
+        // ... while one slot loses the main conversation to the side request (path c)
+        auto y1 = mkjob(B1, 5), y2 = mkjob(A3, 5);
+        Sa.run(*y1);
+        Sa.run(*y2);
+        CHECK(y2->result().path == 'c' && y2->result().gen == a3->result().gen);
+    }
+    {
+        app::Engine Eb;
+        init_engine(Eb);
+        Session Sb(Eb);
+        auto x1 = mkjob(B1, 5), x2 = mkjob(B2, 5), x3 = mkjob(B3, 5);
+        Sb.run(*x1);
+        Sb.run(*x2);
+        Sb.run(*x3);
+        CHECK(x1->result().gen == b1->result().gen && x2->result().gen == b2->result().gen && x3->result().gen == b3->result().gen);
+    }
+    // slot info: requests per slot, cached tokens, last use
+    std::vector<SlotInfo> si = S.slot_info();
+    CHECK(si.size() == 2 && si[0].requests == 3 && si[1].requests == 3);
+    CHECK(si[0].tokens == int64_t(A3.size() + 4) && si[1].tokens == int64_t(B3.size() + 4));
+    CHECK(si[0].last_used_unix > 0 && si[1].last_used_unix > 0);
+    CHECK(E.kv_bytes() > 0);
+    // nothing reusable: the least recently used slot (0: last used before B3)
+    const std::vector<int32_t> C = cat({1}, ids_range(47, 10));
+    CHECK(S.route(C) == 0);
+    auto c = mkjob(C, 3);
+    S.run(*c);
+    CHECK(c->result().slot == 0 && c->result().path == 'c');
+    CHECK(S.route(cat(B3, ids_range(48, 2))) == 1);   // B is still there
+    // reset_all drops every slot
+    S.reset_all();
+    si = S.slot_info();
+    CHECK(si[0].tokens == 0 && si[1].tokens == 0);
+    auto b4 = mkjob(cat(B3, ids_range(48, 2)), 3);
+    S.run(*b4);
+    CHECK(b4->result().ok && b4->result().path == 'c');
+    // splice records are per slot, most recently used first
+    CHECK(S.records().empty());
+    // reset_slots(1) (unload) -> one slot, slot 0 active
+    S.reset_slots(1);
+    CHECK(S.slots() == 1 && E.slot == 0 && E.cached.empty());
+}
+
+// Deterministic fuzz of the request parser + JSON / pyjson parsers + the API request mappers:
+// random bytes and mutations of valid inputs; nothing may crash (ASan/UBSan in the san build),
+// hang, or accept a request beyond the limits.
+static void test_fuzz() {
+    uint64_t s = 0x5EEDF00Dull;
+    auto rnd = [&s]() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return s;
+    };
+    const char* const seeds[] = {
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 17\r\n\r\n{\"messages\":[]}\r\n",
+        "POST /v1/messages HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n3\r\n1}\n\r\n0\r\nX-T: 1\r\n\r\n",
+        "POST /x HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}",
+        "GET /admin/logs?tail=5&x=%41%zz+ HTTP/1.0\r\n\r\n",
+    };
+    const char* const json_seeds[] = {
+        R"({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"stream":true,"temperature":0.5})",
+        R"({"model":"m","max_tokens":8,"messages":[{"role":"user","content":[{"type":"text","text":"x"}]}],
+            "tools":[{"name":"f","input_schema":{"type":"object"}}],"thinking":{"type":"enabled","budget_tokens":1024}})",
+        R"({"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function",
+            "function":{"name":"f","arguments":"{\"x\":1}"}}]},{"role":"tool","tool_call_id":"a","content":"ok"}]})",
+        R"([1,2.5e3,-0,"\ud83d\ude00\u0000",true,false,null,{"a":{"b":[[]]}}])",
+        R"({'a': True, "b": None, "c": [1, 2,], "d": 1e400})",
+    };
+    http::Limits lim;
+    lim.max_header = 2048;
+    lim.max_body = 4096;
+    const std::string alphabet = "\r\n :/{}[]\",0123456789aZ%+-\\\x00\xff\xc3\xa9";
+    int parsed = 0, errors = 0, json_ok = 0, bad = 0;
+    // per-case invariants are counted here (one CHECK at the end, not 100k)
+#define FZ(c)                                                                                       \
+    do {                                                                                            \
+        if (!(c) && ++bad <= 5) std::fprintf(stderr, "    FUZZ CHECK FAILED line %d: %s\n", __LINE__, #c); \
+    } while (0)
+    for (int it = 0; it < 6000; ++it) {
+        std::string in;
+        const int kind = int(rnd() % 3);
+        if (kind == 0) {   // random bytes
+            const size_t n = rnd() % 300;
+            for (size_t i = 0; i < n; ++i) in.push_back(char(rnd() & 0xff));
+        } else {           // mutated seed
+            in = seeds[rnd() % (sizeof seeds / sizeof *seeds)];
+            const int muts = 1 + int(rnd() % 8);
+            for (int m = 0; m < muts && !in.empty(); ++m) {
+                const size_t at = rnd() % in.size();
+                switch (rnd() % 5) {
+                    case 0: in[at] = alphabet[rnd() % alphabet.size()]; break;
+                    case 1: in.insert(at, 1, alphabet[rnd() % alphabet.size()]); break;
+                    case 2: in.erase(at, 1 + rnd() % 4); break;
+                    case 3: in.insert(at, std::string(rnd() % 3000, char('0' + rnd() % 10))); break;
+                    default: in.insert(at, in.substr(0, std::min<size_t>(in.size(), 64))); break;
+                }
+            }
+        }
+        // feed in random slices; a done request may be followed by more (pipelining -> reset)
+        http::RequestParser rp(lim);
+        size_t off = 0;
+        int guard = 0;
+        while (off < in.size() && ++guard < 100000) {
+            const size_t n = std::min(in.size() - off, size_t(1 + rnd() % 64));
+            const size_t used = rp.feed(in.data() + off, n);
+            FZ(used <= n);
+            off += used;
+            if (rp.error()) {
+                ++errors;
+                FZ(rp.error_status() >= 400 && rp.error_status() < 600);
+                break;
+            }
+            if (rp.done()) {
+                ++parsed;
+                FZ(rp.request().body.size() <= lim.max_body);
+                rp.reset();
+            } else if (used == 0) {
+                break;
+            }
+        }
+        FZ(guard < 100000);
+        // the JSON parsers on mutated documents
+        std::string js = json_seeds[rnd() % (sizeof json_seeds / sizeof *json_seeds)];
+        const int jm = int(rnd() % 6);
+        for (int m = 0; m < jm && !js.empty(); ++m) {
+            const size_t at = rnd() % js.size();
+            switch (rnd() % 4) {
+                case 0: js[at] = alphabet[rnd() % alphabet.size()]; break;
+                case 1: js.insert(at, std::string(1 + rnd() % 80, "[{\"\\"[rnd() % 4])); break;
+                case 2: js.erase(at, 1 + rnd() % 8); break;
+                default: js.insert(at, "\\u" + std::to_string(rnd() % 10000)); break;
+            }
+        }
+        Value v;
+        std::string err;
+        if (json::parse(js, &v, &err)) {
+            ++json_ok;
+            Value back;
+            FZ(json::parse(json::dump(v), &back));   // dump output always parses
+            FZ(json::dump(back) == json::dump(v));
+            GenDefaults d;
+            ChatPlan cp;
+            ApiError ae;
+            (void)parse_chat_request(v, d, &cp, &ae);
+            MessagesPlan mp;
+            (void)parse_messages_request(v, d, false, &mp, &ae);
+            (void)parse_messages_request(v, d, true, &mp, &ae);
+        } else {
+            FZ(!err.empty());
+        }
+        Value pv;
+        (void)json::parse_python(js, &pv);
+        const std::string clean = json::sanitize_utf8(in);
+        FZ(json::valid_utf8(clean));
+        (void)py_arguments(std::string_view(js));
+    }
+    // depth bombs are rejected, not recursed into
+    Value v;
+    CHECK(!json::parse(std::string(100000, '['), &v));
+    CHECK(!json::parse_python(std::string(100000, '{'), &v));
+    std::printf("    fuzz: 6000 cases, %d requests parsed, %d rejected, %d JSON docs valid\n", parsed, errors, json_ok);
+    CHECK(bad == 0);
+    CHECK(parsed > 0 && errors > 0 && json_ok > 0);
+#undef FZ
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: test_serve <scratch dir> [test name ...]\n");
@@ -2548,6 +3466,9 @@ int main(int argc, char** argv) {
         {"anthropic_response", test_anthropic_response}, {"tool_stream", test_tool_stream},
         {"messages_sse", test_messages_sse}, {"openai_tools", test_openai_tools}, {"splice_tools", test_splice_tools},
         {"session_tools", test_session_tools},
+        // P4: auto-idle, locks, config advanced, slots, fuzz
+        {"config_p4", test_config_p4}, {"locks", test_locks}, {"core_idle", test_core_idle},
+        {"slots", test_slots},     {"fuzz", test_fuzz},
     };
     int failed_tests = 0;
     int ran = 0;

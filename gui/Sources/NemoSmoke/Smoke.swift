@@ -167,7 +167,9 @@ struct Smoke {
         CHECK(s.model?.ctx == 2048, "status ctx from config.json (\(String(describing: s.model?.ctx)))")
         CHECK(s.model?.backend == "cpu", "status backend cpu")
         CHECK(s.listen?.port == port, "status listen.port")
-        CHECK(s.idle?.minutes == 15 && s.idle?.unloadAt == nil, "status idle block (timer \(s.idle?.timer ?? "nil"))")
+        // P4: loaded + idle → the 15-min auto-idle timer runs (unload_at in the future, timer "active")
+        CHECK(s.idle?.minutes == 15 && s.idle?.timer == "active" && (s.idle?.unloadAt.map { $0 > Date() } ?? false),
+              "status idle block (timer \(s.idle?.timer ?? "nil"), unload_at \(String(describing: s.idle?.unloadAt)))")
         CHECK(s.memory?.hwMemsize ?? 0 > 0, "status memory.hw_memsize")
         CHECK(s.build?.isEmpty == false, "status build id")
         w.follow(client)
@@ -183,7 +185,7 @@ struct Smoke {
         let models = await client.testModels()
         CHECK(models.ok && models.message.contains("nemochonk-nano"), "/v1/models (\(models.message))")
         let msgs = await client.testMessages()
-        CHECK(!msgs.ok && msgs.httpStatus == 404, "/v1/messages is P2: 404 handled (\(msgs.httpStatus))")
+        CHECK(msgs.ok && msgs.httpStatus == 200, "/v1/messages (P2) answers (\(msgs.httpStatus) \(msgs.message))")
         let s2 = try await client.status()
         CHECK(s2.totals?.requests ?? 0 >= 1, "totals.requests counts the chat")
 
@@ -218,14 +220,14 @@ struct Smoke {
         CHECK(r.needsReload.contains("model.ctx"), "PUT full doc: model.ctx needs reload (\(r.needsReload))")
         CHECK(!r.needsRestart.contains("gen.temperature"), "live keys are not restart keys")
         var knob = reload
-        knob.model.advanced.stallFactor += 1   // an argv-flag knob the server does not read
-        knob.model.respectDevLock.toggle()     // stored only
+        knob.model.advanced.stallFactor += 1   // P4: the server reads every Advanced knob (reload tier)
+        knob.model.respectDevLock.toggle()     // P4: read too (reload tier)
         r = try await client.putConfig(ConfigDocument(config: knob).json)
-        CHECK(r.needsReload.contains("model.advanced.stall_factor") && r.engineRestartKeys.contains("model.advanced.stall_factor")
-              && !r.engineReloadKeys.contains("model.advanced.stall_factor"),
-              "flag-only knob: server says reload, GUI shows restart (\(r.needsReload) → \(r.engineRestartKeys))")
-        CHECK(!r.engineReloadKeys.contains("model.respect_dev_lock") && !r.engineRestartKeys.contains("model.respect_dev_lock"),
-              "stored-only key: no pending tier (\(r.engineReloadKeys))")
+        CHECK(r.needsReload.contains("model.advanced.stall_factor") && r.engineReloadKeys.contains("model.advanced.stall_factor")
+              && !r.engineRestartKeys.contains("model.advanced.stall_factor"),
+              "Advanced knob: reload tier (\(r.needsReload) → \(r.engineReloadKeys))")
+        CHECK(r.engineReloadKeys.contains("model.respect_dev_lock") && !r.engineRestartKeys.contains("model.respect_dev_lock"),
+              "model.respect_dev_lock: reload tier (\(r.engineReloadKeys))")
         var bad = knob
         bad.gen.topP = 0
         r = try await client.putConfig(ConfigDocument(config: bad).json)
@@ -253,7 +255,8 @@ struct Smoke {
 
     // ---- 2. lazy start: unloaded(startup) → POST /admin/load → ready → POST /admin/shutdown → exit 0
     func lazyAndAdminShutdown() async throws {
-        let (p, w, _) = try spawn("lazy", config(weights: a.model), extra: ["--port", "0", "--arena-mb", "1", "--load-on-start", "lazy"])
+        let (p, w, _) = try spawn("lazy", config(weights: a.model), extra: ["--port", "0", "--arena-mb", "1", "--load-on-start", "lazy",
+                                                                       "--autoload", "off"])   // P4: else a request autoloads
         defer { _ = p.signal(SIGKILL) }
         CHECK(await w.wait("unloaded", { $0.phase == .unloaded(reason: "startup") }), "lazy start → unloaded(startup)")
         guard let port = w.listen?.port else { return }

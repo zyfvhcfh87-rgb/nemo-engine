@@ -51,6 +51,11 @@ std::string canon_ids(const NemoTokenizer& tok, const std::vector<int32_t>& ids)
 PromptBuild build_chat_prompt(const chat::ChatTemplate& tmpl, const NemoTokenizer& tok, const std::vector<chat::Message>& msgs,
                               const std::string& effort, const std::string& json_schema, bool splice, const TurnRecord& rec,
                               const std::string& tools_json = "");
+// The same against several turn records (one per KV slot, most recently used first): the first
+// record the request continues is spliced in.
+PromptBuild build_chat_prompt(const chat::ChatTemplate& tmpl, const NemoTokenizer& tok, const std::vector<chat::Message>& msgs,
+                              const std::string& effort, const std::string& json_schema, bool splice,
+                              const std::vector<TurnRecord>& recs, const std::string& tools_json = "");
 SpecialIds special_ids(const NemoTokenizer& tok);
 
 struct JobSpec {
@@ -87,6 +92,7 @@ struct JobResult {
     Usage usage;
     std::vector<int32_t> gen;   // sampled ids (EOS excluded)
     char path = '-';            // prefix reuse path a | b | c | s
+    int slot = 0;               // the KV slot it ran in
     double queue_ms = 0, ttft_ms = 0, prefill_ms = 0, prefill_tok_s = 0, decode_ms = 0, decode_tok_s = 0, total_ms = 0;
     double host_us = 0;         // host-side text + channel time (serve overhead)
 };
@@ -124,21 +130,58 @@ private:
     JobResult res_;
 };
 
-// Engine-thread executor (owns the reasoning-splice record).
+struct SlotInfo {
+    int slot = 0;
+    int64_t tokens = 0;          // ids cached in the slot
+    int64_t requests = 0;        // requests routed there since the load
+    int64_t last_used_unix = 0;  // 0 = never
+};
+
+// Engine-thread executor (owns the reasoning-splice records and the KV slots).
+//
+// Slots (model.slots = 2, design §5.4.9): the model holds n KV slots (independent KV, indexer,
+// GDP state, MTP rows, rollback snapshot). The active slot's cached ids / overrides / snapshot
+// live in app::Engine (what Generator reads); the others are kept here and swapped in when a
+// request is routed to them. Routing: the slot with the longest reusable prefix (path a: its
+// cached ids are a proper prefix of the prompt; path b: its snapshot prompt is a prefix), else
+// the least recently used one. Each slot has its own splice record, so a side request (title,
+// summary) in the other slot leaves the main conversation's cache and record alone.
 class Session {
 public:
-    explicit Session(app::Engine& E) : E_(E) {}
+    explicit Session(app::Engine& E);
     // Runs the job to the end (deltas, finish). Never throws.
     void run(Job& job);
-    TurnRecord record() const;
-    void clear_record();
+    TurnRecord record() const;                 // the most recently used slot's record
+    std::vector<TurnRecord> records() const;   // every valid record, most recently used first
+    void clear_record();                       // all slots
+    // Engine thread: n empty slots (after a load: the model's slots; after an unload: 1).
+    void reset_slots(int n);
+    // Engine thread: drop every slot's cache (KV + GDP + ids + snapshot).
+    void reset_all();
+    std::vector<SlotInfo> slot_info() const;   // engine thread
+    int slots() const { return int(slots_.size()); }
+    // Engine thread: where a prompt would run (exposed for tests).
+    int route(const std::vector<int32_t>& prompt) const;
     // The active job's cancel flag for the tracer stop hook (engine thread).
     static bool stop_predicate();
 
 private:
+    void activate(int k);
+    struct Slot {
+        std::vector<int32_t> cached;
+        std::vector<const float*> cached_emb;
+        app::Engine::Snapshot snap;
+        int64_t requests = 0;
+        uint64_t used = 0;          // use sequence (LRU)
+        int64_t used_unix = 0;
+    };
     app::Engine& E_;
-    mutable std::mutex rec_mu_;
-    TurnRecord rec_;
+    std::vector<Slot> slots_;       // slots_[active_]'s cached / emb / snap are held by E_
+    int active_ = 0;
+    uint64_t use_seq_ = 0;
+    mutable std::mutex rec_mu_;     // guards recs_ / mru_ (connection threads read them)
+    std::vector<TurnRecord> recs_;  // per slot
+    int mru_ = 0;
 };
 
 }  // namespace server

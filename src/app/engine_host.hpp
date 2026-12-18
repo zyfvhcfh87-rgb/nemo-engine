@@ -160,6 +160,9 @@ extern int g_log_fd;
 extern const char* volatile g_phase;
 extern const char* g_cmd;
 extern Clock::time_point g_t0;
+// Async-signal-safe cleanup run on the paths that skip normal teardown (a second stop signal,
+// a fatal signal) right before the process dies. Serve: release the dev real-run lockdir.
+extern void (*volatile g_signal_exit_hook)();
 
 void install_signals();
 bool stop_in_prefill();
@@ -219,7 +222,12 @@ struct Engine {
     std::string error;
     int exit_code = 0;
     Clock::time_point t_start = Clock::now();
-    std::vector<int32_t> cached;   // tokens forwarded into slot 0 (chat prefix reuse)
+    // KV slots of the model (EngineConfig::n_slots; chat / bench: 1) and the slot the Generator
+    // works on. cached / cached_emb / snap describe that slot (serve --slots 2 keeps the other
+    // slot's copies and swaps them in when it routes a request there; src/server/session.cpp).
+    int n_slots = 1;
+    int slot = 0;
+    std::vector<int32_t> cached;   // tokens forwarded into the active slot (chat prefix reuse)
     // The embedding override each cached position was forwarded with (vision): empty when no
     // cached position had one, else cached.size() entries (null = the token's own embedding).
     // Prefix reuse matches ids AND these pointers, so a caller must keep an image's rows at
@@ -274,7 +282,7 @@ struct Engine {
     bool has_arena() const { return m && !m->schedule().moe_tensor_ids.empty(); }
     ArenaStats arena_stats() const { return has_arena() ? m->arena().stats() : ArenaStats{}; }
     uint64_t arena_used() const { return has_arena() ? uint64_t(m->arena().used_slots()) * m->arena().slot_bytes() : 0; }
-    // Drop the slot-0 prefix cache (KV, GDP, cached ids + overrides, rollback snapshot).
+    // Drop the active slot's prefix cache (KV, GDP, cached ids + overrides, rollback snapshot).
     void reset_cache();
 };
 

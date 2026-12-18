@@ -8,7 +8,16 @@
 // reasoning effort high, reasoning.history splice, port 6366 on 127.0.0.1, queue 4.
 //
 // Tiers (PUT /admin/config): live = gen.*, reasoning.*, network.{cors_origins, max_body_mb,
-// queue_depth}, idle.*; reload = model.*; restart = network.{host, port, api_key_enabled}, app.*.
+// queue_depth}, idle.*; reload = model.* (incl. model.advanced.*, model.slots,
+// model.respect_dev_lock); restart = network.{host, port, api_key_enabled}, app.*,
+// model.advanced.tekken (the tokenizer is loaded once at startup).
+//
+// model.advanced.{kernels_dir, tekken, arena_warm_file}: "" = the startup value (the flag given
+// on the command line, else the engine default), so the GUI's "" never clobbers the bundle's
+// --kernels-dir on a reload.
+//
+// P4 process settings (not config keys): --lock-file / env NEMO_LOCK_FILE (server.lock),
+// --dev-lock-dir / env NEMO_DEV_LOCK_DIR (the real-run lockdir); flag > env > default.
 #pragma once
 #include <cstdint>
 #include <set>
@@ -43,10 +52,19 @@ struct ServeConfig {
     GenDefaults gen;
     std::string expose = "separate";     // separate | inline | hidden
     std::string history = "splice";      // splice | verbatim
-    // idle (accepted; the timer is P4)
-    int idle_min = 15;
-    bool autoload = true;
+    // idle (design §3; live)
+    double idle_min = 15;                // 0 = never; config: integer 0..720; --idle-min also takes
+                                         // fractions >= 0.016 (~1 s, a test aid)
+    bool autoload = true;                // a generation request while unloaded loads the model
     std::string load_on_start = "eager"; // eager | lazy
+    // model (reload tier)
+    int slots = 1;                       // KV slots (1..2; 2 needs ctx <= 262144)
+    bool respect_dev_lock = true;        // hold the dev real-run lockdir while loaded (§10.5)
+    // process (restart tier; not config keys)
+    std::string lock_file;               // server.lock path ("" until resolved by parse_serve_args)
+    std::string dev_lock_dir;            // the real-run lockdir
+    // startup values of the path knobs (flag or ""), what a "" in model.advanced.* maps to
+    std::string start_kernels_dir, start_tekken, start_arena_warm_file;
     json::Value doc = json::Value::object();   // last config document (unknown keys preserved)
 
     std::vector<std::string> model_ids() const;   // canonical + aliases
@@ -66,8 +84,12 @@ struct ConfigReport {
     json::Value to_json() const;
 };
 // Validates a config.json document and applies every known key present onto *c (any tier).
-// Errors are collected per key; *c is only meaningful when report.errors is empty.
-ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c);
+// Errors are collected per key; *c is only meaningful when report.errors is empty. cross: also
+// check the cross-key rules (check_cross) on the result.
+ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross = true);
+// Rules spanning keys: 2 slots need ctx <= 262144; lookup_ngram >= lookup_min_ngram; spec mtp
+// needs spec_depth <= 3.
+void check_cross(const ServeConfig& c, ConfigReport* r);
 // PUT /admin/config: validate `doc` on a copy of `cur`; when valid, copy the live fields into
 // *cur and report which changed keys apply live / need a reload / need a restart. `next` gets
 // the full validated config (its reload-tier fields are what the next /admin/load uses).
@@ -75,8 +97,9 @@ ConfigReport put_config(const json::Value& doc, ServeConfig* cur, ServeConfig* n
 // The effective configuration in the config.json shape (no secrets).
 json::Value config_json(const ServeConfig& c);
 
-// Arena budget for --arena-mb auto (design §4): MiB.
-int64_t auto_arena_mb(const std::string& weights_dir, int64_t ctx);
+// Arena budget for --arena-mb auto (design §4): MiB. `slots` KV windows are planned.
+int64_t auto_arena_mb(const std::string& weights_dir, int64_t ctx, int slots = 1);
+constexpr int64_t kMaxCtxTwoSlots = 262144;   // design §5.4.9: 2 slots offered up to 256K
 std::string expand_home(const std::string& p);
 
 }  // namespace server

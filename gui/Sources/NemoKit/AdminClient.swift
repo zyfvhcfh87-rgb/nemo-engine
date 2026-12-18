@@ -150,11 +150,11 @@ public struct ConfigPutResult: Sendable, Equatable, Decodable {
         errors = try c.decodeIfPresent([KeyError].self, forKey: .errors) ?? []
     }
 
-    /// The server tiers by prefix (config.cpp `tier_of`), so it reports two kinds of keys it does not read itself:
-    /// any `app.*` change as "restart" (only `app.log_level` reaches the engine; the rest are GUI settings that
-    /// apply at once), and any `model.*` change as "reload" — but the Advanced knobs the GUI passes as argv flags
-    /// (`EngineArgs.flagOnlyConfigKeys`) only take effect when the process starts, and `model.respect_dev_lock`
-    /// is stored only. These two accessors are the tiers as the GUI must present them.
+    /// The server tiers by prefix (config.cpp `tier_of`), so it reports keys it does not read itself: any
+    /// `app.*` change as "restart" (only `app.log_level` reaches the engine; the rest are GUI settings that
+    /// apply at once). Keys in `EngineArgs.flagOnlyConfigKeys` / `storedOnlyConfigKeys` (both empty since P4,
+    /// when the server started reading every model.advanced.* key and model.respect_dev_lock) would be
+    /// re-tiered here. These two accessors are the tiers as the GUI must present them.
     public var engineRestartKeys: [String] { ConfigTiers.restart(needsRestart: needsRestart, needsReload: needsReload) }
     public var engineReloadKeys: [String] { ConfigTiers.reload(needsReload) }
 }

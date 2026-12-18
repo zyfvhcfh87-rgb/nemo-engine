@@ -29,7 +29,7 @@ final class ConfigTests: XCTestCase {
     /// Every key the server's `apply_config_doc` reads is one the GUI writes (same spelling).
     func testWritesEveryKeyTheServerReads() throws {
         let src = try Repo.text("src/server/config.cpp")
-        let re = try NSRegularExpression(pattern: #"d\.field\([a-z]+, "([a-z.]+)", "([a-z_]+)""#)
+        let re = try NSRegularExpression(pattern: #"d\.field\([a-z]+, "([a-z.]+)", "([a-z0-9_]+)""#)
         let ns = src as NSString
         let serverKeys = re.matches(in: src, range: NSRange(location: 0, length: ns.length)).map {
             ns.substring(with: $0.range(at: 1)) + "." + ns.substring(with: $0.range(at: 2))

@@ -40,8 +40,16 @@
 #include "server/core.hpp"
 #include "server/http.hpp"
 #include "server/json.hpp"
+#include "server/locks.hpp"
 #include "server/session.hpp"
 #include "server/sse.hpp"
+
+#ifndef NEMO_BUILD_ID
+#define NEMO_BUILD_ID "dev"
+#endif
+#ifndef NEMO_VERSION
+#define NEMO_VERSION "0.0.0-dev"
+#endif
 
 namespace nemo {
 namespace server {
@@ -112,6 +120,7 @@ struct Server {
     int64_t started_unix = int64_t(std::time(nullptr));
     bool loopback_bind = true;
     int keepalive_ms = 5000;    // SSE comment interval while queued / loading / in prefill (design §8)
+    int loading_keepalive_ms = 2000;   // ... while the request waits for a (re)load (design §3)
 
     struct Worker {
         std::thread t;
@@ -208,10 +217,17 @@ bool api_key_ok(const http::Request& rq, const ServeConfig& cfg) {
 }
 
 // ---- job streaming -----------------------------------------------------------------------
+// The job waits for a (re)load: queued while the model is not ready.
+bool waiting_for_load(Server& S, const Job& j) {
+    if (j.phase.load() != Job::kQueued) return false;
+    const State st = S.core.state();
+    return st == State::Loading || st == State::Unloaded || st == State::Unloading || st == State::Error;
+}
+
 std::string keepalive_text(Server& S, const Job& j, int ahead) {
     const int ph = j.phase.load();
     if (ph == Job::kQueued) {
-        if (S.core.state() == State::Loading) return "loading";
+        if (waiting_for_load(S, j)) return "loading";
         return "queued " + std::to_string(ahead);
     }
     if (ph == Job::kPrefill)
@@ -262,6 +278,8 @@ void stream_job(Ctx& c, const std::shared_ptr<Job>& job, const StreamFmt& f, int
         c.S.core.withdraw(job);
         c.keep_alive = false;
     };
+    // waiting for a (re)load (design §3): the first keep-alive goes out with the headers
+    if (waiting_for_load(c.S, *job)) head += http::chunk(sse_comment("loading"));
     if (!c.conn.write_all(head)) return gone();
     Clock::time_point last = Clock::now();
     ChatSseState st;
@@ -279,7 +297,8 @@ void stream_job(Ctx& c, const std::shared_ptr<Job>& job, const StreamFmt& f, int
             last = Clock::now();
         }
         if (done) break;
-        if (ms_since(last) >= c.S.keepalive_ms) {
+        const int every = waiting_for_load(c.S, *job) ? std::min(c.S.keepalive_ms, c.S.loading_keepalive_ms) : c.S.keepalive_ms;
+        if (ms_since(last) >= every) {
             if (!c.conn.write_all(http::chunk(sse_comment(keepalive_text(c.S, *job, ahead))))) return gone();
             last = Clock::now();
         }
@@ -348,7 +367,7 @@ bool admit(Ctx& c, const std::shared_ptr<Job>& job, int* ahead) {
             else send_error(c, api_error(429, "the request queue is full; retry shortly", "rate_limit_exceeded", "", "rate_limit_error"));
             return false;
         case Core::kNotLoaded:
-            send_error(c, api_error(503, "model not loaded (POST /admin/load or the GUI loads it)", "model_not_loaded"));
+            send_error(c, c.S.core.not_loaded_error());
             return false;
         case Core::kStopping:
             send_error(c, api_error(503, "server is shutting down", "server_shutting_down"));
@@ -357,13 +376,15 @@ bool admit(Ctx& c, const std::shared_ptr<Job>& job, int* ahead) {
     return false;
 }
 
+// Loaded / loading, or unloaded with idle.autoload on (the request will load the model).
 bool check_loaded_for_admission(Ctx& c) {
-    const State st = c.S.core.state();
-    if (st == State::Ready || st == State::Busy || st == State::Loading) return true;
-    if (st == State::Stopping || c.S.stopping.load())
+    if (c.S.stopping.load()) {
         send_error(c, api_error(503, "server is shutting down", "server_shutting_down"));
-    else
-        send_error(c, api_error(503, "model not loaded (POST /admin/load or the GUI loads it)", "model_not_loaded"));
+        return false;
+    }
+    ApiError e;
+    if (c.S.core.admissible(&e)) return true;
+    send_error(c, e);
     return false;
 }
 
@@ -412,7 +433,7 @@ void handle_chat(Ctx& c) {
     PromptBuild pb;
     try {
         pb = build_chat_prompt(*c.S.core.tmpl, *c.S.core.tok, plan.messages, plan.effort, plan.json_schema, splice,
-                               splice ? c.S.core.turn_record() : TurnRecord{}, plan.tools_json);
+                               splice ? c.S.core.turn_records() : std::vector<TurnRecord>{}, plan.tools_json);
     } catch (const std::exception& e) {
         return (void)send_error(c, api_error(400, std::string("invalid messages: ") + e.what(), "invalid_messages", "messages"));
     }
@@ -573,7 +594,8 @@ void stream_messages(Ctx& c, const std::shared_ptr<Job>& job, MessagesSse& fmt) 
             last = Clock::now();
         }
         if (done) break;
-        if (ms_since(last) >= c.S.keepalive_ms) {
+        const int every = waiting_for_load(c.S, *job) ? std::min(c.S.keepalive_ms, c.S.loading_keepalive_ms) : c.S.keepalive_ms;
+        if (ms_since(last) >= every) {
             if (!c.conn.write_all(http::chunk(MessagesSse::ping()))) return gone();
             last = Clock::now();
         }
@@ -604,7 +626,7 @@ bool messages_prompt(Ctx& c, const ServeConfig& cfg, bool count, MessagesPlan* p
     const bool splice = !count && cfg.history == "splice";
     try {
         *pb = build_chat_prompt(*c.S.core.tmpl, *c.S.core.tok, plan->messages, plan->effort, plan->json_schema, splice,
-                                splice ? c.S.core.turn_record() : TurnRecord{}, plan->tools_json);
+                                splice ? c.S.core.turn_records() : std::vector<TurnRecord>{}, plan->tools_json);
     } catch (const std::exception& e) {
         return (void)send_error(c, api_error(400, std::string("messages: ") + e.what(), "invalid_messages", "messages")), false;
     }
@@ -1000,6 +1022,39 @@ int serve_main(int argc, char** argv) {
     }
     app::g_log_fd = E.log.fd();
 
+    // Single instance (design §2 "Only one model in memory" (2)): the flock on server.lock is held
+    // for the process lifetime; another live holder -> exit 4. Taken before the tokenizer / bind so
+    // a second instance fails fast; the file names the holder (rewritten with the bound port).
+    const std::string admin_env = std::getenv("NEMO_ADMIN_TOKEN") ? std::getenv("NEMO_ADMIN_TOKEN") : "";
+    const int64_t started_at = int64_t(std::time(nullptr));
+    ServerLock slock;
+    {
+        Value holder;
+        const ServerLock::Result lr = slock.acquire(cfg.lock_file, &holder, &err);
+        if (lr != ServerLock::kOk) {
+            if (lr == ServerLock::kHeld) {
+                const Value* hp = holder.is_object() ? holder.find("pid") : nullptr;
+                const Value* pp = holder.is_object() ? holder.find("port") : nullptr;
+                err = "another nemo serve is running (pid " + (hp && hp->is_integral() ? std::to_string(hp->as_int()) : std::string("?")) +
+                      ", port " + (pp && pp->is_integral() ? std::to_string(pp->as_int()) : std::string("?")) + "; lock " +
+                      cfg.lock_file + ")";
+            } else {
+                err = "server lock: " + err;
+            }
+            std::fprintf(stderr, "nemo serve: %s\n", err.c_str());
+            E.status = "error";
+            E.error = err;
+            E.exit_code = lr == ServerLock::kHeld ? 4 : 1;
+            E.log.error(err, diag::Json().str("lock_file", cfg.lock_file).b("held", lr == ServerLock::kHeld));
+            return app::finish(E);
+        }
+        std::string werr;
+        if (!slock.write(server_lock_json(int(getpid()), cfg.host, cfg.port, started_at, NEMO_VERSION, admin_env, NEMO_BUILD_ID), &werr))
+            E.log.warn("server lock: " + werr);
+    }
+    // a second stop signal / a crash skips the teardown: still release the dev real-run lockdir
+    app::g_signal_exit_hook = &DevLock::signal_cleanup;
+
     // Tokenizer + template: loaded once, kept across unload / reload (design §3).
     try {
         const std::string tk = E.o.tekken.empty() ? E.o.weights_dir + "/tekken.json" : E.o.tekken;
@@ -1052,8 +1107,15 @@ int serve_main(int argc, char** argv) {
         return app::finish(E);
     }
     core.set_listen(cfg.host, L.port());
+    {
+        std::string werr;
+        if (!slock.write(server_lock_json(int(getpid()), cfg.host, L.port(), started_at, NEMO_VERSION, admin_env, NEMO_BUILD_ID), &werr))
+            E.log.warn("server lock: " + werr);
+    }
     E.log.emit(Level::Info, "listening", diag::Json().str("host", cfg.host).i64("port", L.port()).b("admin", std::getenv("NEMO_ADMIN_TOKEN") != nullptr)
-                                              .b("api_key", !cfg.api_key.empty()));
+                                              .b("api_key", !cfg.api_key.empty()).str("lock_file", cfg.lock_file)
+                                              .num("idle_min", cfg.idle_min).b("autoload", cfg.autoload).i64("slots", cfg.slots)
+                                              .b("respect_dev_lock", cfg.respect_dev_lock).str("dev_lock_dir", cfg.dev_lock_dir));
     std::printf("{\"ev\":\"listening\",\"host\":%s,\"port\":%d,\"pid\":%d}\n", json::quote(cfg.host).c_str(), L.port(), int(getpid()));
     std::fflush(stdout);
 

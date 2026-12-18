@@ -48,7 +48,9 @@ def chat_baseline(prompt):
 class Server:
     def __init__(self):
         self.log = os.path.join(ARGS.tmp, "serve.jsonl")
-        env = dict(os.environ, NEMO_ADMIN_TOKEN="perf")
+        # P4: private server.lock + dev lockdir (never the app's / the repo's real ones)
+        env = dict(os.environ, NEMO_ADMIN_TOKEN="perf", NEMO_LOCK_FILE=os.path.join(ARGS.tmp, "server.lock"),
+                   NEMO_DEV_LOCK_DIR=os.path.join(ARGS.tmp, "devlock.lockdir"))
         self.p = subprocess.Popen([ARGS.nemo, "serve", *common(), "--port", "0", "--log-file", self.log],
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
         line = self.p.stdout.readline()

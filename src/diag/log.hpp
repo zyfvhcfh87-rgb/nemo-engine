@@ -50,6 +50,9 @@
 //                                          prefill_tok_s, decode_tok_s, total_ms, host_us, spliced,
 //                                          substituted, finish (stop|length|cancelled|error) [, error]
 //   unload      info   serve               ms (model + weight store teardown)
+//   idle_unload info   serve (P4)          idle_s, minutes, unload_ms, snapshot (saved|current|failed|off)
+//   model_load  info   serve (P4)          trigger (startup|admin|request), ms, slots, waiting (queued requests)
+//   dev_lock    info   serve (P4)          action (acquired|released|refused), dir, owner
 //   shutdown    info   serve               trigger (signal|admin)
 //   (serve: per-step token events are debug; prompt text is never logged)
 //   eval        info   eval (start)        mode (ppl|mcq), corpus | mcq, corpus_bytes, corpus_tokens, ctx_len,
