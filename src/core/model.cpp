@@ -459,8 +459,9 @@ NemoModel::NemoModel(const WeightStore& ws, const std::string& weights_dir, Mode
         ac.moe_layers = sched_.moe_tensor_ids;
         if (mtp_ && mtp_->is_moe) ac.moe_layers.push_back(72);
         const std::string path = weights_dir + "/experts.bin";
-        if (cfg_.io_threads > 0) reader_ = std::make_shared<ThreadedPreadReader>(path, cfg_.io_threads);
-        else reader_ = std::make_shared<PreadReader>(path);
+        ac.demote_unused_prefetch = cfg_.demote_unused_prefetch;
+        if (cfg_.io_threads > 0) reader_ = std::make_shared<ThreadedPreadReader>(path, cfg_.io_threads, cfg_.io_nocache);
+        else reader_ = std::make_shared<PreadReader>(path, cfg_.io_nocache);
         arena_ = std::make_unique<ExpertArena>(ac, span_resolver(ws), reader_);
     }
     logits_.resize(static_cast<size_t>(p_.vocab_size));
@@ -675,11 +676,12 @@ void dsa_mixer(Backend& be, DsaBufs& B, const DsaW& w, const ref::DsaDims& d, fl
 
 // MoE activations of one chunk, in the workspace.
 struct NemoModel::MoeBufs {
-    float *rl, *pl, *lat, *ys, *r, *rn, *routed, *shared, *sh_h;
+    float *rl, *pl, *pl2, *lat, *ys, *r, *rn, *routed, *shared, *sh_h;
     MoeBufs(PageArena& a, const ModelParams& p, int n) {
         const size_t N = size_t(n), E = size_t(p.n_experts), L = size_t(p.expert_latent), D = size_t(p.dim);
         rl = a.make<float>(N * E);
         pl = a.make<float>(N * E);
+        pl2 = a.make<float>(N * E);
         lat = a.make<float>(N * L);
         ys = a.make<float>(N * size_t(std::max(1, p.top_k)) * L);
         r = a.make<float>(N * L);
@@ -708,39 +710,65 @@ void NemoModel::dense_ffn(const TRef& w1, const TRef& w2, const float* x, int n,
 // =====================================================================================
 // MoE: router -> lookahead prefetch of the next MoE layer -> expert-major compute
 // =====================================================================================
-const NemoModel::MoeW* NemoModel::next_moe(int block_index) const {
+const NemoModel::MoeW* NemoModel::next_moe(int block_index, int skip) const {
     if (!cfg_.prefetch || block_index < 0) return nullptr;
     for (size_t j = size_t(block_index) + 1; j < blocks_w_.size(); ++j)
-        if (blocks_w_[j].b->ffn == FfnKind::Moe) return &blocks_w_[j].moe;
+        if (blocks_w_[j].b->ffn == FfnKind::Moe && skip-- == 0) return &blocks_w_[j].moe;
     return nullptr;
 }
 
-uint64_t NemoModel::moe_issue(const MoeW& w, const MoeW* next, int n, const float* sc, MoeBufs& b) {
+uint64_t NemoModel::moe_issue(const MoeW& w, const MoeW* next, const MoeW* next2, int n, const float* sc, MoeBufs& b) {
     // The BF16 gate through matmul: on CPU ref::matvec == router::router_logits (same f32
     // multiply-add sequence), so the CPU golden is unchanged.
     mm(*be_, w.gate, sc, n, b.rl);
-    if (next) mm(*be_, next->gate, sc, n, b.pl);   // lookahead: N+1's router on N's shortcut input
+    if (next) mm(*be_, next->gate, sc, n, b.pl);     // lookahead: N+1's router on N's shortcut input
+    if (next2) mm(*be_, next2->gate, sc, n, b.pl2);  // depth 2: N+2's router on the same input
     mm(*be_, w.down, sc, n, b.lat);
     return be_->submit();
 }
 
-void NemoModel::moe_finish(const MoeW& w, const MoeW* next, int n, uint64_t ticket, MoeBufs& b, float* out) {
+void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, int n, uint64_t ticket, MoeBufs& b,
+                           float* out) {
     const int D = p_.dim, E = p_.n_experts, L = p_.expert_latent, moe_layer = w.layer_id;
     sync_to(ticket);   // router logits are on the host now; the mixer may still be running
     std::vector<router::Selection> sel(static_cast<size_t>(n));
     for (int t = 0; t < n; ++t)
         sel[size_t(t)] = router::select_experts_f32(b.rl + size_t(t) * size_t(E), w.bias.data(), size_t(E), p_.top_k, p_.bias_space);
-    // ---- 1+2: predict + prefetch the next MoE layer before computing this one -------------
-    if (next) {
+    std::set<int> used_set;
+    for (const auto& s : sel)
+        for (const auto& [e, wt] : s) used_set.insert(e);
+    const std::vector<int> used(used_set.begin(), used_set.end());
+    const size_t B = size_t(std::max(1, be_->expert_batch()));
+    // ---- 0: demand warm-up. Start the reads of this layer's missing experts (one window
+    // ahead of the batch being fetched) at Demand priority, so the misses of a layer are
+    // read in parallel on the IO threads instead of one blocking fetch() at a time, and
+    // ahead of any queued prefetch.
+    const size_t W = std::max<size_t>(B, 8);
+    size_t req_end = 0;
+    auto request_upto = [&](size_t end) {
+        end = std::min(end, used.size());
+        if (!cfg_.demand_request || end <= req_end) return;
+        const std::vector<int> ids(used.begin() + long(req_end), used.begin() + long(end));
+        if (cfg_.record_events) events_.push_back({ArenaEvent::Request, moe_layer, -1, int(ids.size())});
+        arena_->request(moe_layer, ids);
+        req_end = end;
+    };
+    request_upto(W);
+    // ---- 1+2: predict + prefetch the next MoE layer(s) before computing this one ---------
+    // Width: top-(pf_width) of the predicted router (>= top_k) trades extra reads for coverage.
+    const int pf_width = std::min(E, std::max(p_.top_k, cfg_.prefetch_width > 0 ? cfg_.prefetch_width : p_.top_k));
+    auto lookahead = [&](const MoeW* nx, const float* lg) {
         std::set<int> want;
         for (int t = 0; t < n; ++t)
-            for (const auto& [e, wt] : router::select_experts_f32(b.pl + size_t(t) * size_t(E), next->bias.data(), size_t(E),
-                                                                  p_.top_k, p_.bias_space))
+            for (const auto& [e, wt] : router::select_experts_f32(lg + size_t(t) * size_t(E), nx->bias.data(), size_t(E),
+                                                                  pf_width, p_.bias_space))
                 want.insert(e);
         const std::vector<int> ids(want.begin(), want.end());
-        if (cfg_.record_events) events_.push_back({ArenaEvent::Prefetch, next->layer_id, -1, int(ids.size())});
-        arena_->prefetch(next->layer_id, ids);
-    }
+        if (cfg_.record_events) events_.push_back({ArenaEvent::Prefetch, nx->layer_id, -1, int(ids.size())});
+        arena_->prefetch(nx->layer_id, ids);
+    };
+    if (next) lookahead(next, b.pl);
+    if (next2) lookahead(next2, b.pl2);
     // ---- 3: expert-major compute, ascending expert id, in pinned batches ------------------
     // A batch of B experts (B = backend.expert_batch(): CPU 1 = one pinned slot at a time;
     // Metal 64 per dispatch) is fetched+pinned and computed for every chunk token that
@@ -748,11 +776,6 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, int n, uint64_t tick
     // batch are held until the GPU is past it (sync_to at the next wait); earlier batches
     // of a big prefill chunk wait in place, since the arena needs their slots back.
     // Per-token accumulation stays in ascending expert id (moe_combine walks calls in order).
-    std::set<int> used_set;
-    for (const auto& s : sel)
-        for (const auto& [e, wt] : s) used_set.insert(e);
-    const std::vector<int> used(used_set.begin(), used_set.end());
-    const size_t B = size_t(std::max(1, be_->expert_batch()));
     const ExpertShape es{elay_.w1, elay_.w1s, elay_.w2, elay_.w2s, p_.expert_hidden, L, p_.clamp_scale};
     const bool deferred = be_->deferred();
     std::vector<ExpertCall> calls;
@@ -760,6 +783,7 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, int n, uint64_t tick
     std::vector<float> wt;      // per call: mixing weight * routed_scale (moe.py:188)
     for (size_t b0 = 0; b0 < used.size(); b0 += B) {
         const size_t b1 = std::min(used.size(), b0 + B), c0 = calls.size();
+        request_upto(b0 + W);
         for (size_t i = b0; i < b1; ++i) {
             const int e = used[i];
             if (cfg_.record_events) events_.push_back({ArenaEvent::Fetch, moe_layer, e, 1});
@@ -776,6 +800,7 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, int n, uint64_t tick
                         wt.push_back(swt * p_.routed_scale);
                     }
         }
+        request_upto(b1 + W);   // next window's reads overlap this batch's compute
         try {
             be_->experts(es, calls.data() + c0, int(calls.size() - c0));
         } catch (...) {
@@ -790,6 +815,7 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, int n, uint64_t tick
             for (int e : batch) arena_->release(moe_layer, e);
         }
     }
+    arena_->end_layer(moe_layer);
     be_->moe_combine(n, L, int(calls.size()), tok.data(), wt.data(), b.ys, b.r);
     be_->rmsnorm(n, L, b.r, w.lat_norm.data(), p_.norm_eps, b.rn);
     mm(*be_, w.up, b.rn, n, b.routed);
@@ -856,13 +882,15 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
             const BlockW& w = blocks_w_[bi];
             const Block& b = *w.b;
             const MoeW* nxt = nullptr;
+            const MoeW* nxt2 = nullptr;
             uint64_t route = 0;
             if (b.ffn == FfnKind::Moe) {
                 Attrib at(obs, b.ffn_tensor_id, LayerKind::Moe);
                 // shortcut read: PRE-mixer streams (model.py:436-443)
                 be_->wide_read_norm(n, S, D, streams, w.sc_read.data(), w.sc_norm.data(), eps, sc);
                 nxt = next_moe(int(bi));
-                route = moe_issue(w.moe, nxt, n, sc, *moe);
+                nxt2 = cfg_.prefetch_depth >= 2 ? next_moe(int(bi), 1) : nullptr;
+                route = moe_issue(w.moe, nxt, nxt2, n, sc, *moe);
             }
             if (b.mixer == MixerKind::Gdp) {
                 ProfScope ps(prof, OpProfile::GdpMixer, n, obs, int(bi), b.mixer_id, LayerKind::Gdp);
@@ -896,7 +924,7 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
                 be_->wide_read_norm(n, S, D, streams, w.fc.read.data(), w.ffn_norm.data(), eps, xffn);
                 dense_ffn(w.moe.sh_w1, w.moe.sh_w2, xffn, n, moe->sh_h, moe->shared);
                 be_->submit();          // GPU: mixer + shared expert, while the host routes
-                moe_finish(w.moe, nxt, n, route, *moe, u);
+                moe_finish(w.moe, nxt, nxt2, n, route, *moe, u);
                 be_->wide_write(n, S, D, streams, w.fc.write.data(), w.fc.retention.data(), p_.max_forget, u);
             }
         }
@@ -1013,10 +1041,10 @@ void NemoModel::mtp_step(int slot, const float* h, int32_t token, float* logits,
                 rin = A.make<float>(size_t(D));
                 be_->rmsnorm(1, D, x, M.sc_norm.data(), eps, rin);
             }
-            const uint64_t route = moe_issue(M.moe, nullptr, 1, rin, mb);
+            const uint64_t route = moe_issue(M.moe, nullptr, nullptr, 1, rin, mb);
             dense_ffn(M.moe.sh_w1, M.moe.sh_w2, f, 1, mb.sh_h, mb.shared);
             be_->submit();
-            moe_finish(M.moe, nullptr, 1, route, mb, uu);
+            moe_finish(M.moe, nullptr, nullptr, 1, route, mb, uu);
         } else {
             float* hh = A.make<float>(size_t(M.ffn_w1.rows()));
             dense_ffn(M.ffn_w1, M.ffn_w2, f, 1, hh, uu);

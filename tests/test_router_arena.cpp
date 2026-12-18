@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -718,6 +720,215 @@ static void test_arena_release_all_vs_waiter() {
                 bad_bytes);
 }
 
+
+// ---- lever 4: IO priority, demand request, unused-prefetch demotion ------------------
+
+// Gated reader that records each job's priority and supports promote().
+struct PrioGatedReader : ExpertReader {
+    PreadReader inner;
+    std::mutex m;
+    struct J { uint64_t off, n; uint8_t* dst; Done done; IoPrio prio; };
+    std::vector<J> q;
+    std::atomic<int> promotions{0};
+    explicit PrioGatedReader(const std::string& path) : inner(path) {}
+    bool read(uint64_t off, uint64_t n, uint8_t* dst) override { return inner.read(off, n, dst); }
+    void read_async(uint64_t off, uint64_t n, uint8_t* dst, Done done) override {
+        read_async_prio(off, n, dst, std::move(done), IoPrio::Demand);
+    }
+    void read_async_prio(uint64_t off, uint64_t n, uint8_t* dst, Done done, IoPrio p) override {
+        std::lock_guard<std::mutex> lk(m);
+        q.push_back({off, n, dst, std::move(done), p});
+    }
+    bool promote(const uint8_t* dst) override {
+        std::lock_guard<std::mutex> lk(m);
+        for (auto& j : q)
+            if (j.dst == dst && j.prio == IoPrio::Prefetch) {
+                j.prio = IoPrio::Demand;
+                ++promotions;
+                return true;
+            }
+        return false;
+    }
+    size_t pending(IoPrio p) {
+        std::lock_guard<std::mutex> lk(m);
+        size_t n = 0;
+        for (auto& j : q) n += j.prio == p;
+        return n;
+    }
+    size_t pending() { std::lock_guard<std::mutex> lk(m); return q.size(); }
+    void fire_all() {
+        std::vector<J> jobs;
+        { std::lock_guard<std::mutex> lk(m); jobs.swap(q); }
+        for (auto& j : jobs) j.done(inner.read(j.off, j.n, j.dst));
+    }
+};
+
+static void test_reader_priority() {
+    // One worker, blocked inside job 0's completion; then queue P1, P2 (Prefetch) and D1
+    // (Demand), promote P2. Release: completion order must be D1, P2, P1.
+    const Synth& s = *g_s;
+    ThreadedPreadReader rd(g_synth, 1);
+    std::mutex m;
+    std::condition_variable cv;
+    bool started = false, gate = false;
+    std::vector<std::string> order;
+    std::vector<std::vector<uint8_t>> buf(4, std::vector<uint8_t>(s.max_span));
+    auto span = [&](int e) { return s.spans.at({1, e}); };
+    auto rec = [&](const char* name) {
+        return [&, name](bool ok) {
+            std::lock_guard<std::mutex> lk(m);
+            order.push_back(ok ? name : "FAIL");
+            cv.notify_all();
+        };
+    };
+    rd.read_async_prio(span(0).off, span(0).n, buf[0].data(), [&](bool) {
+        std::unique_lock<std::mutex> lk(m);
+        started = true;
+        cv.notify_all();
+        cv.wait(lk, [&] { return gate; });
+    }, IoPrio::Demand);
+    {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait(lk, [&] { return started; });  // the worker is now parked in job 0
+    }
+    rd.read_async_prio(span(1).off, span(1).n, buf[1].data(), rec("P1"), IoPrio::Prefetch);
+    rd.read_async_prio(span(2).off, span(2).n, buf[2].data(), rec("P2"), IoPrio::Prefetch);
+    rd.read_async_prio(span(3).off, span(3).n, buf[3].data(), rec("D1"), IoPrio::Demand);
+    CHECK(rd.promote(buf[2].data()));
+    CHECK(!rd.promote(buf[2].data()));   // already in the demand queue
+    CHECK(!rd.promote(buf[0].data()));   // running, not queued
+    {
+        std::unique_lock<std::mutex> lk(m);
+        gate = true;
+        cv.notify_all();
+        cv.wait(lk, [&] { return order.size() == 3; });
+    }
+    CHECK(order.size() == 3 && order[0] == "D1" && order[1] == "P2" && order[2] == "P1");
+    for (int e = 1; e < 4; ++e)
+        for (uint64_t i = 0; i < span(e).n; ++i)
+            if (buf[size_t(e)][i] != synth_byte(span(e).off + i)) { CHECK(false); break; }
+    std::printf("       1 worker: queued P1,P2(prefetch) D1(demand), promote(P2) -> order %s,%s,%s\n",
+                order.size() > 0 ? order[0].c_str() : "-", order.size() > 1 ? order[1].c_str() : "-",
+                order.size() > 2 ? order[2].c_str() : "-");
+}
+
+static void test_arena_request_sync() {
+    const Synth& s = *g_s;
+    {
+        ExpertArena a(cfg_slots(s, 6), resolver(s), std::make_shared<PreadReader>(g_synth));
+        CHECK(a.request(1, {0, 1, 2}) == 3);
+        ArenaStats st = a.stats();
+        CHECK(st.demand_issued == 3 && st.misses == 0 && st.hits == 0);
+        CHECK(a.resident(1, 0) && a.resident(1, 1) && a.resident(1, 2));
+        CHECK(bytes_match(s, 1, 0, a.fetch(1, 0)));   // first use of a requested slot: a MISS
+        st = a.stats();
+        CHECK(st.misses == 1 && st.hits == 0);
+        a.fetch(1, 0);                                  // second use: a hit
+        st = a.stats();
+        CHECK(st.misses == 1 && st.hits == 1);
+        CHECK(bytes_match(s, 1, 1, a.fetch(1, 1)) && bytes_match(s, 1, 2, a.fetch(1, 2)));
+        CHECK(a.request(1, {0, 1, 2}) == 0);           // all resident: nothing issued
+        st = a.stats();
+        CHECK(st.misses == 3 && st.hits == 1 && st.demand_issued == 3);
+        CHECK(a.request(1, {99}) == 0);                // unknown expert: left to fetch() to report
+        CHECK(a.check_invariants().empty());
+    }
+    {
+        // Same fetch sequence with and without request(): identical hit/miss/byte counts.
+        ExpertArena a(cfg_slots(s, 6), resolver(s), std::make_shared<PreadReader>(g_synth));
+        ExpertArena b(cfg_slots(s, 6), resolver(s), std::make_shared<PreadReader>(g_synth));
+        const std::vector<std::vector<int>> layers = {{0, 3, 5}, {1, 3, 7}, {0, 2, 9}, {4, 5, 6}};
+        for (const auto& ids : layers) {
+            a.request(5, ids);
+            for (int e : ids) { a.fetch(5, e); b.fetch(5, e); }
+        }
+        const ArenaStats sa = a.stats(), sb = b.stats();
+        CHECK(sa.misses == sb.misses && sa.hits == sb.hits && sa.bytes_read == sb.bytes_read);
+    }
+    {
+        // Guards: never evicts a pinned slot or a slot this call touched/claimed.
+        ExpertArena a(cfg_slots(s, 4), resolver(s), std::make_shared<PreadReader>(g_synth));
+        a.fetch(5, 0, /*pin=*/true);
+        for (int e = 1; e < 4; ++e) a.fetch(5, e);
+        CHECK(a.request(9, {0, 1, 2, 3, 4}) == 2);    // 4 slots, 1 pinned, cap 4/2 = 2 claims
+        CHECK(a.resident(5, 0) && a.resident(9, 0) && a.resident(9, 1) && !a.resident(9, 2));
+        a.release_all();
+        ExpertArena c(cfg_slots(s, 4), resolver(s), std::make_shared<PreadReader>(g_synth));
+        c.fetch(5, 0);
+        c.fetch(5, 1);
+        CHECK(c.request(9, {0, 1, 2}) == 2);           // cap 2: (9,0),(9,1) into the free slots
+        CHECK(c.request(5, {0, 1, 4}) == 1);           // touches (5,0),(5,1); (5,4) evicts the LRU (9,0)
+        CHECK(c.resident(5, 0) && c.resident(5, 1) && c.resident(5, 4) && !c.resident(9, 0));
+        CHECK(c.check_invariants().empty());
+    }
+}
+
+static void test_arena_request_async() {
+    const Synth& s = *g_s;
+    auto gr = std::make_shared<PrioGatedReader>(g_synth);
+    ExpertArena a(cfg_slots(s, 16), resolver(s), gr);
+    // Prefetch of the next layer is queued first, then this layer's demand request:
+    // all 3 demand reads are in flight together (not one blocking fetch at a time) and
+    // carry Demand priority; the prefetch reads stay Prefetch.
+    CHECK(a.prefetch(5, {0, 1}) == 2);
+    CHECK(a.request(1, {0, 1, 2}) == 3);
+    CHECK(gr->pending(IoPrio::Demand) == 3 && gr->pending(IoPrio::Prefetch) == 2);
+    // request() of an expert whose prefetch is still queued promotes it.
+    CHECK(a.request(5, {1}) == 0);
+    CHECK(gr->promotions == 1 && a.stats().promoted == 1);
+    CHECK(gr->pending(IoPrio::Demand) == 4 && gr->pending(IoPrio::Prefetch) == 1);
+    // fetch() on a still-queued prefetch promotes it too, then blocks until it lands.
+    const uint8_t* p = nullptr;
+    std::thread t([&] { p = a.fetch(5, 0); });
+    while (gr->promotions < 2) std::this_thread::yield();
+    gr->fire_all();
+    t.join();
+    CHECK(bytes_match(s, 5, 0, p));
+    for (int e = 0; e < 3; ++e) CHECK(bytes_match(s, 1, e, a.fetch(1, e)));
+    ArenaStats st = a.stats();
+    CHECK(st.promoted == 2 && st.prefetch_hits == 1 && st.misses == 3 && st.demand_issued == 3);
+    CHECK(st.wait_count >= 1);   // fetch(5,0) had to block on the in-flight read
+    // In-flight cap: at most half the arena is Loading via request().
+    CHECK(a.request(9, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) == 8);
+    gr->fire_all();
+    a.wait_idle();
+    CHECK(a.check_invariants().empty());
+    std::printf("       demand x3 in flight at once; promotions %llu; wait_count %llu; cap 8/16 in flight\n",
+                (unsigned long long)st.promoted, (unsigned long long)st.wait_count);
+}
+
+static void test_arena_demote_unused() {
+    const Synth& s = *g_s;
+    auto run = [&](bool demote) {
+        ArenaConfig c = cfg_slots(s, 4);
+        c.demote_unused_prefetch = demote;
+        ExpertArena a(c, resolver(s), std::make_shared<PreadReader>(g_synth));
+        a.fetch(1, 0);
+        a.fetch(1, 1);
+        CHECK(a.prefetch(5, {0, 1}) == 2);     // arena full: (1,0) (1,1) (5,0) (5,1)
+        a.fetch(5, 0);                          // prediction right for (5,0), wrong for (5,1)
+        a.end_layer(5);
+        a.end_layer(5);                         // idempotent
+        const auto o = a.lru_order();
+        a.fetch(9, 0);                          // one miss -> one eviction
+        return std::make_tuple(o, a.resident(1, 0), a.resident(5, 1), a.stats().prefetch_wasted, a.check_invariants());
+    };
+    auto [o1, r10_on, r51_on, w_on, inv_on] = run(true);
+    CHECK(o1.size() == 4 && o1[0] == std::make_pair(5, 1));   // demoted to the LRU end
+    CHECK(r10_on && !r51_on && w_on == 1 && inv_on.empty());  // the misprediction went, not (1,0)
+    auto [o2, r10_off, r51_off, w_off, inv_off] = run(false);
+    CHECK(o2.size() == 4 && o2[0] == std::make_pair(1, 0));   // plain LRU
+    CHECK(!r10_off && r51_off && w_off == 0 && inv_off.empty());
+    // With plain LRU an unused prefetch still counts as wasted when it is finally evicted.
+    ArenaConfig c = cfg_slots(s, 2);
+    ExpertArena b(c, resolver(s), std::make_shared<PreadReader>(g_synth));
+    b.prefetch(5, {3});
+    b.fetch(1, 0);
+    b.fetch(1, 1);                              // evicts (5,3), never used
+    CHECK(b.stats().prefetch_wasted == 1);
+    std::printf("       demote on: LRU end = (5,1) -> evicted first; off: (1,0) evicted, (5,1) kept\n");
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: test_router_arena <router_golden.txt> <synthetic experts file>\n");
@@ -749,6 +960,10 @@ int main(int argc, char** argv) {
     run("decode sim: router+arena, 4 threads, async IO", test_arena_decode_sim);
     run("release_all vs blocked fetch(): gated completion", test_arena_release_all_vs_waiter);
     run("release_all spinner vs 3 fetch threads; invariants", test_arena_release_all_race);
+    run("reader: demand before prefetch; promote()", test_reader_priority);
+    run("request(): demand warm-up counts misses; guards", test_arena_request_sync);
+    run("request(): parallel demand reads, promotion, cap", test_arena_request_async);
+    run("end_layer(): unused prefetch demoted to LRU end", test_arena_demote_unused);
 
     std::printf("%d/%d tests passed, %d checks, %d failed checks\n", g_tests - g_tests_failed, g_tests, g_checks,
                 g_fail);

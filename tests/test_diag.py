@@ -491,7 +491,10 @@ def test_harness_killed():
     h.kill()                                    # SIGKILL: no trap can run
     h.wait()
     rd = os.path.dirname(samples) if samples else ""
-    subprocess.run(["pkill", "-f", f"--log-file {rd}/events.jsonl"], capture_output=True)   # the engine (own process)
+    # "--": the pattern starts with "--", which BSD pkill otherwise rejects as an option
+    # ("illegal option -- -") -- the engine then kept running (--tokens 100000, ~85% CPU)
+    # as an orphan after every test run.
+    subprocess.run(["pkill", "-f", "--", f"--log-file {rd}/events.jsonl"], capture_output=True)   # the engine (own process)
     time.sleep(2.5)                             # > interval: an orphaned sampler would append again
     n0 = os.path.getsize(samples) if samples else 0
     time.sleep(2.5)

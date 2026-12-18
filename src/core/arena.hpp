@@ -39,6 +39,11 @@ namespace nemo {
 
 // ---- IO backends --------------------------------------------------------------
 
+// Read priority. Demand = a compute thread is (about to be) blocked on these bytes;
+// Prefetch = speculative lookahead. A reader with a queue serves Demand first, so a
+// layer's misses never wait behind the next layer's guesses.
+enum class IoPrio : uint8_t { Demand = 0, Prefetch = 1 };
+
 class ExpertReader {
 public:
     using Done = std::function<void(bool ok)>;
@@ -49,6 +54,17 @@ public:
     // inline before read_async returns. Default: synchronous read() then done().
     virtual void read_async(uint64_t off, uint64_t n, uint8_t* dst, Done done) {
         done(read(off, n, dst));
+    }
+    // Prioritized variant (what the arena calls). Default: ignore the priority.
+    virtual void read_async_prio(uint64_t off, uint64_t n, uint8_t* dst, Done done, IoPrio prio) {
+        (void)prio;
+        read_async(off, n, dst, std::move(done));
+    }
+    // Raise a still-queued Prefetch read into dst to Demand priority. false if the
+    // read is not queued (already running/done, or the reader has no queue).
+    virtual bool promote(const uint8_t* dst) {
+        (void)dst;
+        return false;
     }
 };
 
@@ -71,18 +87,23 @@ protected:
 };
 
 // PreadReader + a worker pool. read_async() enqueues and returns immediately.
+// Two FIFO queues: workers always drain Demand before Prefetch (plain read_async()
+// is Demand). promote() moves a queued Prefetch job to the back of the Demand queue.
 class ThreadedPreadReader : public PreadReader {
 public:
     ThreadedPreadReader(const std::string& path, int n_threads = 2, bool no_cache = false);
     ~ThreadedPreadReader() override;  // drains the queue, then joins
     void read_async(uint64_t off, uint64_t n, uint8_t* dst, Done done) override;
+    void read_async_prio(uint64_t off, uint64_t n, uint8_t* dst, Done done, IoPrio prio) override;
+    bool promote(const uint8_t* dst) override;
 
 private:
     struct Job { uint64_t off, n; uint8_t* dst; Done done; };
     void worker();
     std::mutex mu_;
     std::condition_variable cv_;
-    std::deque<Job> q_;
+    std::deque<Job> q_;    // Demand
+    std::deque<Job> pq_;   // Prefetch
     bool stop_ = false;
     std::vector<std::thread> threads_;
 };
@@ -110,6 +131,10 @@ struct ArenaConfig {
     // MoE layer ids in execution order (e.g. the 28 routed layers, then 72 for
     // MTP). prefetch_next_layer(L) targets the entry after L. Empty -> L + 1.
     std::vector<int> moe_layers;
+    // Eviction: when end_layer(L) runs, slots of L that a prefetch loaded but no fetch
+    // used (mispredictions) move to the LRU end, so they are the next victims instead
+    // of displacing experts that were actually used. false = plain LRU.
+    bool demote_unused_prefetch = false;
 };
 
 struct ArenaStats {
@@ -123,6 +148,12 @@ struct ArenaStats {
     uint64_t bytes_read = 0;
     uint64_t io_errors = 0;
     uint64_t exhausted = 0;         // fetch found no evictable slot (all pinned/loading)
+    uint64_t demand_issued = 0;     // reads started by request() (counted as misses when fetched)
+    uint64_t promoted = 0;          // queued prefetch reads raised to demand priority by a fetch
+    uint64_t prefetch_wasted = 0;   // prefetched slots demoted/evicted without ever being fetched
+    uint64_t wait_us = 0;           // total time fetch() spent blocked on in-flight reads
+    uint64_t wait_count = 0;        // fetch() calls that had to block
+    uint64_t wait_prefetch_us = 0;  // part of wait_us spent on reads a prefetch started (late prefetch)
 };
 
 class ExpertArena {
@@ -152,6 +183,15 @@ public:
     // for the predicted ids (e.g. the next router applied to the current hidden).
     size_t prefetch_next_layer(int layer, const std::vector<int>& selected_ids);
     int next_moe_layer(int layer) const;  // -1 if `layer` is the last MoE layer
+    // Demand warm-up: start the reads of every missing expert in `expert_ids` now, at
+    // Demand priority, without blocking (queued prefetch reads among them are promoted),
+    // so a following run of fetch() calls overlaps its misses instead of serializing
+    // them. A slot loaded here counts as a MISS (not a hit) at its first fetch. Never
+    // evicts pinned/loading slots or slots this call touched; stops issuing while half
+    // the arena is in flight. Returns the number of reads issued.
+    size_t request(int layer, const std::vector<int>& expert_ids);
+    // `layer` has finished fetching for this forward (see demote_unused_prefetch).
+    void end_layer(int layer);
 
     void wait_idle();  // block until no read is in flight
 
@@ -181,6 +221,7 @@ private:
         int pins = 0;     // caller pins (fetch(..., true) / release)
         int waiters = 0;  // fetch() calls blocked on this slot (internal hold)
         bool prefetched = false;  // loaded by prefetch, not yet fetched
+        bool requested = false;   // loaded by request(), not yet fetched (-> a miss)
         uint64_t gen = 0;         // prefetch-call stamp
         uint64_t nbytes = 0;
         std::list<int>::iterator lru;
@@ -193,7 +234,8 @@ private:
     int victim_locked(uint64_t gen_guard);  // -1 if none
     // Claim a slot for `key` (state Loading). -1 if none evictable.
     int claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard);
-    void submit(int s, uint64_t key, const ExpertRange& r);
+    void submit(int s, uint64_t key, const ExpertRange& r, IoPrio prio);
+    void note_evicted_locked(const Slot& v);
     void complete(int s, uint64_t key, bool ok);
 
     ArenaConfig cfg_;
@@ -211,6 +253,7 @@ private:
     size_t inflight_ = 0;
     uint64_t gen_ = 0;
     ArenaStats st_;
+    std::unordered_map<int, std::vector<uint64_t>> pf_keys_;  // layer -> keys prefetched since its last end_layer
 };
 
 }  // namespace nemo
