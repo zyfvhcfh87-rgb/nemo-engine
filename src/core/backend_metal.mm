@@ -74,6 +74,11 @@ struct MQAParams { uint32_t T, pos0, K, nsplit, dense; float sm_scale_log2; };
 struct MatvecParams { uint32_t N, K; };
 struct BatchedMatvecParams { uint32_t N, K, n_calls; };
 struct MatvecCall { uint64_t w, s, x, y; };
+struct GroupedMatvecParams { uint32_t N, K, n_tiles; };
+struct GroupTile { uint64_t w, s; uint32_t c0, n; };   // == mxfp4_kernels.metal GroupTile (24 B)
+struct CallXY { uint64_t x, y; };
+constexpr uint32_t kGroupTile = 8;                     // == MXFP4_GROUP_TILE
+constexpr uint32_t kDenseTile = 8;                     // == backend_kernels.metal DENSE_TILE
 constexpr uint32_t kMaxS = 16;   // == glue_kernels.metal MAXS
 struct ReadNormParams { uint32_t S, D; float eps; float coef[kMaxS]; };
 struct WriteParams { uint32_t S, D, n; float w[kMaxS]; float r[kMaxS]; };
@@ -116,9 +121,10 @@ public:
             load(root + "/kernels/dsa/dsa_kernels.metal",
                  {"dsa_kv_append", "dsa_indexer_k_append", "dsa_indexer_scores_q1", "dsa_indexer_scores_q8", "dsa_topk",
                   "dsa_sparse_mqa_mma"});
-            load(root + "/kernels/mxfp4/mxfp4_kernels.metal", {"mxfp4_matvec_f32", "mxfp4_matvec_f32_batched"});
+            load(root + "/kernels/mxfp4/mxfp4_kernels.metal", {"mxfp4_matvec_f32", "mxfp4_matvec_f32_batched", "mxfp4_matvec_f32_grouped"});
             load(root + "/kernels/backend/backend_kernels.metal",
-                 {"dense_matvec_bf16", "dense_matvec_f32", "dense_matvec_fp8", "ffn_act"});
+                 {"dense_matvec_bf16", "dense_matvec_f32", "dense_matvec_fp8", "ffn_act", "dense_matmul_bf16_t",
+                  "dense_matmul_f32_t", "dense_matmul_fp8_t"});
             load(root + "/kernels/backend/glue_kernels.metal",
                  {"wide_read_norm", "wide_write", "rmsnorm_rows", "layer_norm_rows", "vec_add", "moe_combine"});
             if ([dev_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
@@ -176,6 +182,32 @@ public:
         std::memcpy(static_cast<uint8_t*>(const_buf_.contents) + const_used_, p, len);
         consts_[b] = Region{b, len, const_buf_, NSUInteger(const_used_)};
         const_used_ += need;
+    }
+
+    std::vector<Residency> make_resident(const void* only = nullptr) override {
+        flush();
+        std::vector<Region*> rs;
+        for (auto& kv : regions_)
+            if (!kv.second.resident && (!only || kv.first == reinterpret_cast<uintptr_t>(only))) rs.push_back(&kv.second);
+        std::sort(rs.begin(), rs.end(), [](const Region* a, const Region* b) { return a->len > b->len; });
+        std::vector<Residency> out;
+        const AddParams p{0u};   // count 0: the kernel only bounds-checks; binding the buffer is the point
+        for (Region* r : rs) {
+            r->resident = true;
+            const auto t0 = std::chrono::steady_clock::now();
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q_ commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+                const Arg a{r->buf, 0};
+                dispatch(e, "vec_add", {a, a, a}, &p, sizeof p, MTLSizeMake(1, 1, 1), MTLSizeMake(64, 1, 1));
+                [e endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted) fail("residency command buffer failed", cb.error);
+            }
+            out.push_back(Residency{r->len, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count()});
+        }
+        return out;
     }
 
     // ------------------------------------------------------------------ batching
@@ -240,10 +272,16 @@ public:
         const Arg sc = W.dt == ref::WDType::F8E4M3 ? c.in(W.scale, size_t(W.s_rows) * size_t(W.s_cols) * 4) : x;
         const Arg y = c.out(Y, size_t(n) * size_t(W.rows) * 4);
         const DenseParams p{u32(W.rows), u32(W.cols), u32(n), u32(W.s_rows), u32(W.s_cols)};
-        const char* k = W.dt == ref::WDType::BF16 ? "dense_matvec_bf16" : W.dt == ref::WDType::F32 ? "dense_matvec_f32" : "dense_matvec_fp8";
+        // n > 1 (prefill chunks, verify): token-tiled kernel, one weight read per kDenseTile
+        // tokens; bitwise the per-token kernel. n == 1 (decode) keeps the per-token kernel.
+        const bool tiled = opt_.tile_dense && n > 1;
+        const char* k = W.dt == ref::WDType::BF16 ? (tiled ? "dense_matmul_bf16_t" : "dense_matvec_bf16")
+                        : W.dt == ref::WDType::F32 ? (tiled ? "dense_matmul_f32_t" : "dense_matvec_f32")
+                                                   : (tiled ? "dense_matmul_fp8_t" : "dense_matvec_fp8");
+        const uint32_t gy = tiled ? (p.n + kDenseTile - 1) / kDenseTile : p.n;
         c.run([&](id<MTLComputeCommandEncoder> e) {
             constexpr uint32_t NSG = 4;
-            dispatch(e, k, {w, sc, x, y}, &p, sizeof p, MTLSizeMake((p.rows + NSG - 1) / NSG, p.n, 1), MTLSizeMake(32 * NSG, 1, 1));
+            dispatch(e, k, {w, sc, x, y}, &p, sizeof p, MTLSizeMake((p.rows + NSG - 1) / NSG, gy, 1), MTLSizeMake(32 * NSG, 1, 1));
         });
     }
 
@@ -379,6 +417,46 @@ public:
         const MatvecParams p1{u32(int64_t(H)), u32(int64_t(L))}, p2{u32(int64_t(L)), u32(int64_t(H))};
         const ActParams pa{u32(int64_t(H * (one ? NC : 1))), s.clamp};
         constexpr size_t NSG = 4;
+        // Calls of one expert are consecutive (NemoModel issues them expert-major): if any
+        // expert serves more than one call (prefill chunks), run the grouped kernel, which
+        // reads each expert's weights once per tile of <= kGroupTile calls. Decode (one call
+        // per expert) keeps the batched kernel. Both are bitwise the per-call kernel.
+        size_t max_group = 0;
+        if (one && opt_.group_experts)
+            for (size_t i = 0, g = 0; i < NC; ++i) {
+                g = i > 0 && calls[i].span == calls[i - 1].span ? g + 1 : 1;
+                max_group = std::max(max_group, g);
+            }
+        if (one && max_group > 1) {
+            const Arg h = c.scratch(NC * H * 4);
+            std::vector<GroupTile> g1, g2;
+            std::vector<CallXY> xy1(NC), xy2(NC);
+            for (size_t i = 0; i < NC; ++i) {
+                xy1[i] = CallXY{bs[i].x.off / 4, h.off / 4 + i * H};
+                xy2[i] = CallXY{h.off / 4 + i * H, bs[i].y.off / 4};
+            }
+            for (size_t i = 0; i < NC;) {
+                size_t j = i + 1;
+                while (j < NC && j - i < kGroupTile && calls[j].span == calls[i].span) ++j;
+                const Bound& b = bs[i];
+                g1.push_back(GroupTile{b.w1.off, b.w1s.off, uint32_t(i), uint32_t(j - i)});
+                g2.push_back(GroupTile{b.w2.off, b.w2s.off, uint32_t(i), uint32_t(j - i)});
+                i = j;
+            }
+            const size_t NT = g1.size();
+            const Arg t1 = c.in(g1.data(), NT * sizeof(GroupTile)), t2 = c.in(g2.data(), NT * sizeof(GroupTile));
+            const Arg c1 = c.in(xy1.data(), NC * sizeof(CallXY)), c2 = c.in(xy2.data(), NC * sizeof(CallXY));
+            const Arg W{bs[0].w1.buf, 0}, X{bs[0].x.buf, 0}, Y{bs[0].y.buf, 0}, Hb{h.buf, 0};
+            const GroupedMatvecParams q1{p1.N, p1.K, u32(int64_t(NT))}, q2{p2.N, p2.K, u32(int64_t(NT))};
+            c.run([&](id<MTLComputeCommandEncoder> e) {
+                dispatch(e, "mxfp4_matvec_f32_grouped", {W, X, Hb, t1, c1}, &q1, sizeof q1, MTLSizeMake((H + NSG - 1) / NSG, NT, 1),
+                         MTLSizeMake(32 * NSG, 1, 1));
+                dispatch(e, "ffn_act", {h}, &pa, sizeof pa, MTLSizeMake((NC * H + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
+                dispatch(e, "mxfp4_matvec_f32_grouped", {W, Hb, Y, t2, c2}, &q2, sizeof q2, MTLSizeMake((L + NSG - 1) / NSG, NT, 1),
+                         MTLSizeMake(32 * NSG, 1, 1));
+            });
+            return;
+        }
         if (one) {
             const Arg h = c.scratch(NC * H * 4);
             std::vector<MatvecCall> t1(NC), t2(NC);
@@ -509,7 +587,7 @@ public:
     }
 
 private:
-    struct Region { uintptr_t base; size_t len; id<MTLBuffer> buf; NSUInteger off = 0; };
+    struct Region { uintptr_t base; size_t len; id<MTLBuffer> buf; NSUInteger off = 0; bool resident = false; };
     struct Arg { id<MTLBuffer> buf; NSUInteger off; };
     struct Inflight {
         uint64_t ticket;

@@ -9,6 +9,9 @@
 #include <sstream>
 #include <stdexcept>
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include "core/json_min.hpp"
 
 namespace nemo {
@@ -393,6 +396,54 @@ void NemoModel::bind_weights() {
 NemoModel::NemoModel(const WeightStore& ws, const std::string& weights_dir, ModelParams p, EngineConfig cfg)
     : ws_(ws), p_(std::move(p)), cfg_(cfg) {
     if (cfg_.n_slots <= 0 || cfg_.capacity <= 0 || cfg_.prefill_chunk <= 0) throw std::invalid_argument("EngineConfig: bad sizes");
+    start_dense_warm();   // overlaps everything below (binding, load-time FP8, caches, backend)
+    try {
+        init_rest(weights_dir);
+    } catch (...) {
+        warm_stop_ = true;
+        join_dense_warm();
+        throw;
+    }
+}
+
+void NemoModel::start_dense_warm() {
+    const auto dm = ws_.mapping("dense");
+    const int nt = cfg_.warm_threads;
+    if (nt <= 0 || !dm.first || dm.second == 0) return;
+    const size_t page = size_t(getpagesize()), len = dm.second;
+    const size_t per = (len / size_t(nt) + page - 1) / page * page;
+    const auto t0 = std::chrono::steady_clock::now();
+    warm_left_ = nt;
+    for (int i = 0; i < nt; ++i) {
+        const size_t a = std::min(len, size_t(i) * per), b = std::min(len, a + per);
+        warm_.emplace_back([this, base = dm.first, a, b, page, t0] {
+            // Read one byte per page: faults the file pages into the unified buffer cache with
+            // nt faults in flight (WILLNEED adds kernel read-ahead). Reads only -- the mapping is
+            // PROT_READ / MAP_PRIVATE, nothing is written.
+            if (b > a) ::madvise(const_cast<uint8_t*>(base) + a, b - a, MADV_WILLNEED);
+            uint32_t sink = 0;
+            for (size_t o = a; o < b; o += page) {
+                if (((o - a) & ((size_t(64) << 20) - 1)) == 0 && warm_stop_.load(std::memory_order_relaxed)) break;
+                sink += *reinterpret_cast<const volatile uint8_t*>(base + o);
+            }
+            (void)sink;
+            if (--warm_left_ == 0)
+                warm_us_ = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        });
+    }
+}
+
+void NemoModel::join_dense_warm() {
+    if (warm_.empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (std::thread& t : warm_)
+        if (t.joinable()) t.join();
+    warm_.clear();
+    warm_wait_us_ = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void NemoModel::init_rest(const std::string& weights_dir) {
+    const WeightStore& ws = ws_;
     // ---- schedule: manifest presence first, pattern as the check ----------------------
     std::vector<std::string> names;
     names.reserve(ws.tensors().size());
@@ -524,9 +575,21 @@ void NemoModel::register_regions() {
         dsa(mtp_->dsa);
     }
     be_->set_deferred(true);   // no-op on CPU and on wrappers that keep their inner backend synchronous
+    if (cfg_.resident_at_load) {
+        // The arena does not depend on the dense warm-up: make it resident while the warm
+        // threads still fault dense.bin in; the rest (dense mapping first) once they are done,
+        // so the residency pass finds the pages in memory instead of faulting them itself.
+        if (arena_) residency_ = be_->make_resident(arena_->base());
+        join_dense_warm();
+        for (const Backend::Residency& r : be_->make_resident()) residency_.push_back(r);
+        std::sort(residency_.begin(), residency_.end(),
+                  [](const Backend::Residency& a, const Backend::Residency& b) { return a.bytes > b.bytes; });
+    }
 }
 
 NemoModel::~NemoModel() {
+    warm_stop_ = true;
+    join_dense_warm();
     abort_pending();
     if (arena_) arena_->wait_idle();
 }
@@ -726,70 +789,177 @@ uint64_t NemoModel::moe_issue(const MoeW& w, const MoeW* next, int n, const floa
 
 void NemoModel::moe_finish(const MoeW& w, const MoeW* next, int n, uint64_t ticket, MoeBufs& b, float* out) {
     const int D = p_.dim, E = p_.n_experts, L = p_.expert_latent, moe_layer = w.layer_id;
+    ForwardObserver* obs = cfg_.observer;
+    const auto t_wait0 = std::chrono::steady_clock::now();
     sync_to(ticket);   // router logits are on the host now; the mixer may still be running
+    const auto t_routed = std::chrono::steady_clock::now();
     std::vector<router::Selection> sel(static_cast<size_t>(n));
     for (int t = 0; t < n; ++t)
         sel[size_t(t)] = router::select_experts_f32(b.rl + size_t(t) * size_t(E), w.bias.data(), size_t(E), p_.top_k, p_.bias_space);
-    // ---- 1+2: predict + prefetch the next MoE layer before computing this one -------------
+    // The next MoE layer's predicted experts (lookahead router on this layer's shortcut input).
+    std::vector<int> next_ids;
     if (next) {
         std::set<int> want;
         for (int t = 0; t < n; ++t)
             for (const auto& [e, wt] : router::select_experts_f32(b.pl + size_t(t) * size_t(E), next->bias.data(), size_t(E),
                                                                   p_.top_k, p_.bias_space))
                 want.insert(e);
-        const std::vector<int> ids(want.begin(), want.end());
-        if (cfg_.record_events) events_.push_back({ArenaEvent::Prefetch, next->layer_id, -1, int(ids.size())});
-        arena_->prefetch(next->layer_id, ids);
+        next_ids.assign(want.begin(), want.end());
     }
-    // ---- 3: expert-major compute, ascending expert id, in pinned batches ------------------
-    // A batch of B experts (B = backend.expert_batch(): CPU 1 = one pinned slot at a time;
-    // Metal 64 per dispatch) is fetched+pinned and computed for every chunk token that
-    // selected it. Synchronous backend: released right away. Deferred: the pins of the LAST
-    // batch are held until the GPU is past it (sync_to at the next wait); earlier batches
-    // of a big prefill chunk wait in place, since the arena needs their slots back.
-    // Per-token accumulation stays in ascending expert id (moe_combine walks calls in order).
+    auto prefetch_next = [&] {
+        if (!next) return;
+        if (cfg_.record_events) events_.push_back({ArenaEvent::Prefetch, next->layer_id, -1, int(next_ids.size())});
+        arena_->prefetch(next->layer_id, next_ids);
+    };
     std::set<int> used_set;
     for (const auto& s : sel)
         for (const auto& [e, wt] : s) used_set.insert(e);
     const std::vector<int> used(used_set.begin(), used_set.end());
-    const size_t B = size_t(std::max(1, be_->expert_batch()));
     const ExpertShape es{elay_.w1, elay_.w1s, elay_.w2, elay_.w2s, p_.expert_hidden, L, p_.clamp_scale};
     const bool deferred = be_->deferred();
     std::vector<ExpertCall> calls;
     std::vector<int32_t> tok;   // per call: token
     std::vector<float> wt;      // per call: mixing weight * routed_scale (moe.py:188)
-    for (size_t b0 = 0; b0 < used.size(); b0 += B) {
-        const size_t b1 = std::min(used.size(), b0 + B), c0 = calls.size();
-        for (size_t i = b0; i < b1; ++i) {
-            const int e = used[i];
-            if (cfg_.record_events) events_.push_back({ArenaEvent::Fetch, moe_layer, e, 1});
-            const uint8_t* sp = arena_->fetch(moe_layer, e, /*pin=*/true);
-            if (!sp) {
-                for (size_t j = b0; j < i; ++j) arena_->release(moe_layer, used[j]);
-                throw std::runtime_error("model: arena fetch failed for layer " + std::to_string(moe_layer) + " expert " + std::to_string(e));
+    MoeWaveInfo info;
+    info.layer_id = moe_layer;
+    info.n = n;
+    info.route_wait_us = std::chrono::duration<double, std::micro>(t_routed - t_wait0).count();
+    if (!deferred || !cfg_.expert_waves) {
+        // ---- synchronous path (CPU): predict + prefetch, then expert-major compute -------------
+        // A batch of B experts (B = backend.expert_batch(): CPU 1 = one pinned slot at a time;
+        // Metal 64) is fetched+pinned and computed for every chunk token that selected it.
+        // Synchronous backend: released right away. Deferred (waves off): the pins of the LAST
+        // batch are held until the GPU is past it (sync_to at the next wait); earlier batches
+        // wait in place, since the arena needs their slots back.
+        // Per-token accumulation stays in ascending expert id (moe_combine walks calls in order).
+        prefetch_next();
+        const size_t B = size_t(std::max(1, be_->expert_batch()));
+        for (size_t b0 = 0; b0 < used.size(); b0 += B) {
+            const size_t b1 = std::min(used.size(), b0 + B), c0 = calls.size();
+            const auto t_io0 = std::chrono::steady_clock::now();
+            for (size_t i = b0; i < b1; ++i) {
+                const int e = used[i];
+                if (cfg_.record_events) events_.push_back({ArenaEvent::Fetch, moe_layer, e, 1});
+                const uint8_t* sp = arena_->fetch(moe_layer, e, /*pin=*/true);
+                if (!sp) {
+                    for (size_t j = b0; j < i; ++j) arena_->release(moe_layer, used[j]);
+                    throw std::runtime_error("model: arena fetch failed for layer " + std::to_string(moe_layer) + " expert " + std::to_string(e));
+                }
+                for (int t = 0; t < n; ++t)
+                    for (const auto& [se, swt] : sel[size_t(t)])
+                        if (se == e) {
+                            calls.push_back({sp, b.lat + size_t(t) * size_t(L), b.ys + calls.size() * size_t(L)});
+                            tok.push_back(t);
+                            wt.push_back(swt * p_.routed_scale);
+                        }
             }
+            info.io_wait_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_io0).count();
+            ++info.waves;
+            try {
+                be_->experts(es, calls.data() + c0, int(calls.size() - c0));
+            } catch (...) {
+                for (size_t i = b0; i < b1; ++i) arena_->release(moe_layer, used[i]);
+                throw;
+            }
+            std::vector<int> batch(used.begin() + long(b0), used.begin() + long(b1));
+            if (deferred && b1 == used.size()) {
+                pins_.push_back(PendingPins{be_->submit(), moe_layer, std::move(batch)});
+            } else {
+                if (deferred) sync_all();
+                for (int e : batch) arena_->release(moe_layer, e);
+            }
+        }
+    } else {
+        // ---- deferred path: expert-union waves -----------------------------------------------
+        // Canonical call layout first: ascending expert id, then ascending token -- exactly the
+        // synchronous path's order, so moe_combine accumulates every token in ascending expert
+        // id whatever the wave split (bitwise the same result). Call c writes ys row c.
+        std::vector<size_t> cbeg(used.size() + 1, 0);
+        for (size_t i = 0; i < used.size(); ++i) {
+            cbeg[i] = calls.size();
             for (int t = 0; t < n; ++t)
                 for (const auto& [se, swt] : sel[size_t(t)])
-                    if (se == e) {
-                        calls.push_back({sp, b.lat + size_t(t) * size_t(L), b.ys + calls.size() * size_t(L)});
+                    if (se == used[i]) {
+                        calls.push_back({nullptr, b.lat + size_t(t) * size_t(L), b.ys + calls.size() * size_t(L)});
                         tok.push_back(t);
                         wt.push_back(swt * p_.routed_scale);
                     }
         }
-        try {
-            be_->experts(es, calls.data() + c0, int(calls.size() - c0));
-        } catch (...) {
-            for (size_t i = b0; i < b1; ++i) arena_->release(moe_layer, used[i]);
-            throw;
-        }
-        std::vector<int> batch(used.begin() + long(b0), used.begin() + long(b1));
-        if (deferred && b1 == used.size()) {
-            pins_.push_back(PendingPins{be_->submit(), moe_layer, std::move(batch)});
-        } else {
-            if (deferred) sync_all();
-            for (int e : batch) arena_->release(moe_layer, e);
+        cbeg[used.size()] = calls.size();
+        std::vector<size_t> rank_of(size_t(E), 0);   // expert id -> index in `used`
+        for (size_t i = 0; i < used.size(); ++i) rank_of[size_t(used[i])] = i;
+        // One wave = every expert of the union the arena can hold at once: resident ones are held,
+        // ALL misses are read in parallel, then ONE experts() op (grouped kernel) covers the whole
+        // wave. Only if the arena runs out of evictable slots (union + pins > arena) is the rest
+        // deferred to a further wave, after this one's GPU work and pins are retired.
+        std::vector<int> todo = used;
+        std::vector<const uint8_t*> ptrs;
+        std::vector<ExpertCall> wcalls;
+        bool prefetched = false, retried = false;
+        while (!todo.empty()) {
+            ExpertWave wave;
+            const auto t_io0 = std::chrono::steady_clock::now();
+            arena_->wave_begin(moe_layer, todo, wave);
+            bool ok = false;
+            try {
+                if (!wave.unknown.empty())
+                    throw std::runtime_error("model: arena has no expert " + std::to_string(wave.unknown[0]) + " of layer " +
+                                             std::to_string(moe_layer));
+                // The union is held: the lookahead prefetch can no longer evict it. Its reads
+                // queue behind this wave's misses (FIFO reader), so this layer stays first.
+                if (!prefetched) {
+                    prefetch_next();
+                    prefetched = true;
+                }
+                if (cfg_.record_events)
+                    for (int e : wave.ids) events_.push_back({ArenaEvent::Fetch, moe_layer, e, 1});
+                ok = arena_->wave_finish(wave, ptrs);
+            } catch (...) {
+                arena_->wave_abort(wave);
+                throw;
+            }
+            info.io_wait_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_io0).count();
+            info.misses += int(wave.misses);
+            if (!ok) throw std::runtime_error("model: expert read failed in layer " + std::to_string(moe_layer));
+            if (wave.ids.empty()) {
+                // Nothing evictable: earlier pins (the previous layer's, or this layer's last
+                // wave) or in-flight reads (the lookahead prefetch) hold every slot. Retire the
+                // pins, let the reads land (Ready slots are evictable), retry once.
+                if (retried)
+                    throw std::runtime_error("model: expert arena exhausted (layer " + std::to_string(moe_layer) + ": " +
+                                             std::to_string(todo.size()) + " experts left, " +
+                                             std::to_string(arena_->slot_count()) + " slots)");
+                sync_all();
+                arena_->wait_idle();
+                retried = true;
+                continue;
+            }
+            retried = false;
+            ++info.waves;
+            wcalls.clear();
+            for (size_t k = 0; k < wave.ids.size(); ++k) {
+                const size_t r = rank_of[size_t(wave.ids[k])];
+                for (size_t c = cbeg[r]; c < cbeg[r + 1]; ++c) {
+                    calls[c].span = ptrs[k];
+                    wcalls.push_back(calls[c]);
+                }
+            }
+            try {
+                be_->experts(es, wcalls.data(), int(wcalls.size()));
+            } catch (...) {
+                for (int e : wave.ids) arena_->release(moe_layer, e);
+                throw;
+            }
+            // Pins live until a wait covers this dispatch; a further wave needs the slots back
+            // now, so it retires this one first (the arena is smaller than the union).
+            pins_.push_back(PendingPins{be_->submit(), moe_layer, wave.ids});
+            todo = std::move(wave.deferred);
+            if (!todo.empty()) sync_all();
         }
     }
+    info.n_union = int(used.size());
+    info.n_calls = int(calls.size());
+    if (obs) obs->moe_wave(info);
     be_->moe_combine(n, L, int(calls.size()), tok.data(), wt.data(), b.ys, b.r);
     be_->rmsnorm(n, L, b.r, w.lat_norm.data(), p_.norm_eps, b.rn);
     mm(*be_, w.up, b.rn, n, b.routed);
@@ -822,6 +992,7 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
         const int D = p_.dim, S = p_.n_residuals;
         const float eps = p_.norm_eps;
         const size_t N = size_t(n);
+        join_dense_warm();              // first forward: the dense prefault is done (no-op after)
         sync_all();                     // nothing queued may still use the workspace
         act_->reset();
         PageArena& A = *act_;

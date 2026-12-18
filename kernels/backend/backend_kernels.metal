@@ -88,3 +88,54 @@ kernel void ffn_act(device float* h [[buffer(0)]], constant ActParams& p [[buffe
     const float r = max(y, 0.0f);
     h[i] = r * r;
 }
+
+// Token-tiled dense projections (prefill / verify, n > 1): one simdgroup = one output row
+// of up to DENSE_TILE tokens. Each weight element is loaded / dequantized ONCE per tile and
+// fed to every token's accumulator with the same fma(w, x, acc) in the same lane-strided
+// order and the same simd_sum as dense_row, so every Y[t, r] is bitwise dense_matvec_*'s
+// (asserted by tests/test_metal_equiv.cpp). Grid (ceil(rows / NSG), ceil(n / DENSE_TILE)).
+#ifndef DENSE_TILE
+#define DENSE_TILE 8
+#endif
+template <typename Load>
+inline void dense_row_tiled(Load ld, device const float* X, device float* Y, constant DenseParams& p, uint row,
+                            uint t0, uint lane) {
+    const uint nt = min(uint(DENSE_TILE), p.n - t0);
+    const ulong base = ulong(row) * p.cols;
+    device const float* x = X + ulong(t0) * p.cols;
+    float acc[DENSE_TILE];
+    for (uint j = 0; j < DENSE_TILE; ++j) acc[j] = 0.0f;
+    for (uint c = lane; c < p.cols; c += 32) {
+        const float w = ld(base + c, row, c);
+        for (uint j = 0; j < DENSE_TILE; ++j) {
+            if (j < nt) acc[j] = fma(w, x[ulong(j) * p.cols + c], acc[j]);
+        }
+    }
+    for (uint j = 0; j < DENSE_TILE; ++j) {
+        if (j < nt) {
+            const float v = simd_sum(acc[j]);
+            if (lane == 0) Y[ulong(t0 + j) * p.rows + row] = v;
+        }
+    }
+}
+
+kernel void dense_matmul_bf16_t(device const ushort* W [[buffer(0)]], device const float* unused_scale [[buffer(1)]],
+                                device const float* X [[buffer(2)]], device float* Y [[buffer(3)]], DENSE_ARGS) {
+    const uint row = tg.x * nsg + sg, t0 = tg.y * DENSE_TILE;
+    if (row >= p.rows || t0 >= p.n) return;
+    dense_row_tiled(LoadBF16{W}, X, Y, p, row, t0, lane);
+}
+
+kernel void dense_matmul_f32_t(device const float* W [[buffer(0)]], device const float* unused_scale [[buffer(1)]],
+                               device const float* X [[buffer(2)]], device float* Y [[buffer(3)]], DENSE_ARGS) {
+    const uint row = tg.x * nsg + sg, t0 = tg.y * DENSE_TILE;
+    if (row >= p.rows || t0 >= p.n) return;
+    dense_row_tiled(LoadF32{W}, X, Y, p, row, t0, lane);
+}
+
+kernel void dense_matmul_fp8_t(device const uchar* W [[buffer(0)]], device const float* scale [[buffer(1)]],
+                               device const float* X [[buffer(2)]], device float* Y [[buffer(3)]], DENSE_ARGS) {
+    const uint row = tg.x * nsg + sg, t0 = tg.y * DENSE_TILE;
+    if (row >= p.rows || t0 >= p.n) return;
+    dense_row_tiled(LoadFP8{W, scale, p.rows / p.s_rows, p.cols / p.s_cols, p.s_cols}, X, Y, p, row, t0, lane);
+}

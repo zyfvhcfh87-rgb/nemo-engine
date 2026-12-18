@@ -605,6 +605,178 @@ static void test_deferred() {
     }
 }
 
+
+// =====================================================================================
+// 1c. prefill batching (lever 5): token-tiled dense projections, grouped experts, arena
+//     waves -- all bitwise the per-token / per-call paths
+// =====================================================================================
+static void test_prefill_batching() {
+    auto cpu = make_cpu_backend();
+    BackendOptions off = metal_opts();
+    off.tile_dense = false;
+    off.group_experts = false;
+    auto mt = make_backend(BackendKind::Metal, metal_opts()), mp = make_backend(BackendKind::Metal, off);
+    Gauss G(77);
+    // ---- (a) token-tiled dense matmul == per-token kernel, bitwise, every dtype / tile edge --
+    {
+        const int R = 136, C = 160;
+        std::vector<uint8_t> w16(size_t(R) * C * 2), w32(size_t(R) * C * 4), codes(size_t(R) * C);
+        std::vector<float> sc(size_t(R) * (C / 32)), srow(static_cast<size_t>(R)), sten{0.0078125f};
+        for (size_t i = 0; i < size_t(R) * C; ++i) {
+            const uint16_t h = ref::f32_to_bf16(G() * 0.1f);
+            std::memcpy(&w16[2 * i], &h, 2);
+            const float f = G() * 0.1f;
+            std::memcpy(&w32[4 * i], &f, 4);
+        }
+        float blk[32];
+        for (int r = 0; r < R; ++r) {
+            srow[size_t(r)] = std::ldexp(1.f, -8 + r % 5);
+            for (int b = 0; b < C / 32; ++b) {
+                for (float& x : blk) x = G() * 0.1f;
+                sc[size_t(r * (C / 32) + b)] = ref::quantize_group(blk, 32, codes.data() + r * C + b * 32);
+            }
+        }
+        const std::vector<ref::DenseW> Ws = {
+            {w16.data(), ref::WDType::BF16, R, C, nullptr, 1, 1},
+            {w32.data(), ref::WDType::F32, R, C, nullptr, 1, 1},
+            {codes.data(), ref::WDType::F8E4M3, R, C, sc.data(), R, C / 32},
+            {codes.data(), ref::WDType::F8E4M3, R, C, srow.data(), R, 1},
+            {codes.data(), ref::WDType::F8E4M3, R, C, sten.data(), 1, 1},
+        };
+        int cases = 0, bitwise = 0;
+        Err e;
+        for (int n : {1, 2, 7, 8, 9, 17, 64}) {
+            const std::vector<float> X = G.vec(size_t(n) * C);
+            for (const ref::DenseW& W : Ws) {
+                std::vector<float> yt(size_t(n) * R, 9.f), yp(yt.size(), 7.f), yc(yt.size());
+                mt->matmul(W, X.data(), n, yt.data());
+                mp->matmul(W, X.data(), n, yp.data());
+                cpu->matmul(W, X.data(), n, yc.data());
+                ++cases;
+                bitwise += same_bits(yt.data(), yp.data(), yt.size() * 4);
+                e.merge(cmp(yt.data(), yc.data(), yc.size()));
+            }
+        }
+        CHECK(bitwise == cases && e.max_rel < kTolOp);
+        std::printf("    tiled dense matmul (8 tok / weight read) vs per-token kernel: %d/%d cases bitwise "
+                    "(bf16/f32/fp8 x3 scales, n in {1,2,7,8,9,17,64}); vs cpu %.1e\n", bitwise, cases, e.max_rel);
+    }
+    // ---- (b) grouped experts == batched per-call kernel, bitwise; groups cross the 8-tile ----
+    {
+        const int H = 64, L = 32;
+        ExpertShape es;
+        es.hidden = H; es.latent = L; es.clamp = 16.f;
+        es.w1 = 0; es.w1s = uint64_t(H * L / 2); es.w2 = 2048; es.w2s = es.w2 + uint64_t(L * H / 2);
+        const size_t span = 4096;
+        const std::vector<int> group = {1, 3, 8, 9, 17, 2};
+        int NC = 0;
+        for (int g : group) NC += g;
+        Pages arena(span * group.size()), xs(size_t(NC) * L * 4), ys(size_t(NC) * L * 4 * 2);
+        Rng r(11);
+        for (size_t i = 0; i < arena.n; ++i) arena.p[i] = uint8_t(r.next());
+        for (size_t e = 0; e < group.size(); ++e) {
+            uint8_t* sp = arena.p + e * span;
+            for (int i = 0; i < H * L / 32; ++i) sp[size_t(es.w1s) + size_t(i)] = uint8_t(122 + r.next() % 4);
+            for (int i = 0; i < L * H / 32; ++i) sp[size_t(es.w2s) + size_t(i)] = uint8_t(122 + r.next() % 4);
+        }
+        const std::vector<float> x = G.vec(size_t(NC) * L);
+        std::memcpy(xs.p, x.data(), x.size() * 4);
+        for (Backend* b : {mt.get(), mp.get()})
+            for (Pages* pp : {&arena, &xs, &ys}) b->register_region(pp->p, pp->n);
+        float* y1 = reinterpret_cast<float*>(ys.p);
+        float* y2 = y1 + size_t(NC) * L;
+        std::vector<ExpertCall> c1, c2, cc;
+        std::vector<float> yc(size_t(NC) * L);
+        int c = 0;
+        Rng tr(5);
+        for (size_t e = 0; e < group.size(); ++e)
+            for (int k = 0; k < group[e]; ++k, ++c) {
+                const float* xi = reinterpret_cast<float*>(xs.p) + size_t(tr.next() % uint64_t(NC)) * L;   // any token's latent
+                c1.push_back({arena.p + e * span, xi, y1 + size_t(c) * L});
+                c2.push_back({arena.p + e * span, xi, y2 + size_t(c) * L});
+                cc.push_back({arena.p + e * span, xi, yc.data() + size_t(c) * L});
+            }
+        const auto d0 = mt->batch_stats();
+        mt->experts(es, c1.data(), NC);
+        const auto d1 = mt->batch_stats();
+        mp->experts(es, c2.data(), NC);
+        cpu->experts(es, cc.data(), NC);
+        const bool bit = same_bits(y1, y2, size_t(NC) * L * 4);
+        const Err e = cmp(y1, yc.data(), yc.size());
+        CHECK(bit && e.max_rel < kTolOp && d1.dispatches - d0.dispatches == 3);
+        std::printf("    grouped experts: %d calls in %zu experts (groups 1..17, tile 8) -> 3 dispatches; == batched per-call "
+                    "kernel bitwise %s; vs cpu %.1e\n", NC, group.size(), bit ? "yes" : "NO", e.max_rel);
+    }
+    // ---- (c) model: arena waves (tiny arena, async IO) == big arena == waves off == kernels off --
+    {
+        const std::string dir = dir_of("model");
+        WeightStore ws(dir);
+        const ModelParams p = ModelParams::load(dir + "/params.json");
+        const int V = p.vocab_size;
+        const std::vector<int32_t> prompt = make_prompt(90, 123, V);   // chunks of 64 + 26
+        // Teacher-forced on the CPU's greedy transcript (as in test_end_to_end), so one argmax
+        // flip cannot make the transcripts diverge.
+        std::vector<int32_t> forced;
+        auto trace = [&](EngineConfig c, NemoModel** keep, std::unique_ptr<NemoModel>& hold) {
+            hold = std::make_unique<NemoModel>(ws, dir, p, c);
+            if (keep) *keep = hold.get();
+            std::vector<std::vector<float>> out;
+            NemoModel& m = *hold;
+            m.reset(0);
+            out.push_back(m.prefill(prompt, 0));
+            const bool record = forced.empty();
+            for (int i = 0; i < 6; ++i) {
+                if (record) forced.push_back(argmax(out.back().data(), V));
+                out.push_back(m.decode_step(0, forced[size_t(i)]));
+            }
+            return out;
+        };
+        EngineConfig big = cfg_of(BackendKind::Metal, 64);
+        EngineConfig tiny = big;
+        tiny.arena_budget = 6ull * 16384;   // 6 slots < a chunk's union (16 experts) -> several waves per layer
+        tiny.io_threads = 2;                // async reads: the lookahead prefetch is in flight between waves
+        EngineConfig nowave = big;
+        nowave.expert_waves = false;
+        EngineConfig plain = big;
+        plain.expert_waves = false;
+        plain.backend_opts.tile_dense = false;
+        plain.backend_opts.group_experts = false;
+        std::unique_ptr<NemoModel> hb, ht, hn, hp, hc;
+        NemoModel* mtiny = nullptr;
+        const auto tc = trace(cfg_of(BackendKind::Cpu, 64), nullptr, hc);
+        const auto tb = trace(big, nullptr, hb), tt = trace(tiny, &mtiny, ht), tn = trace(nowave, nullptr, hn),
+                   tp = trace(plain, nullptr, hp);
+        const bool same = tb == tt && tb == tn && tb == tp;
+        Err e;
+        int agree = 0;
+        for (size_t i = 0; i < tb.size(); ++i) {
+            e.merge(cmp(tb[i], tc[i]));
+            agree += argmax(tb[i].data(), V) == argmax(tc[i].data(), V);
+        }
+        const ArenaStats st = mtiny->arena().stats();
+        // Prefill (2 chunks, the batched kernels) vs CPU at the e2e tolerance. The decode steps
+        // (n = 1: none of the new kernels; bits equal to the pre-change path, `plain`) drift
+        // up to ~6e-2 on this trajectory -- the bf16-flip chaos of REPORT-batching.md section
+        // 6, present before this change -- so they are reported, with argmax agreement asserted.
+        const Err ep = cmp(tb[0], tc[0]);
+        CHECK(same && ep.max_rel < kTolE2E && agree == int(tb.size()));
+        CHECK(st.exhausted > 0 && st.io_errors == 0 && mtiny->arena().pinned_slots() == 0 &&
+              mtiny->arena().check_invariants().empty() && hb->arena().pinned_slots() == 0);
+        std::printf("    model (90-tok prompt, chunk 64, + 6 decode): logits bitwise equal across arena 48 slots / 6 slots "
+                    "(async IO, %llu ids deferred to later waves) / waves off / waves+tiled+grouped off: %s;\n"
+                    "      vs cpu: prefill logits %.1e (tol %.0e), all 7 steps %.1e (pre-existing decode drift), argmax %d/%zu\n",
+                    (unsigned long long)st.exhausted, same ? "yes" : "NO", ep.max_rel, kTolE2E, e.max_rel, agree, tb.size());
+        // (d) load-time residency: every registered region made resident once (Metal); CPU: none
+        size_t bytes = 0;
+        for (const auto& r : hb->residency()) bytes += r.bytes;
+        CHECK(!hb->residency().empty() && bytes >= hb->arena().capacity_bytes() && hc->residency().empty());
+        std::printf("    load residency: %zu regions, %.1f MB, %.1f ms (largest first: %.1f MB in %.2f ms); cpu: none\n",
+                    hb->residency().size(), double(bytes) / 1e6,
+                    [&] { double t = 0; for (const auto& r : hb->residency()) t += r.us; return t / 1000; }(),
+                    double(hb->residency()[0].bytes) / 1e6, hb->residency()[0].us / 1000);
+    }
+}
+
 struct Trace {
     std::vector<std::vector<float>> logits;   // [0] = after prefill, then one per decode step
     std::vector<int32_t> tokens;              // fed tokens (teacher-forced)
@@ -1418,6 +1590,7 @@ int main(int argc, char** argv) {
         {"ops: Metal vs CPU on identical inputs", test_ops},
         {"glue ops (norms, wide read/write, act, add, combine): Metal vs CPU", test_glue_ops},
         {"deferred execution: tickets, staging, register_const, batched experts", test_deferred},
+        {"prefill batching: tiled dense, grouped experts, arena waves, residency", test_prefill_batching},
         {"lockstep (raw top-8 model): every forward op, both backends", [] { test_lockstep("model_sel"); }},
         {"lockstep (FP8 DSA projections, GDP lower bound)", [] { test_lockstep("model_f8"); test_lockstep("model_lb"); }},
         {"end to end: metal vs cpu logits, prefill chunk {1,64} + decode", test_end_to_end},

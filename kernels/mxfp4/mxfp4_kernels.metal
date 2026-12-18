@@ -160,3 +160,60 @@ kernel void mxfp4_matvec_f32_batched(device const uchar*      W     [[buffer(0)]
     acc = simd_sum(acc);
     if (lane == 0) Y[c.y + row] = acc;
 }
+
+// Grouped form (prefill expert-union batching): the calls of one expert (same w / s, the
+// tokens that routed to it) are cut into tiles of <= MXFP4_GROUP_TILE calls; one
+// threadgroup row of a tile loads each weight word + scale ONCE and applies it to every
+// call of the tile, so an expert's bytes cross the memory system once per tile instead of
+// once per (token, expert) pair. Each call keeps its own accumulator, updated with exactly
+// mxfp4_matvec<float>'s expression in the same lane-strided order and reduced by the same
+// simd_sum, so every y is bitwise the per-call / batched kernel's (asserted by
+// tests/test_metal_equiv.cpp). Grid (ceil(N / nsg), n_tiles).
+#ifndef MXFP4_GROUP_TILE
+#define MXFP4_GROUP_TILE 8
+#endif
+struct GroupedMatvecParams { uint N; uint K; uint n_tiles; };
+struct GroupTile { ulong w; ulong s; uint c0; uint n; };   // calls [c0, c0 + n) of the xy table
+struct CallXY { ulong x; ulong y; };                         // element offsets into X / Y
+
+kernel void mxfp4_matvec_f32_grouped(device const uchar*      W     [[buffer(0)]],
+                                     device const float*      X     [[buffer(1)]],
+                                     device float*            Y     [[buffer(2)]],
+                                     device const GroupTile*  tiles [[buffer(3)]],
+                                     device const CallXY*     xy    [[buffer(4)]],
+                                     constant GroupedMatvecParams& p [[buffer(5)]],
+                                     uint2 tgid [[threadgroup_position_in_grid]],
+                                     uint sgid [[simdgroup_index_in_threadgroup]],
+                                     uint nsg  [[simdgroups_per_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]])
+{
+    const uint row = tgid.x * nsg + sgid;
+    if (row >= p.N || tgid.y >= p.n_tiles) return;  // uniform across the SIMD-group
+    const GroupTile t = tiles[tgid.y];
+    const uint nt = min(t.n, uint(MXFP4_GROUP_TILE));
+
+    const uint words_per_row  = p.K / 8u;
+    const uint blocks_per_row = p.K / 32u;
+    device const uint*  wrow = reinterpret_cast<device const uint*>(W + t.w) + row * words_per_row;
+    device const uchar* srow = W + t.s + row * blocks_per_row;
+
+    device const float* x[MXFP4_GROUP_TILE];
+    float acc[MXFP4_GROUP_TILE];
+    for (uint j = 0; j < MXFP4_GROUP_TILE; ++j) {
+        x[j] = X + xy[t.c0 + min(j, nt - 1u)].x;
+        acc[j] = 0.0f;
+    }
+    for (uint wi = lane; wi < words_per_row; wi += 32u) {
+        const float scale = e8m0_to_float(srow[wi >> 2]);
+        const uint word = wrow[wi];
+        for (uint j = 0; j < MXFP4_GROUP_TILE; ++j) {
+            if (j < nt) acc[j] += scale * dot_word<float>(word, wi, x[j]);
+        }
+    }
+    for (uint j = 0; j < MXFP4_GROUP_TILE; ++j) {
+        if (j < nt) {
+            const float v = simd_sum(acc[j]);
+            if (lane == 0) Y[xy[t.c0 + j].y + row] = v;
+        }
+    }
+}

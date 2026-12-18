@@ -75,6 +75,9 @@ struct Opts {
     int64_t arena_mb = 24576;             // 24 GB: measured 21.3 -> 23.3 tok/s decode vs 16 GB; RSS ~24 GB.
     int io_threads = 4;
     bool prefetch = true;
+    bool expert_waves = true, grouped_experts = true, tile_dense = true;
+    int warm_threads = 8;                 // dense.bin prefault threads at load (0 = off)
+    bool resident_at_load = true;         // metal: make the registered regions resident at load   // prefill expert-union batching (ablation switches)
     float temp = 1.0f, top_p = 1.0f, min_p = 0.005f;
     uint64_t seed = 1234;
     double stall_factor = 3.0;
@@ -101,6 +104,13 @@ const char* kUsage =
     "  --arena-mb N               expert arena budget, MiB (default 24576)\n"
     "  --io-threads N             expert read threads, 0 = synchronous (default 4)\n"
     "  --no-prefetch              disable next-layer expert prefetch\n"
+    "  --dense-warm-threads N     prefault dense.bin on N threads during load, joined by the first forward\n"
+    "                             (default 8, 0 = off; else the first forward pays the page-in)\n"
+    "  --resident-at-load on|off  metal: make weights/arena/caches GPU-resident during load (default on;\n"
+    "                             off: the first forward pays it inside a MoE router wait)\n"
+    "  --expert-waves on|off      metal: fetch a chunk's expert union as arena-bounded IO waves (default on)\n"
+    "  --grouped-experts on|off   metal: one weight read per expert for all its tokens (default on)\n"
+    "  --tiled-dense on|off       metal: dense projections read each weight once per 8 tokens (default on)\n"
     "  --mtp auto|on|off          MTP self-speculative decode (default off; auto/on currently give ~2-6%\n"
     "  --temp T --top-p P --min-p M --seed S   sampling (defaults 1.0 / 1.0 / 0.005 / 1234)\n"
     "  --kernels-dir DIR          source root holding kernels/*/*.metal (metal)\n"
@@ -129,6 +139,12 @@ double to_f64(const std::string& flag, const std::string& v) {
     return x;
 }
 
+bool on_off(const std::string& flag, const std::string& v) {
+    if (v == "on") return true;
+    if (v == "off") return false;
+    throw UsageError(flag + " must be on or off");
+}
+
 // Fills o as far as it gets before throwing, so an error can still use --log-file etc.
 void parse_args(int argc, char** argv, Opts& o) {
     if (argc < 2) throw UsageError("missing command");
@@ -154,6 +170,11 @@ void parse_args(int argc, char** argv, Opts& o) {
             else if (a == "--arena-mb") o.arena_mb = to_i64(a, val());
             else if (a == "--io-threads") o.io_threads = int(to_i64(a, val()));
             else if (a == "--no-prefetch") o.prefetch = false;
+            else if (a == "--dense-warm-threads") o.warm_threads = int(to_i64(a, val()));
+            else if (a == "--resident-at-load") o.resident_at_load = on_off(a, val());
+            else if (a == "--expert-waves") o.expert_waves = on_off(a, val());
+            else if (a == "--grouped-experts") o.grouped_experts = on_off(a, val());
+            else if (a == "--tiled-dense") o.tile_dense = on_off(a, val());
             else if (a == "--mtp") o.mtp = val();
             else if (a == "--temp") o.temp = float(to_f64(a, val()));
             else if (a == "--top-p") o.top_p = float(to_f64(a, val()));
@@ -184,7 +205,7 @@ void parse_args(int argc, char** argv, Opts& o) {
     if (o.kernel_events != "auto" && o.kernel_events != "on" && o.kernel_events != "off")
         throw UsageError("--kernel-events must be auto, on or off");
     if (o.mtp != "auto" && o.mtp != "on" && o.mtp != "off") throw UsageError("--mtp must be auto, on or off");
-    if (o.chunk <= 0 || o.ctx <= 0 || o.arena_mb <= 0 || o.io_threads < 0) throw UsageError("sizes must be positive");
+    if (o.chunk <= 0 || o.ctx <= 0 || o.arena_mb <= 0 || o.io_threads < 0 || o.warm_threads < 0) throw UsageError("sizes must be positive");
     if (o.cmd == "bench" && (o.tokens <= 0 || o.prompt <= 0)) throw UsageError("--tokens and --prompt must be > 0");
     if (o.cmd == "chat" && o.max_tokens <= 0) throw UsageError("--max-tokens must be > 0");
 }
@@ -439,6 +460,11 @@ void load(Engine& E) {
     cfg.arena_budget = uint64_t(o.arena_mb) << 20;
     cfg.io_threads = o.io_threads;
     cfg.prefetch = o.prefetch;
+    cfg.expert_waves = o.expert_waves;
+    cfg.warm_threads = o.warm_threads;
+    cfg.resident_at_load = o.resident_at_load;
+    cfg.backend_opts.group_experts = o.grouped_experts;
+    cfg.backend_opts.tile_dense = o.tile_dense;
     cfg.backend = o.backend == "metal" ? BackendKind::Metal : BackendKind::Cpu;
     cfg.backend_opts.source_root = o.kernels_dir;
     const bool kev = o.kernel_events == "on" || (o.kernel_events == "auto" && o.backend == "metal");
@@ -486,7 +512,8 @@ void load(Engine& E) {
         ExpertArena& a = E.m->arena();
         ar.u64("budget_bytes", cfg.arena_budget).u64("capacity_bytes", a.capacity_bytes()).u64("slots", a.slot_count())
             .u64("slot_bytes", a.slot_bytes()).u64("expert_span_bytes", E.m->expert_layout().span)
-            .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).b("reader_nocache", false);
+            .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).b("reader_nocache", false)
+            .b("expert_waves", o.expert_waves).b("grouped_experts", o.grouped_experts).b("tiled_dense", o.tile_dense);
     } else {
         ar.u64("budget_bytes", 0).u64("slots", 0);
     }
@@ -515,6 +542,20 @@ void load(Engine& E) {
         .obj("params", pj).obj("sampler", smp).i64("prefill_chunk", o.chunk)
         .b("kernel_events", kev).b("tokenizer", bool(E.tok)).u64("hw_memsize", sysctl_u64("hw.memsize"))
         .u64("rss", pm.rss).u64("footprint", pm.footprint).num("init_us", init_us);
+    {
+        // load-time residency (EngineConfig::resident_at_load): the 4 largest regions + total
+        Json rj;
+        double tot = 0;
+        size_t i = 0;
+        std::string top;
+        for (const auto& r : E.m->residency()) {
+            tot += r.us;
+            if (i++ < 4) top += (top.empty() ? "" : " ") + std::to_string(r.bytes >> 20) + "MB:" + std::to_string(int64_t(r.us / 1000)) + "ms";
+        }
+        rj.b("at_load", o.resident_at_load).u64("regions", E.m->residency().size()).num("us", tot).str("largest", top)
+            .i64("warm_threads", o.warm_threads).num("warm_us", E.m->dense_warm_us());
+        j.obj("residency", rj);
+    }
     E.log.emit(Level::Info, "init", j);
     for (const std::string& n : sc.notes) E.log.warn("schedule note", Json().str("note", n));
 
@@ -1002,7 +1043,10 @@ int main(int argc, char** argv) {
         E.log.emit(Level::Info, "residency",
                    Json().num("dense_resident_frac_start", E.init_dense_res).num("dense_resident_frac_end", resident_frac(dm.first, dm.second))
                        .num("experts_resident_frac_start", E.init_experts_res)
-                       .num("experts_resident_frac_end", resident_frac(xm.first, xm.second)));
+                       .num("experts_resident_frac_end", resident_frac(xm.first, xm.second))
+                       .i64("dense_warm_threads", E.o.warm_threads)
+                       .num("dense_warm_us", E.m ? E.m->dense_warm_us() : -1.0)
+                       .num("dense_warm_wait_us", E.m ? E.m->dense_warm_wait_us() : 0.0));
     }
     write_summary(E);
     return E.exit_code;

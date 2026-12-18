@@ -72,7 +72,10 @@ struct BackendOptions {
     // runtime with MTLMathModeSafe, like the kernel harnesses). Empty: NEMO_SOURCE_ROOT
     // (compile definition) or the NEMO_SOURCE_ROOT environment variable.
     std::string source_root;
-    int expert_batch = 64;       // Metal: experts pinned + dispatched per command buffer
+    int expert_batch = 64;       // Metal, synchronous mode: experts pinned + dispatched per experts() call
+                                 // (deferred NemoModel forwards use arena-bounded waves instead)
+    bool group_experts = true;   // Metal: grouped MXFP4 kernel when an expert serves > 1 call (prefill)
+    bool tile_dense = true;      // Metal: token-tiled dense projections when n > 1 (prefill / verify)
 };
 
 // Projected GDP inputs of n tokens (see layouts above).
@@ -103,6 +106,15 @@ public:
     // Immutable host data (never written again while the backend lives): may be copied
     // once into device memory instead of being staged per call.
     virtual void register_const(const void* /*p*/, size_t /*len*/) {}
+    // Make every registered region device-resident NOW (one tiny timed command buffer per
+    // region), instead of inside the first command buffer that binds it. Metal: the first
+    // use of a multi-GB no-copy buffer (dense.bin mapping, expert arena) costs ~0.2-1.3 s
+    // of driver residency work (live run: it landed in the first MoE router wait). Returns
+    // (bytes, wall us) per region, largest first; CPU: nothing to do.
+    // `only` != nullptr: just the registered region starting at `only` (empty if none). Each
+    // region is made resident at most once; later calls skip it.
+    struct Residency { size_t bytes = 0; double us = 0; };
+    virtual std::vector<Residency> make_resident(const void* only = nullptr) { (void)only; return {}; }
 
     // ---- batching (see "Execution" above). CPU: synchronous, all no-ops. -------------
     virtual void set_deferred(bool /*on*/) {}

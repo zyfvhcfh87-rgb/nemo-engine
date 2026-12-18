@@ -127,12 +127,14 @@ def test_chat_piped():
 
 def test_chat_mtp():
     log = out("chat_mtp.jsonl")
-    rc, so, se = run([ARGS.nemo, "chat", "--weights-dir", cpu_model(), "--log-file", log, "--max-tokens", "12"] + SMALL,
-                     stdin="hello world\n")
+    # --mtp auto explicitly: the CLI default became off in ed8a277 (live run #1); this test
+    # covers the MTP chat path, not the default.
+    rc, so, se = run([ARGS.nemo, "chat", "--weights-dir", cpu_model(), "--log-file", log, "--max-tokens", "12", "--mtp", "auto"]
+                     + SMALL, stdin="hello world\n")
     s = last_json(so)
     CHECK(rc == 0, f"chat mtp rc 0 (got {rc}; {se[-300:]})")
     check_summary(s, "chat mtp")
-    CHECK(s and s["mtp"]["enabled"] and s["mtp"]["drafted"] > 0, "chat mtp: MTP on by default, drafts made")
+    CHECK(s and s["mtp"]["enabled"] and s["mtp"]["drafted"] > 0, "chat mtp: MTP on with --mtp auto, drafts made")
     evs = read_log(log)
     phases = {e.get("phase") for e in evs if e["ev"] == "layer"}
     CHECK(not phases, "chat mtp: no layer events at the default info level")
@@ -142,7 +144,8 @@ def test_chat_mtp():
 def test_bench_schema():
     log = out("bench.jsonl")
     rc, so, se = run([ARGS.nemo, "bench", "--weights-dir", cpu_model(), "--tokens", "24", "--prompt", "40", "--log-file", log,
-                      "--log-level", "debug", "--kernel-events", "on", "--summary-file", out("bench_summary.json")] + SMALL)
+                      "--log-level", "debug", "--kernel-events", "on", "--summary-file", out("bench_summary.json"),
+                      "--mtp", "auto"] + SMALL)   # MTP explicitly (default off since ed8a277): the mtp kind is checked
     CHECK(rc == 0, f"bench rc 0 (got {rc}; {se[-300:]})")
     s = last_json(so)
     check_summary(s, "bench")
@@ -165,6 +168,12 @@ def test_bench_schema():
     kinds = {e["kind"] for e in layers}
     CHECK({"gdp", "dsa", "moe", "dense", "readout", "mtp"} <= kinds, f"layer kinds complete ({kinds})")
     CHECK(all(isinstance(e["us"], int) and e["us"] >= 0 and isinstance(e["id"], int) for e in layers), "layer us/id ints")
+    moe = [e for e in layers if e["kind"] == "moe"]
+    wave_keys = ("union", "calls", "miss", "waves", "route_us", "io_us")
+    CHECK(moe and all(all(k in e for k in wave_keys) and e["calls"] >= e["union"] >= 1 and e["waves"] >= 1 and
+                      e["route_us"] + e["io_us"] <= e["us"] + 1 for e in moe),
+          "moe layer events carry union/calls/miss/waves/route_us/io_us (calls >= union, waits within the layer)")
+    CHECK(not any("union" in e for e in layers if e["kind"] != "moe"), "wave fields only on moe layer events")
     gdp_ids = {e["id"] for e in layers if e["kind"] == "gdp"}
     dsa_ids = {e["id"] for e in layers if e["kind"] == "dsa"}
     CHECK(len(gdp_ids) == 32 and dsa_ids == {5, 12, 21, 30, 39, 48, 57, 64}, "layer ids: 32 GDP, DSA @5..64")

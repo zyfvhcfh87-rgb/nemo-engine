@@ -122,7 +122,20 @@ struct ArenaStats {
     uint64_t evictions = 0;
     uint64_t bytes_read = 0;
     uint64_t io_errors = 0;
-    uint64_t exhausted = 0;         // fetch found no evictable slot (all pinned/loading)
+    uint64_t exhausted = 0;         // fetch found no evictable slot (all pinned/loading); wave: ids deferred
+    uint64_t waves = 0;             // wave_begin calls (prefill expert-union batching)
+};
+
+// One IO wave over a set of experts of one layer (ExpertArena::wave_begin / wave_finish).
+// Filled by wave_begin; the caller only reads ids / deferred / unknown / misses.
+struct ExpertWave {
+    int layer = -1;
+    std::vector<int> ids;        // acquired (held, then pinned by wave_finish), request order
+    std::vector<int> deferred;   // not acquired: no evictable slot left -> ask again after a release
+    std::vector<int> unknown;    // no such expert (resolver false / span larger than a slot)
+    size_t misses = 0;           // reads this wave started
+    std::vector<int> slots;      // internal: slot of ids[i]
+    bool open = false;           // internal: holds outstanding (wave_finish / wave_abort pending)
 };
 
 class ExpertArena {
@@ -143,6 +156,25 @@ public:
     const uint8_t* try_fetch(int layer, int expert);
     void release(int layer, int expert);  // drop one pin
     void release_all();                   // drop every caller pin (blocked fetches keep their hold)
+
+    // ---- wave fetch (prefill expert-union batching) ------------------------------------
+    // Acquire many experts of `layer` as ONE IO wave, without blocking:
+    //   1. every id already resident or in flight is HELD (like a blocked fetch) and made
+    //      MRU first, so neither this wave's own misses nor a prefetch issued before
+    //      wave_finish can evict a member of the union;
+    //   2. a slot is claimed for every remaining id, in request order, and ALL reads are
+    //      submitted before anything waits (an async reader runs them in parallel).
+    // An id that finds no evictable slot (all pinned / loading / held) goes to
+    // w.deferred: compute this wave, release it, then wave_begin(w.deferred). Unknown ids
+    // go to w.unknown (nothing is claimed for them). `ids` must be distinct.
+    void wave_begin(int layer, const std::vector<int>& ids, ExpertWave& w);
+    // Wait for the wave's reads, then pin every acquired expert (release() each one when
+    // the kernels reading it are done); ptrs[i] is the slot of w.ids[i]. If ANY read
+    // failed, nothing is pinned, every hold is dropped and the result is false.
+    bool wave_finish(ExpertWave& w, std::vector<const uint8_t*>& ptrs);
+    // Error path: wait for the wave's reads and drop its holds without pinning. No-op if
+    // the wave is not open (already finished / aborted).
+    void wave_abort(ExpertWave& w) noexcept;
 
     // Warm slots for `layer`'s experts without blocking (with an async reader).
     // Returns the number of reads issued. A prefetch never evicts a pinned or
@@ -195,6 +227,11 @@ private:
     int claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard);
     void submit(int s, uint64_t key, const ExpertRange& r);
     void complete(int s, uint64_t key, bool ok);
+    // Drop one internal hold (waiters) of slot s; frees a Failed slot on its last hold.
+    void drop_hold_locked(int s);
+    // wave_finish / wave_abort: wait for the reads, drop the holds, pin if `pin` and every
+    // read succeeded. Returns whether every read succeeded.
+    bool wave_end(ExpertWave& w, bool pin, std::vector<const uint8_t*>* ptrs);
 
     ArenaConfig cfg_;
     SpanResolver resolve_;

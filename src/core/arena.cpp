@@ -269,6 +269,109 @@ void ExpertArena::release_all() {
     for (auto& sl : slots_) sl.pins = 0;  // waiters (blocked fetches) are tracked separately
 }
 
+// ---- wave fetch ------------------------------------------------------------------------
+
+void ExpertArena::drop_hold_locked(int s) {
+    Slot& sl = slots_[s];
+    if (sl.waiters > 0) --sl.waiters;
+    if (sl.st == St::Failed && sl.waiters == 0) {
+        sl = Slot{};
+        free_.push_back(s);
+    }
+}
+
+void ExpertArena::wave_begin(int layer, const std::vector<int>& ids, ExpertWave& w) {
+    if (w.open) throw std::logic_error("ExpertArena::wave_begin: the previous wave is still open");
+    w = ExpertWave{};
+    w.layer = layer;
+    struct Pending { int s; uint64_t key; ExpertRange r; };
+    std::vector<Pending> todo;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++st_.waves;
+        std::vector<int> slot_of(ids.size(), -1);
+        // Pass 1: hold the resident / in-flight part of the union and make it MRU, so the
+        // misses claimed below (and any prefetch before wave_finish) evict something else.
+        for (size_t i = 0; i < ids.size(); ++i) {
+            auto it = map_.find(key_of(layer, ids[i]));
+            if (it == map_.end()) continue;
+            const int s = it->second;
+            Slot& sl = slots_[s];
+            ++st_.hits;
+            if (sl.prefetched) {
+                ++st_.prefetch_hits;
+                sl.prefetched = false;
+            }
+            touch_locked(s);
+            ++sl.waiters;
+            slot_of[i] = s;
+        }
+        // Pass 2: claim a slot per miss, request order; held slots are never victims.
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (slot_of[i] >= 0) continue;
+            const uint64_t key = key_of(layer, ids[i]);
+            ExpertRange r;
+            if (!resolve_(layer, ids[i], &r) || r.n > slot_bytes_) {
+                w.unknown.push_back(ids[i]);
+                continue;
+            }
+            const int s = claim_locked(key, r.n, 0);
+            if (s < 0) {
+                ++st_.exhausted;
+                w.deferred.push_back(ids[i]);
+                continue;
+            }
+            ++st_.misses;
+            ++slots_[s].waiters;
+            slot_of[i] = s;
+            todo.push_back({s, key, r});
+        }
+        for (size_t i = 0; i < ids.size(); ++i)
+            if (slot_of[i] >= 0) {
+                w.ids.push_back(ids[i]);
+                w.slots.push_back(slot_of[i]);
+            }
+        w.misses = todo.size();
+        w.open = true;
+    }
+    for (const auto& p : todo) submit(p.s, p.key, p.r);  // every read in flight before anyone waits
+}
+
+bool ExpertArena::wave_end(ExpertWave& w, bool pin, std::vector<const uint8_t*>* ptrs) {
+    if (ptrs) ptrs->clear();
+    if (!w.open) return false;
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] {
+        for (int s : w.slots)
+            if (slots_[s].st == St::Loading) return false;
+        return true;
+    });
+    bool ok = true;
+    for (int s : w.slots) ok = ok && slots_[s].st == St::Ready;
+    for (int s : w.slots) {
+        if (ok && pin) {
+            ++slots_[s].pins;
+            if (ptrs) ptrs->push_back(slot_ptr(s));
+        }
+        drop_hold_locked(s);
+    }
+    w.open = false;
+    return ok;
+}
+
+bool ExpertArena::wave_finish(ExpertWave& w, std::vector<const uint8_t*>& ptrs) {
+    if (!w.open) throw std::logic_error("ExpertArena::wave_finish: no open wave");
+    return wave_end(w, true, &ptrs);
+}
+
+void ExpertArena::wave_abort(ExpertWave& w) noexcept {
+    try {
+        wave_end(w, false, nullptr);
+    } catch (...) {
+        // a lock failure: nothing sensible left to do on an error path
+    }
+}
+
 size_t ExpertArena::prefetch(int layer, const std::vector<int>& expert_ids) {
     struct Pending { int s; uint64_t key; ExpertRange r; };
     std::vector<Pending> todo;
