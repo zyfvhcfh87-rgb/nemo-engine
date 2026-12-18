@@ -66,6 +66,8 @@ struct DenseParams { uint32_t rows, cols, n, s_rows, s_cols; };
 struct ActParams { uint32_t n; float c; };
 struct ConvParams { uint32_t T, C; };
 struct GateParams { uint32_t T, H, NH, neg_eig, has_lb; float lb; };
+struct PrepParams { uint32_t cq, ck, cv, pad; GateParams g; };   // gdp_prep (dense-wide round)
+static_assert(sizeof(PrepParams) == 40, "PrepParams layout");
 struct RecParams { uint32_t T, H, NH, DV, l2norm; float scale, eps; };
 struct OutParams { uint32_t T, D, G, norm_before_gate; float eps; };
 struct KVAppendParams { uint32_t T, pos0; float amax_floor; };
@@ -125,7 +127,7 @@ public:
             }
             if (root.empty()) fail("no kernel source root (BackendOptions::source_root / NEMO_SOURCE_ROOT)");
             load(root + "/kernels/gdp/gdp_kernels.metal",
-                 {"gdp_conv_silu", "gdp_gates", "gdp_recurrence_f32_c1", "gdp_recurrence_f32_c2", "gdp_recurrence_f32_c4",
+                 {"gdp_conv_silu", "gdp_gates", "gdp_prep", "gdp_recurrence_f32_c1", "gdp_recurrence_f32_c2", "gdp_recurrence_f32_c4",
                   "gdp_out_gate"});
             load(root + "/kernels/dsa/dsa_kernels.metal",
                  {"dsa_kv_append", "dsa_indexer_k_append", "dsa_indexer_scores_q1", "dsa_indexer_scores_q8", "dsa_topk",
@@ -512,11 +514,18 @@ public:
             auto conv = [&](const Arg& x, const Arg& w, const Arg& cs, const Arg& yy, const ConvParams& p) {
                 dispatch(e, "gdp_conv_silu", {x, w, cs, yy}, &p, sizeof p, MTLSizeMake((p.C + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
             };
-            conv(qp, wq, csq, qc, pq);
-            conv(kp, wk, csk, kc, pk);
-            conv(vp, wv, csv, vc, pv);
-            dispatch(e, "gdp_gates", {bp, ap, alog, dtb, beta, g}, &pg, sizeof pg,
-                     MTLSizeMake((nb + H + 31) / 32, N, 1), MTLSizeMake(32, 1, 1));
+            if (opt_.gdp_fused_prep) {   // dense-wide round: the 3 convs + gates in one dispatch (bitwise)
+                const PrepParams pp{u32(cq), u32(ck), u32(cv), 0u, pg};
+                const size_t nth = cq + ck + cv + N * (nb + H);
+                dispatch(e, "gdp_prep", {qp, wq, csq, qc, kp, wk, csk, kc, vp, wv, csv, vc, bp, ap, alog, dtb, beta, g}, &pp,
+                         sizeof pp, MTLSizeMake((nth + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
+            } else {
+                conv(qp, wq, csq, qc, pq);
+                conv(kp, wk, csk, kc, pk);
+                conv(vp, wv, csv, vc, pv);
+                dispatch(e, "gdp_gates", {bp, ap, alog, dtb, beta, g}, &pg, sizeof pg,
+                         MTLSizeMake((nb + H + 31) / 32, N, 1), MTLSizeMake(32, 1, 1));
+            }
             dispatch(e, rec, {qc, kc, vc, beta, g, S, o}, &pr, sizeof pr,
                      MTLSizeMake((size_t(d.DV) + size_t(cps * sgs) - 1) / size_t(cps * sgs), H, 1), MTLSizeMake(32 * size_t(sgs), 1, 1));
             const size_t ntg = std::min<size_t>(256, size_t(d.DV));

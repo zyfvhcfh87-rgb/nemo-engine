@@ -87,6 +87,9 @@ struct BackendOptions {
     // (plain decode gets the faster kernel too -- same bits); 0 = off.
     int sw_dense_min = 2;
     static constexpr int kSwDenseMaxN = 8;
+    // Metal: GDP conv q/k/v + gates in one dispatch (gdp_prep; dense-wide round) -- bitwise the
+    // four separate dispatches (test_metal_equiv); false = the four.
+    bool gdp_fused_prep = true;
 };
 
 // Projected GDP inputs of n tokens (see layouts above).

@@ -39,7 +39,10 @@ chat)
         --max-tokens 96 --log-level warn --kernel-events off --arena-warm-file "$SNAP" ${extra[@]+"${extra[@]}"} > "$R/chat_${mode}_$t.txt" 2> "$R/chat_${mode}_$t.err"
       echo "$mode $t rc=$? $(wc -c < "$R/chat_${mode}_$t.txt") bytes"
     done
-    if cmp -s "$R/chat_${mode}_base.txt" "$R/chat_${mode}_new.txt"; then echo "chat $mode: IDENTICAL"; else echo "chat $mode: DIFFER"; fi
+    # reply text = every line but the trailing stats JSON (timings differ run to run)
+    if cmp -s <(sed '$d' "$R/chat_${mode}_base.txt") <(sed '$d' "$R/chat_${mode}_new.txt"); then
+      echo "chat $mode: reply text IDENTICAL ($(sed '$d' "$R/chat_${mode}_new.txt" | wc -c | tr -d ' ') bytes)"
+    else echo "chat $mode: reply text DIFFER"; fi
   done
   ;;
 kev)

@@ -376,41 +376,60 @@ static void test_ops() {
         std::printf("    dsa_sparse_mqa (MMA kernel, fp16 tiles of exact e4m3/256): rel err %.1e\n", e.max_rel);
     }
     // ---- GDP mixer: 2 chunks (state carried), with and without the decay lower bound ----
-    for (int lbcase = 0; lbcase < 2; ++lbcase) {
+    // Cases 2-3: the real layer dims (H24 DV64 NH3). Every case also runs on a backend with
+    // gdp_fused_prep off (conv q/k/v + gates as four dispatches): y and state must be BITWISE
+    // the fused gdp_prep dispatch's (dense-wide round).
+    BackendOptions unf = metal_opts();
+    unf.gdp_fused_prep = false;
+    auto mtu = make_backend(BackendKind::Metal, unf);
+    for (int lbcase = 0; lbcase < 4; ++lbcase) {
+        const bool real = lbcase >= 2;
         ref::GdpDims gd;
-        gd.H = 2; gd.DK = 128; gd.DV = 16; gd.NH = 3; gd.KCONV = 4;
+        gd.H = real ? 24 : 2; gd.DK = 128; gd.DV = real ? 64 : 16; gd.NH = 3; gd.KCONV = 4;
         ref::GdpParams gp;
         gp.q_conv = G.vec(size_t(gd.cq()) * 4, 0.5f);
         gp.k_conv = G.vec(size_t(gd.ck()) * 4, 0.5f);
         gp.v_conv = G.vec(size_t(gd.cv()) * 4, 0.5f);
-        gp.A_log = {std::log(2.f), std::log(9.f)};
-        gp.dt_bias = {-2.5f, -3.2f};
+        gp.A_log.clear();
+        gp.dt_bias.clear();
+        for (int h = 0; h < gd.H; ++h) {
+            gp.A_log.push_back(std::log(h % 2 ? 9.f : 2.f) + 0.01f * float(h));
+            gp.dt_bias.push_back((h % 2 ? -3.2f : -2.5f) + 0.02f * float(h));
+        }
         gp.o_norm = G.vec(size_t(gd.H * gd.DV), 0.1f);
         for (float& x : gp.o_norm) x += 1.f;
-        gp.has_lower_bound = lbcase == 1;
+        gp.has_lower_bound = lbcase % 2 == 1;
         gp.lower_bound = -0.15f;
         GdpShape gs{gd.H, gd.DK, gd.DV, gd.NH, gd.KCONV};
-        Pages rc(gs.layer_bytes()), rm(gs.layer_bytes());   // zero state; metal's in a registered region
+        Pages rc(gs.layer_bytes()), rm(gs.layer_bytes()), ru(gs.layer_bytes());   // zero state; metal's in a registered region
         mtl->register_region(rm.p, rm.n);
+        mtu->register_region(ru.p, ru.n);
         auto state = [&](uint8_t* b) {
             return ref::GdpState{reinterpret_cast<float*>(b + gs.off_S()), reinterpret_cast<float*>(b + gs.off_conv_q()),
                                  reinterpret_cast<float*>(b + gs.off_conv_k()), reinterpret_cast<float*>(b + gs.off_conv_v())};
         };
         Err ey;
-        for (int chunk = 0; chunk < 2; ++chunk) {
+        bool ybits = true;
+        for (int chunk = 0; chunk < 3; ++chunk) {
             const int n = chunk == 0 ? 9 : 1;
             const std::vector<float> q = G.vec(size_t(n) * gd.cq()), k = G.vec(size_t(n) * gd.ck()), v = G.vec(size_t(n) * gd.cv()),
                                      b = G.vec(size_t(n) * gd.H * gd.NH), a = G.vec(size_t(n) * gd.H), z = G.vec(size_t(n) * gd.H * gd.DV);
             const GdpProj in{q.data(), k.data(), v.data(), b.data(), a.data(), z.data()};
-            std::vector<float> yc(size_t(n) * gd.H * gd.DV), ym(yc.size());
+            std::vector<float> yc(size_t(n) * gd.H * gd.DV), ym(yc.size()), yu(yc.size());
             cpu->gdp_mixer(gd, gp, n, in, state(rc.p), yc.data());
             mtl->gdp_mixer(gd, gp, n, in, state(rm.p), ym.data());
+            mtu->gdp_mixer(gd, gp, n, in, state(ru.p), yu.data());
             ey.merge(cmp(ym, yc));
+            ybits = ybits && std::memcmp(ym.data(), yu.data(), ym.size() * 4) == 0;
         }
         const Err es = cmp(reinterpret_cast<const float*>(rm.p), reinterpret_cast<const float*>(rc.p), gs.layer_bytes() / 4);
+        const bool sbits = std::memcmp(rm.p, ru.p, gs.layer_bytes()) == 0;
         CHECK(ey.max_rel < kTolOp && es.max_rel < kTolOp);
-        std::printf("    gdp_mixer H2 DK128 DV16 NH3, chunks 9+1, lower_bound %s: y rel err %.1e, state (S+conv, in place) %.1e\n",
-                    lbcase ? "-0.15" : "null ", ey.max_rel, es.max_rel);
+        CHECK(ybits && sbits);
+        std::printf("    gdp_mixer H%d DK128 DV%d NH3, chunks 9+1+1, lower_bound %s: y rel err %.1e, state (S+conv, in place) %.1e;"
+                    " fused gdp_prep vs 4 dispatches: y %s, state %s\n",
+                    gd.H, gd.DV, lbcase % 2 ? "-0.15" : "null ", ey.max_rel, es.max_rel, ybits ? "BITWISE" : "DIFFER",
+                    sbits ? "BITWISE" : "DIFFER");
     }
     // ---- MXFP4 experts -----------------------------------------------------------------
     {
