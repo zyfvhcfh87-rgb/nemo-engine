@@ -3,6 +3,7 @@
 //   nemo chat  --weights-dir DIR [--backend cpu|metal] [--log-file F] [--chunk N] ...
 //   nemo bench --weights-dir DIR --tokens N --prompt T [--backend cpu|metal] ...
 //   nemo vision --weights-dir DIR --image PATH --out FILE [--json] [--backend cpu|metal]
+//   nemo eval --weights-dir DIR --corpus FILE | --mcq FILE.jsonl [--json] ...   (src/app/eval.cpp)
 //   nemo serve --weights-dir DIR [--host H] [--port P] [--config F] ...   (src/server/serve.cpp)
 //   nemo help
 //
@@ -21,6 +22,10 @@
 //        [tokens, dim] to --out. The closing summary line carries width_tokens,
 //        height_tokens, tokens, dim, resized_width, resized_height (--json: it is the only
 //        stdout line). The parent's real-weight parity check against a reference.
+// eval   teacher-forced quality metrics (GitHub issue #1; protocol in src/app/eval.hpp):
+//        --corpus: perplexity / bits-per-byte / top-1 over BOS-led windows of the tokenized
+//        file; --mcq: multiple-choice accuracy by continuation NLL. No sampling. The closing
+//        summary carries the metrics + the quantization config (--json: the only stdout line).
 //
 // Exit protocol (machine readable, ALSO on error paths): the LAST line of stdout is one
 // JSON object {"status": ok|error|usage_error|interrupted, "cmd": .., "exit_code": .., ...};
@@ -49,6 +54,7 @@
 #include <vector>
 
 #include "app/engine_host.hpp"
+#include "app/eval.hpp"
 #include "core/chat_template.hpp"
 #include "core/model.hpp"
 #include "core/mtp.hpp"
@@ -71,6 +77,8 @@ const char* kUsage =
     "usage: nemo chat  --weights-dir DIR [options]\n"
     "       nemo bench --weights-dir DIR [--tokens N] [--prompt T] [options]\n"
     "       nemo vision --weights-dir DIR --image PATH --out FILE [--json] [--backend cpu|metal]\n"
+    "       nemo eval  --weights-dir DIR --corpus FILE [--ctx-len N] [--stride N] [--max-windows N] [--json] [options]\n"
+    "       nemo eval  --weights-dir DIR --mcq FILE.jsonl [--n-shot K] [--max-items N] [--json] [options]\n"
     "       nemo serve --weights-dir DIR [options]   (OpenAI-compatible API server; nemo serve --help)\n"
     "       nemo help\n"
     "common options:\n"
@@ -148,14 +156,33 @@ const char* kUsage =
     "chat commands: /stats  /reset  /quit\n"
     "vision: --image PATH (PNG, JPEG, ... via ImageIO)  --out FILE (raw little-endian f32 [tokens, dim])\n"
     "        --json (stdout is only the closing summary line: width_tokens height_tokens tokens dim\n"
-    "        resized_width resized_height + timings)\n";
+    "        resized_width resized_height + timings)\n"
+    "eval:   teacher-forced, deterministic (no sampling; the --temp/--top-p/--min-p/--seed flags have no effect).\n"
+    "        Quantization / kernel flags (--dense, --dense-skip, --lm-head, --mma-dense, ...) pass through, so runs\n"
+    "        compare variants. --ctx defaults to what the run needs (an explicit smaller --ctx is an error).\n"
+    "        Protocol details: src/app/eval.hpp, REPORT-eval.md.\n"
+    "  --corpus FILE              perplexity: the file's raw bytes tokenized once (no BOS), split into windows of\n"
+    "                             [BOS] + up to --ctx-len - 1 tokens; every token scored once; reports ppl, mean NLL,\n"
+    "                             bits-per-byte, top-1, per-window ppl min/median/max, tok/s\n"
+    "  --ctx-len N                positions per window incl. BOS (default 2048)\n"
+    "  --stride N                 tokens between window starts, 1..--ctx-len (default --ctx-len: disjoint windows;\n"
+    "                             smaller = sliding windows, the overlap is context only)\n"
+    "  --max-windows N            stop after N windows (default 0 = the whole corpus)\n"
+    "  --mcq FILE.jsonl           multiple choice: one {\"question\": s, \"choices\": [s, ..], \"answer\": i | \"A\"} per line;\n"
+    "                             argmin continuation NLL; reports accuracy, accuracy_norm, ties, confusion, margins\n"
+    "  --mcq-format cloze|letters cloze: \"Question: q\\nAnswer:\" + \" choice\" (default); letters: the choices listed\n"
+    "                             as \"A. ..\" lines, continuations \" A\", \" B\", ..\n"
+    "  --n-shot K                 the first K items, with their answers, prefix every prompt (not scored; default 0)\n"
+    "  --max-items N              score at most N items (default 0 = all)\n"
+    "  --mcq-reuse on|off         forward each item's context once, restore it per choice (default on)\n"
+    "  --json                     stdout is only the closing summary line\n";
 
 // Fills o as far as it gets before throwing, so an error can still use --log-file etc.
 void parse_args(int argc, char** argv, Opts& o) {
     if (argc < 2) throw UsageError("missing command");
     o.cmd = argv[1];
     if (o.cmd == "help" || o.cmd == "--help" || o.cmd == "-h") return;
-    if (o.cmd != "chat" && o.cmd != "bench" && o.cmd != "vision") throw UsageError("unknown command '" + o.cmd + "'");
+    if (o.cmd != "chat" && o.cmd != "bench" && o.cmd != "vision" && o.cmd != "eval") throw UsageError("unknown command '" + o.cmd + "'");
     std::vector<std::string> deferred;   // errors after the scan, so log flags are honoured
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -178,6 +205,17 @@ void parse_args(int argc, char** argv, Opts& o) {
             else if (a == "--image") o.image = val();
             else if (a == "--out") o.out = val();
             else if (a == "--json") o.json = true;
+            // eval (src/app/eval.hpp); recorded so other commands reject them and eval can
+            // reject the other mode's flags
+            else if (a == "--corpus") o.eval_flags.push_back(a), o.corpus = val();
+            else if (a == "--mcq") o.eval_flags.push_back(a), o.mcq = val();
+            else if (a == "--ctx-len") o.eval_flags.push_back(a), o.ctx_len = to_i64(a, val());
+            else if (a == "--stride") o.eval_flags.push_back(a), o.stride = to_i64(a, val());
+            else if (a == "--max-windows") o.eval_flags.push_back(a), o.max_windows = to_i64(a, val());
+            else if (a == "--max-items") o.eval_flags.push_back(a), o.max_items = to_i64(a, val());
+            else if (a == "--n-shot") o.eval_flags.push_back(a), o.n_shot = to_i64(a, val());
+            else if (a == "--mcq-format") o.eval_flags.push_back(a), o.mcq_format = val();
+            else if (a == "--mcq-reuse") o.eval_flags.push_back(a), o.mcq_reuse = on_off(a, val());
             else deferred.push_back("unknown option '" + a + "'");
         } catch (const UsageError& e) {
             deferred.push_back(e.what());
@@ -516,7 +554,7 @@ int main(int argc, char** argv) {
         std::fputs(kUsage, stdout);
         return 0;
     }
-    g_cmd = E.o.cmd == "chat" ? "chat" : E.o.cmd == "vision" ? "vision" : "bench";
+    g_cmd = E.o.cmd == "chat" ? "chat" : E.o.cmd == "vision" ? "vision" : E.o.cmd == "eval" ? "eval" : "bench";
     Level lv = Level::Info;
     diag::parse_level(E.o.log_level, &lv);
     std::string err;
@@ -532,6 +570,8 @@ int main(int argc, char** argv) {
     try {
         if (E.o.cmd == "vision") {
             run_vision(E);
+        } else if (E.o.cmd == "eval") {
+            run_eval(E);   // input + tokenizer checks, then load(E), then the scoring loop
         } else {
             load(E);
             if (E.o.cmd == "bench") run_bench(E);

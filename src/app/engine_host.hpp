@@ -124,7 +124,17 @@ struct Opts {
     // vision (and chat --image)
     std::string image;                    // image file (ImageIO: PNG, JPEG, ...)
     std::string out;                      // vision: raw f32 LE [tokens, dim] embeddings
-    bool json = false;                    // vision: stdout is the summary JSON line only
+    bool json = false;                    // vision / eval: stdout is the summary JSON line only
+    // eval (src/app/eval.hpp; no effect on the other commands, which reject these flags)
+    bool ctx_set = false;                 // --ctx given (eval otherwise sizes the KV capacity to the run)
+    std::string corpus, mcq;              // perplexity corpus | multiple-choice JSONL
+    std::string eval_mode;                // "ppl" | "mcq" (set by validate_opts)
+    int64_t ctx_len = 2048;               // positions per perplexity window (BOS included)
+    int64_t stride = 0;                   // corpus tokens between window starts (0 = ctx_len: disjoint)
+    int64_t max_windows = 0, max_items = 0, n_shot = 0;   // 0 = all / all / zero-shot
+    std::string mcq_format = "cloze";     // cloze | letters
+    bool mcq_reuse = true;                // forward each item's context once (KV truncate + GDP restore)
+    std::vector<std::string> eval_flags;  // eval-only flags seen, in order (validation)
 };
 
 struct UsageError : std::runtime_error {
@@ -250,6 +260,8 @@ struct Engine {
         uint64_t weight_bytes = 0, resident_bytes = 0, workspace_bytes = 0;
         std::vector<float> emb;            // chat --image: [tokens, dim], kept for re-prefills
     } vis;
+    // eval: the run's inputs + metrics so far (src/app/eval.cpp), merged into the exit summary
+    diag::Json eval_out;
 
     Engine() = default;
     Engine(const Engine&) = delete;
