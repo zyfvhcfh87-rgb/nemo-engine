@@ -11,14 +11,15 @@ DIAG_GIT := $(shell git -C $(DIAG_ROOT) rev-parse --short HEAD 2>/dev/null || ec
 DIAG_CORE = src/core/weights.cpp src/core/router.cpp src/core/arena.cpp src/core/kvcache.cpp \
             src/core/sampler.cpp src/core/mtp.cpp src/core/cpu_ops.cpp src/core/schedule.cpp \
             src/core/model.cpp src/core/backend_cpu.cpp src/core/chat_template.cpp \
+            src/core/vision.cpp src/core/image_io.cpp \
             src/tokenizer/nemo_tokenizer.cpp src/diag/log.cpp src/diag/tracer.cpp src/main.cpp
-DIAG_SRC = $(addprefix $(DIAG_ROOT)/,$(DIAG_CORE)) $(DIAG_ROOT)/src/core/backend_metal.mm
+DIAG_SRC = $(addprefix $(DIAG_ROOT)/,$(DIAG_CORE)) $(DIAG_ROOT)/src/core/backend_metal.mm $(DIAG_ROOT)/src/core/image_io.mm
 DIAG_HDR = $(wildcard $(DIAG_ROOT)/src/core/*.hpp $(DIAG_ROOT)/src/diag/*.hpp $(DIAG_ROOT)/src/tokenizer/*.hpp)
 # -ffp-contract=off: same CPU rounding as the orchestrator / metal suites.
 # NEMO_SOURCE_ROOT: default kernel source root for the Metal backend (--kernels-dir overrides).
 DIAG_FLAGS = -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Werror -ffp-contract=off -pthread -fobjc-arc \
              -DNEMO_METAL '-DNEMO_SOURCE_ROOT="$(DIAG_ROOT)"' '-DNEMO_BUILD_ID="$(DIAG_GIT)"' \
-             -I$(DIAG_ROOT)/src -framework Foundation -framework Metal
+             -I$(DIAG_ROOT)/src -framework Foundation -framework Metal -framework ImageIO -framework CoreGraphics
 
 .PHONY: nemo nemo-san diag-synth test-diag
 

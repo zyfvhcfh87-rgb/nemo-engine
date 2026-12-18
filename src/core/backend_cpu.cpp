@@ -48,6 +48,45 @@ void Backend::add(size_t count, const float* a, const float* b, float* out) {
     for (size_t i = 0; i < count; ++i) out[i] = a[i] + b[i];
 }
 
+// ---- vision ops: the cpu_ops references, after everything queued has completed (a wrapper
+// that forwards set_deferred but not these ops may sit on a deferred backend).
+void Backend::rope_pairs(int n, int heads, int head_dim, const float* cs, float* q, float* k) {
+    if (n <= 0 || heads <= 0 || head_dim <= 0) return;
+    wait(submit());
+    const int pairs = head_dim / 2;
+    const size_t ld = size_t(heads) * size_t(head_dim);
+    for (int t = 0; t < n; ++t)
+        for (int h = 0; h < heads; ++h) {
+            const float* c = cs + size_t(t) * size_t(pairs) * 2;
+            ref::rope_pairs(c, pairs, q + size_t(t) * ld + size_t(h) * size_t(head_dim));
+            if (k) ref::rope_pairs(c, pairs, k + size_t(t) * ld + size_t(h) * size_t(head_dim));
+        }
+}
+
+void Backend::attention(int nq, int nk, int heads, int head_dim, float scale, const float* q, const float* k,
+                        const float* v, float* out) {
+    if (nq <= 0 || heads <= 0 || head_dim <= 0) return;
+    wait(submit());
+    const size_t ld = size_t(heads) * size_t(head_dim);
+    for (int i = 0; i < nq; ++i)
+        for (int h = 0; h < heads; ++h) {
+            const size_t o = size_t(h) * size_t(head_dim);
+            ref::attention_row(q + size_t(i) * ld + o, k + o, v + o, nk, head_dim, ld, scale, out + size_t(i) * ld + o);
+        }
+}
+
+void Backend::silu_mul(size_t count, const float* g, const float* u, float* out) {
+    if (!count) return;
+    wait(submit());
+    for (size_t i = 0; i < count; ++i) out[i] = ref::silu(g[i]) * u[i];
+}
+
+void Backend::gelu_tanh(size_t count, float* x) {
+    if (!count) return;
+    wait(submit());
+    for (size_t i = 0; i < count; ++i) x[i] = ref::gelu_tanh(x[i]);
+}
+
 void Backend::moe_combine(int n, int L, int n_calls, const int32_t* tok, const float* wt, const float* ys, float* r) {
     std::fill(r, r + size_t(n) * size_t(L), 0.f);
     for (int c = 0; c < n_calls; ++c) {

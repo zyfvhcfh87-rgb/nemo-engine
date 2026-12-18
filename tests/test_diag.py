@@ -8,14 +8,18 @@ usage: test_diag.py --nemo BUILD/nemo --scratch DIR [--quick] [--tag NAME]
   --quick   skip the harness + metal + summarizer tests (the sanitizer pass uses this)
 """
 import argparse
+import array
 import glob
 import json
+import math
 import os
 import re
 import signal
+import struct
 import subprocess
 import sys
 import time
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -62,19 +66,27 @@ def metal_model():
     return os.path.join(ARGS.scratch, "metal")
 
 
+def vision_model():
+    return os.path.join(ARGS.scratch, "vision")
+
+
 def out(name):
     return os.path.join(ARGS.scratch, f"{ARGS.tag}_{name}")
 
 
 SMALL = ["--ctx", "256", "--arena-mb", "1", "--chunk", "16"]
 KNOWN_EVENTS = {"log_open", "init", "phase", "forward", "layer", "kernel", "token", "stats", "warn", "error",
-                "summary", "bench", "prefix", "reset", "residency", "arena_warm_save", "load_phase"}
+                "summary", "bench", "prefix", "reset", "residency", "arena_warm_save", "load_phase",
+                # vision round: one per encoded image (nemo vision, chat --image)
+                "vision"}
 KERNELS = {"matmul_bf16", "matmul_f32", "matmul_fp8", "matmul_i8", "matmul_group", "gdp_mixer", "dsa_kv_append", "dsa_indexer_k_append",
            "dsa_indexer_topk", "dsa_sparse_mqa", "experts",
            # glue ops (batching round: host code before, backend ops now)
            "wide_read_norm", "wide_write", "rmsnorm", "layer_norm", "ffn_act", "add", "moe_combine",
            # spec-decode round: GPU-side GDP snapshot / restore (Backend::copy)
-           "copy"}
+           "copy",
+           # vision round: the image tower's ops
+           "rope_pairs", "attention", "silu_mul", "gelu_tanh"}
 
 
 def check_log_schema(evs, where):
@@ -561,6 +573,161 @@ def test_metal():
           f"{sum(e['ev'] == 'kernel' for e in evs)} kernel events")
 
 
+# =============================================================================== vision
+def write_png(path, width, height, pixels, channels):
+    """Minimal PNG writer (8-bit, colour type 2 = RGB / 6 = RGBA, filter 0 rows)."""
+    ctype = {3: 2, 4: 6}[channels]
+    raw = b"".join(b"\x00" + bytes(pixels[y * width * channels:(y + 1) * width * channels]) for y in range(height))
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, ctype, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def image_grid(w, h, patch=14, max_size=1540, merge=2):
+    """MC _image_to_num_tokens (Python round = half-to-even), as ChatTemplate::image_grid."""
+    ratio = max(w / max_size, h / max_size)
+    if ratio > 1:
+        w, h = max(round(w / ratio), 1), max(round(h / ratio), 1)
+    step = patch * merge
+    wt, ht = (w - 1) // step + 1, (h - 1) // step + 1
+    return wt, ht, wt * step, ht * step
+
+
+def read_f32(path):
+    a = array.array("f")
+    with open(path, "rb") as f:
+        a.frombytes(f.read())
+    return a
+
+
+def rel_l2(a, b):
+    dd = sum((x - y) ** 2 for x, y in zip(a, b))
+    rr = sum(y * y for y in b)
+    return math.sqrt(dd / rr) if rr > 0 else math.sqrt(dd)
+
+
+VISION_KEYS = ("width_tokens", "height_tokens", "tokens", "dim", "resized_width", "resized_height")
+
+
+def vision_images():
+    """A: 61x37 RGBA with varying alpha (composite-over-white path, 3x2 grid). B: 1600x20 RGB
+    (downscaled by the 1540 limit: 55x1 grid)."""
+    a = out("vis_a.png")
+    px = []
+    for y in range(37):
+        for x in range(61):
+            px += [(x * 4 + y) % 256, (y * 7) % 256, (x * y) % 256, (x * 9 + y * 5) % 256]
+    write_png(a, 61, 37, px, 4)
+    b = out("vis_b.png")
+    px = []
+    for y in range(20):
+        for x in range(1600):
+            px += [(x // 7) % 256, (x * 3 + y * 11) % 256, (255 - x // 9) % 256]
+    write_png(b, 1600, 20, px, 3)
+    return a, b
+
+
+def test_vision_cli():
+    """nemo vision on the synthetic tower: the JSON contract, the raw f32 file, CPU determinism,
+    CPU vs Metal; usage / error paths; chat --image end to end."""
+    img_a, img_b = vision_images()
+    D = 64   # synthetic text dim (tests/orch_synth.hpp MiniDims::D)
+    for img, (w, h) in ((img_a, (61, 37)), (img_b, (1600, 20))):
+        tag = os.path.basename(img)[:-4]
+        f1, log = out(f"{tag}_cpu.f32"), out(f"{tag}_cpu.jsonl")
+        rc, so, se = run([ARGS.nemo, "vision", "--weights-dir", vision_model(), "--image", img, "--out", f1, "--json",
+                          "--log-file", log])
+        lines = [l for l in so.strip().splitlines() if l.strip()]
+        s = last_json(so)
+        CHECK(rc == 0 and s and s.get("status") == "ok", f"{tag}: vision rc 0 (got {rc}; {(s or {}).get('error')}; {se[-300:]})")
+        CHECK(len(lines) == 1, f"{tag}: --json -> exactly one stdout line (got {len(lines)})")
+        if not s or s.get("status") != "ok":
+            continue
+        wt, ht, rw, rh = image_grid(w, h)
+        want = {"width_tokens": wt, "height_tokens": ht, "tokens": wt * ht, "dim": D, "resized_width": rw, "resized_height": rh}
+        CHECK({k: s.get(k) for k in VISION_KEYS} == want, f"{tag}: grid keys {({k: s.get(k) for k in VISION_KEYS})} == {want}")
+        CHECK(s.get("cmd") == "vision" and s.get("exit_code") == 0, f"{tag}: summary cmd vision, exit 0")
+        v = read_f32(f1)
+        CHECK(len(v) == wt * ht * D, f"{tag}: --out holds tokens*dim f32 ({len(v)} vs {wt * ht * D})")
+        CHECK(all(math.isfinite(x) for x in v) and any(x != 0 for x in v), f"{tag}: embeddings finite and nonzero")
+        evs = read_log(log)
+        check_log_schema(evs, f"{tag} vision log")
+        ve = [e for e in evs if e["ev"] == "vision"]
+        CHECK(len(ve) == 1 and ve[0].get("tokens") == wt * ht and ve[0].get("image_width") == w and ve[0].get("encode_ms", -1) >= 0,
+              f"{tag}: one vision event with the grid + timings")
+        f2 = out(f"{tag}_cpu2.f32")
+        rc, so, _ = run([ARGS.nemo, "vision", "--weights-dir", vision_model(), "--image", img, "--out", f2])
+        lines = [l for l in so.strip().splitlines() if l.strip()]
+        CHECK(rc == 0 and len(lines) == 2 and lines[0].startswith("vision: ") and last_json(so).get("tokens") == wt * ht,
+              f"{tag}: without --json a human line, then the summary line")
+        CHECK(open(f1, "rb").read() == open(f2, "rb").read(), f"{tag}: CPU encode deterministic (bitwise)")
+        if ARGS.quick:
+            continue
+        f3, log3 = out(f"{tag}_metal.f32"), out(f"{tag}_metal.jsonl")
+        rc, so, se = run([ARGS.nemo, "vision", "--backend", "metal", "--weights-dir", vision_model(), "--image", img, "--out", f3,
+                          "--json", "--log-file", log3, "--log-level", "debug"], timeout=600)
+        s3 = last_json(so)
+        if s3 and s3.get("status") == "error" and "Metal" in s3.get("error", "") and "device" in s3.get("error", ""):
+            print(f"    SKIP metal: no Metal device ({s3['error']})")
+            continue
+        CHECK(rc == 0 and s3 and {k: s3.get(k) for k in VISION_KEYS} == want, f"{tag}: metal vision rc 0, same grid ({se[-300:]})")
+        m = read_f32(f3)
+        e = rel_l2(m, v) if len(m) == len(v) else 1.0
+        CHECK(e < 1e-4, f"{tag}: metal vs cpu embeddings rel-L2 {e:.2e} < 1e-4")
+        evs = read_log(log3)
+        check_log_schema(evs, f"{tag} metal vision log")
+        names = {k["name"] for k in evs if k["ev"] == "kernel"}
+        CHECK({"rope_pairs", "attention", "silu_mul", "gelu_tanh"} <= names <= KERNELS, f"{tag}: metal tower kernel events ({sorted(names)})")
+        print(f"    {tag}: {w}x{h} -> {wt}x{ht} tokens; metal vs cpu rel-L2 {e:.2e}; "
+              f"encode cpu {s['vision']['encode_ms']:.1f} ms, metal {s3['vision']['encode_ms']:.1f} ms")
+
+    # usage / error paths
+    rc, so, _ = run([ARGS.nemo, "vision", "--weights-dir", vision_model(), "--image", img_a])
+    s = last_json(so)
+    CHECK(rc == 2 and s and s.get("status") == "usage_error" and s.get("cmd") == "vision", f"vision without --out: usage error (rc {rc})")
+    rc, so, _ = run([ARGS.nemo, "chat", "--weights-dir", vision_model(), "--image", img_a, "--spec", "lookup"], stdin="hi\n")
+    s = last_json(so)
+    CHECK(rc == 2 and s and s.get("status") == "usage_error" and "--spec off" in s.get("error", ""),
+          f"chat --image --spec lookup: usage error (rc {rc}; {(s or {}).get('error')})")
+    rc, so, _ = run([ARGS.nemo, "bench", "--weights-dir", vision_model(), "--image", img_a])
+    CHECK(rc == 2, f"bench --image: usage error (rc {rc})")
+    rc, so, _ = run([ARGS.nemo, "vision", "--weights-dir", vision_model(), "--image", out("vis_missing.png"), "--out", out("x.f32")])
+    s = last_json(so)
+    CHECK(rc == 1 and s and s.get("status") == "error" and s.get("tokens") == 0, f"vision, missing image: runtime error (rc {rc})")
+    rc, so, _ = run([ARGS.nemo, "vision", "--weights-dir", cpu_model(), "--image", img_a, "--out", out("x.f32")])
+    s = last_json(so)
+    CHECK(rc == 1 and s and "no vision encoder" in s.get("error", ""), f"vision on a text-only checkpoint: clear error ({(s or {}).get('error')})")
+
+    # chat --image: the image rides on the first user message; a second turn keeps it
+    backends = ["cpu"] if ARGS.quick else ["cpu", "metal"]
+    for be in backends:
+        log = out(f"chat_image_{be}.jsonl")
+        rc, so, se = run([ARGS.nemo, "chat", "--backend", be, "--weights-dir", vision_model(), "--image", img_a, "--max-tokens", "4",
+                          "--log-file", log] + SMALL, stdin="what is this\n/stats\nand now\n", timeout=600)
+        s = last_json(so)
+        if be == "metal" and s and s.get("status") == "error" and "Metal" in s.get("error", "") and "device" in s.get("error", ""):
+            print(f"    SKIP metal chat: no Metal device ({s['error']})")
+            continue
+        CHECK(rc == 0 and s and s.get("status") == "ok", f"chat --image ({be}) rc 0 (got {rc}; {(s or {}).get('error')}; {se[-300:]})")
+        if not s or s.get("status") != "ok":
+            continue
+        CHECK(s.get("turns") == 2 and s.get("vision", {}).get("tokens") == 6, f"chat --image ({be}): 2 turns, 6 image tokens in the summary")
+        evs = read_log(log)
+        check_log_schema(evs, f"chat --image ({be}) log")
+        ve = [e for e in evs if e["ev"] == "vision"]
+        pre = [e for e in evs if e["ev"] == "phase" and e.get("name") == "prefill"]
+        CHECK(len(ve) == 1 and ve[0].get("backend") == be, f"chat --image ({be}): one vision event")
+        CHECK(len(pre) == 2 and pre[0]["tokens"] > 2 * 4, f"chat --image ({be}): first prefill carries the image rows")
+    # the same conversation without the image: different first-turn prompt (no [IMG] rows)
+    rc, so, _ = run([ARGS.nemo, "chat", "--weights-dir", vision_model(), "--max-tokens", "4"] + SMALL, stdin="what is this\n")
+    s = last_json(so)
+    CHECK(rc == 0 and s and "vision" not in s, f"chat on the vision checkpoint without --image: text-only, no vision block (rc {rc})")
+
+
 def test_summarizer_math():
     """Hand-made log with known values: nearest-rank percentiles, top-10, hit-rate."""
     rd = out("synthetic_log")
@@ -747,6 +914,7 @@ def main():
         ("error paths -> summary with error inventoried", test_errors),
         ("signals: SIGINT graceful, SIGSEGV crash record", test_signals),
         ("arena warm-start: CLI cold/warm A/B, fallback, chat/SIGINT", test_arena_warmstart_cli),
+        ("vision: nemo vision JSON + f32 file, errors, chat --image", test_vision_cli),
     ]
     if not ARGS.quick:
         tests += [

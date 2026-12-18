@@ -467,5 +467,42 @@ void layer_norm(const float* x, const float* w, const float* b, int n, float eps
     for (int i = 0; i < n; ++i) out[i] = float((x[i] - mu) / std::sqrt(var + eps) * w[i] + b[i]);
 }
 
+// ---- vision encoder ------------------------------------------------------------
+void rope_pairs(const float* cs, int pairs, float* x) {
+    for (int p = 0; p < pairs; ++p) {
+        const float c = cs[2 * p], s = cs[2 * p + 1];
+        const float x0 = x[2 * p], x1 = x[2 * p + 1];
+        x[2 * p] = x0 * c - x1 * s;
+        x[2 * p + 1] = x0 * s + x1 * c;
+    }
+}
+
+void attention_row(const float* q, const float* k, const float* v, int nk, int head_dim, size_t stride, float scale,
+                   float* out) {
+    std::vector<float> s(static_cast<size_t>(nk > 0 ? nk : 0));
+    float m = -INFINITY;
+    for (int j = 0; j < nk; ++j) {
+        const float* kj = k + size_t(j) * stride;
+        float d = 0.f;
+        for (int i = 0; i < head_dim; ++i) d += q[i] * kj[i];
+        s[size_t(j)] = d * scale;
+        m = std::max(m, s[size_t(j)]);
+    }
+    std::vector<double> acc(static_cast<size_t>(head_dim), 0.0);
+    double l = 0;
+    for (int j = 0; j < nk; ++j) {
+        const double e = std::exp(double(s[size_t(j)]) - double(m));
+        l += e;
+        const float* vj = v + size_t(j) * stride;
+        for (int i = 0; i < head_dim; ++i) acc[size_t(i)] += e * double(vj[i]);
+    }
+    for (int i = 0; i < head_dim; ++i) out[i] = nk > 0 ? float(acc[size_t(i)] / l) : 0.f;
+}
+
+float gelu_tanh(float x) {
+    const double d = x;
+    return float(0.5 * d * (1.0 + std::tanh(0.7978845608028654 * (d + 0.044715 * d * d * d))));
+}
+
 }  // namespace ref
 }  // namespace nemo

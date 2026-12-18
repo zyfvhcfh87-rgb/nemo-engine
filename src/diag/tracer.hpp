@@ -89,6 +89,7 @@ public:
 
     BackendKind kind() const override { return in_->kind(); }
     void register_region(const void* base, size_t len) override { in_->register_region(base, len); }
+    void unregister_region(const void* base, size_t len) override { in_->unregister_region(base, len); }
     void register_const(const void* p, size_t len) override { in_->register_const(p, len); }
     void check_dims(const ref::GdpDims& g, const ref::DsaDims& d) const override { in_->check_dims(g, d); }
     std::vector<Residency> make_resident(const void* only = nullptr) override { return in_->make_resident(only); }
@@ -128,6 +129,11 @@ public:
     void add(size_t count, const float* a, const float* b, float* out) override;
     void moe_combine(int n, int L, int n_calls, const int32_t* tok, const float* wt, const float* ys, float* r) override;
     void copy(void* dst, const void* src, size_t bytes) override;
+    void rope_pairs(int n, int heads, int head_dim, const float* cs, float* q, float* k) override;
+    void attention(int nq, int nk, int heads, int head_dim, float scale, const float* q, const float* k, const float* v,
+                   float* out) override;
+    void silu_mul(size_t count, const float* g, const float* u, float* out) override;
+    void gelu_tanh(size_t count, float* x) override;
     int sw_dense_min() const override { return in_->sw_dense_min(); }
     void set_sw_dense_min(int n) override { in_->set_sw_dense_min(n); }
     int mma_dense_min() const override { return in_->mma_dense_min(); }

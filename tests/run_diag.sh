@@ -4,7 +4,8 @@
 #      JSONL schema, error paths, signals, summarizer math, tools/live_diag.sh, Metal)
 #   2. san: build/nemo_san (ASan + UBSan) -> the engine-facing subset (--quick)
 # SYNTHETIC mini-models only: build/diag_synth writes them under build/diag/ (CPU ~5 MB,
-# metal-shaped ~18 MB); nothing opens weights/** or ~/Downloads/**. Root Makefile untouched.
+# metal-shaped ~18 MB, vision = metal-shaped + a 2-layer synthetic image tower); nothing
+# opens weights/** or ~/Downloads/**. Root Makefile untouched.
 # Parent wiring at merge:  test-diag: ; tests/run_diag.sh
 #
 # usage: tests/run_diag.sh [opt|san|all]     (default: all)
@@ -21,6 +22,7 @@ synth() {
   rm -rf "$SCRATCH"/opt_* "$SCRATCH"/san_*
   "$BUILD/diag_synth" cpu "$SCRATCH/cpu"
   "$BUILD/diag_synth" metal "$SCRATCH/metal"
+  "$BUILD/diag_synth" vision "$SCRATCH/vision"
 }
 
 case "$MODE" in

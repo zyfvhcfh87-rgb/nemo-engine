@@ -14,6 +14,8 @@
 //   kernels/backend/mma_kernels.metal   dense_mma_{i8,fp8}{,_xs}, dense_mma_bf16_xs, dense_mma_reduce{,4} (prefill projections
 //                                       on the tensor units; Metal 4 language, optional: compiled
 //                                       only when the device supports it, else never routed to)
+//   kernels/vision/vision_kernels.metal vision_rope_pairs, vision_silu_mul, vision_gelu_tanh,
+//                                       vision_attn_hd{8,16,32,64,128} (image encoder, vision round)
 //
 // Memory (unified): register_region() wraps page-aligned host regions (weight mmap, KV /
 // indexer planes, GDP state store, expert arena, the model's workspace + load-time FP8
@@ -109,6 +111,9 @@ struct RowParams { uint32_t D; float eps; uint32_t has_w; };
 struct AddParams { uint32_t count; };
 struct CombineParams { uint32_t n, L, n_calls; };
 struct CopyParams { uint32_t count; };
+struct RopeParams { uint32_t n, heads, pairs, has_k; };   // == vision_kernels.metal
+struct EltParams { uint32_t count; };
+struct AttnParams { uint32_t nq, nk, heads; float scale; };
 
 [[noreturn]] void fail(const std::string& m, NSError* e = nil) {
     throw std::runtime_error("metal backend: " + m + (e ? std::string(": ") + e.localizedDescription.UTF8String : ""));
@@ -162,6 +167,9 @@ public:
                   "dense_matvec_bf16_wide_ep_t1", "dense_matvec_bf16_wide_ep_t8"});
             load(root + "/kernels/backend/glue_kernels.metal",
                  {"wide_read_norm", "wide_read_norm2", "wide_write", "rmsnorm_rows", "layer_norm_rows", "vec_add", "moe_combine", "vec_copy16"});
+            load(root + "/kernels/vision/vision_kernels.metal",
+                 {"vision_rope_pairs", "vision_silu_mul", "vision_gelu_tanh", "vision_attn_hd8", "vision_attn_hd16",
+                  "vision_attn_hd32", "vision_attn_hd64", "vision_attn_hd128"});
             if (opt_.mma_dense_min > 0) mma_ok_ = load_mma(root + "/kernels/backend/mma_kernels.metal");
             if ([dev_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
                 for (id<MTLCounterSet> cs in dev_.counterSets)
@@ -197,17 +205,44 @@ public:
         if (b % page_) return;                               // not wrappable: ops stage through scratch
         const size_t rl = (len + page_ - 1) / page_ * page_;
         if (rl > dev_.maxBufferLength) return;
+        if (auto it = regions_.find(b); it != regions_.end() && it->second.len == len) {
+            ++it->second.refs;                               // the same range again: nest
+            return;
+        }
+        // Inside an existing region (vision round: the encoder's weight ranges inside a
+        // whole-mapping dense region): bound through that region's buffer; remembered so the
+        // matching unregister_region is a no-op instead of dropping someone else's region.
+        if (Arg a; resolve_region(base, len, a)) {
+            ++covered_[{b, len}];
+            return;
+        }
         @autoreleasepool {
             id<MTLBuffer> buf = [dev_ newBufferWithBytesNoCopy:const_cast<void*>(base) length:rl
                                                        options:MTLResourceStorageModeShared deallocator:nil];
             if (!buf) return;
             regions_[b] = Region{b, len, buf};
         }
+        update_outer();
+    }
+
+    void unregister_region(const void* base, size_t len) override {
+        if (!base || !len) return;
+        const uintptr_t b = reinterpret_cast<uintptr_t>(base);
+        if (auto c = covered_.find({b, len}); c != covered_.end()) {
+            if (--c->second == 0) covered_.erase(c);
+            return;
+        }
+        auto it = regions_.find(b);
+        if (it == regions_.end() || it->second.len != len) return;
+        if (--it->second.refs > 0) return;
+        flush();   // queued work may still read / write it; after this nothing references the buffer
+        regions_.erase(it);
+        update_outer();
     }
 
     void register_const(const void* p, size_t len) override {
         if (!p || !len) return;
-        if (Arg a; resolve_in(regions_, p, len, a)) return;   // already bound in place
+        if (Arg a; resolve_region(p, len, a)) return;   // already bound in place
         const uintptr_t b = reinterpret_cast<uintptr_t>(p);
         const size_t need = (len + 255) / 256 * 256;
         if (!const_buf_ || const_used_ + need > const_buf_.length) {
@@ -419,7 +454,7 @@ public:
     // scratch offsets are 256-aligned, so alignment checks on 0 are exact).
     NSUInteger bound_off(const void* p, size_t bytes, bool input) const {
         Arg a{nil, 0};
-        if (resolve_in(regions_, p, bytes, a) || (input && resolve_in(consts_, p, bytes, a))) return a.off;
+        if (resolve_region(p, bytes, a) || (input && resolve_in(consts_, p, bytes, a))) return a.off;
         return 0;
     }
 
@@ -907,12 +942,74 @@ public:
             dispatch(e, "vec_copy16", {s, d}, &p, sizeof p, MTLSizeMake((bytes / 16 + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
         });
     }
+
+    // ------------------------------------------------------------------ vision (vision_kernels.metal)
+    void rope_pairs(int n, int heads, int head_dim, const float* cs, float* q, float* k) override {
+        ++seq_;
+        if (n <= 0 || heads <= 0 || head_dim <= 0) return;
+        if (head_dim % 2) fail("rope_pairs: odd head_dim");
+        const size_t N = size_t(n), ld = size_t(heads) * size_t(head_dim), cols = size_t(heads) * size_t(head_dim / 2);
+        Call c(*this);
+        const Arg qa = c.io(q, N * ld * 4), ka = k ? c.io(k, N * ld * 4) : qa;
+        const Arg ca = c.in(cs, N * size_t(head_dim) * 4);   // [n, head_dim/2, 2]
+        const RopeParams p{u32(n), u32(heads), u32(head_dim / 2), k ? 1u : 0u};
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            dispatch(e, "vision_rope_pairs", {qa, ka, ca}, &p, sizeof p, MTLSizeMake((cols + 63) / 64, N, 1), MTLSizeMake(64, 1, 1));
+        });
+    }
+
+    void attention(int nq, int nk, int heads, int head_dim, float scale, const float* q, const float* k, const float* v,
+                   float* out) override {
+        static const char* const kAttn[] = {"vision_attn_hd8", "vision_attn_hd16", "vision_attn_hd32", "vision_attn_hd64",
+                                            "vision_attn_hd128"};
+        const int hi = head_dim == 8 ? 0 : head_dim == 16 ? 1 : head_dim == 32 ? 2 : head_dim == 64 ? 3 : head_dim == 128 ? 4 : -1;
+        auto al16 = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+        if (nq <= 0 || heads <= 0) {
+            ++seq_;
+            return;
+        }
+        // Other head dims, no keys, or float4-misaligned rows: the reference (after a flush).
+        if (hi < 0 || nk <= 0 || !al16(q) || !al16(k) || !al16(v) || !al16(out)) return Backend::attention(nq, nk, heads, head_dim, scale, q, k, v, out);
+        ++seq_;
+        const size_t ld = size_t(heads) * size_t(head_dim);
+        Call c(*this);
+        const Arg qa = c.in(q, size_t(nq) * ld * 4), ka = c.in(k, size_t(nk) * ld * 4), va = c.in(v, size_t(nk) * ld * 4);
+        const Arg oa = c.out(out, size_t(nq) * ld * 4);
+        const AttnParams p{u32(nq), u32(nk), u32(heads), scale};
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            dispatch(e, kAttn[hi], {qa, ka, va, oa}, &p, sizeof p, MTLSizeMake((size_t(nq) + 31) / 32, size_t(heads), 1),
+                     MTLSizeMake(128, 1, 1));
+        });
+    }
+
+    void silu_mul(size_t count, const float* g, const float* u, float* out) override {
+        ++seq_;
+        if (count == 0) return;
+        Call c(*this);
+        const Arg ga = c.in(g, count * 4), ua = c.in(u, count * 4), o = c.out(out, count * 4);
+        const EltParams p{u32(int64_t(count))};
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            dispatch(e, "vision_silu_mul", {ga, ua, o}, &p, sizeof p, MTLSizeMake((count + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
+        });
+    }
+
+    void gelu_tanh(size_t count, float* x) override {
+        ++seq_;
+        if (count == 0) return;
+        Call c(*this);
+        const Arg xa = c.io(x, count * 4);
+        const EltParams p{u32(int64_t(count))};
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            dispatch(e, "vision_gelu_tanh", {xa}, &p, sizeof p, MTLSizeMake((count + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
+        });
+    }
+
     int sw_dense_min() const override { return opt_.sw_dense_min; }
     void set_sw_dense_min(int n) override { opt_.sw_dense_min = std::max(0, n); }
     int mma_dense_min() const override { return mma_ok_ ? opt_.mma_dense_min : 0; }
 
 private:
-    struct Region { uintptr_t base; size_t len; id<MTLBuffer> buf; NSUInteger off = 0; bool resident = false; };
+    struct Region { uintptr_t base; size_t len; id<MTLBuffer> buf; NSUInteger off = 0; bool resident = false; int refs = 1; };
     struct Arg { id<MTLBuffer> buf; NSUInteger off; };
     // NEMO_CB_TRACE=<file>: one row per committed command buffer (host commit / completion time,
     // GPU start / end time, all in the mach host clock's seconds), written at teardown.
@@ -954,21 +1051,21 @@ private:
         explicit Call(MetalBackend& b) : b_(b) {}
         Arg in(const void* p, size_t bytes) {
             if (!p) fail("null input pointer");
-            if (Arg a; resolve_in(b_.regions_, p, bytes, a) || resolve_in(b_.consts_, p, bytes, a)) return a;
+            if (Arg a; b_.resolve_region(p, bytes, a) || resolve_in(b_.consts_, p, bytes, a)) return a;
             Arg a = scratch(bytes);
             std::memcpy(static_cast<uint8_t*>(a.buf.contents) + a.off, p, bytes);
             return a;
         }
         Arg out(void* p, size_t bytes) {
             if (!p) fail("null output pointer");
-            if (Arg a; resolve_in(b_.regions_, p, bytes, a)) return a;
+            if (Arg a; b_.resolve_region(p, bytes, a)) return a;
             Arg a = scratch(bytes);
             backs_.push_back({p, a, bytes});
             return a;
         }
         Arg io(void* p, size_t bytes) {
             if (!p) fail("null in/out pointer");
-            if (Arg a; resolve_in(b_.regions_, p, bytes, a)) return a;
+            if (Arg a; b_.resolve_region(p, bytes, a)) return a;
             Arg a = scratch(bytes);
             std::memcpy(static_cast<uint8_t*>(a.buf.contents) + a.off, p, bytes);
             backs_.push_back({p, a, bytes});
@@ -1065,6 +1162,33 @@ private:
         if (u < r.base || u + bytes > r.base + r.len) return false;
         a = Arg{r.buf, NSUInteger(r.off + (u - r.base))};
         return true;
+    }
+    // resolve_in over the registered regions. The single-predecessor lookup can only miss a
+    // containing region when a region NESTED inside it starts between the containing
+    // region's base and the pointer; such containing regions are listed in outer_ (normally
+    // empty: register_region does not add a range an existing region covers).
+    bool resolve_region(const void* p, size_t bytes, Arg& a) const {
+        if (resolve_in(regions_, p, bytes, a)) return true;
+        const uintptr_t u = reinterpret_cast<uintptr_t>(p);
+        for (uintptr_t ob : outer_) {
+            const Region& r = regions_.at(ob);
+            if (u >= r.base && u + bytes <= r.base + r.len) {
+                a = Arg{r.buf, NSUInteger(r.off + (u - r.base))};
+                return true;
+            }
+        }
+        return false;
+    }
+    void update_outer() {
+        outer_.clear();
+        for (auto it = regions_.begin(); it != regions_.end(); ++it) {
+            const uintptr_t end = it->second.base + it->second.len;
+            for (auto jt = std::next(it); jt != regions_.end() && jt->first < end; ++jt)
+                if (jt->second.base + jt->second.len <= end) {
+                    outer_.push_back(it->first);
+                    break;
+                }
+        }
     }
 
     // The open command buffer's encoder. Timing on: a fresh encoder per op whose start /
@@ -1206,6 +1330,8 @@ private:
     size_t page_ = 16384;
     std::unordered_map<std::string, id<MTLComputePipelineState>> pso_;
     std::map<uintptr_t, Region> regions_, consts_;
+    std::vector<uintptr_t> outer_;                               // regions containing another region (resolve_region)
+    std::map<std::pair<uintptr_t, size_t>, int> covered_;        // register_region calls absorbed by a covering region
     id<MTLBuffer> const_buf_ = nil;
     size_t const_used_ = 0;
     id<MTLBuffer> stage_buf_ = nil;

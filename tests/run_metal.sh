@@ -19,6 +19,7 @@ SRC=(
   src/core/weights.cpp src/core/router.cpp src/core/arena.cpp src/core/kvcache.cpp
   src/core/sampler.cpp src/core/mtp.cpp src/core/cpu_ops.cpp src/core/schedule.cpp
   src/core/model.cpp src/core/backend_cpu.cpp src/core/backend_metal.mm
+  src/core/vision.cpp src/core/image_io.cpp src/core/image_io.mm
   tests/test_metal_equiv.cpp
 )
 SRC=("${SRC[@]/#/$ROOT/}")
@@ -26,7 +27,7 @@ SRC=("${SRC[@]/#/$ROOT/}")
 # NEMO_SOURCE_ROOT: where the backend finds kernels/*/*.metal (compiled at runtime).
 FLAGS=(-std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Werror -ffp-contract=off -pthread -fobjc-arc
        -DNEMO_METAL "-DNEMO_SOURCE_ROOT=\"$ROOT\"" -I"$ROOT/src" -I"$ROOT/tests"
-       -framework Foundation -framework Metal)
+       -framework Foundation -framework Metal -framework ImageIO -framework CoreGraphics)
 
 mkdir -p "$BUILD/metal"
 

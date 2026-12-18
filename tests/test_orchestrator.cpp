@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -17,6 +18,7 @@
 
 #include "core/chat_template.hpp"
 #include "core/cpu_ops.hpp"
+#include "core/image_io.hpp"
 #include "core/kvcache.hpp"
 #include "core/model.hpp"
 #include "core/mtp.hpp"
@@ -27,6 +29,7 @@
 #include "mtp_append_check.hpp"
 #include "orch_synth.hpp"
 #include "tokenizer/nemo_tokenizer.hpp"
+#include "vision_oracle.hpp"
 
 using namespace nemo;
 
@@ -1510,6 +1513,286 @@ static void test_contracts() {
                 ml.schedule().notes.empty() ? "" : ml.schedule().notes[0].substr(0, 140).c_str());
 }
 
+// =====================================================================================
+// vision round (REPORT-vision.md): preprocessing, the tower on the CPU backend against an
+// independent double-precision oracle, embedding overrides in prefill. Synthetic only.
+// =====================================================================================
+static std::string vision_dir() { return g_dir + "/model_vision"; }
+
+static std::vector<float> rand_vec(size_t n, uint64_t seed, float s = 1.f) {
+    Rng r(seed);
+    std::vector<float> v(n);
+    for (float& x : v) {
+        double u1 = r.uniform(), u2 = r.uniform();
+        if (u1 < 1e-300) u1 = 1e-300;
+        x = s * float(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+    }
+    return v;
+}
+static double max_rel(const float* a, const float* ref, size_t n) {   // test_metal_equiv's metric
+    double mx = 0, e = 0;
+    for (size_t i = 0; i < n; ++i) mx = std::max(mx, std::fabs(double(ref[i])));
+    for (size_t i = 0; i < n; ++i) {
+        const double d = std::fabs(double(a[i]) - double(ref[i]));
+        if (!std::isfinite(d)) return INFINITY;
+        e = std::max(e, d / std::max(std::fabs(double(ref[i])), 1e-2 * mx));
+    }
+    return e;
+}
+
+// Keys cubic (A = -0.75), double, written from the formula (not from OpenCV's code).
+static double keys(double d) {
+    const double A = -0.75, x = std::fabs(d);
+    if (x <= 1) return ((A + 2) * x - (A + 3)) * x * x + 1;
+    if (x < 2) return ((A * x - 5 * A) * x + 8 * A) * x - 4 * A;
+    return 0;
+}
+static std::vector<double> resize_double(const std::vector<float>& src, int sw, int sh, int dw, int dh) {
+    std::vector<double> out(size_t(dw) * size_t(dh) * 3, 0.0);
+    for (int y = 0; y < dh; ++y)
+        for (int x = 0; x < dw; ++x) {
+            const double fx = (x + 0.5) * double(sw) / dw - 0.5, fy = (y + 0.5) * double(sh) / dh - 0.5;
+            const int sx = int(std::floor(fx)), sy = int(std::floor(fy));
+            for (int j = -1; j <= 2; ++j)
+                for (int i = -1; i <= 2; ++i) {
+                    const double w = keys(fx - (sx + i)) * keys(fy - (sy + j));
+                    const int cx = std::min(std::max(sx + i, 0), sw - 1), cy = std::min(std::max(sy + j, 0), sh - 1);
+                    for (int c = 0; c < 3; ++c)
+                        out[(size_t(y) * size_t(dw) + size_t(x)) * 3 + size_t(c)] += w * src[(size_t(cy) * size_t(sw) + size_t(cx)) * 3 + size_t(c)];
+                }
+        }
+    return out;
+}
+
+static void test_vision_preprocess() {
+    // 1. alpha over white: PIL's integer paste blend == exact rounding of the blend for every (src, a)
+    int bad = 0;
+    for (int a = 0; a < 256; ++a)
+        for (int s = 0; s < 256; ++s)
+            bad += image::pil_blend(255, uint8_t(s), uint8_t(a)) != int(std::floor((255.0 * (255 - a) + double(s) * a) / 255.0 + 0.5));
+    CHECK(bad == 0);
+    const uint8_t px[8] = {10, 20, 30, 255, 200, 100, 0, 0};
+    const image::Rgb8 c = image::rgba_over_white(px, 2, 1);
+    CHECK(c.px == (std::vector<uint8_t>{10, 20, 30, 255, 255, 255}));
+    // 2. resize: hand-derived 4 -> 2 golden (Keys at t = 0.5: -3/32, 19/32, 19/32, -3/32; left tap clamped)
+    std::vector<float> row;
+    for (float v : {0.f, 100.f, 200.f, 255.f}) row.insert(row.end(), {v, v, v});
+    const std::vector<float> r2 = image::resize_bicubic(row.data(), 4, 1, 2, 1);
+    CHECK(r2.size() == 6 && r2[0] == 40.625f && r2[3] == 236.875f && r2[1] == r2[0] && r2[5] == r2[3]);
+    const std::vector<float> same = image::resize_bicubic(row.data(), 4, 1, 4, 1);
+    CHECK(same == row);   // cv2: equal sizes -> copy
+    // against the double-precision formula, up- and downscale (fp32 rounding only)
+    double worst = 0;
+    for (auto [sw, sh, dw, dh] : {std::array<int, 4>{13, 9, 28, 28}, std::array<int, 4>{50, 41, 28, 56}, std::array<int, 4>{7, 3, 84, 28}}) {
+        std::vector<float> src(size_t(sw) * size_t(sh) * 3);
+        Rng r(uint64_t(sw * 100 + sh));
+        for (float& v : src) v = float(r.next() % 256);
+        const std::vector<float> got = image::resize_bicubic(src.data(), sw, sh, dw, dh);
+        const std::vector<double> want = resize_double(src, sw, sh, dw, dh);
+        for (size_t i = 0; i < got.size(); ++i) worst = std::max(worst, std::fabs(double(got[i]) - want[i]));
+    }
+    CHECK(worst < 2e-3);
+    // 3. normalize: x/255 (f32) then (x - mean)/std (f64), CHW
+    const float hwc[6] = {0.f, 128.f, 255.f, 1.f, 2.f, 3.f};
+    const std::vector<float> n = image::normalize_chw(hwc, 2, 1);
+    CHECK(n.size() == 6 && n[0] == float((0.0 - image::kMean[0]) / image::kStd[0]) &&
+          n[4] == float((double(255.f / 255.0f) - image::kMean[2]) / image::kStd[2]) &&
+          n[1] == float((double(1.f / 255.0f) - image::kMean[0]) / image::kStd[0]));
+    // 4. patchify: patch (r, c) element (ch, i, j) = chw[ch][r*p + i][c*p + j]
+    const int P = 2, W = 6, Hh = 4;
+    std::vector<float> chw(size_t(3 * W * Hh));
+    for (int ch = 0; ch < 3; ++ch)
+        for (int y = 0; y < Hh; ++y)
+            for (int x = 0; x < W; ++x) chw[size_t((ch * Hh + y) * W + x)] = float(ch * 10000 + y * 100 + x);
+    const std::vector<float> pt = image::patchify(chw.data(), W, Hh, P);
+    bool lay = pt.size() == size_t((Hh / P) * (W / P) * 3 * P * P);
+    for (int r = 0; r < Hh / P && lay; ++r)
+        for (int cc = 0; cc < W / P; ++cc)
+            for (int ch = 0; ch < 3; ++ch)
+                for (int i = 0; i < P; ++i)
+                    for (int j = 0; j < P; ++j)
+                        lay = lay && pt[size_t((r * (W / P) + cc) * 3 * P * P + (ch * P + i) * P + j)] == float(ch * 10000 + (r * P + i) * 100 + cc * P + j);
+    CHECK(lay);
+    // 5. the composed pipeline + the grid (ChatTemplate::image_grid is the single source)
+    int wt = 0, ht = 0, rw = 0, rh = 0;
+    chat::ChatTemplate::image_grid(chat::ImageConfig{}, 40, 30, &wt, &ht, &rw, &rh);
+    CHECK(wt == 2 && ht == 2 && rw == 56 && rh == 56);
+    std::vector<uint8_t> rgba(size_t(40 * 30 * 4));
+    Rng rr(77);
+    for (uint8_t& b : rgba) b = uint8_t(rr.next());
+    const std::vector<float> patches = image::preprocess_rgba(rgba.data(), 40, 30, rw, rh, 14);
+    const image::Rgb8 rgb = image::rgba_over_white(rgba.data(), 40, 30);
+    const std::vector<float> f(rgb.px.begin(), rgb.px.end());
+    const std::vector<float> rs = image::resize_bicubic(f.data(), 40, 30, rw, rh);
+    const std::vector<float> nn = image::normalize_chw(rs.data(), rw, rh);
+    CHECK(patches.size() == size_t(16 * 588) && patches == image::patchify(nn.data(), rw, rh, 14));
+    CHECK_THROWS(image::patchify(nn.data(), 55, 56, 14));
+    std::printf("    PIL blend exact for all 65536 (src, a); cv2 cubic golden 4->2 = {40.625, 236.875}; resize vs f64 formula max %.2e;\n"
+                "    normalize / patchify layout / composed pipeline (40x30 -> 56x56, 16 patches)\n", worst);
+}
+
+static void test_vision_params() {
+    const VisionParams p = VisionParams::load(vision_dir() + "/params.json");
+    CHECK(p.present && p.supported && p.why.empty());
+    CHECK(p.hidden == 64 && p.layers == 2 && p.heads == 4 && p.head_dim == 16 && p.intermediate == 128 && p.patch == 14 &&
+          p.merge == 2 && p.pre_mm_norm && p.projector == "patch_merge" && !p.adapter_bias && p.gelu_tanh && p.text_dim == 64 &&
+          p.image_token_id == 10 && p.image_break_token_id == 12 && p.image_end_token_id == 13 && p.pre_mm_eps == 1e-5f);
+    const ModelParams mp = ModelParams::load(vision_dir() + "/params.json");
+    CHECK(mp.vision.supported && mp.vision.hidden == 64);
+    const VisionParams t = VisionParams::load(model_dir() + "/params.json");   // text-only checkpoint
+    CHECK(!t.present && !t.supported);
+    CHECK_THROWS(t.require());
+    // Unsupported configurations parse (text-only use is unaffected) and explain themselves.
+    const std::string base = synth::params_json([] { synth::MiniDims d; d.vis_layers = 2; return d; }());
+    auto variant = [&](const std::string& from, const std::string& to) {
+        std::string s = base;
+        s.replace(s.find(from), from.size(), to);
+        return s;
+    };
+    for (const auto& [from, to] : std::vector<std::pair<std::string, std::string>>{
+             {"\"adapter_bias\": false", "\"adapter_bias\": true"},
+             {"\"projector_gelu_tanh_approximate\": true", "\"projector_gelu_tanh_approximate\": false"},
+             {"\"num_attention_heads\": 4", "\"num_attention_heads\": 8"},   // head_dim 8 is fine
+             {"\"num_attention_heads\": 4", "\"num_attention_heads\": 32"},  // head_dim 2: not a multiple of 4
+             {"\"mm_projector_id\": \"patch_merge\"", "\"mm_projector_id\": \"mlp\""}}) {
+        const std::string js = variant(from, to);
+        ModelParams m;
+        bool threw = false;
+        try {
+            m = ModelParams::from_json_text(js);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(!threw);
+        const bool ok8 = to == "\"num_attention_heads\": 8";
+        CHECK(m.vision.supported == ok8 && (ok8 || !m.vision.why.empty()));
+    }
+    // and NemoModel loads + runs text on such a checkpoint
+    WeightStore ws(vision_dir());
+    NemoModel m(ws, vision_dir(), ModelParams::from_json_text(variant("\"adapter_bias\": false", "\"adapter_bias\": true")), small_cfg());
+    CHECK(!m.has_vision());
+    m.prefill(make_prompt(5, 3, 2048), 0);
+    std::vector<float> out(64);
+    const std::vector<float> pz(4 * 588, 0.f);
+    CHECK_THROWS(m.encode_image(pz.data(), 2, 2, out.data()));
+    std::printf("    synthetic config parsed; text-only -> present=false; adapter_bias / erf GELU / head_dim 2 / mlp projector\n"
+                "    -> supported=false with a reason, no throw at load, encode_image throws\n");
+}
+
+static void test_vision_encoder_cpu() {
+    WeightStore ws(vision_dir());
+    const VisionParams p = VisionParams::load(vision_dir() + "/params.json");
+    VisionModel::Options o1;
+    o1.cpu_threads = 1;
+    VisionModel::Options o4;
+    o4.cpu_threads = 4;
+    o4.mm_chunk = 3;     // chunking / FFN slicing must not matter on the CPU either
+    o4.ffn_chunk = 5;
+    VisionModel v1(ws, p, o1), v4(ws, p, o4);
+    auto be = make_cpu_backend();
+    double worst = 0;
+    for (auto [rows, cols] : {std::pair<int, int>{2, 2}, {4, 4}, {4, 6}, {6, 2}}) {
+        const std::vector<float> patches = rand_vec(size_t(rows * cols * 588), uint64_t(rows * 31 + cols), 0.8f);
+        const size_t nt = size_t(rows / 2) * size_t(cols / 2) * 64;
+        std::vector<float> a(nt), b(nt);
+        v1.encode(*be, patches.data(), rows, cols, a.data());
+        v4.encode(*be, patches.data(), rows, cols, b.data());
+        CHECK(same_bits(a.data(), b.data(), nt));
+        const std::vector<float> want = vision_oracle::encode(ws, p, patches.data(), rows, cols);
+        const double e = max_rel(a.data(), want.data(), nt);
+        worst = std::max(worst, e);
+        CHECK(e < 1e-4);
+    }
+    std::vector<float> out(64);
+    const std::vector<float> pz(6 * 588, 0.f);
+    CHECK_THROWS(v1.encode(*be, pz.data(), 3, 2, out.data()));   // rows not a multiple of the merge size
+    CHECK(v1.ranges().size() >= 1 && v1.weight_bytes() > 0);
+    std::printf("    grids 2x2 / 4x4 / 4x6 / 6x2: threads 1 == threads 4 (+ chunk 3, ffn slice 5) BITWISE; vs f64 oracle "
+                "(natural order, unfold gather) max rel %.2e\n    workspace %zu B for 4x6; tower ranges %zu, %llu B\n",
+                worst, v1.workspace_bytes(4, 6), v1.ranges().size(), (unsigned long long)v1.weight_bytes());
+}
+
+static void test_vision_prefill() {
+    NemoTokenizer tok(tekken_path());
+    chat::ChatTemplate ct(tok, chat::TemplateConfig{});
+    WeightStore wsv(vision_dir()), ws0(model_dir());
+    const ModelParams pv = ModelParams::load(vision_dir() + "/params.json"), p0 = ModelParams::load(model_dir() + "/params.json");
+    NemoModel mv(wsv, vision_dir(), pv, small_cfg()), m0(ws0, model_dir(), p0, small_cfg());
+    CHECK(mv.has_vision() && !m0.has_vision());
+    const int V = mv.vocab(), D = pv.dim;
+    // a) text-only on the vision checkpoint == the text-only checkpoint (tower lazy, never touched)
+    const std::vector<int32_t> prompt = make_prompt(20, 99, V);
+    const std::vector<float> l0 = m0.prefill(prompt, 0);
+    CHECK(same_bits(mv.prefill(prompt, 0).data(), l0.data(), size_t(V)));
+    CHECK(!mv.vision_info().loaded && mv.vision_info().images == 0);
+    // b) all-null overrides == plain; c) overrides equal to the token's own embedding rows == plain
+    mv.reset(0);
+    CHECK(same_bits(mv.prefill(prompt, 0, std::vector<const float*>(prompt.size(), nullptr)).data(), l0.data(), size_t(V)));
+    const TensorMeta* te = wsv.tensor("tok_embeddings.weight");
+    std::vector<std::vector<float>> rows;
+    std::vector<const float*> own;
+    for (int32_t t : prompt) rows.push_back(ref::to_f32(wsv.data(*te) + size_t(t) * size_t(D) * 2, size_t(D), "BF16"));
+    for (const auto& r : rows) own.push_back(r.data());
+    mv.reset(0);
+    CHECK(same_bits(mv.prefill(prompt, 0, own).data(), l0.data(), size_t(V)));
+    CHECK_THROWS(mv.prefill(prompt, 0, std::vector<const float*>(3, nullptr)));
+    // d) an image in a chat turn: [IMG] rows from encode_image, chunk-size invariant
+    const int iw = 50, ih = 30;
+    int wt = 0, ht = 0, rw = 0, rh = 0;
+    chat::ChatTemplate::image_grid(chat::ImageConfig{}, iw, ih, &wt, &ht, &rw, &rh);
+    std::vector<uint8_t> rgba(size_t(iw * ih * 4));
+    Rng rr(5);
+    for (uint8_t& b : rgba) b = uint8_t(rr.next());
+    const std::vector<float> patches = image::preprocess_rgba(rgba.data(), iw, ih, rw, rh, 14);
+    std::vector<float> feats(size_t(wt * ht) * size_t(D));
+    mv.reset(0);
+    mv.encode_image(patches.data(), rh / 14, rw / 14, feats.data());
+    CHECK(mv.vision_info().loaded && mv.vision_info().images == 1 && mv.vision_info().resident_bytes > 0);
+    chat::Request req;
+    chat::Message u = chat::Message::user("describe");
+    u.content.push_back(chat::Chunk::image(iw, ih));
+    req.messages = {u};
+    const chat::Encoded enc = ct.encode(req);
+    CHECK(enc.images.size() == 1 && enc.images[0].width_tokens == wt && enc.images[0].height_tokens == ht);
+    const std::vector<int32_t> ids(enc.ids.begin(), enc.ids.end());
+    std::vector<const float*> emb(ids.size(), nullptr);
+    int n_img = 0;
+    for (int y = 0; y < ht; ++y)
+        for (int x = 0; x < wt; ++x) {
+            const size_t pos = enc.images[0].offset + size_t(y) * size_t(wt + 1) + size_t(x);
+            CHECK(ids[pos] == pv.vision.image_token_id);
+            emb[pos] = feats.data() + size_t(y * wt + x) * size_t(D);
+            ++n_img;
+        }
+    const std::vector<float> img_logits = mv.prefill(ids, 0, emb);
+    EngineConfig c1 = small_cfg(), c64 = small_cfg();
+    c1.prefill_chunk = 1;
+    c64.prefill_chunk = 64;
+    NemoModel m1(wsv, vision_dir(), pv, c1), m64(wsv, vision_dir(), pv, c64);
+    CHECK(same_bits(m1.prefill(ids, 0, emb).data(), img_logits.data(), size_t(V)));
+    CHECK(same_bits(m64.prefill(ids, 0, emb).data(), img_logits.data(), size_t(V)));
+    mv.reset(0);
+    const std::vector<float> txt_logits = mv.prefill(ids, 0);   // the same ids with [IMG] token embeddings
+    CHECK(!same_bits(txt_logits.data(), img_logits.data(), size_t(V)));
+    // decode continues normally after an image prefill
+    mv.reset(0);
+    mv.prefill(ids, 0, emb);
+    const int32_t nxt = int32_t(argmax(img_logits.data(), V));
+    mv.decode_step(0, nxt);
+    CHECK(mv.pos(0) == int64_t(ids.size()) + 1);
+    // e) release + re-encode: bitwise the same features
+    mv.release_vision();
+    CHECK(!mv.vision_info().loaded);
+    std::vector<float> again(feats.size());
+    mv.encode_image(patches.data(), rh / 14, rw / 14, again.data());
+    CHECK(same_bits(again.data(), feats.data(), feats.size()));
+    mv.release_vision();
+    std::printf("    text-only on the vision checkpoint == text checkpoint BITWISE (tower untouched); null / own-row overrides\n"
+                "    == plain prefill BITWISE; %dx%d image (%d [IMG]) in a chat turn: chunk 1 == 8 == 64 BITWISE, differs from\n"
+                "    token embeddings; release + re-encode BITWISE; resident %.1f KB + owned %.1f KB\n",
+                wt, ht, n_img, double(mv.vision_info().resident_bytes) / 1e3, double(mv.vision_info().owned_bytes) / 1e3);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_orchestrator <scratch dir>\n"); return 2; }
     g_dir = argv[1];
@@ -1524,6 +1807,10 @@ int main(int argc, char** argv) {
     mkdir(mtpreal_dir().c_str(), 0755);
     synth::write_synth_model(mtpreal_dir(), mrd, 1234);
     synth::write_synth_tekken(tekken_path());
+    synth::MiniDims vd = dims;   // + a 2-layer vision tower (hidden 64, 4 heads x 16, ffn 128), text model unchanged
+    vd.vis_layers = 2;
+    mkdir(vision_dir().c_str(), 0755);
+    synth::write_synth_model(vision_dir(), vd, 1234);
     struct stat sb {}, se {};
     stat((model_dir() + "/dense.bin").c_str(), &sb);
     stat((model_dir() + "/experts.bin").c_str(), &se);
@@ -1548,6 +1835,10 @@ int main(int argc, char** argv) {
         {"chat template (Mistral v5 / tekken v15)", test_chat_template},
         {"chat -> tokens -> prefill -> sampled decode", test_chat_to_decode},
         {"params/manifest contract errors", test_contracts},
+        {"vision: preprocessing (PIL blend, cv2 cubic, normalize, patches)", test_vision_preprocess},
+        {"vision: params parsing, unsupported configs explained", test_vision_params},
+        {"vision: tower on CPU vs f64 oracle, thread/chunk invariance", test_vision_encoder_cpu},
+        {"vision: [IMG] embedding overrides in prefill, lazy tower", test_vision_prefill},
     };
     int passed = 0;
     for (const auto& [name, fn] : tests) {
