@@ -50,10 +50,15 @@ void Tracer::layer_end(int block, int layer_id, LayerKind k, int n, double us) {
         Json j;
         j.u64("fwd", fwd_).str("phase", phase_).i64("blk", block).i64("id", layer_id).str("kind", layer_kind_name(k))
             .i64("n", n).i64("us", rnd(us));
-        if (wave)
+        if (wave) {
             j.i64("union", wave_.n_union).i64("calls", wave_.n_calls).i64("miss", wave_.misses).i64("waves", wave_.waves)
                 .i64("pred", wave_.n_pred).i64("pred_hit", wave_.n_pred_hit)
                 .i64("route_us", rnd(wave_.route_wait_us)).i64("io_us", rnd(wave_.io_wait_us));
+            if (wave_.n_cand > 0)   // prefetch vote replay (tools/prefetch_vote_replay.py)
+                j.i64("cand", wave_.n_cand).i64("cand_hit", wave_.n_cand_hit)
+                    .ints("vote_all", std::vector<int32_t>(wave_.vote_all.begin(), wave_.vote_all.end()))
+                    .ints("vote_hit", std::vector<int32_t>(wave_.vote_hit.begin(), wave_.vote_hit.end()));
+        }
         log_.emit(Level::Debug, "layer", j);
     } catch (...) {
         // out of memory while logging: drop the event rather than terminate
@@ -205,6 +210,10 @@ void TimedBackend::wide_write(int n, int S, int D, float* streams, const float* 
 
 void TimedBackend::rmsnorm(int n, int D, const float* x, const float* w, float eps, float* out) {
     timed("rmsnorm", n, [&] { in_->rmsnorm(n, D, x, w, eps, out); });
+}
+
+void TimedBackend::rmsnorm_strided(int n, int D, size_t stride, const float* x, const float* w, float eps, float* out) {
+    timed("rmsnorm", n, [&] { in_->rmsnorm_strided(n, D, stride, x, w, eps, out); });
 }
 
 void TimedBackend::layer_norm(int n, int D, const float* x, const float* w, const float* b, float eps, float* out) {

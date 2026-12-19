@@ -36,6 +36,7 @@ The round-by-round speed story is in [`../decode-speed-round*.md`](..); the desi
 | [REPORT-arena.md](REPORT-arena.md) | Arena size and prefetch / eviction tuning (lever 4) |
 | [REPORT-warm-start.md](REPORT-warm-start.md) | Warm-start arena snapshot |
 | [REPORT-startup.md](REPORT-startup.md) | Load wall: instrumentation, parallel FP8 quant, scan trimming |
+| [REPORT-perf-prefetch-mtp.md](REPORT-perf-prefetch-mtp.md) | Selective prefill prefetch (votes / top-B), first-MoE cross-chunk prefetch, cache-only `mtp_append` |
 
 ## Decode loop and speculative decoding
 

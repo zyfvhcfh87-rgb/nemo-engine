@@ -73,6 +73,11 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
     else if (a == "--no-prefetch") o.prefetch = false;
     else if (a == "--prefetch-depth") o.prefetch_depth = int(to_i64(a, val()));
     else if (a == "--prefetch-width") o.prefetch_width = int(to_i64(a, val()));
+    else if (a == "--prefetch-vote") o.prefetch_vote = int(to_i64(a, val()));
+    else if (a == "--prefetch-vote-min-n") o.prefetch_vote_min_n = int(to_i64(a, val()));
+    else if (a == "--prefetch-top-b") o.prefetch_top_b = int(to_i64(a, val()));
+    else if (a == "--prefetch-first-moe") o.prefetch_first_moe = on_off(a, val());
+    else if (a == "--mtp-append") o.mtp_append = val();
     else if (a == "--no-demand-request") o.demand_request = false;
     else if (a == "--demote-unused-prefetch") o.demote_unused = true;
     else if (a == "--io-nocache") o.io_nocache = true;
@@ -182,6 +187,10 @@ void validate_opts(Opts& o) {
     if ((o.cmd == "chat" || o.cmd == "serve") && !o.arena_warm_interval_set) o.arena_warm_interval = 60.0;
     if (o.prefetch_depth < 1 || o.prefetch_depth > 2) throw UsageError("--prefetch-depth must be 1 or 2");
     if (o.prefetch_width < 0) throw UsageError("--prefetch-width must be >= 0");
+    if (o.prefetch_vote < 0) throw UsageError("--prefetch-vote must be >= 0 (0 = plain union)");
+    if (o.prefetch_vote_min_n < 1) throw UsageError("--prefetch-vote-min-n must be >= 1");
+    if (o.prefetch_top_b < 0) throw UsageError("--prefetch-top-b must be >= 0 (0 = no cap)");
+    if (o.mtp_append != "full" && o.mtp_append != "kv") throw UsageError("--mtp-append must be full or kv");
     if (o.cmd == "bench" && (o.tokens <= 0 || o.prompt <= 0)) throw UsageError("--tokens and --prompt must be > 0");
     if (o.cmd == "chat" && o.max_tokens <= 0) throw UsageError("--max-tokens must be > 0");
     if (o.cmd == "vision" && (o.image.empty() || o.out.empty())) throw UsageError("vision needs --image and --out");
@@ -651,6 +660,11 @@ void load(Engine& E) {
     cfg.prefetch_width = o.prefetch_width;
     cfg.demand_request = o.demand_request;
     cfg.demote_unused_prefetch = o.demote_unused;
+    cfg.prefetch_vote = o.prefetch_vote;
+    cfg.prefetch_vote_min_n = o.prefetch_vote_min_n;
+    cfg.prefetch_top_b = o.prefetch_top_b;
+    cfg.prefetch_first_moe = o.prefetch_first_moe;
+    cfg.mtp_append_kv_only = o.mtp_append == "kv";
     if (o.spec == "auto") {
         // --spec auto verify chunks (n = 2..7): predict top_k per token (the actual union scale)
         // and demote mispredicted prefetches to LRU (slots stay hot across verify steps). This is
@@ -785,6 +799,8 @@ void load(Engine& E) {
             .u64("capacity_bytes", a.capacity_bytes()).u64("slots", a.slot_count())
             .u64("slot_bytes", a.slot_bytes()).u64("expert_span_bytes", E.m->expert_layout().span)
             .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).i64("prefetch_depth", o.prefetch_depth).i64("prefetch_width", o.prefetch_width)
+            .i64("prefetch_vote", o.prefetch_vote).i64("prefetch_vote_min_n", o.prefetch_vote_min_n)
+            .i64("prefetch_top_b", o.prefetch_top_b).b("prefetch_first_moe", o.prefetch_first_moe)
             .b("demand_request", o.demand_request).b("demote_unused_prefetch", o.demote_unused).b("reader_nocache", o.io_nocache)
             .b("expert_waves", o.expert_waves).b("grouped_experts", o.grouped_experts).b("tiled_dense", o.tile_dense)
             .str("sw_dense", o.sw_dense).i64("mma_dense", o.mma_dense).b("mma_xs", o.mma_xs)
@@ -810,7 +826,7 @@ void load(Engine& E) {
         .i64("notes", int64_t(sc.notes.size()));
     Json mt;
     mt.b("present", E.m->has_mtp()).i64("depth", p.mtp_depth).b("enabled", E.mtp_on).str("spec", E.spec)
-        .i64("spec_depth", E.spec_depth);
+        .i64("spec_depth", E.spec_depth).str("append", o.mtp_append);
     Json pj;
     pj.i64("dim", p.dim).i64("vocab", p.vocab_size).i64("experts", p.n_experts).i64("top_k", p.top_k)
         .i64("expert_hidden", p.expert_hidden).i64("expert_latent", p.expert_latent);

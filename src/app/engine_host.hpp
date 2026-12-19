@@ -84,6 +84,14 @@ struct Opts {
                                           // with --demote-unused-prefetch (REPORT-spec-polish.md; round 6)
     bool demand_request = true;
     bool demote_unused = true;            // demote mispredicted prefetches to LRU (same report)
+    // Selective prefill prefetch + cheap MTP rows (perf-prefetch-mtp round,
+    // REPORT-perf-prefetch-mtp.md). Defaults = the previous behaviour; the parent picks
+    // defaults after the real-weight A/B. All are IO scheduling / bitwise-identical rows.
+    int prefetch_vote = 0;                // prefill lookahead: experts predicted by >= N chunk tokens (0/1 = union)
+    int prefetch_vote_min_n = 16;         // ... only for forwards of >= M tokens (decode / verify keep the union)
+    int prefetch_top_b = 0;               // ... and at most B per layer, by votes (0 = no cap)
+    bool prefetch_first_moe = false;      // cross-chunk prefetch of the first MoE layer (prefill-sized forwards)
+    std::string mtp_append = "full";      // cache-only MTP rows: full (DSA mixer, output dropped) | kv (cache rows only)
     bool io_nocache = false;
     // warm-start arena (CLI default ON; EngineConfig default off so tests are unchanged)
     bool arena_warm = true;

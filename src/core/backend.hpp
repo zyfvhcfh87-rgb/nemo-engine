@@ -279,6 +279,12 @@ public:
     virtual void wide_write(int n, int S, int D, float* streams, const float* write_logit, const float* retention_logit,
                             float max_forget, const float* u);
     virtual void rmsnorm(int n, int D, const float* x, const float* w, float eps, float* out);
+    // n rows of D floats whose starts are `stride` floats apart (stride >= D; out uses the same
+    // stride and may alias x): per row exactly rmsnorm(1, D, row, w, eps, out_row) -- the MTP
+    // input's [embed ; h] halves (perf-prefetch-mtp round). Default: that loop. Metal: one dispatch.
+    virtual void rmsnorm_strided(int n, int D, size_t stride, const float* x, const float* w, float eps, float* out) {
+        for (int t = 0; t < n; ++t) rmsnorm(1, D, x + size_t(t) * stride, w, eps, out + size_t(t) * stride);
+    }
     virtual void layer_norm(int n, int D, const float* x, const float* w, const float* b, float eps, float* out);
     virtual void ffn_act(size_t count, float clamp, float* h);
     virtual void add(size_t count, const float* a, const float* b, float* out);

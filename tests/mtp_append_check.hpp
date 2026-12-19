@@ -94,4 +94,22 @@ inline bool mtp_append_matches_mtp_step(NemoModel& m, const std::vector<int32_t>
     return first_eq && logits_eq && hidden_eq && main_eq && rows_eq && commit_eq;
 }
 
+// perf-prefetch-mtp round: the same guard with EngineConfig::mtp_append_kv_only (only the
+// cache-row ops + one strided op per input-norm half), then the setting restored. Rows,
+// logits, hiddens and main caches must again be bitwise the old per-row mtp_step result.
+inline bool mtp_append_kv_only_matches(NemoModel& m, const std::vector<int32_t>& prompt, const SamplerParams& sp) {
+    const bool was = m.config().mtp_append_kv_only;
+    m.set_mtp_append_kv_only(true);
+    bool ok = false;
+    try {
+        std::printf("    [mtp_append kv-only]\n");
+        ok = mtp_append_matches_mtp_step(m, prompt, sp);
+    } catch (...) {
+        m.set_mtp_append_kv_only(was);
+        throw;
+    }
+    m.set_mtp_append_kv_only(was);
+    return ok;
+}
+
 }  // namespace nemo

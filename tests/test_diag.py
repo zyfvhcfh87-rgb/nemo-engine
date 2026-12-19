@@ -235,6 +235,72 @@ def test_bench_levels():
     CHECK(last_json(so)["mtp"]["enabled"] is False, "--mtp off honoured")
 
 
+def test_prefetch_vote_cli():
+    """perf-prefetch-mtp round: --prefetch-vote / --prefetch-top-b / --prefetch-vote-min-n /
+    --prefetch-first-moe / --mtp-append reach the engine (init event), change no generated token
+    (IO scheduling / bitwise-equal MTP rows), the debug layer events carry the vote histograms,
+    and tools/prefetch_vote_replay.py reproduces the engine's own selection from them."""
+    replay = os.path.join(ROOT, "tools", "prefetch_vote_replay.py")
+    common = ["--tokens", "10", "--prompt", "48", "--mtp", "auto", "--log-level", "debug", "--no-arena-warm"] + SMALL
+    logs, ids = {}, {}
+    variants = {
+        "base": [],
+        "vote": ["--prefetch-vote", "2", "--prefetch-vote-min-n", "8", "--mtp-append", "kv"],
+        "all": ["--prefetch-vote", "2", "--prefetch-top-b", "6", "--prefetch-vote-min-n", "8", "--prefetch-first-moe", "on",
+                "--mtp-append", "kv", "--io-threads", "3"],
+    }
+    for name, extra in variants.items():
+        logs[name] = out(f"pfvote_{name}.jsonl")
+        rc, so, se = run([ARGS.nemo, "bench", "--weights-dir", cpu_model(), "--log-file", logs[name]] + common + extra)
+        CHECK(rc == 0, f"prefetch vote bench {name}: rc 0 (got {rc}; {se[-300:]})")
+        evs = read_log(logs[name])
+        ids[name] = [i for e in evs if e["ev"] == "token" for i in e["ids"]]
+        init = next(e for e in evs if e["ev"] == "init")
+        if name == "all":
+            a = init["arena"]
+            CHECK(a.get("prefetch_vote") == 2 and a.get("prefetch_top_b") == 6 and a.get("prefetch_vote_min_n") == 8 and
+                  a.get("prefetch_first_moe") is True and init["mtp"].get("append") == "kv", "init: prefetch vote knobs + mtp.append")
+        if name == "base":
+            a = init["arena"]
+            CHECK(a.get("prefetch_vote") == 0 and a.get("prefetch_top_b") == 0 and a.get("prefetch_vote_min_n") == 16 and
+                  a.get("prefetch_first_moe") is False and init["mtp"].get("append") == "full", "init: defaults = old behaviour")
+    CHECK(ids["base"] and ids["vote"] == ids["base"] and ids["all"] == ids["base"],
+          "generated ids identical with vote / top-B / first-MoE / mtp-append kv")
+    # histograms: consistent, identical across runs (router logits are), selection == replay
+    def moe_events(name):
+        fw = {}
+        for e in read_log(logs[name]):
+            if e["ev"] == "layer" and e["kind"] == "moe" and e["n"] >= 8:
+                fw.setdefault(e["fwd"], []).append(e)
+        return [r for rows in fw.values() for r in rows if r["blk"] != min(x["blk"] for x in rows)]
+    mv, mb = moe_events("vote"), moe_events("base")
+    CHECK(mv and all(len(e["vote_all"]) == 16 and sum(e["vote_all"]) == e["cand"] and sum(e["vote_hit"]) == e["cand_hit"] and
+                     e["pred"] <= e["cand"] and e["pred_hit"] <= e["cand_hit"] for e in mv), "moe events: vote histograms consistent")
+    CHECK([e["vote_all"] for e in mv] == [e["vote_all"] for e in mb], "vote histograms identical with and without the filter")
+    CHECK(all(e["pred"] == e["cand"] for e in mb), "union run: pred == cand")
+    rc, so, se = run([sys.executable, "-I", replay, logs["vote"], "--min-n", "8", "--votes", "1,2,3", "--top-b", "6", "--json"])
+    CHECK(rc == 0, f"replay rc 0 ({se[-300:]})")
+    rep = json.loads(so)
+    rows = {(r["vote"], r["top_b"]): r for r in rep["lookahead"]}
+    CHECK(rows[(1, 0)]["kept"] == sum(e["cand"] for e in mv) and rows[(1, 0)]["hit"] == sum(e["cand_hit"] for e in mv),
+          "replay vote 1 == the union candidates")
+    CHECK(rows[(2, 0)]["kept"] == sum(e["pred"] for e in mv) and rows[(2, 0)]["hit"] == sum(e["pred_hit"] for e in mv),
+          "replay vote 2 == the engine's vote-2 prefetch (kept + hits)")
+    CHECK(rows[(3, 0)]["kept"] <= rows[(2, 0)]["kept"] <= rows[(1, 0)]["kept"], "replay: kept non-increasing in the threshold")
+    fa = [e for e in read_log(logs["all"]) if e["ev"] == "layer" and e["kind"] == "moe" and e["n"] >= 8]
+    CHECK(any(e["blk"] == min(x["blk"] for x in fa) and e.get("cand", 0) > 0 for e in fa), "first-MoE: cross-chunk candidates logged")
+    rc, so, _ = run([sys.executable, "-I", replay, logs["all"], "--min-n", "8"])
+    CHECK(rc == 0 and "first MoE layer" in so and "lookahead" in so, "replay text report (lookahead + first MoE)")
+    # flag validation
+    for bad in (["--prefetch-vote", "-1"], ["--prefetch-top-b", "-2"], ["--prefetch-vote-min-n", "0"], ["--mtp-append", "fast"],
+                ["--prefetch-first-moe", "yes"]):
+        rc, so, se = run([ARGS.nemo, "bench", "--weights-dir", cpu_model(), "--log-file", out("pfvote_bad.jsonl")] + bad)
+        CHECK(rc != 0, f"{' '.join(bad)} rejected")
+    print(f"    prefetch vote CLI: ids identical ({len(ids['base'])} tokens) x3; replay vote 1/2/3 kept "
+          f"{rows[(1, 0)]['kept']:.0f}/{rows[(2, 0)]['kept']:.0f}/{rows[(3, 0)]['kept']:.0f} of the lookahead candidates, "
+          f"hits {rows[(1, 0)]['hit']:.0f}/{rows[(2, 0)]['hit']:.0f}/{rows[(3, 0)]['hit']:.0f}")
+
+
 def test_errors():
     # a. weights dir missing
     log = out("err_dir.jsonl")
@@ -911,6 +977,7 @@ def main():
         ("chat REPL: MTP auto, default info level", test_chat_mtp),
         ("bench: JSONL schema + accounting identities", test_bench_schema),
         ("bench: log levels / kernel-events auto", test_bench_levels),
+        ("prefetch vote / first-MoE / mtp-append kv: CLI + replay", test_prefetch_vote_cli),
         ("error paths -> summary with error inventoried", test_errors),
         ("signals: SIGINT graceful, SIGSEGV crash record", test_signals),
         ("arena warm-start: CLI cold/warm A/B, fallback, chat/SIGINT", test_arena_warmstart_cli),

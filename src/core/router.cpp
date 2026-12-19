@@ -112,5 +112,19 @@ RouteResult route(const uint8_t* gate_w_bf16, const float* x, size_t dim, const 
     return r;
 }
 
+std::vector<int> vote_select(const std::vector<uint32_t>& votes, int min_votes, int top_b) {
+    const uint32_t thr = static_cast<uint32_t>(std::max(1, min_votes));
+    std::vector<int> ids;
+    for (size_t e = 0; e < votes.size(); ++e)
+        if (votes[e] >= thr) ids.push_back(static_cast<int>(e));
+    if (top_b > 0 && ids.size() > static_cast<size_t>(top_b)) {
+        // stable on ascending ids: equal votes keep the lower id first
+        std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return votes[size_t(a)] > votes[size_t(b)]; });
+        ids.resize(static_cast<size_t>(top_b));
+        std::sort(ids.begin(), ids.end());
+    }
+    return ids;
+}
+
 }  // namespace router
 }  // namespace nemo

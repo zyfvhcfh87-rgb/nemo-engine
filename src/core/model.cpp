@@ -1521,6 +1521,28 @@ void dsa_mixer(Backend& be, DsaBufs& B, const DsaW& w, const ref::DsaDims& d, fl
     else
         mm(be, w.wo, B.att, n, out);
 }
+
+// The cache rows of dsa_mixer only (EngineConfig::mtp_append_kv_only): K/V (+ indexer key)
+// rows of n tokens appended at the end of (kv layer, slot). The ops and their inputs are
+// exactly dsa_mixer's for these outputs (wk / wv / indexer wk read x_in; Backend::
+// matmul_group is bitwise the per-weight matmul whatever else is in the group), so the rows
+// are bitwise the same; wq, the indexer query path, top-k, sparse MQA and wo -- which only
+// feed the attention output -- are not run.
+void dsa_kv_rows(Backend& be, PageArena& A, const DsaW& w, const ref::DsaDims& d, float ln_eps, float kv_floor, KVCache& kv,
+                 int kv_layer, IndexerCache* ic, int ic_layer, int slot, int n, const float* x_in) {
+    const size_t N = size_t(n);
+    float* k = A.make<float>(N * size_t(d.HD));
+    float* v = A.make<float>(N * size_t(d.HD));
+    float* kraw = w.has_indexer ? A.make<float>(N * size_t(d.DI)) : nullptr;
+    mm_group(be, {{&w.wk, k}, {&w.wv, v}, {w.has_indexer ? &w.iwk : nullptr, kraw}}, x_in, n);
+    KVSpan span = kv.reserve(kv_layer, slot, n);
+    be.dsa_kv_append(d, n, k, v, span.k, span.v, kv.row_bytes(), 448.f * kv_floor);
+    if (w.has_indexer) {
+        if (!ic) throw std::logic_error("dsa_kv_rows: indexer block without an indexer cache");
+        IndexerSpan is = ic->reserve(ic_layer, slot, n);
+        be.dsa_indexer_k_append(d, n, kraw, w.ik_norm_w.data(), w.ik_norm_b.data(), ln_eps, is.key, is.scale);
+    }
+}
 }  // namespace
 
 // MoE activations of one chunk, in the workspace.
@@ -1600,16 +1622,22 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
     // ---- 1+2: predict + prefetch the next MoE layer(s) before computing this one ---------
     // Width: top-(pf_width) of the predicted router (>= top_k) trades extra reads for coverage.
     const int pf_width = std::min(E, std::max(p_.top_k, cfg_.prefetch_width > 0 ? cfg_.prefetch_width : p_.top_k));
+    // Selective lookahead (EngineConfig::prefetch_vote / prefetch_top_b): a prefill-sized
+    // chunk keeps only the experts enough of its tokens predict; smaller forwards (and the
+    // default settings) take the plain union, as before. Ids stay in ascending order.
+    const bool vote_on = prefetch_filter_on(n);
     auto lookahead = [&](const MoeW* nx, const float* lg) {
-        std::set<int> want;
+        std::vector<uint32_t> votes(size_t(E), 0);
         for (int t = 0; t < n; ++t)
             for (const auto& [e, wt] : router::select_experts_f32(lg + size_t(t) * size_t(E), nx->bias.data(), size_t(E),
                                                                   pf_width, p_.bias_space))
-                want.insert(e);
-        const std::vector<int> ids(want.begin(), want.end());
+                ++votes[size_t(e)];
+        const std::vector<int> ids = vote_on ? router::vote_select(votes, cfg_.prefetch_vote, cfg_.prefetch_top_b)
+                                             : router::vote_select(votes, 1, 0);
         if (cfg_.record_events) {
             events_.push_back({ArenaEvent::Prefetch, nx->layer_id, -1, int(ids.size())});
             look_pred_[nx->layer_id] = ids;
+            look_votes_[nx->layer_id] = std::move(votes);
         }
         arena_->prefetch(nx->layer_id, ids);
     };
@@ -1634,6 +1662,29 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
                 if (std::binary_search(it->second.begin(), it->second.end(), e)) ++info.n_pred_hit;
             look_pred_.erase(it);
         }
+        auto iv = look_votes_.find(moe_layer);
+        if (iv != look_votes_.end()) {
+            for (size_t e = 0; e < iv->second.size(); ++e) {
+                const uint32_t v = iv->second[e];
+                if (!v) continue;
+                const size_t bk = std::min<size_t>(v, size_t(MoeWaveInfo::kVoteBuckets)) - 1;
+                const bool hit = std::binary_search(used.begin(), used.end(), int(e));
+                ++info.n_cand;
+                ++info.vote_all[bk];
+                if (hit) {
+                    ++info.n_cand_hit;
+                    ++info.vote_hit[bk];
+                }
+            }
+            look_votes_.erase(iv);
+        }
+    }
+    // prefetch_first_moe: remember this chunk's routing of the first MoE layer (token counts)
+    // for the next prefill-sized forward (see forward()).
+    if (first_moe_prefetch_on(n) && moe_layer == sched_.moe_tensor_ids.front()) {
+        first_moe_votes_.assign(size_t(E), 0);
+        for (const auto& s : sel)
+            for (const auto& [e, swt] : s) ++first_moe_votes_[size_t(e)];
     }
     if (!deferred || !cfg_.expert_waves) {
         // ---- synchronous path (CPU) / waves off: demand warm-up, lookahead, expert-major batches ----
@@ -1840,7 +1891,25 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
         const bool cap = gdp_capture_;
         cap_.valid = false;
         cap_.blocks.clear();
-        if (cfg_.record_events) look_pred_.clear();
+        if (cfg_.record_events) {
+            look_pred_.clear();
+            look_votes_.clear();
+        }
+        // prefetch_first_moe: the first MoE layer has no router lookahead; start the reads of
+        // the experts the previous prefill-sized chunk routed there (vote / top-B filtered)
+        // now, so they overlap the embedding + the blocks before it. Pins of the previous
+        // forward are retired (sync_all above) and a prefetch never evicts a pinned / loading
+        // slot, so this only changes IO timing.
+        if (first_moe_prefetch_on(n) && !first_moe_votes_.empty()) {
+            const int l0 = sched_.moe_tensor_ids.front();
+            const std::vector<int> ids = router::vote_select(first_moe_votes_, cfg_.prefetch_vote, cfg_.prefetch_top_b);
+            if (cfg_.record_events) {
+                events_.push_back({ArenaEvent::Prefetch, l0, -1, int(ids.size())});
+                look_pred_[l0] = ids;
+                look_votes_[l0] = first_moe_votes_;
+            }
+            arena_->prefetch(l0, ids);
+        }
         PageArena& A = *act_;
         float* streams = A.make<float>(N * size_t(S) * size_t(D));
         {
@@ -2229,8 +2298,11 @@ void NemoModel::mtp_forward(int slot, const float* h, const int32_t* tokens, int
 // indexer projections. The FFN/MoE, mtp_norm and the [V x dim] readout that mtp_step also
 // runs only feed its logits/h_out, which the catch-up callers discarded. Every op here is
 // per row (matmul = per-row matvec on CPU and Metal), so the n rows are bitwise the rows n
-// mtp_step calls would append. The sparse attention over them still runs (dsa_mixer), but
-// its output is dropped: that is cheap next to the MoE + readout it replaces.
+// mtp_step calls would append. Default: the sparse attention over them still runs
+// (dsa_mixer), its output dropped. EngineConfig::mtp_append_kv_only (perf-prefetch-mtp
+// round) runs only the cache-row ops (dsa_kv_rows: no wq / indexer query / top-k / sparse
+// MQA / wo) and normalizes each input half with one strided op instead of one op per row --
+// the same rows, bitwise (tests/mtp_append_check.hpp, CPU and Metal).
 void NemoModel::mtp_append(int slot, const float* h, const int32_t* tokens, int n) {
     if (!mtp_) throw std::logic_error("model: no MTP head");
     if (!mtp_kv_) throw std::logic_error("model: MTP caches not allocated (EngineConfig::mtp_caches = false)");
@@ -2251,17 +2323,30 @@ void NemoModel::mtp_append(int slot, const float* h, const int32_t* tokens, int 
             embed(tokens[t], cat + t * D2);             // [embed(next token) ; h]  (mtp.py:115)
             std::copy(h + t * size_t(D), h + (t + 1) * size_t(D), cat + t * D2 + D);
         }
-        if (!M.norm_e.empty())
-            for (size_t t = 0; t < N; ++t) {            // the halves are strided: one row per call
-                be_->rmsnorm(1, D, cat + t * D2, M.norm_e.data(), eps, cat + t * D2);
-                be_->rmsnorm(1, D, cat + t * D2 + D, M.norm_h.data(), eps, cat + t * D2 + D);
+        const bool kv_only = cfg_.mtp_append_kv_only;
+        if (!M.norm_e.empty()) {
+            if (kv_only) {                              // the halves are strided: one op per half
+                be_->rmsnorm_strided(n, D, D2, cat, M.norm_e.data(), eps, cat);
+                be_->rmsnorm_strided(n, D, D2, cat + D, M.norm_h.data(), eps, cat + D);
+            } else {
+                for (size_t t = 0; t < N; ++t) {        // the halves are strided: one row per call
+                    be_->rmsnorm(1, D, cat + t * D2, M.norm_e.data(), eps, cat + t * D2);
+                    be_->rmsnorm(1, D, cat + t * D2 + D, M.norm_h.data(), eps, cat + t * D2 + D);
+                }
             }
-        float *x = A.make<float>(N * D), *a = A.make<float>(N * D), *att = A.make<float>(N * D);
+        }
+        float *x = A.make<float>(N * D), *a = A.make<float>(N * D);
         mm(*be_, M.linear, cat, n, x);
         be_->rmsnorm(n, D, x, M.attn_norm.data(), eps, a);
-        DsaBufs db(A, p_.mtp_dsa, n, D);
-        dsa_mixer(*be_, db, M.dsa, p_.mtp_dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *mtp_kv_, 0, mtp_idx_.get(), 0, slot,
-                  p0, n, a, D, att);
+        if (kv_only) {
+            dsa_kv_rows(*be_, A, M.dsa, p_.mtp_dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *mtp_kv_, 0, mtp_idx_.get(), 0,
+                        slot, n, a);
+        } else {
+            float* att = A.make<float>(N * D);
+            DsaBufs db(A, p_.mtp_dsa, n, D);
+            dsa_mixer(*be_, db, M.dsa, p_.mtp_dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *mtp_kv_, 0, mtp_idx_.get(), 0, slot,
+                      p0, n, a, D, att);
+        }
         sync_all();                     // cache rows written before the caller reads/truncates
     } catch (...) {
         abort_pending();
