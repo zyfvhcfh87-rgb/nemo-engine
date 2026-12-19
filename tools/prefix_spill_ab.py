@@ -26,9 +26,15 @@ restored state is bitwise the dropped one, so prompts and greedy replies are ide
 (cached_tokens >= its prompt_tokens) on path a or b. With --admin-token the script resets the cache
 (and the spill bank) first, and with --log-tail prints the prefix_spill events at the end.
 
-usage: prefix_spill_ab.py --port N [--system-words 60000 | --system-file F] [--max-tokens 32]
+usage: prefix_spill_ab.py --port N [--system-words 60000 | --system-file F] [--max-tokens 512]
                           [--reasoning-effort low|high|max] [--no-side] [--compare ref.jsonl]
                           [--expect-spill] [--admin-token T] [--log-tail]
+
+Real weights with the live server defaults (`reasoning.default: high`, separate): the
+reasoning model spends part of the completion on reasoning; give it enough `--max-tokens`
+for a non-empty visible answer (512 at `low` worked in the perf2 A/B) and keep the effort
+consistent. A reply with empty content re-sends an empty assistant message, breaks the
+splice chain and makes the next turn a path-`c` reset even with the feature on.
 """
 import argparse
 import hashlib
@@ -83,8 +89,8 @@ def main():
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--system-words", type=int, default=60000, help="~1.3 tokens/word: 60000 ~ an 80K-token head")
     ap.add_argument("--system-file", default="")
-    ap.add_argument("--max-tokens", type=int, default=32)
-    ap.add_argument("--reasoning-effort", default="")
+    ap.add_argument("--max-tokens", type=int, default=512)
+    ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--no-side", action="store_true")
     ap.add_argument("--compare", default="")
     ap.add_argument("--expect-spill", action="store_true")
