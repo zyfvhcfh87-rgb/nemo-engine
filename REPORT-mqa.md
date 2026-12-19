@@ -419,3 +419,31 @@ The forced-split runs put every Metal-suite and longctx mini-model forward on sp
 covers MTP greedy / oracle / sampled rollback, lockstep, chunk 1 == chunk 64, and long-prompt chunk
 40 == 64. With 2-key splits, the top-k 8 raw model is at nsplit 4 and the top-k 64 conditioned model at
 nsplit 32.
+
+## 7. Parent real-weight verification (2026-12-19, Metal, this Mac, after merging `mqa` + `p5`, commit `c4d8ad7`)
+
+All runs through `tools/realrun_lock.sh`; warm-ups first; worktree-local snapshot `build/mqa_ab/snap.bin`.
+
+**Short context (regression check):**
+- warm `bench --prompt 64 --tokens 64 --temp 0`: p50 **13.30 / 13.43 ms** (75.0 / 72.9 tok/s) — unchanged vs round-7 13.18 ms within session noise (first run after idle read 16.4 ms cold, the documented cold-start caution).
+- greedy chat hash (`The capital of France is`, 24 tok, temp 0): **`8883d582bf69e34c`** — unchanged.
+- 512-prompt bench (`--tokens 64`): p50 16.10 ms with split OFF vs 16.16 ms ON (same path, bitwise) — the extra vs 128 keys is the longer dense attention, not this round.
+- `NEMO_MQA_SPLIT_KEYS=0` and default produce the same short-context numbers.
+
+**Long context — same-session A/B (baseline `NEMO_MQA_SPLIT_KEYS=0` vs default split, 64 decode tokens):**
+
+| prompt | baseline off p50 / tok/s | split-K on p50 / tok/s | gain |
+|---|---|---|---|
+| 4K | 20.9 ms / 47.6 | **14.0 ms / 70.2** | −6.9 ms (+47%) |
+| 8K | — | **14.3 ms / 69.5** | (prev session 20.4) |
+| 32K | 21.3 ms / 46.8 | **14.4 ms / 69.7** | −6.9 ms (+49%) |
+| 128K | — | **16.0 ms / 62.3** | (prev session 22.0 / 45.2; +38%) |
+
+Prefill: 4K 351 / 8K 353 / 32K 355 tok/s (baseline same-session 348/363), 128K 327 tok/s (was 359; thermal/session noise, not a prefill-path change). Memory: KV+indexer 0.69 GB at 128K, footprint 31.2–31.6 GB — unchanged. Matches the prediction (expected ~15.0–16.8 ms) and **beats** it at 4K–32K: 70 tok/s at long context is now essentially the old short-context number.
+
+**Chunk invariance + needle (greedy chat, temp 0, `--max-tokens 96`):**
+- 8K: prompt 6,671 tok, chunk 64 == chunk 48 hash `0533dccc585c6edf`, needle **4729 retrieved**.
+- 32K: prompt 26,534 tok, chunk 64 == chunk 48 hash `b9fbf5b367c99ce6`, needle **4729 retrieved**.
+- Hashes differ from REPORT-longctx §8 (expected — attention regrouped at ~1e-7 relative); equality across chunk sizes holds, which is the invariant.
+
+Verdict: **keep the split-K path as default** (nsplit from topk; short-context path untouched). Remaining long-context overhead vs short ctx: ~0.7 ms at 4K, ~2.7 ms at 128K (indexer scores + top-k — next lever per REPORT-mqa §6).
