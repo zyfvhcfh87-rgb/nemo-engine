@@ -368,11 +368,16 @@ int Core::request_unload(bool force, std::string* msg) {
 bool Core::reset_cache(std::string* msg) {
     std::unique_lock<std::mutex> lk(mu_);
     if (!(state_ == State::Ready || state_ == State::Busy)) {
-        // perf-prefix-persist: while unloaded the only prefix cache is the persisted one
-        if (cfg_.eng.prefix_persist && (state_ == State::Unloaded || state_ == State::Error)) {
+        // perf-prefix-persist: while unloaded the only prefix cache is the persisted one (plus,
+        // perf2-prefix-spill, the spill bank prefix_persist kept)
+        if ((cfg_.eng.prefix_persist || cfg_.eng.prefix_spill) && (state_ == State::Unloaded || state_ == State::Error)) {
             int removed = 0;
-            for (int k = 0; k < Session::kMaxPersistSlots; ++k) {
+            for (int k = 0; cfg_.eng.prefix_persist && k < Session::kMaxPersistSlots; ++k) {
                 const std::string path = app::prefix_state_path(cfg_.eng, k);
+                removed += (remove_prefix_state(path) ? 1 : 0) + remove_prefix_temps(path);
+            }
+            for (int k = 0; cfg_.eng.prefix_spill && k < Session::kSpillBank; ++k) {
+                const std::string path = app::prefix_spill_path(cfg_.eng, k);
                 removed += (remove_prefix_state(path) ? 1 : 0) + remove_prefix_temps(path);
             }
             *msg = "persisted prefix cache removed (" + std::to_string(removed) + " files)";
@@ -565,6 +570,8 @@ void Core::do_load() {
                 E_.log.emit(Level::Info, "prefix_restore", diag::Json().i64("restored", pr.restored).i64("rejected", pr.rejected)
                                                               .i64("tokens", pr.tokens).u64("bytes", pr.bytes).num("ms", pr.ms));
         }
+        // perf2-prefix-spill: the spill bank of this load (re-validated from disk with prefix_persist)
+        if (E_.o.prefix_spill) session_.spill_load();
         publish_model_facts();
         last_save_ = std::chrono::steady_clock::now();
         arena_dirty_ = false;   // nothing ran on this arena yet (an unload before any request writes nothing)
@@ -624,6 +631,18 @@ void Core::do_unload(const char* reason) {
             prefix = "failed";
             E_.log.error(std::string("prefix persist: ") + e.what());
         }
+    }
+    // perf2-prefix-spill: the bank files go with the model unless prefix_persist keeps them -- and
+    // the next load would read them back (a pending config that turns spill / persist off or moves
+    // the file would orphan them on disk)
+    if (E_.m && E_.o.prefix_spill) {
+        bool next_reads;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            next_reads = next_.eng.prefix_spill && next_.eng.prefix_persist &&
+                         app::prefix_spill_path(next_.eng, 0) == app::prefix_spill_path(E_.o, 0);
+        }
+        session_.spill_unload(reason, next_reads);
     }
     try {
         saved = app::unload(E_, write);
@@ -808,6 +827,8 @@ void Core::engine_main() {
             session_.clear_record();
             // a reset also forgets the prefix caches persisted at the last unload
             if (E_.o.prefix_persist) session_.remove_prefix_files();
+            // ... and the spilled ones (perf2-prefix-spill)
+            if (E_.o.prefix_spill) session_.spill_remove("admin");
             publish_model_facts();
             std::lock_guard<std::mutex> g(mu_);
             reset_done_ = reset_seq_;
@@ -869,6 +890,8 @@ void Core::engine_main() {
             E_.log.error(std::string("prefix persist: ") + e.what());
         }
     }
+    // perf2-prefix-spill: a clean exit removes the bank files unless prefix_persist keeps them
+    if (E_.m && E_.o.prefix_spill) session_.spill_unload("exit");
     {
         std::lock_guard<std::mutex> g(mu_);
         reset_done_ = reset_seq_;

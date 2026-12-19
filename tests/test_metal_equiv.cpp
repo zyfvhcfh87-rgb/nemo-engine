@@ -3838,6 +3838,89 @@ static void test_prefix_persist_metal() {
     ::unlink(F.c_str());
 }
 
+// perf2-prefix-spill: the bank swap on ONE live Metal model. Slot 0 holds conversation A; A is
+// spilled to F; a side prompt B replaces it; on A's return B is spilled over the SAME file while a
+// reader still holds A's inode open, and A is imported back into slot 0 from that reader. A then
+// continues bitwise like an uninterrupted model (path a + decode, path b on its snapshot), and B
+// (read back from F into slot 1) continues bitwise like a model that only ever ran B.
+static void test_prefix_spill_metal() {
+    const std::string dir = dir_of("model");
+    WeightStore ws(dir);
+    const ModelParams p = ModelParams::load(dir + "/params.json");
+    const int V = p.vocab_size;
+    const EngineConfig mc = cfg_of(BackendKind::Metal, 16);
+    const std::vector<int32_t> P1 = make_prompt(32, 81, V), reply = make_prompt(5, 82, V), side = make_prompt(19, 83, V),
+                               ext = make_prompt(13, 84, V), ext2 = make_prompt(9, 85, V), dec = make_prompt(4, 86, V);
+    auto same = [](const std::vector<float>& a, const std::vector<float>& b) { return a.size() == b.size() && same_bits(a.data(), b.data(), a.size() * 4); };
+    auto decode = [&](NemoModel& m, int slot) {
+        std::vector<float> all;
+        for (int32_t t : dec) {
+            const std::vector<float>& l = m.decode_step(slot, t);
+            all.insert(all.end(), l.begin(), l.end());
+        }
+        return all;
+    };
+    auto meta_of = [&](NemoModel& m, const std::vector<int32_t>& ids, int64_t snap_len, const std::vector<float>& snap_logits) {
+        PrefixStateMeta meta;
+        meta.manifest_hash = m.manifest_hash();
+        meta.capacity = mc.capacity;
+        meta.ids = ids;
+        meta.snap_len = snap_len;
+        meta.snap_logits = snap_logits;
+        meta.vocab = uint32_t(V);
+        meta.dim = uint32_t(p.dim);
+        meta.config = m.prefix_state_config();
+        return meta;
+    };
+    std::vector<int32_t> A = P1;
+    A.insert(A.end(), reply.begin(), reply.end());
+    // references: A uninterrupted (path a, then path b on its snapshot); B alone
+    NemoModel ra(ws, dir, p, mc);
+    ra.prefill(P1, 0);
+    for (int32_t t : reply) ra.decode_step(0, t);
+    const std::vector<float> la_ref = ra.prefill(ext, 0);
+    const std::vector<float> da_ref = decode(ra, 0);
+    NemoModel rb(ws, dir, p, mc);
+    rb.prefill(side, 0);
+    const std::vector<float> lb_ref = rb.prefill(ext, 0);
+    const std::vector<float> db_ref = decode(rb, 0);
+    std::vector<int32_t> full = P1;
+    full.insert(full.end(), ext2.begin(), ext2.end());
+    NemoModel rf(ws, dir, p, mc);
+    const std::vector<float> lf_ref = rf.prefill(full, 0);
+    // the live model: A, spilled; then B in the same slot
+    const std::string F = g_dir + "/prefix_spill_metal.bin";
+    std::string err;
+    NemoModel m(ws, dir, p, mc);
+    const std::vector<float> l1 = m.prefill(P1, 0);
+    m.snapshot_gdp(0);
+    for (int32_t t : reply) m.decode_step(0, t);
+    CHECK(write_prefix_state(F, meta_of(m, A, int64_t(P1.size()), l1), m.export_slot_state(0, int64_t(A.size()), 0, true), &err));
+    m.reset(0);
+    const std::vector<float> ls = m.prefill(side, 0);
+    m.snapshot_gdp(0);
+    // A returns: hold A's file open, spill B over the same path, import A from the held reader
+    PrefixStateReader rd;
+    CHECK(rd.open(F, &err) && rd.meta().ids == A);
+    CHECK(write_prefix_state(F, meta_of(m, side, int64_t(side.size()), ls), m.export_slot_state(0, int64_t(side.size()), 0, true), &err));
+    CHECK(rd.read_state(m.import_slot_state(0, int64_t(A.size()), 0, true), &err));
+    CHECK(m.pos(0) == int64_t(A.size()));
+    CHECK(same(m.prefill(ext, 0), la_ref));   // path a after the swap
+    CHECK(same(decode(m, 0), da_ref));
+    m.truncate(0, int64_t(P1.size()));        // path b on A's restored snapshot
+    m.restore_gdp(0);
+    CHECK(same(m.prefill(ext2, 0), lf_ref));
+    // the file now holds B: it restores into the other slot of the same model
+    PrefixStateReader rb2;
+    CHECK(rb2.open(F, &err) && rb2.meta().ids == side && rb2.meta().snap_len == int64_t(side.size()));
+    CHECK(rb2.read_state(m.import_slot_state(1, int64_t(side.size()), 0, true), &err));
+    CHECK(same(m.prefill(ext, 1), lb_ref));
+    CHECK(same(decode(m, 1), db_ref));
+    CHECK(m.pos(0) == int64_t(P1.size() + ext2.size()));   // slot 0 untouched by slot 1's import
+    if (!err.empty()) std::fprintf(stderr, "    error: %s\n", err.c_str());
+    ::unlink(F.c_str());
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_metal_equiv <scratch dir> [test name substring]\n"); return 2; }
     g_dir = argv[1];
@@ -3898,6 +3981,7 @@ int main(int argc, char** argv) {
         {"vision decode: ImageIO PNG round trip == PIL composite", test_vision_decode},
         {"vision timing: real-dims attention + projections (synthetic)", test_vision_timing},
         {"prefix persist: export -> file -> import on Metal, bitwise path a / b", test_prefix_persist_metal},
+        {"prefix spill: live-model swap over one file (held reader), bitwise path a / b", test_prefix_spill_metal},
     };
     int passed = 0, ran = 0;
     const char* only = argc > 2 ? argv[2] : nullptr;   // optional: run only tests whose name contains this

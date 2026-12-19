@@ -1719,6 +1719,95 @@ def t_prefix_ckpt():
                                     for r in rows[3]))
 
 
+def t_prefix_spill():
+    """perf2-prefix-spill: --slots 1 with --prefix-spill on: a side request no longer costs the main
+    conversation its cache (spilled before the reset, restored on its return: path a, same greedy
+    reply as without the side request); the bank files are 0600 in a 0700 directory and go with
+    /admin/reset-cache and a clean exit. Off (default): no files, no events."""
+    def conv(S, side=True):
+        code, _, j1 = jreq(S.port, "POST", "/v1/chat/completions", chat_body("tell me about foxes", max_tokens=8))
+        a1 = j1["choices"][0]["message"]["content"]
+        if side:
+            jreq(S.port, "POST", "/v1/chat/completions", chat_body("write a title", max_tokens=4))
+        msgs = [{"role": "user", "content": "tell me about foxes"}, {"role": "assistant", "content": a1},
+                {"role": "user", "content": "and wolves?"}]
+        code, h, j2 = jreq(S.port, "POST", "/v1/chat/completions", {"messages": msgs, "temperature": 0, "max_tokens": 6})
+        ev = request_event(S, h.get("x-request-id"))
+        return code, j2, ev, j2["choices"][0]["message"]["content"]
+
+    d = out("spill")
+    base = os.path.join(d, "bank.bin")
+    S = Server("spill_ref", ctx=1024)   # the reference: no side request, feature off
+    try:
+        _, jr, evr, ref = conv(S, side=False)
+        ref_cached = jr["usage"]["prompt_tokens_details"]["cached_tokens"]
+    finally:
+        S.stop()
+    CHECK(not [e for e in S.log_events() if e["ev"] == "prefix_spill"], "off: no prefix_spill events")
+    S = Server("spill_on", ctx=1024, extra=["--prefix-spill", "on", "--prefix-spill-file", base, "--prefix-spill-min-tokens", "16"])
+    try:
+        code, _, cfg = admin(S.port, "GET", "/admin/config")
+        adv = cfg["model"]["advanced"]
+        CHECK(adv["prefix_spill"] is True and adv["prefix_spill_file"] == base and adv["prefix_spill_min_tokens"] == 16,
+              f"config prefix_spill keys ({adv.get('prefix_spill')}, {adv.get('prefix_spill_file')}, {adv.get('prefix_spill_min_tokens')})")
+        code, j2, ev, txt = conv(S)
+        cached = j2["usage"]["prompt_tokens_details"]["cached_tokens"]
+        CHECK(code == 200 and ev and ev.get("path") == "a" and cached > 0 and cached == ref_cached and evr and evr.get("path") == "a",
+              f"1 slot + spill: the follow-up after a side request is path a again (path {ev and ev.get('path')}, cached {cached} vs {ref_cached})")
+        CHECK(txt == ref, f"same greedy reply as without the side request ({txt!r} vs {ref!r})")
+        f0 = base + ".0"
+        CHECK(os.path.exists(f0) and (os.stat(f0).st_mode & 0o777) == 0o600 and (os.stat(d).st_mode & 0o777) == 0o700,
+              "bank entry 0: mode 0600 in a 0700 directory")
+        code, _, lg = admin(S.port, "GET", "/admin/logs?tail=300")
+        sp = [l for l in lg["lines"] if l.get("ev") == "prefix_spill"]
+        acts = [l["action"] for l in sp]
+        # the main cache is spilled before the side request's reset; at the follow-up the side cache (above
+        # min_tokens here) is spilled in turn, then the main one comes back
+        CHECK(acts[:4] == ["load", "save", "save", "restore"] and sp[1]["trigger"] == "reset" and sp[2]["trigger"] == "restore"
+              and sp[3]["reuse"] == sp[1]["tokens"] == cached and sp[3]["kept"] is True,
+              f"events load, save (reset), save (restore), restore ({[(l['action'], l.get('trigger'), l.get('tokens'), l.get('reuse')) for l in sp]})")
+        code, _, j = admin(S.port, "POST", "/admin/reset-cache")
+        CHECK(code == 200 and not os.path.exists(f0) and not os.path.exists(base + ".1"), "reset-cache removes the bank files")
+        conv(S)
+        CHECK(os.path.exists(f0), "spilled again after the reset")
+    finally:
+        rc = S.stop()
+    CHECK(rc == 0 and not os.path.exists(base + ".0") and not os.listdir(d), f"clean exit removes the bank (rc {rc}, {os.listdir(d)})")
+    # (serve-only flag validation: test_serve.cpp prefix_spill_core; no other subcommand is run here)
+    # tools/prefix_spill_ab.py (the parent's real-weight replay): off with the side requests (every main
+    # turn re-prefills), the uninterrupted reference (--no-side), on with the side requests: main2 / main3
+    # restored on path a|b with the reference's prompts and greedy replies
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "prefix_spill_ab.py")
+    rows = {}
+    for name, on, flags in (("off", False, []), ("ref", False, ["--no-side"]),
+                            ("on", True, ["--compare", out("spill_ab_ref.jsonl"), "--expect-spill", "--log-tail"])):
+        extra = ["--prefix-spill", "on", "--prefix-spill-file", base, "--prefix-spill-min-tokens", "16"] if on else []
+        S = Server(f"spill_ab_{name}", ctx=1024, extra=extra)
+        try:
+            cmd = [sys.executable, "-I", script, "--port", str(S.port), "--system-words", "60", "--max-tokens", "6",
+                   "--admin-token", TOKEN, *flags]
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            with open(out(f"spill_ab_{name}.jsonl"), "w", encoding="utf-8") as f:
+                f.write(p.stdout)
+            rows[name] = {r["step"]: r for r in (json.loads(l) for l in p.stdout.splitlines() if l.startswith('{"step"'))}
+            CHECK(p.returncode == 0 and len(rows[name]) == (3 if name == "ref" else 5),
+                  f"replay {name}: rc {p.returncode}, {len(rows[name])} steps {p.stderr[-400:]}")
+        finally:
+            S.stop()
+    if all(len(rows.get(n, {})) for n in ("off", "ref", "on")):
+        off, ref, on = rows["off"], rows["ref"], rows["on"]
+        CHECK([off[k]["prefix_path"] for k in ("main1", "main2", "main3")] == ["c", "c", "c"],
+              f"off: every main turn after a side request re-prefills ({[r['prefix_path'] for r in off.values()]})")
+        CHECK([ref[k]["prefix_path"] for k in ("main1", "main2", "main3")] == ["c", "a", "a"], "reference: path a")
+        CHECK(all(on[k]["prefix_path"] == ref[k]["prefix_path"] and on[k]["cached_tokens"] == ref[k]["cached_tokens"]
+                  and on[k].get("same_prompt") and on[k].get("same_ids") and on[k].get("spill_reused", k == "main1")
+                  for k in ("main1", "main2", "main3")),
+              f"on == the uninterrupted reference: paths, cached_tokens, prompts, greedy replies ({list(on.values())})")
+        print("    replay (on): " + ", ".join(f"{k} {r['prefix_path']} cached {r['cached_tokens']}/{r['prompt_tokens']}"
+                                         for k, r in on.items()))
+    CHECK(not os.listdir(d), f"bank removed after the replay servers' exit ({os.listdir(d)})")
+
+
 def main():
     global ARGS
     ap = argparse.ArgumentParser()
@@ -1738,7 +1827,9 @@ def main():
              # perf-cancel-metrics
              t_cancel_prefill,
              # perf-prefix-ckpt
-             t_prefix_ckpt]
+             t_prefix_ckpt,
+             # perf2-prefix-spill
+             t_prefix_spill]
     if ARGS.only:
         keep = set(ARGS.only.split(","))
         shared = [t for t in shared if t.__name__ in keep]

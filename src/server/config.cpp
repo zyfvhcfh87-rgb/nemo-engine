@@ -368,6 +368,19 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross
                 d.field(adv, "model.advanced", "arena_slru_protected", number_in(0.05, 0.95, [&e](double x) { e.arena_slru_protected = x; }));
                 // perf-prefix-ckpt: GDP prefix checkpoints per slot (serve plain decoding only)
                 d.field(adv, "model.advanced", "prefix_checkpoints", int_in(0, 64, [&e](int64_t x) { e.prefix_checkpoints = int(x); }));
+                // perf2-prefix-spill (opt-in): a long slot cache dropped by a request is spilled to disk
+                // and restored when its prompt returns (serve plain decoding only)
+                d.field(adv, "model.advanced", "prefix_spill", boolean([&e](bool b) { e.prefix_spill = b; }));
+                d.field(adv, "model.advanced", "prefix_spill_file", [&e](const Value& v, std::string* m) {
+                    if (!v.is_string()) {
+                        *m = "must be a string (\"\" = ~/.cache/nemo-engine/prefix-spill.bin)";
+                        return false;
+                    }
+                    e.prefix_spill_file = v.as_string().empty() ? std::string() : expand_home(v.as_string());
+                    return true;
+                });
+                d.field(adv, "model.advanced", "prefix_spill_min_tokens",
+                        int_in(1, kMaxCtxTokens, [&e](int64_t x) { e.prefix_spill_min_tokens = x; }));
             }
         }
     }
@@ -521,6 +534,9 @@ json::Value config_json(const ServeConfig& c) {
     adv->set("arena_policy", e.arena_policy);
     adv->set("arena_slru_protected", e.arena_slru_protected);
     adv->set("prefix_checkpoints", int64_t(e.prefix_checkpoints));
+    adv->set("prefix_spill", e.prefix_spill);
+    adv->set("prefix_spill_file", e.prefix_spill_file);
+    adv->set("prefix_spill_min_tokens", e.prefix_spill_min_tokens);
     Value& g = sec("gen");
     g.set("temperature", c.gen.temperature);
     g.set("top_p", c.gen.top_p);

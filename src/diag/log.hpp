@@ -70,6 +70,17 @@
 //                                          save/skip), ok, tokens, snap_tokens, mtp_rows, bytes, ms, hash_ms,
 //                                          record, path, error | reason (perf-prefix-persist)
 //   prefix_restore info serve (load)       restored, rejected, tokens, bytes, ms
+//   prefix_spill info|warn serve           action: load (enabled, reason, entries, rejected, removed,
+//                                          min_tokens, persist, file) | save (trigger reset|checkpoint|
+//                                          restore, slot, entry, reason extends|empty|consumed|smallest,
+//                                          tokens, keep, snap_tokens, replaced, bytes, ms, hash_ms, record,
+//                                          path) | skip (trigger, slot, tokens, keep, reason unchanged|
+//                                          keep_larger|covered|embedding overrides) | save_failed (warn:
+//                                          ..., error) | restore (slot, entry, tokens, snap_tokens, reuse,
+//                                          prev_reuse, bytes, ms, hash_ms, total_ms, record, kept, age_s,
+//                                          path) | reject (warn: stage check|import|load, entry, bytes,
+//                                          path, error) | remove (trigger, files, entries) | keep (trigger,
+//                                          entries) (perf2-prefix-spill)
 //   model_load  info   serve (P4)          trigger (startup|admin|request), ms, slots, waiting (queued requests)
 //   dev_lock    info   serve (P4)          action (acquired|released|refused), dir, owner
 //   shutdown    info   serve               trigger (signal|admin)

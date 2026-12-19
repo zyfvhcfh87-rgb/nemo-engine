@@ -178,7 +178,9 @@ Tiers: **live** (next request), **reload** (model reload ~6 s, KV lost; GUI show
 (`~/.cache/nemo-engine/arena-warmstart.bin`, shared with the CLI; the manifest hash makes that safe) ·
 `--arena-warm-interval` (60) · `--kernels-dir` · `--tekken` · `--stall-factor` (3) · `--arena-policy` (lru; slru =
 segmented LRU, REPORT-perf-arena-slru.md) · `--arena-slru-protected` (0.67) · `--prefix-persist` (off) ·
-`--prefix-persist-file` · `--prefix-checkpoints` (0; message-boundary GDP checkpoints, REPORT-perf-prefix-ckpt.md).
+`--prefix-persist-file` · `--prefix-checkpoints` (0; message-boundary GDP checkpoints, REPORT-perf-prefix-ckpt.md) ·
+`--prefix-spill` (off; long prefix caches spilled to disk across slot reuse, REPORT-perf2-prefix-spill.md) ·
+`--prefix-spill-file` · `--prefix-spill-min-tokens` (1024).
 **Not exposed** (diagnostics): `--lm-head-check`, `--dense-check`, `--logits-dump/-ref`, `--mtp-probe`, `--io-nocache`,
 `--no-demand-request`, `--expert-waves`, `--grouped-experts`, `--tiled-dense`, `--dense-wide`, `--kernel-events`.
 Help-text drift to fix while touching `main.cpp`: `--prefetch-width` says "default 16" (code: 0);

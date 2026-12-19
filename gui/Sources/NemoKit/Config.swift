@@ -126,6 +126,9 @@ public struct NemoConfig: Sendable, Equatable {
         public var prefixPersist = false      // keep each slot's prefix cache across unload / reload (spec off)
         public var prefixPersistFile = ""     // "" = ~/.cache/nemo-engine/prefix-state.bin; slot k: <file>.slot<k>
         public var prefixCheckpoints = 0      // 0 = off; GDP prefix checkpoints per slot (spec off, 0–64)
+        public var prefixSpill = false        // spill a long prefix cache to disk before a request replaces it (spec off)
+        public var prefixSpillFile = ""       // "" = ~/.cache/nemo-engine/prefix-spill.bin; bank entry k: <file>.<k>
+        public var prefixSpillMinTokens = 1024  // only caches at least this long are spilled (1–1048576)
         public init() {}
     }
 
@@ -223,6 +226,8 @@ extension NemoConfig {
             ("arena_policy", .string(a.arenaPolicy.rawValue)), ("arena_slru_protected", .double(a.arenaSlruProtected)),
             ("prefix_persist", .bool(a.prefixPersist)), ("prefix_persist_file", .string(a.prefixPersistFile)),
             ("prefix_checkpoints", .int(Int64(a.prefixCheckpoints))),
+            ("prefix_spill", .bool(a.prefixSpill)), ("prefix_spill_file", .string(a.prefixSpillFile)),
+            ("prefix_spill_min_tokens", .int(Int64(a.prefixSpillMinTokens))),
         ]
         let modelJ: [(String, JSONValue)] = [
             ("weights_dir", .string(model.weightsDir)), ("backend", .string(model.backend.rawValue)),
@@ -359,6 +364,9 @@ extension NemoConfig {
         r.read(adv, "model.advanced.prefix_persist", &a.prefixPersist)
         r.read(adv, "model.advanced.prefix_persist_file", &a.prefixPersistFile)
         r.read(adv, "model.advanced.prefix_checkpoints", &a.prefixCheckpoints)
+        r.read(adv, "model.advanced.prefix_spill", &a.prefixSpill)
+        r.read(adv, "model.advanced.prefix_spill_file", &a.prefixSpillFile)
+        r.read(adv, "model.advanced.prefix_spill_min_tokens", &a.prefixSpillMinTokens)
         model.advanced = a
 
         r.read(ge, "gen.temperature", &gen.temperature)
