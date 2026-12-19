@@ -920,7 +920,9 @@ void NemoModel::init_rest(const std::string& weights_dir) {
     if (sched_.n_gdp > 0) {
         GdpStateStore::Config gc;
         gc.n_layers = sched_.n_gdp;
-        gc.n_slots = 2 * n_slots;  // [0, n): live, [n, 2n): rollback snapshots
+        // [0, n): live, [n, 2n): rollback snapshots (verify scratch), [2n, 3n): prefix
+        // snapshots (EngineConfig::gdp_prefix_bank only)
+        gc.n_slots = (cfg_.gdp_prefix_bank ? 3 : 2) * n_slots;
         gc.shape = GdpShape{p_.gdp.H, p_.gdp.DK, p_.gdp.DV, p_.gdp.NH, p_.gdp.KCONV};
         gdp_ = std::make_unique<GdpStateStore>(gc);
     }
@@ -930,6 +932,7 @@ void NemoModel::init_rest(const std::string& weights_dir) {
     }
     pos_.assign(size_t(n_slots), 0);
     last_h_.assign(size_t(n_slots), std::vector<float>(size_t(p_.dim), 0.f));
+    if (cfg_.gdp_prefix_bank) prefix_h_.assign(size_t(n_slots), std::vector<float>(size_t(p_.dim), 0.f));
     phase("caches", t);
 
     // ---- expert layout + arena ----------------------------------------------------------
@@ -2154,6 +2157,26 @@ void NemoModel::restore_gdp(int slot) {
     if (gdp_) be_->copy(gdp_->base() + gdp_->offset(slot, 0), gdp_->base() + gdp_->offset(slot + cfg_.n_slots, 0), gdp_->slot_stride());
     sync_all();
 }
+// Prefix bank: slot + 2n. Same queued copy kernel as the scratch snapshot above.
+void NemoModel::snapshot_prefix(int slot) {
+    if (!cfg_.gdp_prefix_bank) throw std::logic_error("model: snapshot_prefix needs EngineConfig::gdp_prefix_bank");
+    Attrib at(cfg_.observer, -1, LayerKind::Gdp);
+    if (gdp_)
+        be_->copy(gdp_->base() + gdp_->offset(slot + 2 * cfg_.n_slots, 0), gdp_->base() + gdp_->offset(slot, 0),
+                  gdp_->slot_stride());
+    sync_all();
+    prefix_h_.at(size_t(slot)) = last_h_.at(size_t(slot));
+}
+void NemoModel::restore_prefix(int slot) {
+    if (!cfg_.gdp_prefix_bank) throw std::logic_error("model: restore_prefix needs EngineConfig::gdp_prefix_bank");
+    Attrib at(cfg_.observer, -1, LayerKind::Gdp);
+    if (gdp_)
+        be_->copy(gdp_->base() + gdp_->offset(slot, 0), gdp_->base() + gdp_->offset(slot + 2 * cfg_.n_slots, 0),
+                  gdp_->slot_stride());
+    sync_all();
+    last_h_.at(size_t(slot)) = prefix_h_.at(size_t(slot));
+    if (cap_.slot == slot) cap_.valid = false;   // a pending verify capture no longer matches the state
+}
 void NemoModel::forward_verify(const int32_t* tokens, int n, int slot, std::vector<float>* logits_all,
                                std::vector<float>* hidden_all) {
     gdp_capture_ = true;
@@ -2619,9 +2642,22 @@ void AutoSession::sync_gate_stats() {
     ast_.mtp_cooldowns = gate_.cooldowns();
 }
 
-std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Sampler& first) {
+std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Sampler& first, size_t reuse,
+                                         const float* logits) {
     if (prompt.empty()) throw std::invalid_argument("AutoSession: empty prompt");
-    m_.reset(slot_);
+    const int64_t R = int64_t(reuse);
+    if (reuse > prompt.size()) throw std::invalid_argument("AutoSession: reuse beyond the prompt");
+    if (reuse == prompt.size() && !logits) throw std::invalid_argument("AutoSession: regenerate needs the prompt's logits");
+    if (reuse == 0) {
+        m_.reset(slot_);
+    } else {
+        // Resume contract (header): the slot holds prompt[0, R) with its MTP rows 0..R-2.
+        if (m_.pos(slot_) != R) throw std::logic_error("AutoSession: resume position != slot position");
+        if (m_.has_mtp()) {
+            if (m_.mtp_len(slot_) < R - 1) throw std::logic_error("AutoSession: resume without the prefix's MTP rows");
+            m_.mtp_truncate(slot_, R - 1);
+        }
+    }
     const int V = m_.vocab();
     // Repetitive prompts (repeated blocks/lines) are where prompt lookup pays immediately:
     // start at the full lookup depth instead of probing at depth 1. Score = fraction of
@@ -2665,31 +2701,63 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
         ast_.start_lookup_depth = lookup_depth_;
         ast_.lookup_depth = lookup_depth_;
     }
+    const int64_t n = int64_t(prompt.size());
+    std::vector<int32_t> seq = prompt;
+    if (R == n) {   // regenerate: the slot already holds the whole prompt
+        seq.push_back(first.sample(logits, V));
+        return seq;
+    }
     if (!m_.has_mtp()) {
-        const std::vector<float>& lg = m_.prefill(prompt, slot_);
-        std::vector<int32_t> seq = prompt;
+        const std::vector<float>& lg = m_.prefill(std::vector<int32_t>(prompt.begin() + std::ptrdiff_t(R), prompt.end()), slot_);
         seq.push_back(first.sample(lg.data(), V));
         return seq;
     }
-    const int64_t n = int64_t(prompt.size());
-    std::vector<float> hid;
-    for (const TokenRange& r : chunk_ranges(0, n, m_.config().prefill_chunk)) {
-        const int64_t rows = std::min(r.end, n - 1) - r.begin;
+    // Chunked prefill of prompt[R..]; each chunk's MTP rows go in right behind it: row p - 1
+    // pairs (h_{p-1}, x_p), p = R .. n-1 (cache-only mtp_append). A resumed first chunk also
+    // carries row R-1 = (h_{R-1}, x_R): h_{R-1} is the slot's last hidden, x_R the first new
+    // token -- one append call, so the row lands in the same-sized batch as a fresh start's.
+    const size_t D = size_t(m_.params().dim);
+    std::vector<float> hid, hb;
+    std::vector<float> h0 = R > 0 ? m_.last_hidden(slot_) : std::vector<float>();
+    auto append_rows = [&](const TokenRange& r) {
+        const int64_t rows = std::min(r.end, n - 1) - r.begin;   // h_{begin..}, x_{begin+1..}
+        if (!h0.empty()) {
+            hb.assign(h0.begin(), h0.end());
+            hb.insert(hb.end(), hid.begin(), hid.begin() + std::ptrdiff_t(size_t(std::max<int64_t>(rows, 0)) * D));
+            m_.mtp_append(slot_, hb.data(), prompt.data() + r.begin, int(rows + 1));
+            h0.clear();
+        } else if (rows > 0) {
+            m_.mtp_append(slot_, hid.data(), prompt.data() + r.begin + 1, int(rows));
+        }
+    };
+    for (const TokenRange& r : chunk_ranges(R, n - R, m_.config().prefill_chunk)) {   // [R, n)
         try {
             m_.forward(prompt.data() + r.begin, int(r.n()), slot_, nullptr, &hid);
         } catch (...) {
-            // A cancel interrupts at forward_end (tracer stop hook), after the forward completed:
-            // KV / GDP / hidden states are at r.end. Append the chunk's MTP rows too, so a kept
-            // partial prefill has its MTP rows aligned with the KV (serve: cancel keeps it).
-            if (m_.pos(slot_) == r.end && m_.mtp_len(slot_) == r.begin && rows > 0 && !hid.empty())
-                m_.mtp_append(slot_, hid.data(), prompt.data() + r.begin + 1, int(rows));
+            // The tracer's stop hook (serve cancel / SIGTERM) throws at forward_end, AFTER the
+            // forward completed (pos advanced, hid holds the chunk): append this chunk's MTP
+            // rows so the forwarded prefix stays resumable (MTP rows >= pos - 1), then rethrow.
+            // Any other failure leaves pos behind; nothing to add (the caller resets).
+            if (m_.pos(slot_) == r.end && hid.size() == size_t(r.n()) * D) {
+                try {
+                    append_rows(r);
+                } catch (...) {
+                }
+            }
             throw;
         }
-        if (rows > 0) m_.mtp_append(slot_, hid.data(), prompt.data() + r.begin + 1, int(rows));
+        append_rows(r);
     }
-    std::vector<int32_t> seq = prompt;
     seq.push_back(first.sample(m_.last_logits().data(), V));
     return seq;
+}
+
+void AutoSession::take_pending(std::vector<float>& h, std::vector<int32_t>& tokens) {
+    h.insert(h.end(), pend_h_.begin(), pend_h_.end());
+    tokens.insert(tokens.end(), pend_tok_.begin(), pend_tok_.end());
+    pend_h_.clear();
+    pend_tok_.clear();
+    pend_rows_ = 0;
 }
 
 void AutoSession::disable_lookup() {

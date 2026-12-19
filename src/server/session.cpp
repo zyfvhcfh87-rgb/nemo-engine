@@ -187,6 +187,7 @@ void Session::reset_slots(int n) {
     E_.cached.clear();
     E_.cached_emb.clear();
     E_.snap = app::Engine::Snapshot{};
+    E_.cached_mtp = app::Engine::CachedMtp{};
     std::lock_guard<std::mutex> g(rec_mu_);
     recs_.assign(size_t(n), TurnRecord{});
     mru_ = 0;
@@ -200,6 +201,7 @@ void Session::reset_all() {
         s.cached.clear();
         s.cached_emb.clear();
         s.snap = app::Engine::Snapshot{};
+        s.cached_mtp = app::Engine::CachedMtp{};
     }
     E_.reset_cache();   // the active slot
 }
@@ -251,13 +253,16 @@ void Session::activate(int k) {
     a.cached = std::move(E_.cached);
     a.cached_emb = std::move(E_.cached_emb);
     a.snap = std::move(E_.snap);
+    a.cached_mtp = std::move(E_.cached_mtp);
     Slot& b = slots_[size_t(k)];
     E_.cached = std::move(b.cached);
     E_.cached_emb = std::move(b.cached_emb);
     E_.snap = std::move(b.snap);
+    E_.cached_mtp = std::move(b.cached_mtp);
     b.cached.clear();
     b.cached_emb.clear();
     b.snap = app::Engine::Snapshot{};
+    b.cached_mtp = app::Engine::CachedMtp{};
     E_.slot = k;
     active_ = k;
 }
@@ -330,14 +335,16 @@ void Session::run(Job& job) {
     } catch (const diag::Interrupted&) {
         if (job.cancel.load() == Job::kNone) job.request_cancel(Job::kShutdown);   // SIGTERM / SIGINT
         // KV holds the forwarded prefix of the prompt: keep it reusable. spec off: path a/b
-        // continue from it. spec auto: KV / GDP / MTP rows are aligned at p (AutoSession::start
-        // appends the interrupted chunk's MTP rows); the cached ids describe it (slot routing,
-        // status) and the next auto start resets the slot. mtp / lookup: dropped.
+        // continue from it. spec auto: Generator::start already cut `cached` to the forwarded
+        // prefix and kept it only when its MTP rows cover it (E.cached_mtp.valid); otherwise
+        // nothing of the slot is reusable. mtp / lookup: dropped.
         const int64_t p = E.m ? E.m->pos(E.slot) : 0;
-        if ((E.spec == "off" || E.spec == "auto") && p >= 0 && size_t(p) <= s.prompt.size()) {
+        if (E.spec == "off" && p >= 0 && size_t(p) <= s.prompt.size()) {
             E.cached.assign(s.prompt.begin(), s.prompt.begin() + std::ptrdiff_t(p));
             E.cached_emb.clear();   // serve prompts carry no embedding overrides (images: not in P1)
             E.snap.valid = E.snap.valid && E.spec == "off";
+        } else if (E.spec == "auto" && E.cached_mtp.valid && p >= 0 && int64_t(E.cached.size()) == p) {
+            // kept as Generator::start left it
         } else {
             E.reset_cache();
         }

@@ -168,6 +168,10 @@ final class ValidationTests: XCTestCase {
         XCTAssertEqual(keys(Validator.validate(d, context: ctx()), .warning), ["gen.max_tokens_default"])
         d.model.spec = .lookup
         XCTAssertTrue(keys(Validator.validate(d, context: ctx()), .warning).contains("model.spec"))
+        d.model.spec = .mtp
+        XCTAssertTrue(keys(Validator.validate(d, context: ctx()), .warning).contains("model.spec"))
+        d.model.spec = .auto   // auto keeps the prompt cache (prefix reuse): no warning
+        XCTAssertFalse(keys(Validator.validate(d, context: ctx()), .warning).contains("model.spec"))
     }
 
     /// P4 `model.slots`: 1 or 2; 2 only up to a 256K context (design §5.4.9); KV + GDP reserved per slot.

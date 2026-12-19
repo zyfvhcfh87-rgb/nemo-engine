@@ -469,6 +469,7 @@ void Engine::reset_cache() {
     cached.clear();
     cached_emb.clear();
     snap = Snapshot{};
+    cached_mtp = CachedMtp{};
 }
 
 std::string arena_json(const ArenaStats& a) {
@@ -716,6 +717,9 @@ void load(Engine& E) {
         // --prefetch-width still applies (effective_prefetch_width; real-traffic A/B:
         // tools/prefetch_width_ab.sh).
         cfg.demote_unused_prefetch = true;
+        // serve: prefix path b for auto needs a GDP snapshot that the speculative verify
+        // does not overwrite (+1 GDP slot stride per KV slot). chat / bench only use path a.
+        cfg.gdp_prefix_bank = o.cmd == "serve";
     }
     cfg.io_nocache = o.io_nocache;
     parse_arena_policy(o.arena_policy, &cfg.arena_policy);   // validated in validate_opts
@@ -1123,7 +1127,17 @@ static Json lm_check_json(const Stats::LmCheck& c) {
 
 Generator::Generator(Engine& e) : E_(e), sp_{e.o.temp, e.o.top_p, e.o.min_p}, seed_(e.o.seed), sampler_(sp_, e.o.seed) {}
 
-Generator::~Generator() = default;
+Generator::~Generator() { park_auto(); }
+
+void Generator::park_auto() noexcept {
+    if (!asess_) return;
+    try {
+        if (E_.cached_mtp.valid) asess_->take_pending(E_.cached_mtp.pend_h, E_.cached_mtp.pend_tok);
+    } catch (...) {   // allocation failure: the rows are lost -> the prefix is not resumable
+        E_.cached_mtp = Engine::CachedMtp{};
+    }
+    asess_.reset();
+}
 
 void Generator::set_sampling(const SamplerParams& sp, uint64_t seed) {
     sp_ = sp;
@@ -1151,26 +1165,18 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
     last_forwarded_ = 0;
     last_common_ = 0;
     try {   // diag::Interrupted bookkeeping at the end (body not re-indented)
-    if (E.spec == "auto") {
-        // AutoSession::start resets the slot: what the cached ids described (a prefill kept by
-        // a cancel) is dropped here, so E.cached never outlives the KV it describes.
-        if (!E.cached.empty()) {
-            size_t c = 0;
-            while (c < E.cached.size() && c < prompt.size() && E.cached[c] == prompt[c]) ++c;
-            last_common_ = c;
-            E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(c))
-                                                 .str("action", "reset").str("spec", "auto"));
-        }
+    // mtp / lookup sessions reset the slot and do not track what they forward: nothing of the
+    // slot is reusable afterwards (a later plain / auto start must not trust `cached`).
+    auto drop_cache = [&E] {
         E.cached.clear();
         E.cached_emb.clear();
-        E.snap = Engine::Snapshot{};
-        asess_ = std::make_unique<AutoSession>(m, E.slot, sp_, seed_ ^ 0x9E3779B97F4A7C15ull, seed_ + 1,
-                                               E.spec_depth, E.o.lookup_ngram, E.o.lookup_min_ngram, 64,
-                                               E.o.mtp2_thresh, E.o.mtp2_q2_thresh, 0.7f, spec_gate_config(E.o));
-        seq_ = asess_->start(prompt, sampler_);
-        first = seq_.back();
-        E.mtp_last = MtpStats{};
+        E.snap.valid = false;
+        E.cached_mtp = Engine::CachedMtp{};
+    };
+    if (E.spec == "auto") {
+        first = start_auto(prompt, reuse);
     } else if (E.spec == "mtp") {
+        drop_cache();
         sess_ = std::make_unique<MtpSession>(m, E.slot, sp_, seed_ ^ 0x9E3779B97F4A7C15ull);
         MtpSession* s = sess_.get();
         phased_ = std::make_unique<PhasedSession>(*sess_, [s] { return s->reforwards(); }, E);
@@ -1179,6 +1185,7 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
         first = seq_.back();
         E.mtp_last = MtpStats{};
     } else if (E.spec == "lookup") {
+        drop_cache();
         lsess_ = std::make_unique<LookupSession>(m, E.slot, sp_, E.o.lookup_ngram, E.o.lookup_min_ngram);
         LookupSession* s = lsess_.get();
         phased_ = std::make_unique<PhasedSession>(*lsess_, [s] { return s->reforwards(); }, E);
@@ -1188,6 +1195,7 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
         E.mtp_last = MtpStats{};
     } else {
         last_path_ = 'a';
+        E.cached_mtp = Engine::CachedMtp{};   // plain forwards build no MTP rows (auto cannot resume past this)
         // A cached position is reusable when its id AND its embedding override (vision: the
         // image row pointer, null for text) match; text-only prompts compare null == null.
         while (reuse < E.cached.size() && reuse < prompt.size() && E.cached[reuse] == prompt[reuse] &&
@@ -1207,7 +1215,8 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
                 E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(reuse))
                                                      .str("action", "rollback").i64("to", int64_t(L)));
                 m.truncate(E.slot, int64_t(L));
-                m.restore_gdp(E.slot);
+                if (E.snap.prefix_bank) m.restore_prefix(E.slot);   // taken by an auto start
+                else m.restore_gdp(E.slot);
                 E.cached.resize(L);
                 if (!E.cached_emb.empty()) E.cached_emb.resize(L);
                 reuse = L;
@@ -1243,6 +1252,7 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
                 E.snap.ids = prompt;
                 E.snap.logits = lg;
                 E.snap.emb = emb;
+                E.snap.prefix_bank = false;
                 E.snap.valid = true;
             }
         }
@@ -1284,6 +1294,111 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
     return first;
 }
 
+// --spec auto prefill with prefix reuse: the plain path's rules -- a: strict extension of
+// `cached`; b: rollback to the snapshot taken right after the previous prompt's prefill;
+// c: reset -- plus the MTP head's side (AutoSession keeps MTP rows in lockstep with the
+// trunk: rows 0..L-2 for L-1 forwarded tokens, some deferred):
+//   a: needs E.cached_mtp.valid (the rows of `cached` were built by auto); the previous
+//      session's parked rows are appended first, then AutoSession::start resumes at |cached|;
+//   b: needs an auto snapshot (GDP + last hidden in the model's prefix bank -- the verify
+//      scratch bank that plain snapshots use is overwritten by every drafted step); KV /
+//      indexer are truncated to L, the MTP rows to L-1;
+//   c: AutoSession::start(reuse 0) resets the slot.
+// Anything else (rows missing, plain / mtp / lookup state, no prefix bank) starts cold, so a
+// resume never reads stale state. Auto takes no embedding overrides: a cached position that
+// has one (a plain image prompt) never matches.
+int32_t Generator::start_auto(const std::vector<int32_t>& prompt, size_t& reuse) {
+    Engine& E = E_;
+    NemoModel& m = *E.m;
+    const bool mtp = m.has_mtp();
+    const int slot = E.slot;
+    park_auto();   // chat (one Generator per session): the previous turn's deferred MTP rows
+    Engine::CachedMtp& cm = E.cached_mtp;
+    reuse = 0;
+    while (reuse < E.cached.size() && reuse < prompt.size() && E.cached[reuse] == prompt[reuse] &&
+           emb_at(E.cached_emb, reuse) == nullptr)
+        ++reuse;
+    const size_t common = reuse, L = E.snap.ids.size();
+    bool resumed = false;
+    if (cm.valid && reuse > 0 && reuse == E.cached.size() && reuse < prompt.size()) {   // path a
+        const size_t D = size_t(m.params().dim), np = cm.pend_tok.size();
+        bool ok = cm.pend_h.size() == np * D;
+        if (ok && mtp && np > 0) m.mtp_append(slot, cm.pend_h.data(), cm.pend_tok.data(), int(np));
+        ok = ok && m.pos(slot) == int64_t(reuse) && (!mtp || m.mtp_len(slot) >= int64_t(reuse) - 1);
+        if (ok) {
+            last_path_ = 'a';
+            resumed = true;
+        }
+    }
+    if (!resumed && E.prefix_rollback && E.snap.valid && E.snap.prefix_bank && E.snap.emb.empty() && L > 0 &&
+        prompt.size() >= L && E.cached.size() >= L && m.pos(slot) >= int64_t(L) &&
+        (!mtp || m.mtp_len(slot) >= int64_t(L) - 1) && std::equal(E.snap.ids.begin(), E.snap.ids.end(), prompt.begin())) {
+        // path b: roll back to the snapshot taken right after the previous auto prefill
+        E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(common))
+                                             .str("action", "rollback").i64("to", int64_t(L)));
+        m.truncate(slot, int64_t(L));
+        m.restore_prefix(slot);
+        if (mtp) m.mtp_truncate(slot, int64_t(L) - 1);
+        E.cached.resize(L);
+        E.cached_emb.clear();
+        reuse = L;
+        last_path_ = 'b';
+        resumed = true;
+    }
+    if (!resumed) {   // path c: AutoSession::start resets the slot
+        if (!E.cached.empty())
+            E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(common))
+                                                 .str("action", "reset"));
+        reuse = 0;
+        E.cached.clear();
+        E.cached_emb.clear();
+        E.snap.valid = false;
+        last_path_ = 'c';
+    }
+    cm = Engine::CachedMtp{};   // parked rows: appended (a) or obsolete (b: past L; c: reset)
+    asess_ = std::make_unique<AutoSession>(m, slot, sp_, seed_ ^ 0x9E3779B97F4A7C15ull, seed_ + 1, E.spec_depth,
+                                           E.o.lookup_ngram, E.o.lookup_min_ngram, 64, E.o.mtp2_thresh,
+                                           E.o.mtp2_q2_thresh, 0.7f, spec_gate_config(E.o));
+    auto drop = [&] {
+        E.cached.clear();
+        E.cached_emb.clear();
+        E.snap.valid = false;
+        cm = Engine::CachedMtp{};
+    };
+    try {
+        seq_ = asess_->start(prompt, sampler_, reuse, reuse == prompt.size() ? E.snap.logits.data() : nullptr);
+    } catch (const diag::Interrupted&) {
+        // serve cancel / SIGTERM: the tracer's stop hook fires after a completed forward, whose
+        // MTP rows AutoSession::start still appends. The slot holds prompt[0, pos): keep it
+        // resumable when the MTP rows cover it (Session::run keeps `cached` then), else drop it.
+        const int64_t p = m.pos(slot);
+        if (p > 0 && size_t(p) <= prompt.size() && (!mtp || m.mtp_len(slot) >= p - 1)) {
+            E.cached.assign(prompt.begin(), prompt.begin() + std::ptrdiff_t(p));
+            E.cached_emb.clear();
+            cm.valid = true;
+        } else {
+            drop();
+        }
+        throw;
+    } catch (...) {   // any other failure: the slot's state is unknown
+        drop();
+        throw;
+    }
+    E.cached = prompt;
+    E.cached_emb.clear();
+    cm.valid = true;
+    if (E.prefix_rollback && m.prefix_snapshots() && reuse < prompt.size()) {   // serve: next request's rollback point
+        m.snapshot_prefix(slot);
+        E.snap.ids = prompt;
+        E.snap.logits = m.last_logits();
+        E.snap.emb.clear();
+        E.snap.prefix_bank = true;
+        E.snap.valid = true;
+    }
+    E.mtp_last = MtpStats{};
+    return seq_.back();
+}
+
 // One decode step: forwards the pending token(s) and returns the newly emitted ones
 // (1 without MTP, 1..depth+1 with).
 std::vector<int32_t> Generator::step() {
@@ -1297,6 +1412,9 @@ std::vector<int32_t> Generator::step() {
         const size_t before = seq_.size();
         asess_->step(seq_, sampler_);
         out.assign(seq_.begin() + std::ptrdiff_t(before), seq_.end());
+        // The slot now holds seq_[0, size-1) (the last emitted token is not forwarded yet):
+        // `cached` follows it, as the plain path's push_back does, for the next request's reuse.
+        E.cached.insert(E.cached.end(), seq_.begin() + std::ptrdiff_t(before - 1), seq_.end() - 1);
     } else if (E.mtp_on) {
         const size_t before = seq_.size();
         dec_->step(seq_);

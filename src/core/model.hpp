@@ -258,6 +258,11 @@ struct LoadPhase;   // below (load-phase timing)
 
 struct EngineConfig {
     int n_slots = 1;                   // sequences (each also gets a GDP snapshot slot)
+    // + a third GDP bank (one more slot stride per sequence) for prefix snapshots
+    // (snapshot_prefix / restore_prefix). Needed when speculative verify runs between the
+    // snapshot and its restore: verify overwrites the rollback scratch bank every drafted
+    // step (serve --spec auto prefix path b). Default off: no extra memory.
+    bool gdp_prefix_bank = false;
     int64_t capacity = 4096;             // tokens per slot (KV / indexer reservation)
     int prefill_chunk = 64;
     uint64_t arena_budget = 64ull << 20;
@@ -567,6 +572,14 @@ public:
     void truncate(int slot, int64_t len);         // KV + indexer + pos (GDP untouched)
     void snapshot_gdp(int slot);                  // -> scratch slot
     void restore_gdp(int slot);                   // <- scratch slot
+    // Prefix snapshots (EngineConfig::gdp_prefix_bank; throw std::logic_error without it):
+    // GDP state -> / <- the slot's prefix bank, which nothing else writes (unlike the scratch
+    // slot above, which every speculative verify overwrites), plus last_hidden (the MTP row
+    // of the first token prefilled after a restore reads it). KV / indexer / MTP rows are
+    // truncatable and not copied: the caller truncates them to the snapshot position.
+    bool prefix_snapshots() const { return cfg_.gdp_prefix_bank; }
+    void snapshot_prefix(int slot);
+    void restore_prefix(int slot);
     const std::vector<float>& last_hidden(int slot) const;  // post-norm h of the last forwarded token
     const std::vector<float>& last_logits() const { return logits_; }  // logits [V] of the last forward's last token
     // Speculative verify (MtpSession). forward_verify == forward, but every GDP layer's
@@ -762,6 +775,7 @@ private:
     std::unique_ptr<ExpertArena> arena_;
     std::vector<int64_t> pos_;
     std::vector<std::vector<float>> last_h_;
+    std::vector<std::vector<float>> prefix_h_;     // last_hidden at snapshot_prefix, per slot
     std::vector<float> logits_;
     std::vector<ArenaEvent> events_;
     mutable std::vector<std::string> consumed_;
@@ -911,7 +925,25 @@ public:
                 const SpecGateConfig& gate = SpecGateConfig{});
     // Resets the slot, prefills the prompt (chunked) and builds the prompt MTP rows, samples
     // the first new token with `first`. Returns prompt + that token.
-    std::vector<int32_t> start(const std::vector<int32_t>& prompt, Sampler& first);
+    //
+    // Prefix resume (reuse > 0; serve / chat prefix reuse, Generator::start): the slot already
+    // holds prompt[0, reuse) exactly as a fresh start + decode would have left it -- pos ==
+    // reuse, GDP state after those tokens, last_hidden == h_{reuse-1}, MTP rows 0..reuse-2
+    // committed (mtp_len >= reuse - 1; extra rows are truncated: row reuse-1 pairs h_{reuse-1}
+    // with prompt[reuse], which this call appends). No reset: only prompt[reuse..] is
+    // forwarded, with the MTP rows of the tail. reuse == prompt.size() (regenerate): nothing
+    // is forwarded and `logits` (required then) are the prompt's last-token logits. The gate
+    // (prompt_repeat_frac, start depth) always reads the whole prompt, so a resumed session
+    // is the same session object a fresh start would build; the caches are bitwise a fresh
+    // prefill's wherever the backend's per-row ops are (CPU: always).
+    std::vector<int32_t> start(const std::vector<int32_t>& prompt, Sampler& first, size_t reuse = 0,
+                               const float* logits = nullptr);
+    // Moves the deferred MTP rows (plain / lookup steps queue them; the next MTP draft or 512
+    // rows flush them) out of the session: h rows [n*dim] and tokens [n] are appended to the
+    // vectors, the session's queue is emptied. The rows belong right after the slot's
+    // committed MTP rows (mtp_len + n == forwarded tokens - 1); a later resume appends them
+    // first (Generator parks them across requests without GPU work).
+    void take_pending(std::vector<float>& h, std::vector<int32_t>& tokens);
     // One adaptive step: appends 1..max_lookup_depth+1 tokens to seq and returns the count.
     // Drafted steps go through SpecTarget::verify/commit; plain steps use decode_step + plain_sampler.
     int step(std::vector<int32_t>& seq, Sampler& plain_sampler);

@@ -49,6 +49,7 @@
 #include "core/mtp.hpp"
 #include "core/sampler.hpp"
 #include "core/weights.hpp"
+#include "auto_resume_check.hpp"
 #include "mtp_append_check.hpp"
 #include "orch_synth.hpp"
 
@@ -1579,6 +1580,26 @@ static void test_metal_properties(const char* model, bool cross) {
         CHECK(mtp_append_kv_only_matches(m32, lp, sp));
         CHECK(m32.arena().pinned_slots() == 0 && m32.arena().check_invariants().empty());
     }
+}
+
+// --spec auto prefix resume on Metal (perf-prefix-auto): tests/auto_resume_check.hpp --
+// resumed (paths a / b, after an interrupt) == a fresh Metal start, bitwise. Chunk 8 keeps
+// every forward under the tensor-unit threshold (mma_dense_min 16), as the rollback checks
+// above: with MMA prefill chunks, rows a decode step computed and rows a prefill chunk
+// computes round differently on Metal, for the plain path's reuse as much as for auto's.
+static void test_metal_auto_resume() {
+    const std::string dir = dir_of("model");
+    WeightStore ws(dir);
+    const ModelParams p = ModelParams::load(dir + "/params.json");
+    const int V = p.vocab_size;
+    StopAtObserver stop;
+    EngineConfig c = cfg_of(BackendKind::Metal, 8);
+    c.gdp_prefix_bank = true;
+    c.observer = &stop;
+    NemoModel m(ws, dir, p, c);
+    CHECK(m.has_mtp() && m.prefix_snapshots());
+    CHECK(auto_resume_matches_fresh(m, make_prompt(20, 71, V), make_prompt(21, 72, V), &stop));
+    CHECK(m.arena().pinned_slots() == 0 && m.arena().check_invariants().empty());
 }
 
 // =====================================================================================
@@ -3446,6 +3467,7 @@ int main(int argc, char** argv) {
         {"end to end: metal vs cpu logits, prefill chunk {1,64} + decode", test_end_to_end},
         {"metal path, raw model: arena order, MTP greedy/oracle/sampled rollback", [] { test_metal_properties("model_sel", false); }},
         {"metal path, conditioned model: + MTP transcripts == cpu", [] { test_metal_properties("model", true); }},
+        {"metal path: spec auto prefix resume (paths a/b) == fresh", test_metal_auto_resume},
         {"FP8 projections (F8 / BF16+qscale / BF16) on both backends", test_fp8},
         {"lm head ops: wide bf16 / int8 readout kernels, quantizer", test_lm_head_ops},
         {"lm head model: int8 head across backends, int8 vs bf16 head", test_lm_head_model},

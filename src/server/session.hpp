@@ -201,12 +201,13 @@ private:
         std::vector<int32_t> cached;
         std::vector<const float*> cached_emb;
         app::Engine::Snapshot snap;
+        app::Engine::CachedMtp cached_mtp;   // --spec auto: the MTP side of `cached` (parked rows)
         int64_t requests = 0;
         uint64_t used = 0;          // use sequence (LRU)
         int64_t used_unix = 0;
     };
     app::Engine& E_;
-    std::vector<Slot> slots_;       // slots_[active_]'s cached / emb / snap are held by E_
+    std::vector<Slot> slots_;       // slots_[active_]'s cached / emb / snap / cached_mtp are held by E_
     int active_ = 0;
     uint64_t use_seq_ = 0;
     mutable std::mutex rec_mu_;     // guards recs_ / mru_ (connection threads read them)
