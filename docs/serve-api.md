@@ -7,7 +7,8 @@ Design: [design-gui-app.md](design-gui-app.md) §5. What P1 built and tested: [R
 server on the synthetic test model. **P2** marks the Anthropic API and tool calling, implemented on branch `p2`
 (its `REPORT-p2.md` lists the conformance checks and is authoritative for exact codes and shapes); a build without
 P2 answers those routes `404` and a non-empty `tools` array with `400 tools_not_supported`. **P4** marks behaviour
-whose settings a P1 server accepts but ignores (auto-idle, load-on-request, 2 slots).
+added on branch `p4a` (auto-idle, load-on-request, `server.lock`, the dev lock, 2 slots, every `model.advanced.*`
+key; `REPORT-p4.md` is authoritative); a P1–P3 server accepts those settings but ignores them.
 
 | Endpoint | Purpose | State |
 |---|---|---|
@@ -348,9 +349,19 @@ the next request; `model.*` is reported in `needs_reload` and used by the next `
 `network.{host,port,api_key_enabled}` and `app.*` are reported in `needs_restart`. The server does not write the
 file; persisting it is the GUI's job (P3).
 
-**Unload** saves the warm-start snapshot and really frees the model and weight mappings. The process keeps
-listening, and the tokenizer stays loaded. Generation requests then get 503 `model_not_loaded` until
-`/admin/load`. Loading on request and the idle timer are **P4**.
+**Unload** saves the warm-start snapshot (unless the interval save already holds this arena) and really frees the
+model and weight mappings. The process keeps listening, and the tokenizer stays loaded.
+
+**P4: idle timer and load on request.**
+- **Idle timer.** After `idle.minutes` with no generation request (and nothing queued or running), the server
+  unloads by itself: state `unloaded`, reason `idle`, log event `idle_unload`. Only generation requests reset the
+  timer; `/health`, `/admin/*`, `/v1/models` and `count_tokens` do not. `0` turns it off.
+- **Autoload** (`idle.autoload`, default on). A generation request while `unloaded` is queued and starts the load.
+  A stream gets its headers at once, then `: loading` comments (OpenAI) or `ping` events (Anthropic) at least
+  every 2 s until the first token. A non-streaming request waits.
+- **Load failure.** Every waiting request gets 503, and the state becomes `error`. In `error`, a request retries
+  the load at most once per 5 s; within that window it gets 503 with the error at once.
+- **Autoload off.** 503 `model_not_loaded` with `retry-after: 5` until `/admin/load`.
 
 ### Status document
 
@@ -362,8 +373,10 @@ listening, and the tokenizer stays loaded. Generation requests then get 503 `mod
  "memory":{"footprint":31200000000,"rss":41600000000,"dense":13660000000,"arena_capacity":20401094656,
            "arena_used":20401094656,"arena_clamped":false,"kv_used":84300000,"kv_reserved":6228541440,
            "hw_memsize":68719476736},
- "cache":{"slot0_tokens":20480},
- "idle":{"minutes":15,"unload_at":null,"timer":"not_implemented"},
+ "cache":{"slot0_tokens":20480,"slots":[{"slot":0,"tokens":20480,"requests":37,"last_used_at":1797635400}]},
+ "idle":{"minutes":15,"seconds":900,"autoload":true,"load_on_start":"eager","unload_at":null,"timer":"active"},
+ "dev_lock":{"respect":true,"held":true,"owner":"14:02:11 pid=4242 nemo serve (port 6366)",
+             "path":"/Users/me/nemo-engine/.realrun.lockdir"},
  "queue":{"depth":0,"max":4},
  "request":{"id":"req_…","api":"openai.chat","phase":"generating","prompt_tokens":20480,"prefill_pos":20480,
             "cached_tokens":20112,"generated":412,"tok_s":74.1},
@@ -376,7 +389,7 @@ The numbers above are illustrative.
 | Field | Meaning |
 |---|---|
 | `state` | `unloaded`, `loading`, `ready`, `busy`, `unloading`, `stopping`, `error` |
-| `reason` | for `unloaded`: `startup` (lazy start) or `manual`; for `error`: `load_failed`; else `null` |
+| `reason` | for `unloaded`: `startup` (lazy start), `manual` or `idle` (P4); for `error`: `load_failed` or `dev_lock` (P4); else `null` |
 | `build` | git commit the binary was built from |
 | `model.ctx`, `backend`, `spec` | loaded values, or the configured ones while unloaded |
 | `model.load_ms` | last load time; `null` while unloaded |
@@ -386,7 +399,9 @@ The numbers above are illustrative.
 | `memory.dense`, `arena_*`, `kv_*` | engine snapshot taken after each state change and request, not during one |
 | `memory.arena_clamped` | the engine's memory guard reduced the arena below the request |
 | `cache.slot0_tokens` | tokens held in the KV cache |
-| `idle` | `timer` is `"not_implemented"` and `unload_at` is `null` until P4 |
+| `cache.slots` | P4: one entry per KV slot: `tokens`, `requests`, `last_used_at` (unix seconds or `null`) |
+| `idle` | P4: `minutes` (rounded up), `seconds` (exact), `autoload`, `load_on_start`, `unload_at` (unix seconds while loaded and idle, else `null`), `timer` (`"active"`, or `"off"` when `minutes` is 0). A P1–P3 server reports `timer: "not_implemented"` |
+| `dev_lock` | P4: `respect` (`model.respect_dev_lock`), `held` (this server holds the lockdir), `owner` (our owner line while held, else the holder that refused the last load, or `null`), `path` |
 | `queue` | waiting requests and the limit |
 | `request` | the active request, live; `null` when idle. `phase`: `queued`, `prefill`, `generating`. `api`: `openai.chat`, `openai.completions` |
 | `totals` | since server start |
@@ -432,12 +447,24 @@ event log (`nemo-diag-v1`).
 | 1 | error: weights dir or tokenizer unreadable, log file, bind failure other than port in use |
 | 2 | usage: unknown or bad flag, unreadable or invalid `--config`, non-loopback `--host` without an API key |
 | 3 | port in use (`EADDRINUSE`) |
+| 4 | P4: another `nemo serve` holds `server.lock`: `another nemo serve is running (pid N, port P; lock PATH)` on stderr |
 | 130 | a second signal during the stop |
 | 128+N | crash on signal N; the last line is `{"status":"crash","signal":N}` |
 
 A load failure does not exit: the server keeps listening in state `error` and `POST /admin/load` retries.
 
-Environment: `NEMO_API_KEY` (API key), `NEMO_ADMIN_TOKEN` (enables admin).
+Environment: `NEMO_API_KEY` (API key), `NEMO_ADMIN_TOKEN` (enables admin), `NEMO_LOCK_FILE` and
+`NEMO_DEV_LOCK_DIR` (P4: lock paths for tests; the flags `--lock-file` / `--dev-lock-dir` win).
+
+**P4: `server.lock`.** At startup the server takes an exclusive `flock` on
+`~/Library/Application Support/NemoEngine/server.lock` (under `$HOME`) and holds it for its lifetime. The file
+(mode 0600, written atomically) is `{"pid","host","port","started_at","version","admin_token","build"}`, with the
+bound port. A lock nobody holds (crash, `SIGKILL`) is taken over. A clean exit removes the file if it is still ours.
+
+**P4: dev lock.** With `model.respect_dev_lock` on (default), the server holds `~/nemo-engine/.realrun.lockdir`
+(the `tools/realrun_lock.sh` protocol, owner `HH:MM:SS pid=N nemo serve (port P)`) while a model is loaded, and
+releases it at unload and shutdown. If another run holds it, the load fails at once: state `error`, reason
+`dev_lock`, the holder in `model.error`. A lockdir whose owner pid is dead is taken over.
 
 ## 11. `config.json`
 
@@ -458,12 +485,13 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.weights_dir` | directory with `dense.bin`, `experts.bin`, `manifest.json`, `params.json`, `tekken.json`; `~` expands | required | `--weights-dir` | reload |
 | `model.backend` | `metal` \| `cpu` | `metal` | `--backend` | reload |
 | `model.ctx` | 2048–1048576 | `1048576` | `--ctx` | reload |
-| `model.arena_mb` | `"auto"` \| 8192–24576 | `"auto"` = min(24 GiB, 60 % RAM − dense − planned KV), floor 8 GiB | `--arena-mb` | reload |
+| `model.arena_mb` | `"auto"` \| 8192–24576 | `"auto"` = min(24 GiB, 60 % RAM − dense − slots × planned KV), floor 8 GiB | `--arena-mb` | reload |
 | `model.dense`, `model.lm_head` | `int8` \| `bf16` | `int8` | `--dense`, `--lm-head` | reload |
 | `model.spec` | `off` \| `auto` \| `mtp` \| `lookup`. Anything but `off` disables the prefix cache | `off` | `--spec` | reload |
 | `model.chunk` | 16–256 | `64` | `--chunk` | reload |
 | `model.warm_start` | bool | `true` | `--arena-warm on\|off` | reload |
-| `model.slots` | `1` only (2 slots: P4) | `1` | — | reload |
+| `model.slots` | `1` \| `2` (P4; 2 needs `ctx` ≤ 262144 and reserves a KV window per slot: a side request no longer evicts the main conversation's cache) | `1` | `--slots` | reload |
+| `model.respect_dev_lock` | bool (P4, above) | `true` | `--respect-dev-lock on\|off` | reload |
 | `model.aliases` | up to 32 strings | `["mistral-5-nano","nemo"]` | `--alias` (repeatable; replaces the list) | reload |
 | `model.accept_any_model_name` | bool | `true` | `--accept-any-model on\|off` | reload |
 | `model.advanced.io_threads` | 0–64 | `4` | `--io-threads` | reload |
@@ -471,6 +499,19 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.prefetch_depth` | 1–2 | `1` | `--prefetch-depth` | reload |
 | `model.advanced.prefetch_width` | 0–512 | `0` | `--prefetch-width` | reload |
 | `model.advanced.dense_skip` | class list | `router` | `--dense-skip` | reload |
+| `model.advanced.dense_warm_threads` | 0–64 (P4) | `8` | `--dense-warm-threads` | reload |
+| `model.advanced.resident_at_load` | bool (P4) | `true` | `--resident-at-load` | reload |
+| `model.advanced.sw_dense` | `off` \| `multi` \| `all` (P4) | `multi` | `--sw-dense` | reload |
+| `model.advanced.mma_dense` | 0–65536, 0 = off (P4) | `16` | `--mma-dense` | reload |
+| `model.advanced.mma_xs` | bool (P4) | `false` | `--mma-xs` | reload |
+| `model.advanced.spec_depth` | 0 (auto) – max drafts; `spec: mtp` needs ≤ 3 (P4) | `0` | `--spec-depth` | reload |
+| `model.advanced.lookup_ngram`, `lookup_min_ngram` | 1–64, `lookup_ngram` ≥ `lookup_min_ngram` (P4) | `3`, `2` | `--lookup-ngram`, `--lookup-min-ngram` | reload |
+| `model.advanced.mtp2_thresh`, `mtp2_q2_thresh` | 0–1 (P4) | `0.6`, `0.35` | `--mtp2-thresh`, `--mtp2-q2-thresh` | reload |
+| `model.advanced.arena_warm_file` | path; `""` = the startup value (P4) | `""` | `--arena-warm-file` | reload |
+| `model.advanced.arena_warm_interval` | 0–86400 s (P4) | `60` | `--arena-warm-interval` | reload |
+| `model.advanced.kernels_dir` | path; `""` = the startup value (P4) | `""` | `--kernels-dir` | reload |
+| `model.advanced.tekken` | path; `""` = the startup value (P4) | `""` | `--tekken` | restart |
+| `model.advanced.stall_factor` | 1–1000 (P4) | `3` | `--stall-factor` | reload |
 | `gen.temperature` | 0–2 | `1.0` | `--temp` | live |
 | `gen.top_p` | (0, 1] | `1.0` | `--top-p` | live |
 | `gen.min_p` | [0, 1) | `0.005` | `--min-p` | live |
@@ -482,10 +523,10 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `reasoning.policy` | `client` \| `force` | `client` | — | live |
 | `reasoning.expose` | `separate` (`reasoning_content`) \| `inline` (`<think>…</think>` in `content`) \| `hidden` | `separate` | `--reasoning-expose` | live |
 | `reasoning.history` | `splice` \| `verbatim` (below) | `splice` | `--reasoning-history` | live |
-| `idle.load_on_start` | `eager` (load at startup) \| `lazy` (wait for `/admin/load`) | `eager` | `--load-on-start` | live |
-| `idle.minutes` | 0–720. **P4: accepted, no effect** | `15` | `--idle-min` | live |
-| `idle.autoload` | bool. **P4: accepted, no effect** | `true` | `--autoload on\|off` | live |
-| `idle.on_memory_pressure` | bool. **P4: accepted, no effect** | — | — | live |
+| `idle.load_on_start` | `eager` (load at startup) \| `lazy` (listen at once; load on `/admin/load` or, with autoload, the first generation request) | `eager` | `--load-on-start` | live |
+| `idle.minutes` | 0–720, 0 = off (P4: the idle timer above; `--idle-min` also takes a fraction ≥ 0.016 for tests) | `15` | `--idle-min` | live |
+| `idle.autoload` | bool (P4: load on request, above) | `true` | `--autoload on\|off` | live |
+| `idle.on_memory_pressure` | bool. The GUI acts on it (it calls `POST /admin/unload`); the server only stores it | — | — | live |
 | `app.log_level` | `warn` \| `info` \| `debug` | `info` | `--log-level` | restart |
 
 Other `app.*` keys belong to the GUI and are ignored by the server. Flags accept wider ranges than the file in a

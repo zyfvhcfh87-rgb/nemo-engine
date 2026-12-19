@@ -44,6 +44,7 @@ final class MemoryEstimatorTests: XCTestCase {
         XCTAssertEqual(MemoryConstants.kvBytesPerToken, 5940)
         let src = try Repo.text("src/server/config.cpp")
         XCTAssertTrue(src.contains("double(ctx) * 5940.0 + 60.0 * double(1 << 20)"), "auto_arena_mb planned(ctx) changed")
+        XCTAssertTrue(src.contains("double(std::max(1, slots)) * (double(ctx) * 5940.0"), "auto_arena_mb per-slot rule changed")
         XCTAssertTrue(src.contains("std::max(8.0, std::min(24.0, a))"), "auto_arena_mb clamp changed")
         XCTAssertTrue(src.contains("0.60 * double(ram)"), "auto_arena_mb 60 % rule changed")
         // /admin/status example in §5.3: kv_reserved at 128K
@@ -54,6 +55,9 @@ final class MemoryEstimatorTests: XCTestCase {
         let e = MemoryEstimator.reference
         XCTAssertEqual(e.autoArenaMB(ctx: 2048), 24576)
         XCTAssertEqual(e.autoArenaMB(ctx: 1_048_576), 19 * 1024)
+        // 2 slots subtract two windows (server auto_arena_mb(…, slots)): 1M ≈ 5.9 GiB per window → 13 GiB
+        XCTAssertEqual(e.autoArenaMB(ctx: 1_048_576, slots: 2), 13 * 1024)
+        XCTAssertEqual(e.autoArenaMB(ctx: 2048, slots: 2), 24576)
         // floor 8 GiB on a small machine
         let small = MemoryEstimator(ramBytes: 32 << 30)
         XCTAssertEqual(small.autoArenaMB(ctx: 1_048_576), 8192)

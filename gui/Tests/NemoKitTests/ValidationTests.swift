@@ -158,8 +158,11 @@ final class ValidationTests: XCTestCase {
         let two = e.estimate(ctx: 262_144, arena: .auto, slots: 2)
         XCTAssertEqual(two.kvReservedBytes, 2 * one.kvReservedBytes)
         XCTAssertEqual(two.gdpBytes, 2 * one.gdpBytes)
-        XCTAssertEqual(two.arenaMB, one.arenaMB, "the auto arena keeps the server's one-window rule")
-        XCTAssertEqual(two.plannedSetBytes - one.plannedSetBytes, one.kvReservedBytes + one.gdpBytes)
+        // the auto arena subtracts one window per slot, like the server's auto_arena_mb(…, slots)
+        XCTAssertEqual(two.arenaMB, e.autoArenaMB(ctx: 262_144, slots: 2))
+        XCTAssertLessThanOrEqual(two.arenaMB, one.arenaMB)
+        XCTAssertEqual(two.plannedSetBytes - one.plannedSetBytes,
+                       one.kvReservedBytes + one.gdpBytes + (two.arenaBytes - one.arenaBytes))
         XCTAssertEqual(two.slots, 2)
         XCTAssertEqual(e.presetTable(slots: 2)[3].estimate.kvReservedBytes, two.kvReservedBytes)
     }

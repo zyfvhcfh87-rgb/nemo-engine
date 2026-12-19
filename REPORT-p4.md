@@ -1,8 +1,15 @@
 # REPORT-p4 — `nemo serve` P4 (server side): auto-idle, server.lock, dev lock, advanced config, 2 KV slots, fuzz
 
 Branch `p4a` off main `f5f579e`. Design: `docs/design-gui-app.md` §2, §3, §4, §5.3, §8, §9 P4, §10.3–10.5.
-Builds on P1 (`REPORT-serve.md`) and P2 (`REPORT-p2.md`). The GUI half of P4 is being built on branch `p4-gui`
-at the same time; the contracts in §3 below are what that branch consumes.
+Builds on P1 (`REPORT-serve.md`) and P2 (`REPORT-p2.md`). The GUI half of P4 was built on branch `p4-gui` at the
+same time and reached main (`9dda13b`) before this branch was done; the contracts in §3 are what it consumes.
+
+Commits on `p4a`:
+- `1c4280d` the P4 server work, on the `f5f579e` base. Its own GUI check passes there (§5.1).
+- `0d95a58` merge of main `18895fd` (P4 GUI side): conflict resolution only (§10).
+- a follow-up integration commit: the GUI's 2-slot arena estimate, `docs/serve-api.md`, README, this report (§10).
+
+So `git merge p4a` on main (still at `18895fd`) is a fast-forward, and the combined tree was tested end to end.
 
 All tests use SYNTHETIC models only (`tests/orch_synth.hpp`, `build/diag_synth cpu|metal`). Nothing opens
 `weights/**`, a real `tekken.json` / `params.json` / `manifest.json`, or `~/Downloads/**`. The real-weight
@@ -36,8 +43,8 @@ Changed
 | `tests/run_serve.sh` | New mode `fuzz` (runs `tests/run_fuzz.sh`); `all` = opt + san + fuzz. |
 | `tests/diag.mk` | Adds `locks.cpp` and `-DNEMO_VERSION` (read from `VERSION`). |
 | `tests/serve_perf.py`, `tests/gui_smoke.sh` | Private `NEMO_LOCK_FILE` / `NEMO_DEV_LOCK_DIR` for the servers they spawn. `gui_smoke.sh` is shared with `p4-gui`: a 3-line `export` after its `mkdir`. |
-| `gui/Sources/NemoKit/EngineArgs.swift`, `AdminClient.swift` (comments) | Minimal sync so `scripts/build_gui.sh --check` stays green on this branch's own base: `serveFlags` knows `--slots`, `--respect-dev-lock`, `--dev-lock-dir`, `--lock-file`; `flagOnlyConfigKeys` / `storedOnlyConfigKeys` are empty because the server now reads every key. |
-| `gui/Tests/NemoKitTests/{AdminClient,EngineArgs,Config}Tests.swift`, `gui/Sources/NemoSmoke/Smoke.swift` | The GUI drift tests parse `config.cpp`: the advanced tier test now expects reload for every advanced key and restart for `tekken`; the key regex accepts digits (`mtp2_thresh`). Smoke: loaded + idle → `idle.timer "active"` and `unload_at` in the future; `/v1/messages` answers (P2); the lazy case pins `--autoload off` for its 503 check. |
+| `gui/**` (after the merge, §10) | `EngineArgs.serveFlags` knows `--slots`, `--respect-dev-lock`, `--dev-lock-dir`, `--lock-file`. The `config.cpp` key regexes in `ConfigTests` / `EngineArgsTests` accept digits (`mtp2_thresh`). Smoke: the P4 tier check allows `network.port` in `needs_restart`; the lazy case pins `--autoload off`. `MemoryEstimator.autoArenaMB(ctx:slots:)` subtracts one window per slot, like the server. |
+| `docs/serve-api.md`, `README.md` | The P4a-owned rows: idle / autoload, status `idle` / `dev_lock` / `cache.slots` / reasons, exit 4, `server.lock`, dev lock, `model.slots`, `model.respect_dev_lock`, all 20 `model.advanced.*` rows, env vars. README links this report. |
 
 The root `Makefile` is untouched.
 
@@ -284,7 +291,7 @@ not link `src/server/*` and were not affected.
 
 | Command | Result |
 |---|---|
-| `bash tests/run_serve.sh all` | exit 0 (3 min 37 s). opt: unit 25 / 1255, integration 24 / 365 (28.8 s). san: 25 / 1255, 24 / 365 (50.9 s). fuzz: unit 6000 cases ok; black-box `nemo_san` 849 cases / 20 s, ok (2 admin-cancelled 500s); leaks: "0 leaks for 0 total leaked bytes" (223 cases). Re-run `opt` after the `dev_lock.path` rename: 25 / 1255, 24 / 365, 0 failed. |
+| `bash tests/run_serve.sh all` | exit 0 (3 min 37 s). opt: unit 25 / 1255, integration 24 / 365 (28.8 s). san: 25 / 1255, 24 / 365 (50.9 s). fuzz: unit 6000 cases ok; black-box `nemo_san` 849 cases / 20 s, ok (2 admin-cancelled 500s); leaks: "0 leaks for 0 total leaked bytes" (223 cases). Re-run after the `dev_lock.path` rename: opt 25 / 1255, 24 / 365; san 25 / 1255, 24 / 365 (45.1 s); 0 failed. |
 | `bash tests/run_metal.sh all` | exit 0: 25/25 tests, 261 checks |
 | `bash tests/run_orchestrator.sh` | exit 0: 21/21 tests, 324 checks |
 | `bash tests/run_diag.sh all` | exit 0: 13/13 (647 checks) and 8/8 (282 checks) |
@@ -334,16 +341,15 @@ Before starting, quit the NemoEngine app: its `nemo serve` holds `server.lock`, 
 ## 8. Gaps / risks
 
 - **Real-weight acceptance is pending** (§7): the < 500 MB unloaded footprint, the reload time and hash stability on Metal with 24 GiB arenas. The `execv` fallback is not built.
-- **For the `p4-gui` branch:**
-  - This branch carries a minimal GUI sync (§1) so its own `build_gui.sh --check` passes. `p4-gui` reworked the same files; see §10 for the merge.
-  - The GUI's error heuristic treats a message containing "weights" as *weights missing*. A dev-lock refusal can contain "weights" (e.g. an owner line `bench --weights-dir …`), so check `status.reason == "dev_lock"` (or the `dev lock held` prefix) first.
-  - The GUI can adopt an orphaned server from `server.lock` (`pid`, `port`, `admin_token`). The token is in the file (mode 0600, user-only directory), so treat the file as a secret.
+- **GUI side (merged, §10):**
+  - The GUI's error heuristic treats a message containing "weights" as *weights missing*. A dev-lock refusal can contain "weights" (e.g. an owner line `bench --weights-dir …`), so check `status.reason == "dev_lock"` (or the `dev lock held` prefix) first. Not changed here.
+  - `server.lock` carries the admin token (mode 0600, user-only directory): treat the file as a secret.
+  - `EngineArgs.environment` passes the app's environment to the server. If `NEMO_LOCK_FILE` were set there, the server would lock that path while the app's orphan scan looks at the default one. launchd does not set it; harmless in practice.
 - **`tools/realrun_lock.sh` has no stale detection.** A SIGKILLed holder leaves the lockdir, and every later dev run waits `REALRUN_WAIT` (1500 s) and then exits 75. `nemo serve` takes over dead-pid lockdirs; recommend the same check (`kill -0` on the owner's pid) in `realrun_lock.sh`. Not changed here: it is shared tooling.
 - **Lock window.** The server holds the dev lock only while loaded (§10.5). A bench started while the server is unloaded makes the next autoload fail for the bench's duration, with a 503 naming the owner and one retry per 5 s.
 - **2 slots double the KV reservation.** That is why 2 slots are capped at ctx 262144; auto arena accounts for it. Only synthetic CPU/Metal runs so far.
 - **The fuzz is time-budgeted** (20 s + 6 s). Cases are deterministic per worker seed; thread interleaving is not. `leaks` sees only reachable/unreachable heap at one instant, after the traffic quiesces.
 - **Unit-test output** includes the Core's stdout lifecycle lines (`{"ev":"state",…}`) from `core_idle`: harmless noise.
-- **Merge:** `tests/gui_smoke.sh` and `tests/run_serve.sh` are also likely touched on `p4-gui`; the changes here are small and additive.
 
 ## 9. Parent wiring (root `Makefile`, at merge)
 
@@ -351,3 +357,30 @@ Before starting, quit the NemoEngine app: its `nemo serve` holds `server.lock`, 
 test-serve: ; tests/run_serve.sh            # now opt + san + fuzz (~2.5 min more for the fuzz + leak check)
 test-fuzz:  ; tests/run_fuzz.sh
 ```
+
+## 10. Merge with main (P4 GUI side) and integration
+
+`p4-gui` (`889085b`, merged to main as `9dda13b`) edited the same GUI files as this branch's minimal sync. The merge
+`0d95a58` takes `p4-gui`'s versions: capability-aware tiers (`ServerCapabilities.p4` from `idle.timer` /
+`dev_lock`), and `legacyFlagOnlyConfigKeys` / `legacyStoredOnlyConfigKeys` used only for P1–P3 servers. On top of
+those it changes only what a real P4 server needed:
+
+| Item | Resolution |
+|---|---|
+| `testAcceptedFlagsMatchTheServerSources` failed: 4 new serve flags | `EngineArgs.serveFlags` + `--slots`, `--respect-dev-lock`, `--dev-lock-dir`, `--lock-file` |
+| `testFlagOnlyKeysMatchTheServer` would see 18 of 20 keys | the regex keeps `[a-z0-9_]` (from this branch), so `mtp2_thresh` / `mtp2_q2_thresh` count and the test takes its "all 20 read → all reload" branch |
+| Smoke "P4: every advanced knob is reload tier" required `engineRestartKeys` to be empty | the GUI's full document has `network.port` 6366 vs the spawn's `--port 0`, which is restart tier by design (verified by a PUT against a running server). The check now requires no `model.*` key in the restart tier |
+| Smoke lazy case: chat while unloaded expected 503, got 200 | P4 autoload is on by default: the spawn pins `--autoload off` (the autoload path is covered by `t_lazy_autoload`) |
+| `tests/gui_smoke.sh` | `p4-gui`'s per-case `HOME` keeps every server's `server.lock` and dev lock in the scratch tree. This branch's `NEMO_LOCK_FILE` / `NEMO_DEV_LOCK_DIR` exports are dropped: the P4 lifecycle check asserts the lock under that `$HOME` |
+| `dev_lock` shape (GUI reconcile item 5) | the server's status field was renamed `dir` → `path` before the merge (`{respect, held, owner, path}`) |
+| `server.lock` (items 3, 4) | the default path follows `$HOME`. Atomic rewrites flock the temp file **before** the rename, so the path's inode is flock-held at every instant. The smoke's own-lock check (pid, port, token, 0600, flock-held, adoptable) passes |
+| `""` path knobs and PUT precedence (items 1, 2) | as §3.4: `""` = startup value, a PUT overrides the flags for the next load. The smoke's empty-path PUT → unload → load → chat passes |
+| 2-slot auto arena (open question in `REPORT-p4-gui.md` §4) | the server subtracts one window per slot. Follow-up commit: `MemoryEstimator.autoArenaMB(ctx:slots:)` does the same (64 GB reference: 2 slots → 22 GiB at 256K, 13 GiB at 1M), with a drift check on `config.cpp`'s per-slot formula |
+
+Evidence on the merged tree (synthetic models only):
+
+| Command | Result |
+|---|---|
+| `bash scripts/build_gui.sh --check` (merge, then again after the follow-up) | exit 0: XCTest 86 tests (1 skipped), 0 failures; smoke prints `server capabilities: p4=true (idle.timer active, dev_lock present)`; **7 cases, 110 checks, 0 failed**; `build_gui --check: OK` |
+| server code | unchanged by the merge (main's side touched no `src/`), so §5.1 stands for the server and engine suites |
+

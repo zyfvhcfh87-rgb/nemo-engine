@@ -44,8 +44,8 @@ Defaults: Metal, 1M-token context, `127.0.0.1:6366`, API key off (`NEMO_API_KEY`
 - [docs/serve-api.md](docs/serve-api.md): endpoint, field, error and config reference.
 
 Served since P1: `/v1/models`, `/v1/chat/completions` (text, streaming, reasoning), `/v1/completions`, `/health`,
-`/admin/*`. P2 adds tool calling on both APIs and the Anthropic `/v1/messages` API; P4 adds auto-idle unload and
-load-on-request. [docs/client-wiring.md](docs/client-wiring.md#what-works-today) says what a build without them does.
+`/admin/*`. P2 adds tool calling on both APIs and the Anthropic `/v1/messages` API; P4 adds auto-idle unload,
+load-on-request, the single-instance `server.lock`, the dev real-run lock and 2 KV slots ([REPORT-p4.md](REPORT-p4.md)). [docs/client-wiring.md](docs/client-wiring.md#what-works-today) says what a build without them does.
 
 ## Vision
 
@@ -96,6 +96,7 @@ Design: [docs/design-gui-app.md](docs/design-gui-app.md) §1, §6, §11. Reports
 | [docs/serve-api.md](docs/serve-api.md) | HTTP API reference |
 | [docs/design-notes.md](docs/design-notes.md) | memory budget, streaming policy, integration order |
 | [REPORT-serve.md](REPORT-serve.md) | `nemo serve` P0 + P1: file map, conformance to the design, test evidence, gaps |
+| [REPORT-p4.md](REPORT-p4.md) | `nemo serve` P4 (server side): auto-idle + load on request, `server.lock`, dev lock, `model.advanced.*`, 2 KV slots, HTTP fuzz, the parent's real-weight checklist |
 | [REPORT-gui.md](REPORT-gui.md), [REPORT-p4-gui.md](REPORT-p4-gui.md) | `NemoEngine.app` P3 and P4 (GUI side): file map, contracts, test evidence, the parent's manual pass |
 | [REPORT-vision.md](REPORT-vision.md) | vision encoder: pipeline, preprocessing fidelity, timings, gaps |
 | [REPORT-diag.md](REPORT-diag.md), [REPORT-startup.md](REPORT-startup.md), [REPORT-warm-start.md](REPORT-warm-start.md) | CLI + JSONL log schema; load time; warm-start arena snapshot |

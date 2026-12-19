@@ -87,24 +87,25 @@ public struct MemoryEstimator: Sendable {
     /// What the auto rule subtracts: KV reservation + GDP state.
     public func plannedKV(ctx: Int) -> Int64 { kvReserved(ctx: ctx) + MemoryConstants.gdpBytes }
 
-    /// `arena = min(24 GiB, floor(0.60 × RAM − dense − planned(ctx)))`, floor 8 GiB, in MiB —
-    /// the same rule as the server's `auto_arena_mb` (which uses dense.bin's real size).
-    public func autoArenaMB(ctx: Int) -> Int {
-        let a = ((MemoryConstants.guardFraction * Double(ramBytes) - Double(denseBytes) - Double(plannedKV(ctx: ctx)))
+    /// `arena = min(24 GiB, floor(0.60 × RAM − dense − slots × planned(ctx)))`, floor 8 GiB, in MiB —
+    /// the same rule as the server's `auto_arena_mb` (which uses dense.bin's real size; P4: one window per slot).
+    public func autoArenaMB(ctx: Int, slots: Int = 1) -> Int {
+        let planned = Double(plannedKV(ctx: ctx)) * Double(max(1, slots))
+        let a = ((MemoryConstants.guardFraction * Double(ramBytes) - Double(denseBytes) - planned)
             / MemoryConstants.gib).rounded(.down)
         let clamped = max(8.0, min(24.0, a))
         return Int(clamped) * 1024
     }
 
-    /// `slots` multiplies the KV + GDP reservation (each slot holds a full window). The auto arena keeps the
-    /// server's rule, which counts one window.
+    /// `slots` multiplies the KV + GDP reservation (each slot holds a full window). The auto arena subtracts
+    /// one window per slot, as the server's `auto_arena_mb(…, slots)` does.
     public func estimate(ctx: Int, arena: ArenaSetting, slots: Int = 1) -> MemoryEstimate {
         let isAuto: Bool
         let arenaMB: Int
         switch arena {
         case .auto:
             isAuto = true
-            arenaMB = autoArenaMB(ctx: ctx)
+            arenaMB = autoArenaMB(ctx: ctx, slots: slots)
         case .mb(let m):
             isAuto = false
             arenaMB = m
