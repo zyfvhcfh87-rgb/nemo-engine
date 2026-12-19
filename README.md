@@ -87,7 +87,8 @@ measured on one machine (M5 Max, 64 GB).
 **1. Build**
 
 ```sh
-git clone https://github.com/zyfvhcfh87-rgb/nemo-engine && cd nemo-engine
+git clone https://github.com/zyfvhcfh87-rgb/nemo-engine
+cd nemo-engine
 make -f tests/diag.mk nemo          # builds build/nemo
 ```
 
@@ -95,7 +96,7 @@ make -f tests/diag.mk nemo          # builds build/nemo
 
 ```sh
 python3 converter/convert.py --src <shard dir> --out weights
-python3 converter/convert.py --src <shard dir> --out weights --verify 8    # optional spot check
+python3 converter/convert.py --src <shard dir> --out weights --verify 8   # spot check
 ```
 
 **3. Serve**
