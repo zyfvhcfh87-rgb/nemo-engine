@@ -555,6 +555,35 @@ static void test_glue_ops() {
                     bits_differ(m3.data(), c3.data(), c3.size()), c1.size(), e1.max_rel, e2.max_rel, e3.max_rel);
     }
     {
+        // perf-prefetch-mtp round: rmsnorm_strided (one dispatch over the MTP input's strided
+        // [embed ; h] halves) == one rmsnorm(1, D) per row, bitwise -- in place and out of place,
+        // with and without w; the untouched other half keeps its bits; ~ the CPU reference.
+        const int n = 7, D = 128;
+        const size_t S2 = 2 * size_t(D);
+        const std::vector<float> x = G.vec(size_t(n) * S2, 3.f), w = G.vec(size_t(D));
+        size_t bad = 0;
+        double rel = 0;
+        for (int has_w = 0; has_w < 2; ++has_w)
+            for (size_t half = 0; half < 2; ++half) {
+                const float* wp = has_w ? w.data() : nullptr;
+                std::vector<float> ref = x, got = x, cpu_ref = x, oref(x.size(), 7.f), ogot(x.size(), 7.f);
+                for (int t = 0; t < n; ++t) {
+                    float* r = ref.data() + size_t(t) * S2 + half * size_t(D);
+                    mtl->rmsnorm(1, D, r, wp, 1e-6f, r);
+                    mtl->rmsnorm(1, D, x.data() + size_t(t) * S2 + half * size_t(D), wp, 1e-6f,
+                                 oref.data() + size_t(t) * S2 + half * size_t(D));
+                }
+                mtl->rmsnorm_strided(n, D, S2, got.data() + half * size_t(D), wp, 1e-6f, got.data() + half * size_t(D));
+                mtl->rmsnorm_strided(n, D, S2, x.data() + half * size_t(D), wp, 1e-6f, ogot.data() + half * size_t(D));
+                cpu->rmsnorm_strided(n, D, S2, cpu_ref.data() + half * size_t(D), wp, 1e-6f, cpu_ref.data() + half * size_t(D));
+                bad += bits_differ(got.data(), ref.data(), ref.size()) + bits_differ(ogot.data(), oref.data(), oref.size());
+                rel = std::max(rel, cmp(got, cpu_ref).max_rel);
+            }
+        CHECK(bad == 0 && rel < 1e-6);
+        std::printf("    rmsnorm_strided (stride 2D, both halves, w / no w, in place + out of place) vs per-row rmsnorm: "
+                    "%zu elements differ in bits; vs CPU max rel %.1e\n", bad, rel);
+    }
+    {
         const size_t N = 3000;
         const std::vector<float> a = G.vec(N, 4.f), b = G.vec(N);
         std::vector<float> hc = a, hm = a, oc(N), om(N);
@@ -1404,6 +1433,34 @@ static void test_metal_properties(const char* model, bool cross) {
     };
     const std::vector<int32_t> gm = greedy(m, 14), gc = cross ? greedy(c, 14) : gm;
     CHECK(gm == gc);
+    // perf-prefetch-mtp round: selective prefill prefetch on the deferred wave path (vote 2,
+    // top-B 6, first-MoE, filter from 4 tokens: both prompt chunks 8 + 7 qualify) with demote
+    // + an async reader: the same greedy transcript and last logits bitwise (IO scheduling only)
+    {
+        EngineConfig sc = cfg_of(BackendKind::Metal, 8);
+        sc.prefetch_vote = 2;
+        sc.prefetch_top_b = 6;
+        sc.prefetch_vote_min_n = 4;
+        sc.prefetch_first_moe = true;
+        sc.demote_unused_prefetch = true;
+        sc.io_threads = 3;
+        sc.record_events = true;
+        NemoModel ms(ws, dir, p, sc);
+        const std::vector<float> lm(m.last_logits().begin(), m.last_logits().end());
+        const std::vector<int32_t> gs = greedy(ms, 14);
+        const bool lg_eq = same_bits(ms.last_logits().data(), lm.data(), size_t(V) * 4);
+        const int l0 = ms.schedule().moe_tensor_ids.front();
+        int pf0 = 0;
+        for (const ArenaEvent& e : ms.events()) pf0 += e.layer == l0 && e.kind == ArenaEvent::Prefetch;
+        ms.arena().wait_idle();
+        const ArenaStats st = ms.arena().stats();
+        CHECK(gs == gm && lg_eq && pf0 == 1);
+        CHECK(ms.arena().pinned_slots() == 0 && ms.arena().check_invariants().empty() && st.exhausted == 0 && st.io_errors == 0);
+        std::printf("    metal selective prefetch (vote 2, top-B 6, first-MoE, demote, async): greedy %s, last logits %s; "
+                    "first-MoE prefetches %d; issued %llu wasted %llu\n",
+                    gs == gm ? "==" : "!=", lg_eq ? "bitwise ==" : "DIFFER", pf0, (unsigned long long)st.prefetch_issued,
+                    (unsigned long long)st.prefetch_wasted);
+    }
     // (a) prefetch(N+1) strictly before fetch(N+1) in a Metal forward
     {
         m.reset(0);
@@ -1494,7 +1551,18 @@ static void test_metal_properties(const char* model, bool cross) {
     {
         const SamplerParams sp;
         CHECK(mtp_append_matches_mtp_step(m, prompt, sp));
+        CHECK(mtp_append_kv_only_matches(m, prompt, sp));   // perf-prefetch-mtp: cache rows only
         CHECK(m.arena().pinned_slots() == 0 && m.arena().check_invariants().empty());
+    }
+    // (f) perf-prefetch-mtp round: chunk 32 -> MTP row batches of >= 16 rows (the tensor-unit
+    //     projection threshold) through the full and the cache-rows-only path
+    {
+        NemoModel m32(ws, dir, p, cfg_of(BackendKind::Metal, 32));
+        const std::vector<int32_t> lp = make_prompt(45, 37, V);
+        const SamplerParams sp;
+        CHECK(mtp_append_matches_mtp_step(m32, lp, sp));
+        CHECK(mtp_append_kv_only_matches(m32, lp, sp));
+        CHECK(m32.arena().pinned_slots() == 0 && m32.arena().check_invariants().empty());
     }
 }
 

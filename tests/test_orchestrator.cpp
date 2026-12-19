@@ -441,6 +441,164 @@ static void test_arena_pipelining() {
     (void)s4; (void)s5;
 }
 
+// ---- perf-prefetch-mtp round: selective prefill lookahead + first-MoE cross-chunk prefetch ----
+//   (a) router::vote_select: threshold, top-B with deterministic tie-break, union identity;
+//   (b) every setting (vote 2 / 3, top-B, first-MoE, all + demote + async reader) gives logits
+//       bitwise == the plain-union run over a chunked prefill + decode (IO scheduling only);
+//       arena invariants hold, nothing exhausted, no IO error;
+//   (c) the candidates (votes) are the same in every run (they come from bitwise-equal router
+//       logits) and equal the plain union; the selection is the replayable subset: n_pred ==
+//       the vote histogram's tail >= threshold (capped at top-B) for prefill-sized forwards,
+//       == the union for small ones (the 8-token tail chunk, decode);
+//   (d) first-MoE: one Prefetch of the first MoE layer per prefill-sized forward after the
+//       first, each before that layer's Fetch; its prediction == the previous chunk's routed union.
+struct WaveLog final : ForwardObserver {
+    std::vector<MoeWaveInfo> w;
+    void moe_wave(const MoeWaveInfo& i) override { w.push_back(i); }
+};
+static void test_prefetch_select() {
+    {
+        using router::vote_select;
+        const std::vector<uint32_t> v = {0, 3, 1, 3, 2, 0, 5, 1};
+        CHECK((vote_select(v, 0, 0) == std::vector<int>{1, 2, 3, 4, 6, 7}));     // union
+        CHECK(vote_select(v, 1, 0) == vote_select(v, 0, 0));
+        CHECK((vote_select(v, 2, 0) == std::vector<int>{1, 3, 4, 6}));
+        CHECK((vote_select(v, 3, 0) == std::vector<int>{1, 3, 6}));
+        CHECK((vote_select(v, 0, 2) == std::vector<int>{1, 6}));                 // 5, then 3 vs 3 -> lower id
+        CHECK((vote_select(v, 0, 3) == std::vector<int>{1, 3, 6}));
+        CHECK((vote_select(v, 2, 10) == std::vector<int>{1, 3, 4, 6}));          // cap above the count: no-op
+        CHECK(vote_select(v, 6, 0).empty() && vote_select({}, 0, 4).empty());
+    }
+    WeightStore ws(model_dir());
+    const ModelParams p = ModelParams::load(model_dir() + "/params.json");
+    const int V = p.vocab_size;
+    const std::vector<int32_t> prompt = make_prompt(40, 5, V);   // chunk 16: forwards of 16, 16, 8 tokens
+    struct Run {
+        std::vector<std::vector<float>> logits;
+        ArenaStats st;
+        std::string inv;
+        std::vector<ArenaEvent> ev;
+        std::vector<MoeWaveInfo> waves;
+        std::vector<int> ids;
+    };
+    auto run = [&](EngineConfig cfg) {
+        WaveLog obs;
+        cfg.record_events = true;
+        cfg.observer = &obs;
+        Run r;
+        NemoModel m(ws, model_dir(), p, cfg);
+        r.ids = m.schedule().moe_tensor_ids;
+        std::vector<float> lg = m.prefill(prompt, 0);
+        r.logits.push_back(lg);
+        for (int i = 0; i < 6; ++i) {
+            lg = m.decode_step(0, argmax(lg.data(), V));
+            r.logits.push_back(lg);
+        }
+        m.arena().wait_idle();
+        r.st = m.arena().stats();
+        r.inv = m.arena().check_invariants();
+        r.ev = m.events();
+        r.waves = obs.w;
+        return r;
+    };
+    auto same_logits = [&](const Run& a, const Run& b) {
+        bool ok = a.logits.size() == b.logits.size();
+        for (size_t i = 0; ok && i < a.logits.size(); ++i) ok = same_bits(a.logits[i].data(), b.logits[i].data(), size_t(V));
+        return ok;
+    };
+    EngineConfig base = small_cfg();
+    base.prefill_chunk = 16;
+    const Run u = run(base);   // plain union (the old behaviour)
+    const size_t L = u.ids.size();
+    CHECK(u.inv.empty() && u.waves.size() == 9 * L);   // 3 prefill forwards + 6 decode steps
+    // the union run: every successor layer's prediction is its candidate set
+    bool union_ok = true;
+    for (const MoeWaveInfo& w : u.waves) union_ok = union_ok && w.n_pred == w.n_cand && w.n_pred_hit == w.n_cand_hit;
+    CHECK(union_ok);
+
+    struct Variant { const char* name; int vote, top_b, min_n; bool first, demote; int io; };
+    const Variant vs[] = {
+        {"vote 2", 2, 0, 16, false, false, 0},
+        {"vote 3 + top-B 8", 3, 8, 16, false, false, 0},
+        {"top-B 4", 0, 4, 16, false, false, 0},
+        {"first-MoE (union)", 0, 0, 16, true, false, 0},
+        {"vote 2 + top-B 12 + first-MoE + demote + async", 2, 12, 8, true, true, 3},
+    };
+    for (const Variant& vt : vs) {
+        EngineConfig c = base;
+        c.prefetch_vote = vt.vote;
+        c.prefetch_top_b = vt.top_b;
+        c.prefetch_vote_min_n = vt.min_n;
+        c.prefetch_first_moe = vt.first;
+        c.demote_unused_prefetch = vt.demote;
+        c.io_threads = vt.io;
+        const Run r = run(c);
+        const bool logits_eq = same_logits(u, r);
+        const bool arena_ok = r.inv.empty() && r.st.exhausted == 0 && r.st.io_errors == 0 && r.waves.size() == u.waves.size();
+        CHECK(logits_eq && arena_ok);
+        // (c) candidates == the union run's predictions; selection == the histogram replay
+        bool cand_eq = true, replay_ok = true, hist_ok = true;
+        long pred_sum = 0, cand_sum = 0, hit_sum = 0, cand_hit_sum = 0;
+        for (size_t i = 0; arena_ok && i < r.waves.size(); ++i) {
+            const MoeWaveInfo &w = r.waves[i], &w0 = u.waves[i];
+            const size_t f = i / L, k = i % L;
+            const bool first_layer = k == 0;
+            int all = 0, hit = 0, tail = 0, tail_hit = 0;
+            const int thr = std::max(1, vt.vote);
+            for (int b = 0; b < MoeWaveInfo::kVoteBuckets; ++b) {
+                all += w.vote_all[size_t(b)];
+                hit += w.vote_hit[size_t(b)];
+                if (b + 1 >= thr) {
+                    tail += w.vote_all[size_t(b)];
+                    tail_hit += w.vote_hit[size_t(b)];
+                }
+            }
+            hist_ok = hist_ok && all == w.n_cand && hit == w.n_cand_hit && w.n_cand_hit <= w.n_union &&
+                      w.n_pred <= w.n_cand && w.n_pred_hit <= w.n_cand_hit;
+            if (!first_layer) cand_eq = cand_eq && w.n_cand == w0.n_cand && w.n_cand_hit == w0.n_cand_hit;
+            const bool filtered = w.n >= vt.min_n && (vt.vote > 1 || vt.top_b > 0);
+            if (!first_layer) {
+                if (!filtered) replay_ok = replay_ok && w.n_pred == w.n_cand && w.n_pred_hit == w.n_cand_hit;
+                else if (vt.top_b == 0) replay_ok = replay_ok && w.n_pred == tail && w.n_pred_hit == tail_hit;
+                else replay_ok = replay_ok && w.n_pred == std::min(vt.top_b, tail);
+            } else if (vt.first && w.n >= vt.min_n && f > 0 && u.waves[(f - 1) * L].n >= vt.min_n) {
+                // (d) the previous prefill-sized chunk's routed union is the candidate set
+                replay_ok = replay_ok && w.n_cand == u.waves[(f - 1) * L].n_union &&
+                            (vt.vote > 1 || vt.top_b > 0 || w.n_pred == w.n_cand);
+            } else {
+                replay_ok = replay_ok && w.n_pred == 0 && w.n_cand == 0;   // no prediction for the first layer
+            }
+            if (w.n >= 8) {
+                pred_sum += w.n_pred;
+                cand_sum += w.n_cand;
+                hit_sum += w.n_pred_hit;
+                cand_hit_sum += w.n_cand_hit;
+            }
+        }
+        CHECK(cand_eq && replay_ok && hist_ok);
+        // (d) first-MoE prefetch events: count + each before a Fetch of that layer
+        const int l0 = r.ids.front();
+        int pf0 = 0;
+        bool before = true;
+        for (size_t e = 0; e < r.ev.size(); ++e) {
+            if (r.ev[e].layer != l0 || r.ev[e].kind != ArenaEvent::Prefetch) continue;
+            ++pf0;
+            bool fetched = false;
+            for (size_t j = e + 1; j < r.ev.size() && !fetched; ++j)
+                fetched = r.ev[j].layer == l0 && r.ev[j].kind == ArenaEvent::Fetch;
+            before = before && fetched;
+        }
+        const int want_pf0 = vt.first ? (vt.min_n <= 8 ? 2 : 1) : 0;   // forwards 16,16,8: all but the first qualify
+        CHECK(pf0 == want_pf0 && before);
+        std::printf("    %-46s logits bitwise == union: %s; prefill lookahead kept %ld of %ld candidates "
+                    "(recall %ld/%ld routed); issued %llu vs %llu, hit %llu vs %llu, misses %llu vs %llu; first-MoE prefetches %d\n",
+                    vt.name, logits_eq ? "yes" : "NO", pred_sum, cand_sum, hit_sum, cand_hit_sum,
+                    (unsigned long long)r.st.prefetch_issued, (unsigned long long)u.st.prefetch_issued,
+                    (unsigned long long)r.st.prefetch_hits, (unsigned long long)u.st.prefetch_hits,
+                    (unsigned long long)r.st.misses, (unsigned long long)u.st.misses, pf0);
+    }
+}
+
 // Arena memory-budget clamp rule (docs/research/residency-set-spike.md §6).
 static void test_arena_budget_clamp() {
     const uint64_t GiB = 1ull << 30;
@@ -748,6 +906,7 @@ static void test_mtp() {
     {
         const SamplerParams sp;
         CHECK(mtp_append_matches_mtp_step(m, prompt, sp));
+        CHECK(mtp_append_kv_only_matches(m, prompt, sp));   // perf-prefetch-mtp: cache rows only
     }
 }
 
@@ -917,6 +1076,31 @@ static void test_auto() {
                     golden ? "==" : "!=", caches ? "yes" : "NO", (unsigned long long)as.lookup_drafted_steps,
                     (unsigned long long)as.lookup_accepted, (unsigned long long)as.lookup_drafted,
                     (unsigned long long)as.mtp_drafted_steps, (unsigned long long)as.plain_steps, as.start_lookup_depth);
+    }
+    {
+        // perf-prefetch-mtp round: cache-only MTP rows (kv) + selective prefill prefetch (vote 2,
+        // top-B 6, first-MoE, filter from 4 tokens) on a second model: the auto transcript is
+        // still the golden one and the caches (MTP rows included, via the same session) == fresh.
+        EngineConfig c = small_cfg();
+        c.mtp_append_kv_only = true;
+        c.prefetch_vote = 2;
+        c.prefetch_top_b = 6;
+        c.prefetch_vote_min_n = 4;
+        c.prefetch_first_moe = true;
+        NemoModel m2(ws, model_dir(), p, c);
+        const SamplerParams greedy{0.f, 1.f, 0.f};
+        AutoSession sess(m2, 0, greedy, 7, 9, 6, 3, 1, 64);
+        Sampler first(greedy, 1), plain(greedy, 2);
+        std::vector<int32_t> seq = sess.start(prompt, first);
+        while (seq.size() < g.seq.size()) sess.step(seq, plain);
+        const bool golden = seq.size() >= g.seq.size() && std::equal(g.seq.begin(), g.seq.end(), seq.begin());
+        const int64_t L = m2.pos(0);
+        m2.reset(1);
+        m2.prefill(std::vector<int32_t>(seq.begin(), seq.begin() + L), 1);
+        const bool caches = m2.pos(1) == L && caches_equal(m2, 0, 1, L);
+        CHECK(golden && caches && m2.arena().check_invariants().empty());
+        std::printf("    auto greedy repetitive, mtp_append kv + vote 2 / top-B 6 / first-MoE: transcript %s golden, "
+                    "caches == fresh %s\n", golden ? "==" : "!=", caches ? "yes" : "NO");
     }
     {
         const SamplerParams greedy{0.f, 1.f, 0.f};
@@ -1599,6 +1783,7 @@ int main(int argc, char** argv) {
         {"greedy decode == golden from reference components", test_golden},
         {"golden with dsa.sharing reuse", test_golden_shared},
         {"arena: prefetch(N+1) before fetch(N+1), async IO", test_arena_pipelining},
+        {"selective prefill prefetch (votes / top-B / first-MoE): IO only", test_prefetch_select},
         {"arena warm-start: save/restore, bitwise logits, corrupt/missing fallback", test_arena_warmstart},
         {"arena budget clamp: avail - planned - reserve, floor 8 GiB", test_arena_budget_clamp},
         {"sampler + MTP: determinism, greedy == golden, rollback", test_mtp},

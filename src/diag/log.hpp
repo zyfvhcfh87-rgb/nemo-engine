@@ -25,7 +25,11 @@
 //                                          moe only: union (distinct experts), calls (token,expert
 //                                          pairs), miss (arena reads started; wave path), waves
 //                                          (experts() ops), route_us (router wait), io_us (expert
-//                                          acquire + pin wait) -- ForwardObserver::moe_wave
+//                                          acquire + pin wait) -- ForwardObserver::moe_wave;
+//                                          pred / pred_hit (experts prefetched for this layer / of
+//                                          them routed), cand / cand_hit (lookahead candidates
+//                                          before the vote / top-B filter), vote_all / vote_hit
+//                                          [16] (candidates / routed by vote count 1..15, >=16)
 //   kernel      debug  TimedBackend        fwd, phase, id, kind (layer context), name, n, us, clock [, r, c]
 //                                          clock "host": wall time around a synchronous op (CPU);
 //                                          clock "gpu": device time of the op's encoder (Metal,

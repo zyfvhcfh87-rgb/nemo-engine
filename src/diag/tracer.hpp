@@ -129,6 +129,7 @@ public:
     void wide_write(int n, int S, int D, float* streams, const float* write_logit, const float* retention_logit,
                     float max_forget, const float* u) override;
     void rmsnorm(int n, int D, const float* x, const float* w, float eps, float* out) override;
+    void rmsnorm_strided(int n, int D, size_t stride, const float* x, const float* w, float eps, float* out) override;
     void layer_norm(int n, int D, const float* x, const float* w, const float* b, float eps, float* out) override;
     void ffn_act(size_t count, float clamp, float* h) override;
     void add(size_t count, const float* a, const float* b, float* out) override;

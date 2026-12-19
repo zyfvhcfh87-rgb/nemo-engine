@@ -56,6 +56,8 @@
 //   forwards one token at pos(slot). verify forwards [tok, d_1..d_n]; rollback is
 //   truncate(slot, len) on KV + indexer and a GDP snapshot/restore + re-forward.
 #pragma once
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -149,6 +151,18 @@ struct MoeWaveInfo {
     int waves = 0;           // experts() ops issued (wave path: arena waves; sync path: batches)
     int n_pred = 0;          // lookahead-predicted experts for this layer (0: no prediction)
     int n_pred_hit = 0;      // predicted that the chunk actually routed to
+    // Prefetch vote diagnostics (perf-prefetch-mtp round; filled only with
+    // EngineConfig::record_events). Candidates = every expert at least one token's prediction
+    // held (the plain union, before the vote / top-B filter; == n_pred when no filter ran).
+    // vote_all[b] / vote_hit[b]: candidates / routed candidates with b + 1 votes (last
+    // bucket: >= kVoteBuckets votes), so any threshold's precision / recall can be replayed
+    // offline (tools/prefetch_vote_replay.py). The first MoE layer's cross-chunk prefetch
+    // reports here too, with the previous chunk's routing counts as votes.
+    static constexpr int kVoteBuckets = 16;
+    int n_cand = 0;
+    int n_cand_hit = 0;
+    std::array<int, kVoteBuckets> vote_all{};
+    std::array<int, kVoteBuckets> vote_hit{};
     double route_wait_us = 0;  // waiting for the router logits (GPU drains the queue up to the router)
     double io_wait_us = 0;     // acquiring + pinning the experts (arena hits, reads, blocking)
 };
@@ -211,6 +225,26 @@ struct EngineConfig {
     int prefetch_width = 0;              // experts predicted per token per lookahead layer (0: top_k)
     bool demand_request = true;          // arena.request(): a layer's misses read in parallel, Demand priority
     bool demote_unused_prefetch = false; // mispredicted prefetches -> LRU end at end of their layer
+    // Selective lookahead (perf-prefetch-mtp round, REPORT-perf-prefetch-mtp.md). The lookahead
+    // counts, per expert, the chunk tokens whose predicted top-(prefetch_width) holds it
+    // ("votes"). Forwards of >= prefetch_vote_min_n tokens then prefetch only experts with
+    // votes >= prefetch_vote and, with prefetch_top_b > 0, at most the top_b of them by votes
+    // (ties: lower expert id). prefetch_vote <= 1 with prefetch_top_b == 0 is the plain union
+    // (the old behaviour, every n). Smaller forwards (decode, verify) always use the union.
+    // IO scheduling only: logits are bitwise the same for any setting.
+    int prefetch_vote = 0;
+    int prefetch_vote_min_n = 16;
+    int prefetch_top_b = 0;
+    // Cross-chunk prefetch of the FIRST MoE layer (which has no router lookahead): a forward of
+    // >= prefetch_vote_min_n tokens remembers that layer's routed experts with their token
+    // counts; the next such forward prefetches them (same vote / top-B filter) before its first
+    // op. Needs prefetch. IO scheduling only (bitwise the same logits).
+    bool prefetch_first_moe = false;
+    // mtp_append (cache-only MTP rows): true = compute only what the rows need (mtp_linear,
+    // attn_norm, wk / wv / indexer wk, the cache appends; both input norms as one strided op
+    // each); false = the full DSA mixer with its output dropped (the old path). The rows are
+    // bitwise the same (tests/mtp_append_check.hpp).
+    bool mtp_append_kv_only = false;
     bool io_nocache = false;             // F_NOCACHE on experts.bin reads (bypass the page cache)
     // Warm-start arena (docs/research/warm-start-arena-design.md): save the arena slot map on
     // clean exit and restore it at load by re-reading the spans from experts.bin with a
@@ -540,6 +574,8 @@ public:
     static constexpr unsigned kMtpDbgShortcutPostAttn = 1, kMtpDbgSwapConcat = 2, kMtpDbgHiddenPreNorm = 4,
                               kMtpDbgNoInputNorms = 8;
     void set_mtp_debug(unsigned bits) { mtp_debug_ = bits; }
+    // EngineConfig::mtp_append_kv_only after construction (tests A/B both paths on one model).
+    void set_mtp_append_kv_only(bool on) { cfg_.mtp_append_kv_only = on; }
 
 private:
     struct Impl;
@@ -568,6 +604,14 @@ private:
                     const MatmulEpilogue* out_ep = nullptr);
     // The (skip+1)-th MoE block after block_index (nullptr if none or prefetch is off).
     const MoeW* next_moe(int block_index, int skip = 0) const;
+    // Selective prefetch gates (EngineConfig::prefetch_vote / _top_b / _vote_min_n / _first_moe).
+    bool prefetch_filter_on(int n) const {
+        return n >= std::max(1, cfg_.prefetch_vote_min_n) && (cfg_.prefetch_vote > 1 || cfg_.prefetch_top_b > 0);
+    }
+    bool first_moe_prefetch_on(int n) const {
+        return cfg_.prefetch && cfg_.prefetch_first_moe && n >= std::max(1, cfg_.prefetch_vote_min_n) &&
+               !sched_.moe_tensor_ids.empty();
+    }
     // y = w2 act(w1 x); h: scratch [n, w1.rows]
     // y = w2 act(w1 x); y_ep (optional): the epilogue of the w2 matmul (e.g. the block's wide_write).
     void dense_ffn(const TRef& w1, const TRef& w2, const float* x, int n, float* h, float* y,
@@ -617,6 +661,10 @@ private:
     GdpCapture cap_;
     bool gdp_capture_ = false;
     std::map<int, std::vector<int>> look_pred_;   // diag: lookahead ids predicted per layer this forward
+    std::map<int, std::vector<uint32_t>> look_votes_;   // diag: per-expert votes behind look_pred_
+    // prefetch_first_moe: routed-token count per expert of the first MoE layer in the last
+    // forward of >= prefetch_vote_min_n tokens (empty: none yet).
+    std::vector<uint32_t> first_moe_votes_;
     std::shared_ptr<ExpertReader> reader_;
     std::shared_ptr<ThreadedPreadReader> warm_reader_;   // private F_NOCACHE restore reader
     std::unique_ptr<ExpertArena> arena_;

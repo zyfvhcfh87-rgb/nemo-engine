@@ -39,6 +39,7 @@ constant uint MAXS = 16;   // wide-residual streams (the model has 2..4)
 struct ReadNormParams { uint S; uint D; float eps; float coef[MAXS]; };
 struct WriteParams { uint S; uint D; uint n; float w[MAXS]; float r[MAXS]; };
 struct RowParams { uint D; float eps; uint has_w; };
+struct RowStrideParams { uint D; float eps; uint has_w; uint stride; };
 struct AddParams { uint count; };
 struct CombineParams { uint n; uint L; uint n_calls; };
 
@@ -267,6 +268,19 @@ kernel void rmsnorm_rows(device const float* x [[buffer(0)]], device const float
     for (uint d = tid; d < p.D; d += nt) ss = dd_add(ss, two_prod(xr[d], xr[d]));
     const float r = rms_factor(tg_sum<false>(ss, sh, sg, lane, nsg), p.D, p.eps);
     for (uint d = tid; d < p.D; d += nt) out[ulong(t) * p.D + d] = xr[d] * r * (p.has_w ? w[d] : 1.0f);
+}
+
+// rmsnorm_rows over rows `stride` floats apart (x and out alike; in place OK): row t is
+// computed by exactly rmsnorm_rows' code on x + t * stride, so each row is bitwise one
+// rmsnorm_rows(n = 1) dispatch on it (Backend::rmsnorm_strided; the MTP [embed ; h] halves).
+kernel void rmsnorm_rows_strided(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                                 device float* out [[buffer(2)]], constant RowStrideParams& p [[buffer(3)]], ROW_ARGS) {
+    threadgroup float sh[66];
+    device const float* xr = x + ulong(t) * p.stride;
+    dd ss = dd{0.0f, 0.0f};
+    for (uint d = tid; d < p.D; d += nt) ss = dd_add(ss, two_prod(xr[d], xr[d]));
+    const float r = rms_factor(tg_sum<false>(ss, sh, sg, lane, nsg), p.D, p.eps);
+    for (uint d = tid; d < p.D; d += nt) out[ulong(t) * p.stride + d] = xr[d] * r * (p.has_w ? w[d] : 1.0f);
 }
 
 // == float((x - mu) / sqrt(var + eps) * w + b) with mu, var and the expression in f64.

@@ -102,5 +102,12 @@ struct RouteResult {
 RouteResult route(const uint8_t* gate_w_bf16, const float* x, size_t dim,
                   const uint8_t* biases_f32, const RouterParams& p);
 
+// Selective prefetch (perf-prefetch-mtp round). votes[e] = how many tokens of a chunk put
+// expert e in their (predicted) selection. Returns, in ascending expert id, the experts with
+// votes >= max(1, min_votes); with top_b > 0 and more of them than top_b, only the top_b by
+// votes (ties -> lower expert id first, so the result is deterministic). min_votes <= 1 and
+// top_b == 0 give the plain union (every expert with a vote).
+std::vector<int> vote_select(const std::vector<uint32_t>& votes, int min_votes, int top_b);
+
 }  // namespace router
 }  // namespace nemo

@@ -110,6 +110,7 @@ constexpr uint32_t kMaxS = 16;   // == glue_kernels.metal MAXS
 struct ReadNormParams { uint32_t S, D; float eps; float coef[kMaxS]; };
 struct WriteParams { uint32_t S, D, n; float w[kMaxS]; float r[kMaxS]; };
 struct RowParams { uint32_t D; float eps; uint32_t has_w; };
+struct RowStrideParams { uint32_t D; float eps; uint32_t has_w; uint32_t stride; };
 struct AddParams { uint32_t count; };
 struct CombineParams { uint32_t n, L, n_calls; };
 struct CopyParams { uint32_t count; };
@@ -179,7 +180,7 @@ public:
                   "dense_matvec_i8_wide_ep_t8", "dense_matvec_fp8_wide_ep_t1", "dense_matvec_fp8_wide_ep_t8",
                   "dense_matvec_bf16_wide_ep_t1", "dense_matvec_bf16_wide_ep_t8"});
             load(root + "/kernels/backend/glue_kernels.metal",
-                 {"wide_read_norm", "wide_read_norm2", "wide_write", "rmsnorm_rows", "layer_norm_rows", "vec_add", "moe_combine", "vec_copy16"});
+                 {"wide_read_norm", "wide_read_norm2", "wide_write", "rmsnorm_rows", "rmsnorm_rows_strided", "layer_norm_rows", "vec_add", "moe_combine", "vec_copy16"});
             load(root + "/kernels/vision/vision_kernels.metal",
                  {"vision_rope_pairs", "vision_silu_mul", "vision_gelu_tanh", "vision_attn_hd8", "vision_attn_hd16",
                   "vision_attn_hd32", "vision_attn_hd64", "vision_attn_hd128"});
@@ -934,6 +935,25 @@ public:
         const RowParams p{u32(D), eps, w ? 1u : 0u};
         c.run([&](id<MTLComputeCommandEncoder> e) {
             dispatch(e, "rmsnorm_rows", {xa, wa, o}, &p, sizeof p, MTLSizeMake(N, 1, 1), MTLSizeMake(row_threads(D), 1, 1));
+        });
+    }
+
+    void rmsnorm_strided(int n, int D, size_t stride, const float* x, const float* w, float eps, float* out) override {
+        if (n <= 0) {
+            ++seq_;
+            return;
+        }
+        if (stride < size_t(D) || stride > 0xFFFFFFFFull) return Backend::rmsnorm_strided(n, D, stride, x, w, eps, out);
+        ++seq_;
+        const size_t span = (size_t(n) - 1) * stride + size_t(D);   // floats from the first row start to the last row end
+        Call c(*this);
+        // out is in/out: a staged copy must carry the gaps between the rows (the other half)
+        // back unchanged, so it is copied in too (registered memory binds in place either way).
+        const Arg xa = c.in(x, span * 4), wa = w ? c.in(w, size_t(D) * 4) : xa, o = c.io(out, span * 4);
+        const RowStrideParams p{u32(D), eps, w ? 1u : 0u, uint32_t(stride)};
+        c.run([&](id<MTLComputeCommandEncoder> e) {
+            dispatch(e, "rmsnorm_rows_strided", {xa, wa, o}, &p, sizeof p, MTLSizeMake(size_t(n), 1, 1),
+                     MTLSizeMake(row_threads(D), 1, 1));
         });
     }
 
