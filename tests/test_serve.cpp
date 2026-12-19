@@ -1276,8 +1276,8 @@ static void test_prefill_cancel() {
 
 // perf-cancel-metrics: cancel during an spec=auto prefill (AutoSession, MTP rows) keeps the
 // partial slot state with KV / GDP / MTP rows aligned, reports the work done, and the next auto
-// request (same prompt or another) runs correctly from a reset slot (greedy == cold engine).
-static void test_prefill_cancel_auto() {
+// request reuses the kept prefix (path a) with the same transcript as a cold engine.
+static void test_prefill_cancel_auto_metrics() {
     auto init_auto = [](app::Engine& E) {
         E.o.spec = "auto";
         init_engine(E);
@@ -1309,6 +1309,7 @@ static void test_prefill_cancel_auto() {
     CHECK_EQ(int64_t(E.cached.size()), p);
     CHECK(std::equal(E.cached.begin(), E.cached.end(), P.begin()));
     CHECK_EQ(E.m->mtp_len(0), p);
+    CHECK(E.cached_mtp.valid);
     CHECK(!E.snap.valid);
     CHECK(E.st.cancelled_prefills == 1 && E.st.cancelled_prefilled == p);
     const std::string pl = prefix_lines.empty() ? "" : prefix_lines.back();
@@ -1317,24 +1318,20 @@ static void test_prefill_cancel_auto() {
     CHECK(pl.find("\"mtp_rows\":" + std::to_string(p)) != std::string::npos && pl.find("\"reason\":\"client\"") != std::string::npos);
     CHECK(pl.find("\"path\":\"s\"") != std::string::npos);
     cur.reset();
-    // retry: auto resets the slot (no auto prefix reuse on this base); the dropped prefix is logged
-    // with its common length; output == a cold auto engine
+    // retry: the kept prefix + MTP rows are reused (path a); the transcript == a cold auto engine
     const size_t nprefix = prefix_lines.size();
     auto again = mkjob(P, 6);
     S.run(*again);
-    CHECK(again->result().ok && again->result().path == 's' && again->result().usage.cached == 0);
-    CHECK(again->result().prefilled == int64_t(P.size()));
-    CHECK(E.cached.empty());   // auto never leaves ids that outlive the KV they describe
-    CHECK(prefix_lines.size() == nprefix + 1);
-    const std::string rl = prefix_lines.empty() ? "" : prefix_lines.back();
-    CHECK(rl.find("\"action\":\"reset\"") != std::string::npos && rl.find("\"common\":" + std::to_string(p) + ",") != std::string::npos);
+    CHECK(again->result().ok && again->result().path == 'a' && again->result().usage.cached == int64_t(p));
+    CHECK(again->result().prefilled == int64_t(P.size()) - p);
+    CHECK(prefix_lines.size() >= nprefix + 1);
     app::Engine E2;
     init_auto(E2);
     Session S2(E2);
     auto cold = mkjob(P, 6);
     S2.run(*cold);
     CHECK(cold->result().ok && cold->result().gen == again->result().gen);
-    // cancel again, then an unrelated prompt: clean reset, == cold
+    // cancel again (admin), then an unrelated prompt: the partial state never corrupts the next run
     at = 32;
     reason = Job::kAdmin;
     cur = mkjob(P, 6);
@@ -5162,7 +5159,7 @@ int main(int argc, char** argv) {
         {"splice", test_splice},   {"openai", test_openai}, {"config", test_config},
         {"http", test_http},       {"reuse_b_bitwise", test_reuse_b_bitwise},
         {"session", test_session}, {"prefill_cancel", test_prefill_cancel},
-        {"prefill_cancel_auto", test_prefill_cancel_auto}, {"core_cancel", test_core_cancel},
+        {"prefill_cancel_auto_metrics", test_prefill_cancel_auto_metrics}, {"core_cancel", test_core_cancel},
         {"generator_overrides", test_generator_overrides},
         // perf-prefix-auto: --spec auto prefix reuse
         {"session_auto", test_session_auto}, {"prefill_cancel_auto", test_prefill_cancel_auto},
