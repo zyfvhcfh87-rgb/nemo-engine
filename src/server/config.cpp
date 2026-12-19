@@ -368,6 +368,15 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross
                 d.field(adv, "model.advanced", "arena_slru_protected", number_in(0.05, 0.95, [&e](double x) { e.arena_slru_protected = x; }));
                 // perf-prefix-ckpt: GDP prefix checkpoints per slot (serve plain decoding only)
                 d.field(adv, "model.advanced", "prefix_checkpoints", int_in(0, 64, [&e](int64_t x) { e.prefix_checkpoints = int(x); }));
+                // selective prefill prefetch (REPORT-perf-prefetch-mtp.md) + vote-ordered read budget
+                // (REPORT-perf2-prefetch-budget.md); IO scheduling / bitwise-identical rows only
+                d.field(adv, "model.advanced", "prefetch_vote", int_in(0, 512, [&e](int64_t x) { e.prefetch_vote = int(x); }));
+                d.field(adv, "model.advanced", "prefetch_vote_min_n", int_in(1, 65536, [&e](int64_t x) { e.prefetch_vote_min_n = int(x); }));
+                d.field(adv, "model.advanced", "prefetch_top_b", int_in(0, 512, [&e](int64_t x) { e.prefetch_top_b = int(x); }));
+                d.field(adv, "model.advanced", "prefetch_budget", int_in(0, 512, [&e](int64_t x) { e.prefetch_budget = int(x); }));
+                d.field(adv, "model.advanced", "prefetch_first_moe", boolean([&e](bool b) { e.prefetch_first_moe = b; }));
+                d.field(adv, "model.advanced", "demote_unused_prefetch", boolean([&e](bool b) { e.demote_unused = b; }));
+                d.field(adv, "model.advanced", "mtp_append_kv_only", boolean([&e](bool b) { e.mtp_append = b ? "kv" : "full"; }));
             }
         }
     }
@@ -521,6 +530,13 @@ json::Value config_json(const ServeConfig& c) {
     adv->set("arena_policy", e.arena_policy);
     adv->set("arena_slru_protected", e.arena_slru_protected);
     adv->set("prefix_checkpoints", int64_t(e.prefix_checkpoints));
+    adv->set("prefetch_vote", int64_t(e.prefetch_vote));
+    adv->set("prefetch_vote_min_n", int64_t(e.prefetch_vote_min_n));
+    adv->set("prefetch_top_b", int64_t(e.prefetch_top_b));
+    adv->set("prefetch_budget", int64_t(e.prefetch_budget));
+    adv->set("prefetch_first_moe", e.prefetch_first_moe);
+    adv->set("demote_unused_prefetch", e.demote_unused);
+    adv->set("mtp_append_kv_only", e.mtp_append == "kv");
     Value& g = sec("gen");
     g.set("temperature", c.gen.temperature);
     g.set("top_p", c.gen.top_p);

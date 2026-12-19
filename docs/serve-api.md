@@ -550,6 +550,13 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.prefix_persist` | bool: keep each slot's prefix cache across unload / reload (below; `spec: off` only) | `false` | — | reload |
 | `model.advanced.prefix_persist_file` | path; `""` = `~/.cache/nemo-engine/prefix-state.bin`; slot k uses `<path>.slot<k>` | `""` | — | reload |
 | `model.advanced.prefix_checkpoints` | 0–64, 0 = off. GDP prefix checkpoints per slot (below); `model.spec: off` only (ignored with a warning otherwise). Each costs one GDP state copy: 31.65 MB on the real model (32 GDP layers × 0.99 MB), so N = 4 adds 127 MB per slot, reserved at load | `0` | `--prefix-checkpoints` | reload |
+| `model.advanced.prefetch_vote` | 0–512; prefill lookahead keeps experts predicted by ≥ N chunk tokens (0/1 = every predicted expert). IO only, logits bitwise equal (REPORT-perf-prefetch-mtp.md) | `0` | `--prefetch-vote` | reload |
+| `model.advanced.prefetch_vote_min_n` | 1–65536; the vote / top-B / budget filter applies only to forwards of ≥ M tokens (decode / verify keep the union) | `16` | `--prefetch-vote-min-n` | reload |
+| `model.advanced.prefetch_top_b` | 0–512, 0 = no cap; at most B lookahead targets per layer, most votes first | `0` | `--prefetch-top-b` | reload |
+| `model.advanced.prefetch_budget` | 0–512, 0 = off; the selection goes to the arena most votes first and at most B reads start per MoE layer per prefill forward (resident experts are only touched). IO only (REPORT-perf2-prefetch-budget.md) | `0` | `--prefetch-budget` | reload |
+| `model.advanced.prefetch_first_moe` | bool; prefetch the first MoE layer from the previous prefill chunk's routing | `false` | `--prefetch-first-moe on\|off` | reload |
+| `model.advanced.demote_unused_prefetch` | bool; mispredicted prefetches become the next eviction victims at the end of their layer. Honoured in every `spec` mode (an explicit `false` also applies under `auto`) | `true` | `--demote-unused-prefetch on\|off` | reload |
+| `model.advanced.mtp_append_kv_only` | bool; cache-only MTP rows (`spec: auto` / `mtp`), bitwise the same rows | `false` | `--mtp-append full\|kv` | reload |
 | `gen.temperature` | 0–2 | `1.0` | `--temp` | live |
 | `gen.top_p` | (0, 1] | `1.0` | `--top-p` | live |
 | `gen.min_p` | [0, 1) | `0.005` | `--min-p` | live |

@@ -27,9 +27,10 @@ public enum EngineArgs {
         "--summary-file": true, "--chunk": true, "--ctx": true, "--arena-mb": true, "--memory-target-gb": true,
         "--memory-reserve-gb": true, "--io-threads": true,
         "--no-prefetch": false, "--prefetch-depth": true, "--prefetch-width": true, "--prefetch-vote": true,
-        "--prefetch-vote-min-n": true, "--prefetch-top-b": true, "--prefetch-first-moe": true, "--mtp-append": true,
+        "--prefetch-vote-min-n": true, "--prefetch-top-b": true, "--prefetch-budget": true, "--prefetch-first-moe": true,
+        "--mtp-append": true,
         "--no-demand-request": false,
-        "--demote-unused-prefetch": false, "--io-nocache": false, "--arena-warm": true, "--no-arena-warm": false,
+        "--demote-unused-prefetch": true, "--io-nocache": false, "--arena-warm": true, "--no-arena-warm": false,
         "--arena-warm-file": true, "--arena-warm-save": true, "--arena-warm-interval": true,
         "--arena-warm-prefetched": true, "--dense-warm-threads": true, "--resident-at-load": true,
         "--expert-waves": true, "--grouped-experts": true, "--tiled-dense": true, "--sw-dense": true,
@@ -58,6 +59,8 @@ public enum EngineArgs {
         "resident_at_load", "sw_dense", "mma_dense", "mma_xs", "spec_depth", "lookup_ngram", "lookup_min_ngram",
         "mtp2_thresh", "mtp2_q2_thresh", "arena_warm_file", "arena_warm_interval", "kernels_dir", "tekken", "stall_factor",
         "arena_policy", "arena_slru_protected", "prefix_persist", "prefix_persist_file", "prefix_checkpoints",
+        "prefetch_vote", "prefetch_vote_min_n", "prefetch_top_b", "prefetch_budget", "prefetch_first_moe",
+        "demote_unused_prefetch", "mtp_append_kv_only",
     ].map { "model.advanced." + $0 }
 
     /// P1–P3 servers (src/server/config.cpp before P4) read only io_threads, prefetch, prefetch_depth,

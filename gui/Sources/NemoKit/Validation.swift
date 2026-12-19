@@ -185,6 +185,10 @@ public enum Validator {
         if a.mtp2Thresh < 0 || a.mtp2Q2Thresh < 0 { err("model.advanced.mtp2_thresh", "MTP thresholds must be ≥ 0") }
         if a.arenaWarmInterval < 0 { err("model.advanced.arena_warm_interval", "Snapshot interval must be ≥ 0") }
         if !(a.stallFactor > 0) { err("model.advanced.stall_factor", "Stall factor must be > 0") }
+        range("model.advanced.prefetch_vote", a.prefetchVote, 0...512, "Prefetch vote threshold")
+        range("model.advanced.prefetch_vote_min_n", a.prefetchVoteMinN, 1...65536, "Prefetch filter minimum tokens")
+        range("model.advanced.prefetch_top_b", a.prefetchTopB, 0...512, "Prefetch top-B")
+        range("model.advanced.prefetch_budget", a.prefetchBudget, 0...512, "Prefetch read budget")
         if !(a.arenaSlruProtected >= 0.05 && a.arenaSlruProtected <= 0.95) {
             err("model.advanced.arena_slru_protected", "SLRU protected share must be 0.05–0.95")
         }

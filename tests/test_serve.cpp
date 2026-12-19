@@ -5077,6 +5077,127 @@ static void test_prefix_ckpt_long() {
                 H.size(), (long long)a2.usage.cached, a2.prefill_ms, a1.prefill_ms);
 }
 
+// perf2-prefetch-budget: the prefetch-selection keys (model.advanced.prefetch_vote / _vote_min_n /
+// _top_b / _budget / _first_moe, demote_unused_prefetch, mtp_append_kv_only) and their flags.
+// Defaults = the server's previous behaviour (demote on, everything else off); config_json
+// round-trips them; out-of-range values are errors; flags > config; --spec auto honours an
+// explicit demote off; the engine library default (EngineConfig) is untouched.
+static void test_prefetch_config() {
+    ServeConfig c = serve_defaults();
+    const app::Opts& e0 = c.eng;
+    CHECK(e0.prefetch_vote == 0 && e0.prefetch_vote_min_n == 16 && e0.prefetch_top_b == 0 && e0.prefetch_budget == 0);
+    CHECK(!e0.prefetch_first_moe && e0.demote_unused && e0.mtp_append == "full");
+    CHECK(!EngineConfig{}.demote_unused_prefetch && EngineConfig{}.prefetch_budget == 0);   // library default unchanged
+    {
+        const Value j = config_json(c);
+        const Value* a = j.find("model")->find("advanced");
+        CHECK(a->find("prefetch_vote")->as_int() == 0 && a->find("prefetch_vote_min_n")->as_int() == 16);
+        CHECK(a->find("prefetch_top_b")->as_int() == 0 && a->find("prefetch_budget")->as_int() == 0);
+        CHECK(!a->find("prefetch_first_moe")->as_bool() && a->find("demote_unused_prefetch")->as_bool());
+        CHECK(!a->find("mtp_append_kv_only")->as_bool());
+        // emitted after prefix_checkpoints, in the GUI's order (EngineArgs.advancedConfigKeys)
+        std::vector<std::string> keys;
+        for (const auto& kv : a->members()) keys.push_back(kv.first);
+        const std::vector<std::string> tail = {"prefix_checkpoints", "prefetch_vote", "prefetch_vote_min_n", "prefetch_top_b",
+                                               "prefetch_budget", "prefetch_first_moe", "demote_unused_prefetch",
+                                               "mtp_append_kv_only"};
+        CHECK(keys.size() >= tail.size() && std::vector<std::string>(keys.end() - long(tail.size()), keys.end()) == tail);
+    }
+    // the GUI default document (keys absent) keeps every default
+    CHECK(apply_config_doc(P4J(kGuiDefaultDoc), &c).errors.empty());
+    CHECK(c.eng.prefetch_budget == 0 && c.eng.demote_unused && c.eng.mtp_append == "full" && c.eng.prefetch_vote_min_n == 16);
+    // every key maps onto the engine options and round-trips
+    const char* doc = R"({"model":{"advanced":{"prefetch_vote":3,"prefetch_vote_min_n":32,"prefetch_top_b":64,
+        "prefetch_budget":48,"prefetch_first_moe":true,"demote_unused_prefetch":false,"mtp_append_kv_only":true}}})";
+    CHECK(apply_config_doc(P4J(doc), &c).errors.empty());
+    const app::Opts& e = c.eng;
+    CHECK(e.prefetch_vote == 3 && e.prefetch_vote_min_n == 32 && e.prefetch_top_b == 64 && e.prefetch_budget == 48);
+    CHECK(e.prefetch_first_moe && !e.demote_unused && e.mtp_append == "kv");
+    {
+        const Value j = config_json(c);
+        ServeConfig c2 = serve_defaults();
+        CHECK(apply_config_doc(j, &c2).errors.empty());
+        const app::Opts& f = c2.eng;
+        CHECK(f.prefetch_vote == 3 && f.prefetch_vote_min_n == 32 && f.prefetch_top_b == 64 && f.prefetch_budget == 48);
+        CHECK(f.prefetch_first_moe && !f.demote_unused && f.mtp_append == "kv");
+        CHECK(same_json(config_json(c2), j));
+    }
+    CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"mtp_append_kv_only":false,"demote_unused_prefetch":true}}})"), &c).errors.empty());
+    CHECK(c.eng.mtp_append == "full" && c.eng.demote_unused);
+    // validation: range / type errors, nothing applied
+    const std::pair<const char*, const char*> bad[] = {
+        {"prefetch_vote", "513"},        {"prefetch_vote", "-1"},          {"prefetch_vote", "\"2\""},
+        {"prefetch_vote_min_n", "0"},    {"prefetch_vote_min_n", "65537"}, {"prefetch_top_b", "513"},
+        {"prefetch_top_b", "-1"},        {"prefetch_budget", "513"},       {"prefetch_budget", "-1"},
+        {"prefetch_budget", "1.5"},      {"prefetch_budget", "true"},      {"prefetch_first_moe", "1"},
+        {"demote_unused_prefetch", "\"off\""}, {"mtp_append_kv_only", "\"kv\""},
+    };
+    for (const auto& [k, v] : bad) {
+        ServeConfig x = serve_defaults();
+        const ConfigReport r = apply_config_doc(
+            P4J(std::string(R"({"model":{"advanced":{")") + k + "\":" + v + "}}}"), &x);
+        const bool ok = has_err(r, std::string("model.advanced.") + k) && x.eng.prefetch_budget == 0 && x.eng.prefetch_vote == 0 &&
+                        x.eng.demote_unused && x.eng.mtp_append == "full";
+        if (!ok) std::fprintf(stderr, "      missing error / applied for %s = %s\n", k, v);
+        CHECK(ok);
+    }
+    // reload tier
+    {
+        ServeConfig cur = serve_defaults(), next;
+        const ConfigReport r = put_config(P4J(R"({"model":{"advanced":{"prefetch_budget":32,"demote_unused_prefetch":false}}})"), &cur, &next);
+        CHECK(r.errors.empty() && contains(r.needs_reload, "model.advanced.prefetch_budget") &&
+              contains(r.needs_reload, "model.advanced.demote_unused_prefetch"));
+        CHECK(next.eng.prefetch_budget == 32 && !next.eng.demote_unused && cur.eng.prefetch_budget == 0 && cur.eng.demote_unused);
+    }
+    // flags (common options) and their validation; flags > config
+    c = serve_defaults();
+    parse_args({"--weights-dir", "/w", "--prefetch-budget", "64", "--demote-unused-prefetch", "off", "--prefetch-vote", "2",
+                "--prefetch-top-b", "96", "--prefetch-vote-min-n", "8", "--prefetch-first-moe", "on", "--mtp-append", "kv"},
+               &c);
+    CHECK(c.eng.prefetch_budget == 64 && !c.eng.demote_unused && c.eng.prefetch_vote == 2 && c.eng.prefetch_top_b == 96);
+    CHECK(c.eng.prefetch_vote_min_n == 8 && c.eng.prefetch_first_moe && c.eng.mtp_append == "kv");
+    c = serve_defaults();
+    parse_args({"--weights-dir", "/w", "--demote-unused-prefetch", "on"}, &c);
+    CHECK(c.eng.demote_unused);
+    auto usage = [](std::vector<std::string> a) {
+        a.insert(a.begin(), {"--weights-dir", "/w"});
+        ServeConfig x = serve_defaults();
+        try {
+            parse_args(std::move(a), &x);
+        } catch (const app::UsageError&) {
+            return true;
+        }
+        return false;
+    };
+    CHECK(usage({"--prefetch-budget", "513"}) && usage({"--prefetch-budget", "-1"}) && !usage({"--prefetch-budget", "0"}) &&
+          !usage({"--prefetch-budget", "512"}));
+    CHECK(usage({"--prefetch-vote", "513"}) && usage({"--prefetch-top-b", "513"}) && usage({"--prefetch-vote-min-n", "0"}));
+    CHECK(usage({"--demote-unused-prefetch", "maybe"}) && usage({"--demote-unused-prefetch"}));
+    {   // flags > config file
+        const std::string path = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") + "/pfbudget-cfg.json";
+        {
+            std::ofstream o(path);
+            o << R"({"model":{"advanced":{"prefetch_budget":16,"demote_unused_prefetch":false,"mtp_append_kv_only":true}}})";
+        }
+        ServeConfig x = serve_defaults();
+        parse_args({"--config", path, "--weights-dir", "/w", "--prefetch-budget", "24"}, &x);
+        CHECK(x.eng.prefetch_budget == 24 && !x.eng.demote_unused && x.eng.mtp_append == "kv");
+        std::remove(path.c_str());
+    }
+    // demote under --spec auto: default on (as before, when auto forced it); an explicit off wins
+    {
+        app::Opts o;
+        o.spec = "auto";
+        CHECK(app::effective_demote_unused(o));
+        o.demote_unused = false;
+        CHECK(!app::effective_demote_unused(o));
+        o.spec = "off";
+        CHECK(!app::effective_demote_unused(o));
+        o.demote_unused = true;
+        CHECK(app::effective_demote_unused(o));
+    }
+}
+
 // The key, the flag, their validation; off by default everywhere.
 static void test_prefix_ckpt_config() {
     ServeConfig c = serve_defaults();
@@ -5182,6 +5303,8 @@ int main(int argc, char** argv) {
         // perf-prefix-ckpt: GDP prefix checkpoints (path k)
         {"prefix_ckpt_session", test_prefix_ckpt_session}, {"prefix_ckpt_long", test_prefix_ckpt_long},
         {"prefix_ckpt_config", test_prefix_ckpt_config},
+        // perf2-prefetch-budget: prefetch selection keys / flags
+        {"prefetch_config", test_prefetch_config},
     };
     int failed_tests = 0;
     int ran = 0;

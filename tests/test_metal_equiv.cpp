@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <map>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1460,6 +1461,55 @@ static void test_metal_properties(const char* model, bool cross) {
         std::printf("    metal selective prefetch (vote 2, top-B 6, first-MoE, demote, async): greedy %s, last logits %s; "
                     "first-MoE prefetches %d; issued %llu wasted %llu\n",
                     gs == gm ? "==" : "!=", lg_eq ? "bitwise ==" : "DIFFER", pf0,                    (unsigned long long)st.prefetch_issued, (unsigned long long)st.prefetch_wasted);
+    }
+    // perf2-prefetch-budget: vote-ordered read budget on the deferred wave path (budget 2 / 3
+    // alone, + vote 2 + top-B 6 + first-MoE + depth 2 + demote + async; filter from 4 tokens):
+    // the same greedy transcript and last logits bitwise; budgeted calls vote-descending, reads per
+    // (forward, layer) <= B; no pin survives.
+    for (int variant = 0; variant < 3; ++variant) {
+        EngineConfig sc = cfg_of(BackendKind::Metal, 8);
+        sc.prefetch_budget = variant == 0 ? 2 : 3;
+        sc.prefetch_vote_min_n = 4;
+        if (variant >= 1) sc.io_threads = 3;
+        if (variant == 2) {
+            sc.prefetch_vote = 2;
+            sc.prefetch_top_b = 6;
+            sc.prefetch_first_moe = true;
+            sc.prefetch_depth = 2;
+            sc.demote_unused_prefetch = true;
+        }
+        sc.record_prefetch_calls = true;
+        NemoModel ms(ws, dir, p, sc);
+        const std::vector<float> lm(m.last_logits().begin(), m.last_logits().end());
+        const std::vector<int32_t> gs = greedy(ms, 14);
+        const bool lg_eq = same_bits(ms.last_logits().data(), lm.data(), size_t(V) * 4);
+        ms.arena().wait_idle();
+        const ArenaStats st = ms.arena().stats();
+        bool order_ok = true, budget_ok = true;
+        size_t budgeted = 0, dropped = 0;
+        std::map<std::pair<uint64_t, int>, size_t> per;
+        for (const PrefetchCall& pc : ms.prefetch_calls()) {
+            budget_ok = budget_ok && pc.budgeted == (pc.n >= 4);
+            if (!pc.budgeted) {
+                order_ok = order_ok && std::is_sorted(pc.ids.begin(), pc.ids.end());
+                continue;
+            }
+            ++budgeted;
+            for (size_t i = 0; i + 1 < pc.ids.size(); ++i)
+                order_ok = order_ok && (pc.votes[i] > pc.votes[i + 1] || (pc.votes[i] == pc.votes[i + 1] && pc.ids[i] < pc.ids[i + 1]));
+            size_t& used = per[{pc.fwd, pc.layer}];
+            used += pc.issued;
+            budget_ok = budget_ok && used <= size_t(sc.prefetch_budget);
+            dropped += pc.ids.size() - pc.kept.size();
+        }
+        CHECK(gs == gm && lg_eq && order_ok && budget_ok && budgeted > 0 && st.prefetch_over_budget == dropped);
+        CHECK(ms.arena().pinned_slots() == 0 && ms.arena().check_invariants().empty() && st.exhausted == 0 && st.io_errors == 0);
+        std::printf("    metal prefetch budget %d%s: greedy %s, last logits %s; %zu budgeted calls, %zu targets dropped; "
+                    "issued %llu\n",
+                    sc.prefetch_budget, variant == 2 ? " + vote 2 + top-B 6 + first-MoE + depth 2 + demote + async"
+                                        : variant == 1 ? " + async" : "",
+                    gs == gm ? "==" : "!=", lg_eq ? "bitwise ==" : "DIFFER", budgeted, dropped,
+                    (unsigned long long)st.prefetch_issued);
     }
     // Arena replacement policy is IO scheduling only (REPORT-perf-arena-slru.md): SLRU on the Metal
     // waves path, at the test budget and at a reuse-heavy 240 slots -> the same greedy transcript.

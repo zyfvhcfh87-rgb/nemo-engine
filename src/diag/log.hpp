@@ -29,7 +29,9 @@
 //                                          pred / pred_hit (experts prefetched for this layer / of
 //                                          them routed), cand / cand_hit (lookahead candidates
 //                                          before the vote / top-B filter), vote_all / vote_hit
-//                                          [16] (candidates / routed by vote count 1..15, >=16)
+//                                          [16] (candidates / routed by vote count 1..15, >=16),
+//                                          vote_res / vote_res_hit [16] (of those, already resident
+//                                          or loading when the prefetch was issued: no read needed)
 //   kernel      debug  TimedBackend        fwd, phase, id, kind (layer context), name, n, us, clock [, r, c]
 //                                          clock "host": wall time around a synchronous op (CPU);
 //                                          clock "gpu": device time of the op's encoder (Metal,

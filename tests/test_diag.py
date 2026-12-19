@@ -301,6 +301,89 @@ def test_prefetch_vote_cli():
           f"hits {rows[(1, 0)]['hit']:.0f}/{rows[(2, 0)]['hit']:.0f}/{rows[(3, 0)]['hit']:.0f}")
 
 
+def test_prefetch_budget_cli():
+    """perf2-prefetch-budget round: --prefetch-budget / --demote-unused-prefetch on|off reach the engine (init event),
+    change no generated token (IO scheduling only), the summary counts dropped targets, --spec auto honours an
+    explicit demote off, debug layer events carry vote_res / vote_res_hit, and prefetch_vote_replay.py --budget
+    replays reads consistently with the histograms."""
+    replay = os.path.join(ROOT, "tools", "prefetch_vote_replay.py")
+    common = ["--tokens", "10", "--prompt", "48", "--log-level", "debug", "--no-arena-warm"] + SMALL
+    variants = {
+        "base": ["--mtp", "off"],
+        "b3": ["--mtp", "off", "--prefetch-budget", "3", "--prefetch-vote-min-n", "8"],
+        "b2v": ["--mtp", "off", "--prefetch-budget", "2", "--prefetch-vote", "2", "--prefetch-top-b", "6",
+                "--prefetch-vote-min-n", "8", "--prefetch-first-moe", "on", "--prefetch-depth", "2", "--io-threads", "3",
+                "--demote-unused-prefetch", "off"],
+        "auto": ["--spec", "auto"],
+        "auto_off": ["--spec", "auto", "--demote-unused-prefetch", "off", "--prefetch-budget", "4", "--prefetch-vote-min-n", "8"],
+    }
+    logs, ids, inits, sums = {}, {}, {}, {}
+    for name, extra in variants.items():
+        logs[name] = out(f"pfbudget_{name}.jsonl")
+        rc, so, se = run([ARGS.nemo, "bench", "--weights-dir", cpu_model(), "--log-file", logs[name]] + common + extra)
+        CHECK(rc == 0, f"prefetch budget bench {name}: rc 0 (got {rc}; {se[-300:]})")
+        evs = read_log(logs[name])
+        ids[name] = [i for e in evs if e["ev"] == "token" for i in e["ids"]]
+        inits[name] = next(e for e in evs if e["ev"] == "init")["arena"]
+        sums[name] = last_json(so) or {}
+    CHECK(ids["base"] and ids["b3"] == ids["base"] and ids["b2v"] == ids["base"], "generated ids identical with a read budget")
+    CHECK(ids["auto"] and ids["auto_off"] == ids["auto"], "--spec auto: ids identical with budget + demote off")
+    CHECK(inits["base"].get("prefetch_budget") == 0 and inits["base"].get("demote_unused_prefetch") is True,
+          "init: budget 0 + demote on by default")
+    CHECK(inits["b3"].get("prefetch_budget") == 3 and inits["b2v"].get("demote_unused_prefetch") is False,
+          "init: budget + demote off reach the engine")
+    CHECK(inits["auto"].get("demote_unused_prefetch") is True and inits["auto_off"].get("demote_unused_prefetch") is False,
+          "--spec auto: demote on by default, an explicit off is honoured")
+    ab, a3 = sums["base"].get("arena", {}), sums["b3"].get("arena", {})
+    CHECK(ab.get("prefetch_over_budget") == 0 and a3.get("prefetch_over_budget", 0) > 0,
+          f"summary: prefetch_over_budget 0 vs {a3.get('prefetch_over_budget')}")
+    # debug histograms with residency; identical candidates across runs
+    def moe_events(name):
+        fw = {}
+        for e in read_log(logs[name]):
+            if e["ev"] == "layer" and e["kind"] == "moe" and e["n"] >= 8:
+                fw.setdefault(e["fwd"], []).append(e)
+        return [r for rows in fw.values() for r in rows if r["blk"] != min(x["blk"] for x in rows)]
+    mb, m3 = moe_events("base"), moe_events("b3")
+    CHECK(mb and all(len(e["vote_res"]) == 16 and len(e["vote_res_hit"]) == 16 and
+                     all(r <= a for r, a in zip(e["vote_res"], e["vote_all"])) and
+                     all(r <= h for r, h in zip(e["vote_res_hit"], e["vote_hit"])) for e in mb),
+          "moe events: vote_res / vote_res_hit consistent")
+    CHECK([e["vote_all"] for e in m3] == [e["vote_all"] for e in mb], "vote histograms identical with a budget")
+    rc, so, se = run([sys.executable, "-I", replay, logs["base"], "--min-n", "8", "--votes", "1,2", "--top-b", "6",
+                      "--budget", "2,4,512", "--json"])
+    CHECK(rc == 0, f"replay --budget rc 0 ({se[-300:]})")
+    rep = json.loads(so)
+    rows = {(r["vote"], r["top_b"], r["budget"]): r for r in rep["lookahead"]}
+    reads1 = sum(sum(e["vote_all"]) - sum(e["vote_res"]) for e in mb)
+    CHECK(rep["residency"] is True and rows[(1, 0, 0)]["reads"] == reads1, f"replay: union reads == candidates - resident ({reads1})")
+    calls = rep["layer_calls"]
+    CHECK(abs(rows[(1, 0, 512)]["reads"] - reads1) < 1e-6 and abs(rows[(1, 0, 512)]["kept"] - rows[(1, 0, 0)]["kept"]) < 1e-6,
+          "replay: budget 512 == the union")
+    CHECK(rows[(1, 0, 2)]["reads"] <= 2 * calls + 1e-6 and rows[(1, 0, 2)]["reads"] <= rows[(1, 0, 4)]["reads"] <= reads1 + 1e-6,
+          "replay: reads <= budget x calls, monotone in the budget")
+    CHECK(rows[(2, 0, 4)]["reads"] <= rows[(2, 0, 0)]["reads"] + 1e-6, "replay: a budget never adds reads to a vote row")
+    rc, so, _ = run([sys.executable, "-I", replay, logs["base"], "--min-n", "8", "--budget", "4"])
+    CHECK(rc == 0 and "budget" in so and "reads" in so, "replay text report with --budget")
+    # old logs without vote_res: --budget rows are skipped, read columns null, rc 0
+    old = out("pfbudget_old.jsonl")
+    with open(logs["base"], encoding="utf-8") as fi, open(old, "w", encoding="utf-8") as fo:
+        for line in fi:
+            e = json.loads(line)
+            e.pop("vote_res", None)
+            e.pop("vote_res_hit", None)
+            fo.write(json.dumps(e) + "\n")
+    rc, so, _ = run([sys.executable, "-I", replay, old, "--min-n", "8", "--budget", "4", "--json"])
+    r_old = json.loads(so) if rc == 0 else {}
+    CHECK(rc == 0 and r_old.get("residency") is False and all(r["budget"] == 0 and r["reads"] is None for r in r_old["lookahead"]),
+          "replay: logs without residency skip --budget")
+    for bad in (["--prefetch-budget", "513"], ["--prefetch-budget", "-1"], ["--demote-unused-prefetch", "maybe"]):
+        rc, so, se = run([ARGS.nemo, "bench", "--weights-dir", cpu_model(), "--log-file", out("pfbudget_bad.jsonl")] + bad)
+        CHECK(rc != 0, f"{' '.join(bad)} rejected")
+    print(f"    prefetch budget CLI: ids identical ({len(ids['base'])} tokens) x3 + auto x2; over-budget drops "
+          f"{a3.get('prefetch_over_budget')}; replay union reads {reads1}, budget 2/4 -> "
+          f"{rows[(1, 0, 2)]['reads']:.0f}/{rows[(1, 0, 4)]['reads']:.0f} over {calls} layer calls")
+
 def test_errors():
     # a. weights dir missing
     log = out("err_dir.jsonl")
@@ -978,6 +1061,7 @@ def main():
         ("bench: JSONL schema + accounting identities", test_bench_schema),
         ("bench: log levels / kernel-events auto", test_bench_levels),
         ("prefetch vote / first-MoE / mtp-append kv: CLI + replay", test_prefetch_vote_cli),
+        ("prefetch budget / demote on|off: CLI + replay --budget", test_prefetch_budget_cli),
         ("error paths -> summary with error inventoried", test_errors),
         ("signals: SIGINT graceful, SIGSEGV crash record", test_signals),
         ("arena warm-start: CLI cold/warm A/B, fallback, chat/SIGINT", test_arena_warmstart_cli),

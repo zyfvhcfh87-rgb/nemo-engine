@@ -934,6 +934,89 @@ static void test_arena_demote_unused() {
     std::printf("       demote on: LRU end = (5,1) -> evicted first; off: (1,0) evicted, (5,1) kept\n");
 }
 
+// perf2-prefetch-budget: prefetch(layer, ids, max_reads, &kept) walks ids in the GIVEN order,
+// touches resident targets for free, starts at most max_reads reads (submitted in that order, so a
+// FIFO prefetch queue reads the first ids first), drops the remaining non-resident targets
+// (stats.prefetch_over_budget), keeps demote bookkeeping and traces only the kept ids.
+static void test_arena_prefetch_budget() {
+    const Synth& s = *g_s;
+    auto gr = std::make_shared<GatedReader>(g_synth);
+    ArenaConfig c = cfg_slots(s, 12);
+    c.demote_unused_prefetch = true;
+    const std::string tpath = g_synth + ".pfbudget.trace.bin";
+    c.trace_path = tpath;
+    {
+        ExpertArena a(c, resolver(s), gr);
+        // (5,4) and (5,2) resident first (demand fetch through the gate)
+        for (int e : {4, 2}) {
+            const uint8_t* p = nullptr;
+            std::thread t([&] { p = a.fetch(5, e); });
+            while (gr->pending() == 0) std::this_thread::yield();
+            gr->fire_all();
+            t.join();
+            CHECK(bytes_match(s, 5, e, p));
+        }
+        const ArenaStats st0 = a.stats();
+        // vote order 7, 4 (resident), 3, 2 (resident), 9, 1; budget 2 -> reads 7, 3; drop 9, 1
+        std::vector<int> kept;
+        CHECK(a.prefetch(5, {7, 4, 3, 2, 9, 1}, 2, &kept) == 2);
+        CHECK((kept == std::vector<int>{7, 4, 3, 2}));
+        {
+            std::lock_guard<std::mutex> lk(gr->m);
+            CHECK(gr->q.size() == 2 && gr->q[0].off == s.spans.at({5, 7}).off && gr->q[1].off == s.spans.at({5, 3}).off);
+        }
+        ArenaStats st = a.stats();
+        CHECK(st.prefetch_issued - st0.prefetch_issued == 2 && st.prefetch_resident - st0.prefetch_resident == 2);
+        CHECK(st.prefetch_over_budget == 2 && st.prefetch_skipped == st0.prefetch_skipped);
+        CHECK(!a.resident(5, 9) && !a.resident(5, 1));
+        // budget 0: resident / in-flight targets still touched, nothing read
+        CHECK(a.prefetch(5, {1, 7, 4}, 0, &kept) == 0 && (kept == std::vector<int>{7, 4}));
+        CHECK(a.stats().prefetch_over_budget == 3 && gr->pending() == 2);
+        // budget above the misses: every target, none dropped, == plain prefetch
+        CHECK(a.prefetch(9, {5, 0, 11}, 8, &kept) == 3 && (kept == std::vector<int>{5, 0, 11}));
+        CHECK(a.stats().prefetch_over_budget == 3);
+        {
+            std::lock_guard<std::mutex> lk(gr->m);
+            CHECK(gr->q.size() == 5 && gr->q[2].off == s.spans.at({9, 5}).off && gr->q[4].off == s.spans.at({9, 11}).off);
+        }
+        // unknown expert in the budget: kept (as the plain call reports it), skipped, no read spent
+        CHECK(a.prefetch(1, {99, 6}, 1, &kept) == 1 && (kept == std::vector<int>{99, 6}) && a.stats().prefetch_skipped == st0.prefetch_skipped + 1);
+        gr->fire_all();
+        a.wait_idle();
+        // demote bookkeeping: (5,7) used, (5,3) not -> wasted at end_layer(5), next victim
+        CHECK(bytes_match(s, 5, 7, a.fetch(5, 7)));
+        a.end_layer(5);
+        CHECK(a.stats().prefetch_wasted == 1 && a.lru_order().front() == std::make_pair(5, 3));
+        CHECK(a.check_invariants().empty());
+    }
+    // trace: the kept ids, in call order
+    uint32_t ns = 0;
+    const std::vector<arena_replay::Rec> recs = arena_replay::load_trace(tpath, &ns);
+    std::vector<std::vector<uint32_t>> pf;
+    for (size_t i = 0; i < recs.size(); ++i)
+        if (recs[i].op == arena_trace::Prefetch) {
+            std::vector<uint32_t> ids;
+            for (uint32_t k = 0; k < recs[i].arg; ++k) ids.push_back(recs[i + 1 + k].arg);
+            pf.push_back(ids);
+        }
+    CHECK(pf.size() == 4);
+    if (pf.size() == 4) {
+        CHECK((pf[0] == std::vector<uint32_t>{7, 4, 3, 2}) && (pf[1] == std::vector<uint32_t>{7, 4}));
+        CHECK((pf[2] == std::vector<uint32_t>{5, 0, 11}) && (pf[3] == std::vector<uint32_t>{99, 6}));
+    }
+    std::remove(tpath.c_str());
+    // Unbudgeted prefetch() unchanged: SIZE_MAX budget == the plain call (same counters / order).
+    auto run = [&](bool budget_api) {
+        ExpertArena a(cfg_slots(s, 6), resolver(s), std::make_shared<PreadReader>(g_synth));
+        a.fetch(1, 0);
+        size_t n = budget_api ? a.prefetch(5, {3, 1, 2, 0, 8, 9, 10}, SIZE_MAX) : a.prefetch(5, {3, 1, 2, 0, 8, 9, 10});
+        return std::make_tuple(n, a.stats().prefetch_issued, a.stats().prefetch_skipped, a.lru_order(), a.check_invariants());
+    };
+    CHECK(run(true) == run(false));
+    std::printf("       vote-ordered budget 2: reads (5,7),(5,3) queued in order; 2 resident touched; 2 dropped; "
+                "trace keeps the kept ids; demote still wastes the unused budgeted read\n");
+}
+
 // ---- wave fetch (prefill expert-union batching) ------------------------------------------
 static void test_arena_wave_parallel() {
     // ONE wave: every miss is submitted before anything waits. With a gated reader nothing
@@ -1887,6 +1970,7 @@ int main(int argc, char** argv) {
     run("request(): demand warm-up counts misses; guards", test_arena_request_sync);
     run("request(): parallel demand reads, promotion, cap", test_arena_request_async);
     run("end_layer(): unused prefetch demoted to LRU end", test_arena_demote_unused);
+    run("prefetch read budget: given order, <= B reads, resident free, trace", test_arena_prefetch_budget);
     run("wave: all misses in flight before any wait; superset re-wave", test_arena_wave_parallel);
     run("wave: resident union held (no self / prefetch eviction)", test_arena_wave_holds_union);
     run("wave: union > arena -> deferred waves; pins respected", test_arena_wave_exhaustion);

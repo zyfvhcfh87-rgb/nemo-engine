@@ -178,11 +178,16 @@ Tiers: **live** (next request), **reload** (model reload ~6 s, KV lost; GUI show
 (`~/.cache/nemo-engine/arena-warmstart.bin`, shared with the CLI; the manifest hash makes that safe) ·
 `--arena-warm-interval` (60) · `--kernels-dir` · `--tekken` · `--stall-factor` (3) · `--arena-policy` (lru; slru =
 segmented LRU, REPORT-perf-arena-slru.md) · `--arena-slru-protected` (0.67) · `--prefix-persist` (off) ·
-`--prefix-persist-file` · `--prefix-checkpoints` (0; message-boundary GDP checkpoints, REPORT-perf-prefix-ckpt.md).
+`--prefix-persist-file` · `--prefix-checkpoints` (0; message-boundary GDP checkpoints, REPORT-perf-prefix-ckpt.md) ·
+`--prefetch-vote` (0 = every predicted expert) · `--prefetch-vote-min-n` (16) · `--prefetch-top-b` (0 = no cap) ·
+`--prefetch-budget` (0 = off; most-voted-first, ≤ B reads per MoE layer per prefill forward,
+REPORT-perf2-prefetch-budget.md) · `--prefetch-first-moe` (off) · `--demote-unused-prefetch` (on, `--spec auto`
+included) · `--mtp-append` (key `mtp_append_kv_only`, false = `full`; true = `kv`). The prefetch knobs are IO
+scheduling only (logits bitwise equal); their defaults are the pre-A/B behaviour.
 **Not exposed** (diagnostics): `--lm-head-check`, `--dense-check`, `--logits-dump/-ref`, `--mtp-probe`, `--io-nocache`,
 `--no-demand-request`, `--expert-waves`, `--grouped-experts`, `--tiled-dense`, `--dense-wide`, `--kernel-events`.
-Help-text drift to fix while touching `main.cpp`: `--prefetch-width` says "default 16" (code: 0);
-`--demote-unused-prefetch` says "default off" (code: on, and there is no off switch).
+Help-text drift fixed in `main.cpp`: `--prefetch-width` now says "default 0"; `--demote-unused-prefetch` takes
+`on|off` (default on; perf2-prefetch-budget added the off switch).
 
 **Context window and memory (shown live in the Model tab).** Per token the engine reserves KV 8 DSA layers × 528 B =
 4 224 B + indexer 8 × 132 B = 1 056 B + MTP-head cache 660 B ≈ **5.9 kB/token**, plus ~60 MB GDP state; KV is anonymous

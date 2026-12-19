@@ -756,6 +756,58 @@ size_t ExpertArena::prefetch(int layer, const std::vector<int>& expert_ids) {
     return todo.size();
 }
 
+size_t ExpertArena::prefetch(int layer, const std::vector<int>& expert_ids, size_t max_reads, std::vector<int>* kept) {
+    struct Pending { int s; uint64_t key; ExpertRange r; };
+    std::vector<Pending> todo;
+    if (kept) kept->clear();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<int> traced;
+        if (trace_) traced.reserve(expert_ids.size());
+        const uint64_t gen = ++gen_;
+        for (int e : expert_ids) {
+            const uint64_t key = key_of(layer, e);
+            auto it = map_.find(key);
+            if (it != map_.end()) {
+                // Already resident or in flight: MRU, exactly as prefetch() (no read, no budget).
+                ++st_.prefetch_resident;
+                slots_[it->second].gen = gen;
+                touch_locked(it->second);
+                if (kept) kept->push_back(e);
+                if (trace_) traced.push_back(e);
+                continue;
+            }
+            if (todo.size() >= max_reads) {
+                ++st_.prefetch_over_budget;   // would need a read; the budget is spent
+                continue;
+            }
+            if (kept) kept->push_back(e);
+            if (trace_) traced.push_back(e);
+            ExpertRange r;
+            if (!resolve_(layer, e, &r) || r.n > slot_bytes_) {
+                ++st_.prefetch_skipped;
+                continue;
+            }
+            int s = claim_locked(key, r.n, gen, false);
+            if (s < 0) {
+                ++st_.prefetch_skipped;
+                continue;
+            }
+            slots_[s].prefetched = true;
+            ++st_.prefetch_issued;
+            if (cfg_.demote_unused_prefetch) pf_keys_[layer].push_back(key);
+            todo.push_back({s, key, r});
+        }
+        // Trace after the walk (same lock, so the same position among the calls): the kept ids,
+        // in order. Replaying them through plain prefetch() at the same capacity reproduces this
+        // call: the dropped ids were non-resident and never claimed a slot.
+        if (trace_) trace_list_locked(arena_trace::Prefetch, layer, traced);
+    }
+    // In order: the reader's prefetch FIFO reads the first (likeliest) ids first.
+    for (const auto& p : todo) submit(p.s, p.key, p.r, IoPrio::Prefetch);
+    return todo.size();
+}
+
 size_t ExpertArena::request(int layer, const std::vector<int>& expert_ids) {
     struct Pending { int s; uint64_t key; ExpertRange r; };
     std::vector<Pending> todo;
@@ -1122,6 +1174,11 @@ bool ExpertArena::resident(int layer, int expert) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = map_.find(key_of(layer, expert));
     return it != map_.end() && slots_[it->second].st == St::Ready;
+}
+
+bool ExpertArena::present(int layer, int expert) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return map_.count(key_of(layer, expert)) != 0;
 }
 
 bool ExpertArena::loading(int layer, int expert) const {

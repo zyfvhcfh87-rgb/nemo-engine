@@ -79,10 +79,11 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
     else if (a == "--prefetch-vote") o.prefetch_vote = int(to_i64(a, val()));
     else if (a == "--prefetch-vote-min-n") o.prefetch_vote_min_n = int(to_i64(a, val()));
     else if (a == "--prefetch-top-b") o.prefetch_top_b = int(to_i64(a, val()));
+    else if (a == "--prefetch-budget") o.prefetch_budget = int(to_i64(a, val()));
     else if (a == "--prefetch-first-moe") o.prefetch_first_moe = on_off(a, val());
     else if (a == "--mtp-append") o.mtp_append = val();
     else if (a == "--no-demand-request") o.demand_request = false;
-    else if (a == "--demote-unused-prefetch") o.demote_unused = true;
+    else if (a == "--demote-unused-prefetch") o.demote_unused = on_off(a, val());
     else if (a == "--io-nocache") o.io_nocache = true;
     else if (a == "--arena-policy") o.arena_policy = val();
     else if (a == "--arena-slru-protected") o.arena_slru_protected = to_f64(a, val());
@@ -178,6 +179,13 @@ int effective_prefetch_width(const Opts& o) {
     return o.spec == "auto" && !o.prefetch_width_set ? 0 : o.prefetch_width;
 }
 
+bool effective_demote_unused(const Opts& o) {
+    // --spec auto used to force this on. Opts defaults it on, so the old auto behaviour is kept for every
+    // config that does not ask otherwise; an explicit --demote-unused-prefetch off (or the config key false)
+    // now wins under auto too (the prefill A/B of REPORT-perf-prefetch-mtp.md §8 Q3 needs the off switch).
+    return o.demote_unused;
+}
+
 SpecGateConfig spec_gate_config(const Opts& o) {
     SpecGateConfig g;
     g.cost_d1 = o.spec_cost_d1;
@@ -229,9 +237,11 @@ void validate_opts(Opts& o) {
     if ((o.cmd == "chat" || o.cmd == "serve") && !o.arena_warm_interval_set) o.arena_warm_interval = 60.0;
     if (o.prefetch_depth < 1 || o.prefetch_depth > 2) throw UsageError("--prefetch-depth must be 1 or 2");
     if (o.prefetch_width < 0) throw UsageError("--prefetch-width must be >= 0");
-    if (o.prefetch_vote < 0) throw UsageError("--prefetch-vote must be >= 0 (0 = plain union)");
-    if (o.prefetch_vote_min_n < 1) throw UsageError("--prefetch-vote-min-n must be >= 1");
-    if (o.prefetch_top_b < 0) throw UsageError("--prefetch-top-b must be >= 0 (0 = no cap)");
+    if (o.prefetch_vote < 0 || o.prefetch_vote > 512) throw UsageError("--prefetch-vote must be 0..512 (0 = plain union)");
+    if (o.prefetch_vote_min_n < 1 || o.prefetch_vote_min_n > 65536) throw UsageError("--prefetch-vote-min-n must be 1..65536");
+    if (o.prefetch_top_b < 0 || o.prefetch_top_b > 512) throw UsageError("--prefetch-top-b must be 0..512 (0 = no cap)");
+    if (o.prefetch_budget < 0 || o.prefetch_budget > 512)
+        throw UsageError("--prefetch-budget must be 0..512 (0 = off; reads per layer per prefill forward)");
     if (o.mtp_append != "full" && o.mtp_append != "kv") throw UsageError("--mtp-append must be full or kv");
     if (o.prefix_checkpoints < 0 || o.prefix_checkpoints > 64) throw UsageError("--prefix-checkpoints must be 0..64");
     if (o.prefix_checkpoints > 0 && o.cmd != "serve")
@@ -492,6 +502,7 @@ std::string arena_json(const ArenaStats& a) {
     j.u64("hits", a.hits).u64("misses", a.misses).num("hit_rate", acc ? double(a.hits) / double(acc) : 0.0)
         .u64("prefetch_issued", a.prefetch_issued).u64("prefetch_hits", a.prefetch_hits)
         .u64("prefetch_resident", a.prefetch_resident).u64("prefetch_skipped", a.prefetch_skipped)
+        .u64("prefetch_over_budget", a.prefetch_over_budget)
         .u64("evictions", a.evictions).u64("bytes_read", a.bytes_read).u64("io_errors", a.io_errors)
         .u64("exhausted", a.exhausted).u64("demand_issued", a.demand_issued).u64("promoted", a.promoted)
         .u64("prefetch_wasted", a.prefetch_wasted).u64("wait_us", a.wait_us).u64("wait_count", a.wait_count)
@@ -736,19 +747,18 @@ void load(Engine& E) {
     cfg.prefetch_depth = o.prefetch_depth;
     cfg.prefetch_width = effective_prefetch_width(o);
     cfg.demand_request = o.demand_request;
-    cfg.demote_unused_prefetch = o.demote_unused;
+    cfg.demote_unused_prefetch = effective_demote_unused(o);
     cfg.prefetch_vote = o.prefetch_vote;
     cfg.prefetch_vote_min_n = o.prefetch_vote_min_n;
     cfg.prefetch_top_b = o.prefetch_top_b;
+    cfg.prefetch_budget = o.prefetch_budget;
     cfg.prefetch_first_moe = o.prefetch_first_moe;
     cfg.mtp_append_kv_only = o.mtp_append == "kv";
     if (o.spec == "auto") {
-        // --spec auto verify chunks (n = 2..7): predict top_k per token (the actual union scale)
-        // and demote mispredicted prefetches to LRU (slots stay hot across verify steps). This is
-        // a pure IO-scheduling policy local to auto; plain decode keeps its defaults. An explicit
-        // --prefetch-width still applies (effective_prefetch_width; real-traffic A/B:
-        // tools/prefetch_width_ab.sh).
-        cfg.demote_unused_prefetch = true;
+        // --spec auto verify chunks (n = 2..7): predict top_k per token (the actual union scale;
+        // effective_prefetch_width: an explicit --prefetch-width still applies, real-traffic A/B
+        // tools/prefetch_width_ab.sh). Demotion of mispredicted prefetches (slots stay hot across
+        // verify steps) is the Opts default; an explicit off is honoured (effective_demote_unused).
         // serve: prefix path b for auto needs a GDP snapshot that the speculative verify
         // does not overwrite (+1 GDP slot stride per KV slot). chat / bench only use path a.
         cfg.gdp_prefix_bank = o.cmd == "serve";
@@ -891,8 +901,9 @@ void load(Engine& E) {
             .u64("slot_bytes", a.slot_bytes()).u64("expert_span_bytes", E.m->expert_layout().span)
             .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).i64("prefetch_depth", o.prefetch_depth).i64("prefetch_width", effective_prefetch_width(o))
             .i64("prefetch_vote", o.prefetch_vote).i64("prefetch_vote_min_n", o.prefetch_vote_min_n)
-            .i64("prefetch_top_b", o.prefetch_top_b).b("prefetch_first_moe", o.prefetch_first_moe)
-            .b("demand_request", o.demand_request).b("demote_unused_prefetch", o.demote_unused).b("reader_nocache", o.io_nocache)
+            .i64("prefetch_top_b", o.prefetch_top_b).i64("prefetch_budget", o.prefetch_budget)
+            .b("prefetch_first_moe", o.prefetch_first_moe)
+            .b("demand_request", o.demand_request).b("demote_unused_prefetch", effective_demote_unused(o)).b("reader_nocache", o.io_nocache)
             .str("policy", arena_policy_name(a.policy())).num("slru_protected", o.arena_slru_protected)
             .u64("protected_cap", a.protected_cap()).str("trace", o.arena_trace)
             .b("expert_waves", o.expert_waves).b("grouped_experts", o.grouped_experts).b("tiled_dense", o.tile_dense)

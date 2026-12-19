@@ -173,6 +173,13 @@ struct EngineKnobs: View {
                 Picker("", selection: a.arenaPolicy) { ForEach(ArenaPolicy.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
             }
             GridRow { Text("SLRU protected share"); DoubleField(title: "SLRU protected share", value: a.arenaSlruProtected) }
+            GridRow { Text("Prefill prefetch: min votes (0 = all)"); IntField(title: "Prefetch vote", value: a.prefetchVote) }
+            GridRow { Text("… from forwards of N tokens"); IntField(title: "Prefetch vote min tokens", value: a.prefetchVoteMinN) }
+            GridRow { Text("… top-B per layer (0 = no cap)"); IntField(title: "Prefetch top-B", value: a.prefetchTopB) }
+            GridRow { Text("… read budget per layer (0 = off)"); IntField(title: "Prefetch read budget", value: a.prefetchBudget) }
+            GridRow { Text("Prefetch first MoE layer"); Toggle("", isOn: a.prefetchFirstMoe).labelsHidden() }
+            GridRow { Text("Demote unused prefetches"); Toggle("", isOn: a.demoteUnusedPrefetch).labelsHidden() }
+            GridRow { Text("Cache-only MTP rows"); Toggle("", isOn: a.mtpAppendKvOnly).labelsHidden() }
         }
         .padding(.vertical, 6)
         IssueRows(issues: model.issues.filter { $0.key.hasPrefix("model.advanced.") })

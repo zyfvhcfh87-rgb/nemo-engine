@@ -650,6 +650,169 @@ static void test_prefetch_select() {
     }
 }
 
+// ---- perf2-prefetch-budget: vote-ordered read budget (EngineConfig::prefetch_budget) ----
+//   (a) router::vote_select_ranked: vote-descending, ties -> lower id, same set as vote_select;
+//   (b) budget 0 (explicit) == the old run event for event: arena events, stats, prefetch calls
+//       (ascending ids) identical to the default config;
+//   (c) budget > 0 (alone, + vote, + top-B, + first-MoE, + depth 2, + demote + async reader):
+//       logits bitwise == the union run; every prefill-sized call passes the vote selection
+//       vote-descending (ties lower id); reads per (forward, layer) <= B (depth 2: both
+//       lookaheads share it); a call drops targets only once its budget is spent; small forwards
+//       (tail chunk < min_n, decode) keep the old ascending unbudgeted call; arena invariants.
+static void test_prefetch_budget() {
+    {
+        using router::vote_select;
+        using router::vote_select_ranked;
+        const std::vector<uint32_t> v = {0, 3, 1, 3, 2, 0, 5, 1};
+        CHECK((vote_select_ranked(v, 0, 0) == std::vector<int>{6, 1, 3, 4, 2, 7}));
+        CHECK((vote_select_ranked(v, 2, 0) == std::vector<int>{6, 1, 3, 4}));
+        CHECK((vote_select_ranked(v, 0, 2) == std::vector<int>{6, 1}));
+        CHECK((vote_select_ranked(v, 3, 0) == std::vector<int>{6, 1, 3}));
+        CHECK(vote_select_ranked(v, 6, 0).empty() && vote_select_ranked({}, 0, 4).empty());
+        for (int mv : {0, 1, 2, 3})
+            for (int tb : {0, 1, 2, 3, 10}) {
+                std::vector<int> r = vote_select_ranked(v, mv, tb);
+                std::sort(r.begin(), r.end());
+                CHECK(r == vote_select(v, mv, tb));
+            }
+    }
+    WeightStore ws(model_dir());
+    const ModelParams p = ModelParams::load(model_dir() + "/params.json");
+    const int V = p.vocab_size;
+    const std::vector<int32_t> prompt = make_prompt(40, 5, V);   // chunk 16: forwards of 16, 16, 8 tokens
+    struct Run {
+        std::vector<std::vector<float>> logits;
+        ArenaStats st;
+        std::string inv;
+        std::vector<ArenaEvent> ev;
+        std::vector<PrefetchCall> calls;
+    };
+    auto run = [&](EngineConfig cfg) {
+        cfg.record_events = true;
+        cfg.record_prefetch_calls = true;
+        Run r;
+        NemoModel m(ws, model_dir(), p, cfg);
+        std::vector<float> lg = m.prefill(prompt, 0);
+        r.logits.push_back(lg);
+        for (int i = 0; i < 6; ++i) {
+            lg = m.decode_step(0, argmax(lg.data(), V));
+            r.logits.push_back(lg);
+        }
+        m.arena().wait_idle();
+        r.st = m.arena().stats();
+        r.inv = m.arena().check_invariants();
+        r.ev = m.events();
+        r.calls = m.prefetch_calls();
+        return r;
+    };
+    auto same_logits = [&](const Run& a, const Run& b) {
+        bool ok = a.logits.size() == b.logits.size();
+        for (size_t i = 0; ok && i < a.logits.size(); ++i) ok = same_bits(a.logits[i].data(), b.logits[i].data(), size_t(V));
+        return ok;
+    };
+    auto same_events = [](const Run& a, const Run& b) {
+        bool ok = a.ev.size() == b.ev.size();
+        for (size_t i = 0; ok && i < a.ev.size(); ++i)
+            ok = a.ev[i].kind == b.ev[i].kind && a.ev[i].layer == b.ev[i].layer && a.ev[i].expert == b.ev[i].expert &&
+                 a.ev[i].n == b.ev[i].n;
+        return ok;
+    };
+    auto same_stats = [](const ArenaStats& a, const ArenaStats& b) {
+        return a.hits == b.hits && a.misses == b.misses && a.prefetch_hits == b.prefetch_hits &&
+               a.prefetch_issued == b.prefetch_issued && a.prefetch_resident == b.prefetch_resident &&
+               a.prefetch_skipped == b.prefetch_skipped && a.evictions == b.evictions && a.bytes_read == b.bytes_read &&
+               a.prefetch_wasted == b.prefetch_wasted && a.demand_issued == b.demand_issued && a.prefetch_over_budget == 0 &&
+               b.prefetch_over_budget == 0;
+    };
+    EngineConfig base = small_cfg();
+    base.prefill_chunk = 16;
+    CHECK(EngineConfig{}.prefetch_budget == 0 && !EngineConfig{}.demote_unused_prefetch);   // library defaults
+    const Run u = run(base);
+    // (b) explicit budget 0 (also with the vote filter): the old path, event for event
+    {
+        EngineConfig z = base;
+        z.prefetch_budget = 0;
+        const Run r0 = run(z);
+        bool calls_eq = r0.calls.size() == u.calls.size();
+        for (size_t i = 0; calls_eq && i < u.calls.size(); ++i)
+            calls_eq = !r0.calls[i].budgeted && r0.calls[i].ids == u.calls[i].ids && std::is_sorted(r0.calls[i].ids.begin(), r0.calls[i].ids.end());
+        CHECK(same_logits(u, r0) && same_events(u, r0) && same_stats(u.st, r0.st) && calls_eq && !u.calls.empty());
+        EngineConfig zv = base;
+        zv.prefetch_vote = 2;
+        EngineConfig zv0 = zv;
+        zv0.prefetch_budget = 0;
+        const Run a = run(zv), b = run(zv0);
+        CHECK(same_logits(u, a) && same_events(a, b) && same_stats(a.st, b.st));
+    }
+    struct Variant { const char* name; int budget, vote, top_b, min_n, depth; bool first, demote; int io; };
+    const Variant vs[] = {
+        {"budget 3", 3, 0, 0, 16, 1, false, false, 0},
+        {"budget 8", 8, 0, 0, 16, 1, false, false, 0},
+        {"budget 512 (no cap in practice)", 512, 0, 0, 16, 1, false, false, 0},
+        {"budget 4 + vote 2", 4, 2, 0, 16, 1, false, false, 0},
+        {"budget 5 + top-B 6", 5, 0, 6, 16, 1, false, false, 0},
+        {"budget 3 + first-MoE", 3, 0, 0, 16, 1, true, false, 0},
+        {"budget 4 + depth 2", 4, 0, 0, 16, 2, false, false, 0},
+        {"budget 2 + vote 2 + top-B 8 + first-MoE + demote + async, min_n 8", 2, 2, 8, 8, 2, true, true, 3},
+    };
+    for (const Variant& vt : vs) {
+        EngineConfig c = base;
+        c.prefetch_budget = vt.budget;
+        c.prefetch_vote = vt.vote;
+        c.prefetch_top_b = vt.top_b;
+        c.prefetch_vote_min_n = vt.min_n;
+        c.prefetch_depth = vt.depth;
+        c.prefetch_first_moe = vt.first;
+        c.demote_unused_prefetch = vt.demote;
+        c.io_threads = vt.io;
+        const Run r = run(c);
+        const bool logits_eq = same_logits(u, r);
+        const bool arena_ok = r.inv.empty() && r.st.exhausted == 0 && r.st.io_errors == 0;
+        bool order_ok = true, gate_ok = true, budget_ok = true, drop_ok = true;
+        std::map<std::pair<uint64_t, int>, size_t> per;   // (forward, layer) -> reads issued
+        size_t n_budgeted = 0, issued = 0, dropped = 0, cand = 0;
+        for (const PrefetchCall& pc : r.calls) {
+            const bool want = pc.n >= vt.min_n;
+            gate_ok = gate_ok && pc.budgeted == want && pc.votes.size() == pc.ids.size();
+            if (!pc.budgeted) {
+                order_ok = order_ok && std::is_sorted(pc.ids.begin(), pc.ids.end()) && pc.kept == pc.ids;
+                continue;
+            }
+            ++n_budgeted;
+            for (size_t i = 0; i + 1 < pc.ids.size(); ++i)   // votes descending, ties -> lower id
+                order_ok = order_ok && (pc.votes[i] > pc.votes[i + 1] || (pc.votes[i] == pc.votes[i + 1] && pc.ids[i] < pc.ids[i + 1]));
+            // the vote selection as a set
+            const bool filt = pc.n >= vt.min_n && (vt.vote > 1 || vt.top_b > 0);
+            for (uint32_t v : pc.votes) order_ok = order_ok && v >= uint32_t(filt ? std::max(1, vt.vote) : 1);
+            if (filt && vt.top_b > 0) order_ok = order_ok && pc.ids.size() <= size_t(vt.top_b);
+            // kept: an in-order subsequence of ids; drops only once the budget is spent
+            size_t j = 0;
+            for (size_t i = 0; i < pc.ids.size() && j < pc.kept.size(); ++i)
+                if (pc.ids[i] == pc.kept[j]) ++j;
+            drop_ok = drop_ok && j == pc.kept.size() && pc.issued <= pc.budget_left &&
+                      (pc.kept.size() == pc.ids.size() || pc.issued == pc.budget_left);
+            size_t& used = per[{pc.fwd, pc.layer}];
+            budget_ok = budget_ok && pc.budget_left == size_t(vt.budget) - used;
+            used += pc.issued;
+            budget_ok = budget_ok && used <= size_t(vt.budget);
+            issued += pc.issued;
+            dropped += pc.ids.size() - pc.kept.size();
+            cand += pc.ids.size();
+        }
+        CHECK(n_budgeted > 0);
+        // the over-budget counter sees exactly the dropped targets
+        CHECK(r.st.prefetch_over_budget == dropped);
+        if (vt.budget <= 3) CHECK(dropped > 0);
+        if (vt.budget == 512) CHECK(dropped == 0);
+        CHECK(logits_eq && arena_ok && order_ok && gate_ok && budget_ok && drop_ok);
+        std::printf("    %-66s logits bitwise == union: %s; %zu budgeted calls, %zu targets, %zu reads, %zu dropped; "
+                    "pf issued %llu vs %llu, misses %llu vs %llu\n",
+                    vt.name, logits_eq ? "yes" : "NO", n_budgeted, cand, issued, dropped,
+                    (unsigned long long)r.st.prefetch_issued, (unsigned long long)u.st.prefetch_issued,
+                    (unsigned long long)r.st.misses, (unsigned long long)u.st.misses);
+    }
+}
+
 // Arena memory-budget clamp rule (docs/research/residency-set-spike.md §6).
 static void test_arena_budget_clamp() {
     const uint64_t GiB = 1ull << 30;
@@ -2499,6 +2662,7 @@ int main(int argc, char** argv) {
         {"golden with dsa.sharing reuse", test_golden_shared},
         {"arena: prefetch(N+1) before fetch(N+1), async IO", test_arena_pipelining},
         {"selective prefill prefetch (votes / top-B / first-MoE): IO only", test_prefetch_select},
+        {"vote-ordered prefetch read budget (prefetch_budget): IO only", test_prefetch_budget},
         {"arena warm-start: save/restore, bitwise logits, corrupt/missing fallback", test_arena_warmstart},
         {"arena budget clamp: avail - planned - reserve, floor 8 GiB", test_arena_budget_clamp},
         {"sampler + MTP: determinism, greedy == golden, rollback", test_mtp},

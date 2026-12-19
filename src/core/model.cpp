@@ -1598,6 +1598,59 @@ void NemoModel::dense_ffn(const TRef& w1, const TRef& w2, const float* x, int n,
 // =====================================================================================
 // MoE: router -> lookahead prefetch of the next MoE layer -> expert-major compute
 // =====================================================================================
+void NemoModel::prefetch_selected(int layer, int n, const std::vector<uint32_t>& votes, int min_votes, int top_b) {
+    const bool budgeted = prefetch_budget_on(n);
+    // Off: ascending ids, the old arena call (event and arena order unchanged).
+    // On: vote-descending ids (ties: lower id), at most the layer's remaining reads this forward.
+    std::vector<int> ids = budgeted ? router::vote_select_ranked(votes, min_votes, top_b)
+                                    : router::vote_select(votes, min_votes, top_b);
+    if (cfg_.record_events) {
+        events_.push_back({ArenaEvent::Prefetch, layer, -1, int(ids.size())});
+        // diag: which candidates need no read (resident / loading) -> vote_res / vote_res_hit
+        std::vector<uint8_t> res(votes.size(), 0);
+        for (size_t e = 0; e < votes.size(); ++e)
+            if (votes[e]) res[e] = arena_->present(layer, int(e)) ? 1 : 0;
+        look_res_[layer] = std::move(res);
+    }
+    PrefetchCall pc;
+    if (!budgeted) {
+        if (cfg_.record_events) look_pred_[layer] = ids;
+        if (cfg_.record_prefetch_calls) {
+            pc.kept = ids;
+            pc.ids = ids;
+        }
+        arena_->prefetch(layer, ids);
+    } else {
+        size_t& used = pf_budget_used_[layer];
+        const size_t B = size_t(cfg_.prefetch_budget);
+        const size_t left = used < B ? B - used : 0;
+        std::vector<int> kept;
+        const bool want_kept = cfg_.record_events || cfg_.record_prefetch_calls;
+        const size_t issued = arena_->prefetch(layer, ids, left, want_kept ? &kept : nullptr);
+        used += issued;
+        if (cfg_.record_events) {
+            std::vector<int> pred = kept;   // diagnostics binary-search it: ascending
+            std::sort(pred.begin(), pred.end());
+            look_pred_[layer] = std::move(pred);
+        }
+        if (cfg_.record_prefetch_calls) {
+            pc.budget_left = left;
+            pc.issued = issued;
+            pc.kept = std::move(kept);
+            pc.ids = std::move(ids);
+        }
+    }
+    if (cfg_.record_prefetch_calls) {
+        pc.layer = layer;
+        pc.n = n;
+        pc.fwd = pf_fwd_seq_;
+        pc.budgeted = budgeted;
+        pc.votes.reserve(pc.ids.size());
+        for (int e : pc.ids) pc.votes.push_back(votes[size_t(e)]);
+        prefetch_calls_.push_back(std::move(pc));
+    }
+}
+
 const NemoModel::MoeW* NemoModel::next_moe(int block_index, int skip) const {
     if (!cfg_.prefetch || block_index < 0) return nullptr;
     for (size_t j = size_t(block_index) + 1; j < blocks_w_.size(); ++j)
@@ -1637,20 +1690,16 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
     // chunk keeps only the experts enough of its tokens predict; smaller forwards (and the
     // default settings) take the plain union, as before. Ids stay in ascending order.
     const bool vote_on = prefetch_filter_on(n);
+    // prefetch_budget (prefetch_budget_on(n)): the same selection, vote-descending, at most the
+    // layer's remaining read budget (prefetch_selected).
     auto lookahead = [&](const MoeW* nx, const float* lg) {
         std::vector<uint32_t> votes(size_t(E), 0);
         for (int t = 0; t < n; ++t)
             for (const auto& [e, wt] : router::select_experts_f32(lg + size_t(t) * size_t(E), nx->bias.data(), size_t(E),
                                                                   pf_width, p_.bias_space))
                 ++votes[size_t(e)];
-        const std::vector<int> ids = vote_on ? router::vote_select(votes, cfg_.prefetch_vote, cfg_.prefetch_top_b)
-                                             : router::vote_select(votes, 1, 0);
-        if (cfg_.record_events) {
-            events_.push_back({ArenaEvent::Prefetch, nx->layer_id, -1, int(ids.size())});
-            look_pred_[nx->layer_id] = ids;
-            look_votes_[nx->layer_id] = std::move(votes);
-        }
-        arena_->prefetch(nx->layer_id, ids);
+        prefetch_selected(nx->layer_id, n, votes, vote_on ? cfg_.prefetch_vote : 1, vote_on ? cfg_.prefetch_top_b : 0);
+        if (cfg_.record_events) look_votes_[nx->layer_id] = std::move(votes);
     };
     auto prefetch_next = [&] {
         if (next) lookahead(next, b.pl);
@@ -1675,19 +1724,25 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
         }
         auto iv = look_votes_.find(moe_layer);
         if (iv != look_votes_.end()) {
+            auto ir = look_res_.find(moe_layer);
+            const std::vector<uint8_t>* res = ir != look_res_.end() ? &ir->second : nullptr;
             for (size_t e = 0; e < iv->second.size(); ++e) {
                 const uint32_t v = iv->second[e];
                 if (!v) continue;
                 const size_t bk = std::min<size_t>(v, size_t(MoeWaveInfo::kVoteBuckets)) - 1;
                 const bool hit = std::binary_search(used.begin(), used.end(), int(e));
+                const bool present = res && e < res->size() && (*res)[e];
                 ++info.n_cand;
                 ++info.vote_all[bk];
+                if (present) ++info.vote_res[bk];
                 if (hit) {
                     ++info.n_cand_hit;
                     ++info.vote_hit[bk];
+                    if (present) ++info.vote_res_hit[bk];
                 }
             }
             look_votes_.erase(iv);
+            if (ir != look_res_.end()) look_res_.erase(ir);
         }
     }
     // prefetch_first_moe: remember this chunk's routing of the first MoE layer (token counts)
@@ -1905,21 +1960,19 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
         if (cfg_.record_events) {
             look_pred_.clear();
             look_votes_.clear();
+            look_res_.clear();
         }
         // prefetch_first_moe: the first MoE layer has no router lookahead; start the reads of
         // the experts the previous prefill-sized chunk routed there (vote / top-B filtered)
         // now, so they overlap the embedding + the blocks before it. Pins of the previous
         // forward are retired (sync_all above) and a prefetch never evicts a pinned / loading
         // slot, so this only changes IO timing.
+        pf_budget_used_.clear();   // prefetch_budget: a fresh read budget per layer per forward
+        ++pf_fwd_seq_;
         if (first_moe_prefetch_on(n) && !first_moe_votes_.empty()) {
             const int l0 = sched_.moe_tensor_ids.front();
-            const std::vector<int> ids = router::vote_select(first_moe_votes_, cfg_.prefetch_vote, cfg_.prefetch_top_b);
-            if (cfg_.record_events) {
-                events_.push_back({ArenaEvent::Prefetch, l0, -1, int(ids.size())});
-                look_pred_[l0] = ids;
-                look_votes_[l0] = first_moe_votes_;
-            }
-            arena_->prefetch(l0, ids);
+            prefetch_selected(l0, n, first_moe_votes_, cfg_.prefetch_vote, cfg_.prefetch_top_b);
+            if (cfg_.record_events) look_votes_[l0] = first_moe_votes_;
         }
         PageArena& A = *act_;
         float* streams = A.make<float>(N * size_t(S) * size_t(D));

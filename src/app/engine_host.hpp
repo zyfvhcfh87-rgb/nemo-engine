@@ -89,13 +89,18 @@ struct Opts {
     bool prefetch_width_set = false;      // --prefetch-width given on the command line: also applies under
                                           // --spec auto (which otherwise uses 0; perf-verify-gate A/B)
     bool demand_request = true;
-    bool demote_unused = true;            // demote mispredicted prefetches to LRU (same report)
+    bool demote_unused = true;            // demote mispredicted prefetches to LRU (same report);
+                                          // --demote-unused-prefetch on|off / model.advanced.demote_unused_prefetch.
+                                          // Honoured under --spec auto too (which used to force it on; the
+                                          // default is on, so only an explicit off changes anything)
     // Selective prefill prefetch + cheap MTP rows (perf-prefetch-mtp round,
     // REPORT-perf-prefetch-mtp.md). Defaults = the previous behaviour; the parent picks
     // defaults after the real-weight A/B. All are IO scheduling / bitwise-identical rows.
     int prefetch_vote = 0;                // prefill lookahead: experts predicted by >= N chunk tokens (0/1 = union)
     int prefetch_vote_min_n = 16;         // ... only for forwards of >= M tokens (decode / verify keep the union)
     int prefetch_top_b = 0;               // ... and at most B per layer, by votes (0 = no cap)
+    int prefetch_budget = 0;              // ... vote-descending, at most B reads per layer per forward (0 = off;
+                                          // perf2-prefetch-budget, REPORT-perf2-prefetch-budget.md)
     bool prefetch_first_moe = false;      // cross-chunk prefetch of the first MoE layer (prefill-sized forwards)
     std::string mtp_append = "full";      // cache-only MTP rows: full (DSA mixer, output dropped) | kv (cache rows only)
     bool io_nocache = false;
@@ -199,6 +204,9 @@ void validate_opts(Opts& o);
 SpecGateConfig spec_gate_config(const Opts& o);
 // The decode prefetch width the engine runs with: --spec auto uses 0 unless --prefetch-width was given.
 int effective_prefetch_width(const Opts& o);
+// Whether mispredicted prefetches are demoted (EngineConfig::demote_unused_prefetch): --demote-unused-prefetch /
+// model.advanced.demote_unused_prefetch, default on, in every mode (--spec auto included: an explicit off wins).
+bool effective_demote_unused(const Opts& o);
 
 // =====================================================================================
 // signals
