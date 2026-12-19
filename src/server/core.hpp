@@ -183,6 +183,7 @@ private:
     static constexpr double kAutoloadRetryS = 5.0;   // error state: one autoload retry per 5 s
     bool arena_dirty_ = false;        // engine thread: a request ran since the last snapshot save
     int test_load_delay_ms_ = 0;      // env NEMO_TEST_LOAD_DELAY_MS (tests only): sleep before each load
+    int test_prefill_delay_ms_ = 0;   // env NEMO_TEST_PREFILL_DELAY_MS (tests only): sleep after each prefill forward
     // dev lock (engine thread mutates; status reads under mu_)
     DevLock dev_lock_;
     bool dev_held_ = false;
@@ -202,6 +203,8 @@ private:
         std::string error;
     } facts_;
     int64_t totals_requests_ = 0, totals_generated_ = 0, totals_errors_ = 0;
+    int64_t totals_cancelled_ = 0;              // cancelled requests (any phase)
+    double totals_cancelled_prefill_ms_ = 0;    // prefill wall time lost to cancels during prefill
     std::string listen_host_;
     int listen_port_ = 0;
     std::chrono::steady_clock::time_point t_start_ = std::chrono::steady_clock::now();

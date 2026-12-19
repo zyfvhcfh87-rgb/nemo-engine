@@ -16,7 +16,10 @@
 //                       EOS / a stop string / max_tokens / cancel leave the slot reusable. Output
 //                       through OutputStream (UTF-8 assembly, [THINK] channel, stop hold-back).
 //                       Cancel during prefill: the tracer stop hook (forward boundaries) throws
-//                       diag::Interrupted; the cached ids are cut to what the KV really holds.
+//                       diag::Interrupted; the cached ids are cut to what the KV really holds
+//                       (spec off and auto; auto: KV / GDP / MTP rows aligned, the next auto
+//                       start still resets the slot until auto reuses prefixes). The result
+//                       and the "cancelled_prefill" prefix event carry the work done so far.
 #pragma once
 #include <atomic>
 #include <chrono>
@@ -38,6 +41,7 @@ using Clock = std::chrono::steady_clock;
 
 enum class Api : uint8_t { Chat, Completion, Messages };   // OpenAI chat / completions, Anthropic messages
 const char* api_name(Api a);   // openai.chat | openai.completions | anthropic.messages
+const char* cancel_name(int reason);   // Job::Cancel -> none | client | admin | shutdown | unload | overflow
 
 struct PromptBuild {
     std::vector<int32_t> ids;
@@ -83,7 +87,8 @@ struct JobResult {
     bool ok = false;
     ApiError error;             // !ok
     bool cancelled = false;
-    int cancel_reason = 0;
+    int cancel_reason = 0;      // Job::Cancel (cancel_name: client | admin | shutdown | unload | overflow)
+    const char* cancel_phase = "";   // cancelled: queued | prefill | decode
     std::string finish;         // stop | length | tool_calls (EOS after at least one tool call)
     std::string stop_sequence;  // the stop string that ended the turn ("" otherwise)
     std::string content, reasoning;
@@ -91,7 +96,9 @@ struct JobResult {
     int tool_calls = 0;
     Usage usage;
     std::vector<int32_t> gen;   // sampled ids (EOS excluded)
-    char path = '-';            // prefix reuse path a | b | c | s
+    char path = '-';            // prefix reuse path a | b | c | s (also set for a cancelled prefill)
+    int64_t prefilled = 0;      // prompt tokens this request forwarded (prompt - cached; a cancelled
+                                // prefill: what was forwarded before the cancel)
     int slot = 0;               // the KV slot it ran in
     double queue_ms = 0, ttft_ms = 0, prefill_ms = 0, prefill_tok_s = 0, decode_ms = 0, decode_tok_s = 0, total_ms = 0;
     double host_us = 0;         // host-side text + channel time (serve overhead)

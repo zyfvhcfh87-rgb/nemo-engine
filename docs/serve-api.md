@@ -309,6 +309,18 @@ counting. It needs only the tokenizer, so it works while the model is unloaded a
 A request cancelled while streaming gets the error as its last `data:` frame. A non-streaming request cancelled
 by an admin action gets the error status instead of a partial completion.
 
+The error text does not say who cancelled; the log does. The `request` log event of a cancelled request has
+`cancel_reason` (`client` = disconnect or a client that stopped reading, `admin` = `POST /admin/cancel`,
+`unload` = forced unload, `shutdown`, `overflow` = 1 MB output buffer full) and `cancel_phase` (`queued`,
+`prefill`, `decode`). A request cancelled during prefill still reports the work done: `prompt_tokens`,
+`cached_tokens`, `path`, `prefill_ms`, `prefill_tok_s` and `prefilled_tokens` (tokens forwarded before the cancel;
+`ttft_ms` stays 0, no token was produced). A `prefix` event with `action:"cancelled_prefill"` adds `cached` (tokens
+kept in the KV cache), `reused`, `common`, `tokens`, `us`, `path`, `reason` and `spec`. The prefix forwarded before
+the cancel stays in the KV cache with `model.spec` `off` (a retry of the same prompt continues from it, path `a`)
+and `auto` (kept, but the next `auto` request still starts from an empty slot until `auto` reuses prefixes). The
+exit summary keeps `prefilled_tokens` / `prefill_ms` for completed prefills and adds `cancelled_prefills`,
+`cancelled_prefilled_tokens` and `cancelled_prefill_ms`; actual prefill time is `prefill_ms + cancelled_prefill_ms`.
+
 ## 8. Limits
 
 | Limit | Value | Over the limit |
@@ -380,7 +392,7 @@ model and weight mappings. The process keeps listening, and the tokenizer stays 
  "queue":{"depth":0,"max":4},
  "request":{"id":"req_…","api":"openai.chat","phase":"generating","prompt_tokens":20480,"prefill_pos":20480,
             "cached_tokens":20112,"generated":412,"tok_s":74.1},
- "totals":{"requests":37,"generated_tokens":51234,"errors":0},
+ "totals":{"requests":37,"generated_tokens":51234,"errors":0,"cancelled":2,"cancelled_prefill_ms":2410.5},
  "config_pending":{"needs_reload":["model.ctx"],"needs_restart":[]}}
 ```
 
@@ -404,7 +416,7 @@ The numbers above are illustrative.
 | `dev_lock` | P4: `respect` (`model.respect_dev_lock`), `held` (this server holds the lockdir), `owner` (our owner line while held, else the holder that refused the last load, or `null`), `path` |
 | `queue` | waiting requests and the limit |
 | `request` | the active request, live; `null` when idle. `phase`: `queued`, `prefill`, `generating`. `api`: `openai.chat`, `openai.completions` |
-| `totals` | since server start |
+| `totals` | since server start. `cancelled`: cancelled requests; `cancelled_prefill_ms`: prefill time spent on requests cancelled during prefill |
 | `config_pending` | keys changed by `PUT /admin/config` that still need a reload or restart |
 
 ### `GET /admin/events`
@@ -418,7 +430,7 @@ SSE with named events (`event: <name>` / `data: <json>`). The current `state` is
 | `load_phase` | `{"phase","at_ms","ms"}`: one per load step |
 | `request_start` | `{"id","api","model","stream","prompt_tokens"}` |
 | `request_progress` | once a second while a request is active: `{"id","phase","prompt_tokens","prefill_pos","cached_tokens","generated","tok_s"}` |
-| `request_end` | `{"id","finish","prompt_tokens","cached_tokens","generated","ttft_ms","decode_tok_s","total_ms"}` plus `error` on failure. `finish`: `stop`, `length`, `cancelled`, `error` |
+| `request_end` | `{"id","finish","prompt_tokens","cached_tokens","generated","ttft_ms","decode_tok_s","total_ms"}` plus `error` on failure. `finish`: `stop`, `length`, `cancelled`, `error`. A cancelled request adds `cancel_reason`, `cancel_phase` and `prefill_ms` (§7) |
 | `warn` | a warn / error log line as JSON |
 | `log` | an info log line as JSON |
 

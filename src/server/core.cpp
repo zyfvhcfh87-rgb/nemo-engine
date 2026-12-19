@@ -112,6 +112,9 @@ Core::Core(ServeConfig cfg, app::Engine& E) : E_(E), session_(E), cfg_(cfg), nex
     // test aid (tests/test_serve.py t_idle): stretch every load so a request waiting for its
     // autoload can be observed (SSE keep-alives); never set in production
     if (const char* d = std::getenv("NEMO_TEST_LOAD_DELAY_MS")) test_load_delay_ms_ = std::max(0, std::min(60000, std::atoi(d)));
+    // test aid (tests/test_serve.py t_cancel_prefill): sleep after every prefill forward so a
+    // cancel can land mid-prefill on the fast synthetic model; never set in production
+    if (const char* d = std::getenv("NEMO_TEST_PREFILL_DELAY_MS")) test_prefill_delay_ms_ = std::max(0, std::min(1000, std::atoi(d)));
 }
 
 Core::~Core() {
@@ -196,9 +199,12 @@ bool Core::idle_deadline_locked(Clock::time_point* dl) const {
 void Core::start(bool load_now) {
     // engine hooks (engine thread only)
     E_.stop_pred = &Session::stop_predicate;
-    E_.on_forward_end = [](int, int64_t pos) {
+    E_.on_forward_end = [delay = test_prefill_delay_ms_](int, int64_t pos) {
         if (Job* j = g_active_job.load())
-            if (j->phase.load() == Job::kPrefill) j->prefill_pos.store(pos);
+            if (j->phase.load() == Job::kPrefill) {
+                j->prefill_pos.store(pos);
+                if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+            }
     };
     E_.on_load_phase = [this](const char* phase, double at_ms, double ms) {
         Value d = Value::object();
@@ -626,8 +632,10 @@ void Core::on_job_end(Job& j) {
         .str("path", std::string(1, r.path)).i64("slot", r.slot).num("queue_ms", r.queue_ms).num("ttft_ms", r.ttft_ms)
         .num("prefill_ms", r.prefill_ms).num("prefill_tok_s", r.prefill_tok_s).num("decode_tok_s", r.decode_tok_s)
         .num("total_ms", r.total_ms).num("host_us", r.host_us).b("spliced", s.spliced).b("substituted", s.substituted)
-        .i64("tool_calls", r.tool_calls).str("finish", r.ok ? r.finish : r.cancelled ? "cancelled" : "error");
+        .i64("tool_calls", r.tool_calls).str("finish", r.ok ? r.finish : r.cancelled ? "cancelled" : "error")
+        .i64("prefilled_tokens", r.prefilled);
     if (!r.ok) ev.str("error", r.error.message);
+    if (r.cancelled) ev.str("cancel_reason", cancel_name(r.cancel_reason)).str("cancel_phase", r.cancel_phase);
     E_.log.emit(Level::Info, "request", ev);
     Value d = Value::object();
     d.set("id", s.request_id);
@@ -639,11 +647,20 @@ void Core::on_job_end(Job& j) {
     d.set("decode_tok_s", r.decode_tok_s);
     d.set("total_ms", r.total_ms);
     if (!r.ok) d.set("error", r.error.message);
+    if (r.cancelled) {
+        d.set("cancel_reason", cancel_name(r.cancel_reason));
+        d.set("cancel_phase", r.cancel_phase);
+        d.set("prefill_ms", r.prefill_ms);
+    }
     bus_.publish("request_end", d);
     std::lock_guard<std::mutex> g(mu_);
     ++totals_requests_;
     totals_generated_ += r.usage.completion;
     if (!r.ok && !r.cancelled) ++totals_errors_;
+    if (r.cancelled) {
+        ++totals_cancelled_;
+        totals_cancelled_prefill_ms_ += r.cancel_phase == std::string("prefill") ? r.prefill_ms : 0.0;
+    }
 }
 
 void Core::engine_main() {
@@ -922,6 +939,8 @@ Value Core::status_json() const {
     t.set("requests", totals_requests_);
     t.set("generated_tokens", totals_generated_);
     t.set("errors", totals_errors_);
+    t.set("cancelled", totals_cancelled_);
+    t.set("cancelled_prefill_ms", totals_cancelled_prefill_ms_);
     s.set("totals", t);
     Value p = Value::object();
     Value nr = Value::array(), ns = Value::array();

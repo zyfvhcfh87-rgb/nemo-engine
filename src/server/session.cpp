@@ -23,6 +23,18 @@ const char* api_name(Api a) {
     return "?";
 }
 
+const char* cancel_name(int reason) {
+    switch (reason) {
+        case Job::kNone: return "none";
+        case Job::kClient: return "client";
+        case Job::kAdmin: return "admin";
+        case Job::kShutdown: return "shutdown";
+        case Job::kUnload: return "unload";
+        case Job::kOverflow: return "overflow";
+    }
+    return "?";
+}
+
 bool Session::stop_predicate() {
     std::atomic<int>* c = g_active_cancel.load();
     return (app::g_stop.load() > 0 || (c && c->load() != Job::kNone)) && std::strcmp(app::g_phase, "prefill") == 0;
@@ -254,21 +266,25 @@ void Session::run(Job& job) {
     JobResult res;
     const Clock::time_point t0 = Clock::now();
     res.queue_ms = ms_between(s.t_received, t0);
+    res.usage.prompt = int64_t(s.prompt.size());   // known now: every exit reports it
     auto done = [&](JobResult& r) {
         r.total_ms = ms_between(s.t_received, Clock::now());
         g_active_cancel.store(nullptr);
         job.finish(std::move(r));
     };
-    auto cancelled = [&](JobResult& r) {
+    // The error message stays per class (API compatibility); cancel_reason tells client
+    // disconnect / admin cancel / overflow apart (request event, /admin/events request_end).
+    auto cancelled = [&](JobResult& r, const char* phase) {
         r.ok = false;
         r.cancelled = true;
+        r.cancel_phase = phase;
         r.cancel_reason = job.cancel.load();
         r.error = r.cancel_reason == Job::kShutdown ? api_error(503, "server shutting down: generation cancelled", "cancelled")
                   : r.cancel_reason == Job::kUnload ? api_error(503, "model unloaded: generation cancelled", "cancelled")
                                                      : api_error(500, "generation cancelled", "cancelled", "", "server_error");
     };
     if (job.cancel.load() != Job::kNone) {
-        cancelled(res);
+        cancelled(res, "queued");
         done(res);
         return;
     }
@@ -311,16 +327,35 @@ void Session::run(Job& job) {
         first = g.start(s.prompt);
     } catch (const diag::Interrupted&) {
         if (job.cancel.load() == Job::kNone) job.request_cancel(Job::kShutdown);   // SIGTERM / SIGINT
-        // KV holds the forwarded prefix of the prompt: keep it reusable.
+        // KV holds the forwarded prefix of the prompt: keep it reusable. spec off: path a/b
+        // continue from it. spec auto: KV / GDP / MTP rows are aligned at p (AutoSession::start
+        // appends the interrupted chunk's MTP rows); the cached ids describe it (slot routing,
+        // status) and the next auto start resets the slot. mtp / lookup: dropped.
         const int64_t p = E.m ? E.m->pos(E.slot) : 0;
-        if (E.spec == "off" && p >= 0 && size_t(p) <= s.prompt.size()) {
+        if ((E.spec == "off" || E.spec == "auto") && p >= 0 && size_t(p) <= s.prompt.size()) {
             E.cached.assign(s.prompt.begin(), s.prompt.begin() + std::ptrdiff_t(p));
             E.cached_emb.clear();   // serve prompts carry no embedding overrides (images: not in P1)
+            E.snap.valid = E.snap.valid && E.spec == "off";
         } else {
             E.reset_cache();
         }
-        E.log.emit(diag::Level::Info, "prefix", diag::Json().i64("cached", int64_t(E.cached.size())).str("action", "cancelled_prefill"));
-        cancelled(res);
+        // the prefill work done before the cancel (was: zeros / path "-")
+        const size_t reuse = g.last_reuse();
+        const double pus = g.last_prefill_us();
+        res.path = g.last_path();
+        res.prefill_ms = pus / 1e3;
+        res.prefilled = g.last_forwarded();
+        res.prefill_tok_s = pus > 0 ? double(res.prefilled) / (pus / 1e6) : 0.0;
+        res.usage.cached = int64_t(reuse);
+        job.cached.store(int64_t(reuse));
+        cancelled(res, "prefill");
+        diag::Json ev;
+        ev.i64("cached", int64_t(E.cached.size())).str("action", "cancelled_prefill").str("id", s.request_id)
+            .i64("prompt_tokens", int64_t(s.prompt.size())).i64("reused", int64_t(reuse)).i64("common", int64_t(g.last_common()))
+            .i64("tokens", res.prefilled).i64("us", int64_t(pus)).num("tok_s", res.prefill_tok_s)
+            .str("path", std::string(1, res.path)).str("reason", cancel_name(res.cancel_reason)).str("spec", E.spec);
+        if (E.m && E.spec == "auto" && E.m->has_mtp()) ev.i64("mtp_rows", E.m->mtp_len(E.slot));
+        E.log.emit(diag::Level::Info, "prefix", ev);
         done(res);
         return;
     } catch (const std::exception& e) {
@@ -339,6 +374,8 @@ void Session::run(Job& job) {
     const size_t reuse = g.last_reuse();
     res.prefill_tok_s = g.last_prefill_us() > 0 ? double(s.prompt.size() - reuse) / (g.last_prefill_us() / 1e6) : 0.0;
     res.ttft_ms = ms_between(s.t_received, t_first);
+    res.prefilled = int64_t(s.prompt.size() - reuse);
+    res.usage.cached = int64_t(reuse);
     job.cached.store(int64_t(reuse));
     job.prefill_pos.store(int64_t(s.prompt.size()));
     job.phase.store(Job::kGenerating);
@@ -427,7 +464,7 @@ void Session::run(Job& job) {
         return;
     }
     if (was_cancelled) {
-        cancelled(res);
+        cancelled(res, "decode");
         res.gen = std::move(gen);
         done(res);
         return;

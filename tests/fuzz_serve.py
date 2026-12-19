@@ -11,7 +11,11 @@ the admin unloads make the autoload path part of the traffic.
 
 Asserts: the process never dies, /health answers throughout, no 500s (except P1's answer to a
 request cancelled by a concurrent POST /admin/cancel), a valid request still
-gets 200 at the end, SIGTERM exits 0, and the server's stderr has no AddressSanitizer /
+gets 200 at the end, SIGTERM exits 0, the request log is consistent (perf-cancel-metrics: every
+cancelled request names its cancel_reason / cancel_phase; a cancelled prefill reports its prompt,
+path, prefill time and forwarded tokens; completed requests keep prefilled = prompt - cached; the
+summary's cancelled_prefills / cancelled_prefilled_tokens equal the sums over the request events;
+NEMO_TEST_PREFILL_DELAY_MS=2 lets drops and admin cancels land mid-prefill), and the server's stderr has no AddressSanitizer /
 UndefinedBehaviorSanitizer report (run it with build/nemo_san). With --leaks (macOS) the
 server is first checked with `leaks` (the binary must carry get-task-allow; tests/run_fuzz.sh
 signs a copy) after the traffic: 0 leaks required.
@@ -348,6 +352,46 @@ def http_json(port, method, path, body=None, timeout=60):
         return e.code, None
 
 
+def check_request_log(log, fails):
+    """perf-cancel-metrics invariants over the run's request events + the exit summary. Returns the
+    number of requests cancelled during prefill."""
+    try:
+        with open(log, encoding="utf-8") as f:
+            evs = [json.loads(l) for l in f if l.strip()]
+    except (OSError, ValueError) as e:
+        fails.append(f"request log unreadable: {e}")
+        return 0
+    reqs = [e for e in evs if e.get("ev") == "request"]
+    summ = [e for e in evs if e.get("ev") == "summary"]
+    bad = []
+    pf = [e for e in reqs if e.get("cancel_phase") == "prefill"]
+    for e in reqs:
+        fin = e.get("finish")
+        if fin == "cancelled":
+            if e.get("cancel_reason") not in ("client", "admin", "shutdown", "unload", "overflow") or \
+                    e.get("cancel_phase") not in ("queued", "prefill", "decode"):
+                bad.append(("cancel fields", e))
+            elif e["cancel_phase"] == "prefill" and not (e.get("prompt_tokens", 0) > 0 and e.get("path") in ("a", "b", "c", "s")
+                                                         and e.get("prefill_ms", 0) > 0 and e.get("prefilled_tokens", 0) > 0
+                                                         and e.get("generated") == 0):
+                bad.append(("cancelled prefill", e))
+        elif "cancel_reason" in e:
+            bad.append(("cancel_reason on a non-cancelled request", e))
+        if fin in ("stop", "length", "tool_calls") and e.get("prefilled_tokens") != e.get("prompt_tokens", 0) - e.get("cached_tokens", 0):
+            bad.append(("prefilled != prompt - cached", e))
+    if bad:
+        fails.append(f"{len(bad)} inconsistent request events, e.g. {bad[:2]}")
+    if not summ:
+        fails.append("no summary line in the log")
+    else:
+        s = summ[-1]
+        want_n, want_t = len(pf), sum(e.get("prefilled_tokens", 0) for e in pf)
+        if s.get("cancelled_prefills") != want_n or s.get("cancelled_prefilled_tokens") != want_t:
+            fails.append(f"summary cancelled_prefills {s.get('cancelled_prefills')} / tokens {s.get('cancelled_prefilled_tokens')} "
+                         f"!= request events {want_n} / {want_t}")
+    return len(pf)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--nemo", required=True)
@@ -367,6 +411,7 @@ def main():
     env["NEMO_DEV_LOCK_DIR"] = os.path.join(a.scratch, f"{a.tag}_dev.lockdir")
     env.setdefault("ASAN_OPTIONS", "abort_on_error=1:detect_leaks=0")
     env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+    env["NEMO_TEST_PREFILL_DELAY_MS"] = "2"   # cancels / drops also land mid-prefill (test aid, core.cpp)
     log = os.path.join(a.scratch, f"{a.tag}_fuzz.jsonl")
     cmd = [a.nemo, "serve", "--weights-dir", a.model, "--backend", "cpu", "--ctx", "256", "--arena-mb", "1", "--chunk", "16",
            "--port", "0", "--arena-warm", "off", "--log-file", log, "--idle-min", "0.05", "--queue", "4"]
@@ -465,9 +510,11 @@ def main():
         fails.append("sanitizer report:\n" + "\n".join(san[:40]))
     if stats.bad:
         fails.append(f"{len(stats.bad)} bad responses, e.g. {stats.bad[:3]}")
+    n_pf_cancel = check_request_log(log, fails)
     codes = " ".join(f"{k}:{v}" for k, v in sorted(stats.status.items()))
     print(f"fuzz_serve ({a.tag}): {stats.cases} cases in {a.seconds:.0f} s, seed {a.seed}, {a.workers} workers; "
-          f"status {codes} (500 = admin-cancelled: {stats.admin_cancelled}); no reply {stats.no_reply}")
+          f"status {codes} (500 = admin-cancelled: {stats.admin_cancelled}); no reply {stats.no_reply}; "
+          f"cancelled in prefill {n_pf_cancel}")
     for f in fails:
         print(f"    FAIL: {f}")
     print(f"fuzz_serve ({a.tag}): {'ok' if not fails else 'FAILED'}")

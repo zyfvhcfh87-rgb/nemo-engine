@@ -186,6 +186,11 @@ struct Stats {
     int64_t steps = 0;
     int64_t turns = 0;
     double prefill_us = 0, decode_us = 0, ttft_us = -1;
+    // Prefills interrupted by a cancel / signal (not in prefilled / prefill_us above, which
+    // stay the sum of the completed prefill phases): count, tokens forwarded before the
+    // interrupt, wall time. Actual prefill compute = prefill_us + cancelled_prefill_us.
+    int64_t cancelled_prefills = 0, cancelled_prefilled = 0;
+    double cancelled_prefill_us = 0;
     std::vector<double> step_us_per_tok;
     std::vector<double> step_us;   // raw step wall time (stall detection / ranking: MTP-neutral)
     uint64_t peak_kv = 0, peak_rss = 0, peak_fp = 0, peak_arena_used = 0;
@@ -347,6 +352,14 @@ public:
     size_t last_reuse() const { return last_reuse_; }
     char last_path() const { return last_path_; }
     double last_prefill_us() const { return last_prefill_us_; }
+    // Also set when start() was interrupted (diag::Interrupted: a cancel / signal at a forward
+    // boundary): last_interrupted() then is true, last_prefill_us() is the prefill wall time
+    // spent until the interrupt and last_forwarded() the prompt tokens forwarded by then
+    // (KV position - reuse). last_common(): common prefix of the cached ids and the prompt
+    // before the reuse decision (path c / s: what a prefix cache could have reused).
+    bool last_interrupted() const { return last_interrupted_; }
+    int64_t last_forwarded() const { return last_forwarded_; }
+    size_t last_common() const { return last_common_; }
 
 private:
     void accumulate_mtp(const MtpStats& now, const MtpStats& last);
@@ -366,6 +379,9 @@ private:
     size_t last_reuse_ = 0;
     char last_path_ = 'c';
     double last_prefill_us_ = 0;
+    bool last_interrupted_ = false;
+    int64_t last_forwarded_ = 0;
+    size_t last_common_ = 0;
 };
 
 // Bytes to show for one generated token (control specials hidden, [THINK] etc. shown).

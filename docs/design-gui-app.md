@@ -399,7 +399,9 @@ per launch, passed GUI → server in env `NEMO_ADMIN_TOKEN`), and every endpoint
    tool-call tokens (EOS excluded); reasoning tokens counted separately.
 8. **Cancel.** Client disconnect (`EPIPE`, `POLLHUP` polled each step) or `/admin/cancel` sets a flag checked per decode
    step and, through the tracer's stop hook (`Tracer::set_stop`, forward boundaries ≈ every 64-token chunk ≈ 0.2 s),
-   during prefill. KV stays consistent, so the next request can still reuse or roll back.
+   during prefill. KV stays consistent, so the next request can still reuse or roll back. The partial prefill is kept
+   (spec `off` and `auto`; `auto` aligns the MTP rows with the KV) and logged with its prompt / path / prefill time /
+   forwarded tokens and the cancel reason (`client`, `admin`, `unload`, `shutdown`, `overflow`); see serve-api.md §7.
 9. **Side requests.** Agents interleave small calls (titles, summaries) that evict the single slot's cache. P4 adds
    `model.slots = 2` (longest-prefix match, else LRU); each slot reserves a full KV window, so it is offered up to 256K.
 
