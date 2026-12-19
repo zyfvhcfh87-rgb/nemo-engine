@@ -147,6 +147,9 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
     else if (a == "--prefix-checkpoints") o.prefix_checkpoints = int(to_i64(a, val()));
     else if (a == "--prefix-persist") o.prefix_persist = on_off(a, val());
     else if (a == "--prefix-persist-file") o.prefix_persist_file = val();
+    else if (a == "--prefix-spill") o.prefix_spill = on_off(a, val());
+    else if (a == "--prefix-spill-file") o.prefix_spill_file = val();
+    else if (a == "--prefix-spill-min-tokens") o.prefix_spill_min_tokens = to_i64(a, val());
     else return false;
     return true;
 }
@@ -252,6 +255,11 @@ void validate_opts(Opts& o) {
         throw UsageError("--prefix-checkpoints is a serve option (prefix rollback across requests)");
     if ((o.prefix_persist || !o.prefix_persist_file.empty()) && o.cmd != "serve")
         throw UsageError("--prefix-persist is a serve option (prefix cache across unload / reload)");
+    if (o.prefix_spill_min_tokens < 1 || o.prefix_spill_min_tokens > kMaxCtxTokens)
+        throw UsageError("--prefix-spill-min-tokens must be 1..1048576");
+    if ((o.prefix_spill || !o.prefix_spill_file.empty() || o.prefix_spill_min_tokens != Opts{}.prefix_spill_min_tokens) &&
+        o.cmd != "serve")
+        throw UsageError("--prefix-spill is a serve option (prefix cache spilled to disk across slot reuse)");
     {
         ArenaPolicy ap;
         if (!parse_arena_policy(o.arena_policy, &ap)) throw UsageError("--arena-policy must be lru or slru");
@@ -1281,6 +1289,18 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
     last_common_ = 0;
     std::vector<int64_t> hints;   // perf-prefix-ckpt: this start()'s checkpoint hints (one use)
     hints.swap(ckpt_hints_);
+    // perf2-prefix-spill: E.on_prefix_drop before cached ids are dropped (serve; its disk write is
+    // not prefill work, so its wall time is taken out of the prefill time below)
+    double drop_us = 0;
+    auto prefix_drop = [&](int64_t keep) {
+        if (!E.on_prefix_drop) return;
+        const Clock::time_point th = Clock::now();
+        try {
+            E.on_prefix_drop(keep);
+        } catch (...) {
+        }
+        drop_us += us_since(th);
+    };
     try {   // diag::Interrupted bookkeeping at the end (body not re-indented)
     // mtp / lookup sessions reset the slot and do not track what they forward: nothing of the
     // slot is reusable afterwards (a later plain / auto start must not trust `cached`).
@@ -1360,6 +1380,7 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
                 // path k: truncate to the checkpoint, its GDP state back, prefill the rest
                 E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(reuse))
                                                      .str("action", "rollback_checkpoint").i64("to", ck_pos));
+                if (int64_t(E.cached.size()) > ck_pos) prefix_drop(ck_pos);
                 m.prefix_checkpoint_restore(E.slot, ck);
                 E.cached.resize(size_t(ck_pos));
                 if (!E.cached_emb.empty()) E.cached_emb.resize(size_t(ck_pos));
@@ -1368,9 +1389,11 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
                 E.st.ckpt_reused += ck_pos;
                 last_path_ = 'k';
             } else {
-                if (!E.cached.empty())
+                if (!E.cached.empty()) {
                     E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(reuse))
                                                          .str("action", "reset"));
+                    prefix_drop(0);
+                }
                 reuse = 0;
                 m.reset(E.slot);
                 E.cached.clear();
@@ -1421,7 +1444,7 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
     } catch (const diag::Interrupted&) {
         // A cancel / signal at a forward boundary (the tracer stop hook): record the prefill
         // work done so far (the caller decides what the KV keeps), then pass it on.
-        const double us = us_since(t0);
+        const double us = us_since(t0) - drop_us;
         const int64_t p = m.pos(E.slot);
         last_reuse_ = reuse;
         last_prefill_us_ = us;
@@ -1432,7 +1455,7 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
         E.st.cancelled_prefill_us += us;
         throw;
     }
-    const double us = us_since(t0);
+    const double us = us_since(t0) - drop_us;
     const int64_t fwd_tok = int64_t(prompt.size() - reuse);
     last_reuse_ = reuse;
     last_prefill_us_ = us;
@@ -1929,15 +1952,31 @@ PrefixPersistResult save_prefix_state(Engine& E, int slot, const PrefixSlot& s, 
     return r;
 }
 
+std::string default_prefix_spill_path() {
+    const char* home = std::getenv("HOME");
+    return std::string(home && *home ? home : ".") + "/.cache/nemo-engine/prefix-spill.bin";
+}
+
+std::string prefix_spill_path(const Opts& o, int entry) {
+    return (o.prefix_spill_file.empty() ? default_prefix_spill_path() : o.prefix_spill_file) + "." + std::to_string(entry);
+}
+
 PrefixPersistResult load_prefix_state(Engine& E, int slot, const std::string& path, PrefixSlot* out) {
     PrefixPersistResult r;
+    PrefixStateReader rd;
+    if (check_prefix_state(E, slot, false, path, &rd, &r)) import_prefix_state(E, slot, &rd, out, &r);
+    return r;
+}
+
+bool check_prefix_state(Engine& E, int slot, bool any_slot, const std::string& path, PrefixStateReader* rdp,
+                        PrefixPersistResult* rp) {
+    PrefixPersistResult& r = *rp;
     r.path = path;
     const Clock::time_point t0 = Clock::now();
-    bool touched = false;
     try {
         if (!E.m) throw std::runtime_error("no model");
         NemoModel& m = *E.m;
-        PrefixStateReader rd;
+        PrefixStateReader& rd = *rdp;
         std::string err;
         if (!rd.open(path, &err)) {
             r.missing = rd.missing();
@@ -1962,7 +2001,8 @@ PrefixPersistResult load_prefix_state(Engine& E, int slot, const std::string& pa
             }
             throw std::runtime_error("config mismatch: file '" + a + "' vs model '" + b + "'");
         }
-        if (mt.slot != uint32_t(slot) || slot >= E.m->config().n_slots) throw std::runtime_error("slot mismatch");
+        if ((!any_slot && mt.slot != uint32_t(slot)) || slot < 0 || slot >= E.m->config().n_slots)
+            throw std::runtime_error("slot mismatch");
         if (mt.vocab != uint32_t(m.vocab()) || mt.dim != uint32_t(m.params().dim)) throw std::runtime_error("vocab / dim mismatch");
         if (mt.capacity != m.config().capacity || mt.n_tokens() + kMaxDraft + 1 >= mt.capacity)
             throw std::runtime_error("does not fit the context");
@@ -1970,6 +2010,29 @@ PrefixPersistResult load_prefix_state(Engine& E, int slot, const std::string& pa
             if (id < 0 || id >= m.vocab()) throw std::runtime_error("token id out of range");
         const bool with_snap = mt.snap_len > 0;
         if (mt.region_bytes != m.slot_state_layout(mt.n_tokens(), mt.mtp_len, with_snap)) throw std::runtime_error("state layout mismatch");
+        r.ok = true;
+        r.tokens = mt.n_tokens();
+        r.snap_tokens = mt.snap_len;
+        r.mtp_rows = mt.mtp_len;
+    } catch (const std::exception& e) {
+        r.ok = false;
+        r.error = e.what();
+    }
+    r.ms += us_since(t0) / 1e3;
+    return r.ok;
+}
+
+bool import_prefix_state(Engine& E, int slot, PrefixStateReader* rdp, PrefixSlot* out, PrefixPersistResult* rp) {
+    PrefixPersistResult& r = *rp;
+    const Clock::time_point t0 = Clock::now();
+    bool touched = false;
+    try {
+        if (!E.m) throw std::runtime_error("no model");
+        NemoModel& m = *E.m;
+        PrefixStateReader& rd = *rdp;
+        const PrefixStateMeta& mt = rd.meta();
+        std::string err;
+        const bool with_snap = mt.snap_len > 0;
         touched = true;
         const std::vector<ByteRegion> regions = m.import_slot_state(slot, mt.n_tokens(), mt.mtp_len, with_snap);
         PrefixIoStats st;
@@ -1999,8 +2062,8 @@ PrefixPersistResult load_prefix_state(Engine& E, int slot, const std::string& pa
             }
         }
     }
-    r.ms = us_since(t0) / 1e3;
-    return r;
+    r.ms += us_since(t0) / 1e3;
+    return r.ok;
 }
 
 bool unload(Engine& E, bool save) {

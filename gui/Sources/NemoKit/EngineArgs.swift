@@ -43,7 +43,8 @@ public enum EngineArgs {
         "--wide-small-tb": true, "--spec-cost-d1": true, "--spec-cost-d2": true,
         "--spec-gate-close": true, "--spec-gate-close-flat": true, "--spec-cost-calib": true,
         "--spec-gate-backoff": true, "--prefix-checkpoints": true, "--prefix-persist": true,
-        "--prefix-persist-file": true,
+        "--prefix-persist-file": true, "--prefix-spill": true, "--prefix-spill-file": true,
+        "--prefix-spill-min-tokens": true,
     ]
 
     /// Everything `nemo serve` accepts (flag → takes a value).
@@ -59,6 +60,7 @@ public enum EngineArgs {
         "resident_at_load", "sw_dense", "mma_dense", "mma_xs", "spec_depth", "lookup_ngram", "lookup_min_ngram",
         "mtp2_thresh", "mtp2_q2_thresh", "arena_warm_file", "arena_warm_interval", "kernels_dir", "tekken", "stall_factor",
         "arena_policy", "arena_slru_protected", "prefix_persist", "prefix_persist_file", "prefix_checkpoints",
+        "prefix_spill", "prefix_spill_file", "prefix_spill_min_tokens",
         "prefetch_vote", "prefetch_vote_min_n", "prefetch_top_b", "prefetch_budget", "prefetch_first_moe",
         "demote_unused_prefetch", "mtp_append_kv_only",
     ].map { "model.advanced." + $0 }

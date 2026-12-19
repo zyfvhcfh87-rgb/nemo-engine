@@ -184,6 +184,8 @@ Tiers: **live** (next request), **reload** (model reload ~6 s, KV lost; GUI show
 segmented LRU, REPORT-perf-arena-slru.md) · `--arena-slru-protected` (0.67) · `--prefix-persist` (off) ·
 `--prefix-persist-file` · `--prefix-checkpoints` (0; message-boundary GDP checkpoints, `spec` off or auto,
 REPORT-perf-prefix-ckpt.md / REPORT-perf2-ckpt-auto.md) ·
+`--prefix-spill` (off; long prefix caches spilled to disk across slot reuse, REPORT-perf2-prefix-spill.md) ·
+`--prefix-spill-file` · `--prefix-spill-min-tokens` (1024) ·
 `--prefetch-vote` (0 = every predicted expert) · `--prefetch-vote-min-n` (16) · `--prefetch-top-b` (0 = no cap) ·
 `--prefetch-budget` (0 = off; most-voted-first, ≤ B reads per MoE layer per prefill forward,
 REPORT-perf2-prefetch-budget.md) · `--prefetch-first-moe` (off) · `--demote-unused-prefetch` (on, `--spec auto`

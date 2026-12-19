@@ -366,6 +366,19 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross
                 d.field(adv, "model.advanced", "prefetch_first_moe", boolean([&e](bool b) { e.prefetch_first_moe = b; }));
                 d.field(adv, "model.advanced", "demote_unused_prefetch", boolean([&e](bool b) { e.demote_unused = b; }));
                 d.field(adv, "model.advanced", "mtp_append_kv_only", boolean([&e](bool b) { e.mtp_append = b ? "kv" : "full"; }));
+                // perf2-prefix-spill (opt-in): a long slot cache dropped by a request is spilled to disk
+                // and restored when its prompt returns (serve plain decoding only)
+                d.field(adv, "model.advanced", "prefix_spill", boolean([&e](bool b) { e.prefix_spill = b; }));
+                d.field(adv, "model.advanced", "prefix_spill_file", [&e](const Value& v, std::string* m) {
+                    if (!v.is_string()) {
+                        *m = "must be a string (\"\" = ~/.cache/nemo-engine/prefix-spill.bin)";
+                        return false;
+                    }
+                    e.prefix_spill_file = v.as_string().empty() ? std::string() : expand_home(v.as_string());
+                    return true;
+                });
+                d.field(adv, "model.advanced", "prefix_spill_min_tokens",
+                        int_in(1, kMaxCtxTokens, [&e](int64_t x) { e.prefix_spill_min_tokens = x; }));
             }
         }
     }
@@ -526,6 +539,9 @@ json::Value config_json(const ServeConfig& c) {
     adv->set("prefetch_first_moe", e.prefetch_first_moe);
     adv->set("demote_unused_prefetch", e.demote_unused);
     adv->set("mtp_append_kv_only", e.mtp_append == "kv");
+    adv->set("prefix_spill", e.prefix_spill);
+    adv->set("prefix_spill_file", e.prefix_spill_file);
+    adv->set("prefix_spill_min_tokens", e.prefix_spill_min_tokens);
     Value& g = sec("gen");
     g.set("temperature", c.gen.temperature);
     g.set("top_p", c.gen.top_p);

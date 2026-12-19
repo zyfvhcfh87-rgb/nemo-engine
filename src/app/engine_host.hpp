@@ -119,6 +119,13 @@ struct Opts {
     // model.advanced.prefix_persist / prefix_persist_file). Plain decoding (spec off) only.
     bool prefix_persist = false;
     std::string prefix_persist_file;      // empty = ~/.cache/nemo-engine/prefix-state.bin; slot k: <file>.slot<k>
+    // serve: spill a slot's prefix cache to disk before a request drops >= prefix_spill_min_tokens
+    // of its cached ids (path c reset / path k rollback) and restore it when a later prompt
+    // matches it (perf2-prefix-spill; default OFF: model.advanced.prefix_spill / _file /
+    // _min_tokens). Same file format and checks as prefix_persist. Plain decoding (spec off) only.
+    bool prefix_spill = false;
+    std::string prefix_spill_file;        // empty = ~/.cache/nemo-engine/prefix-spill.bin; bank entry k: <file>.<k>
+    int64_t prefix_spill_min_tokens = 1024;
     bool expert_waves = true, grouped_experts = true, tile_dense = true;   // prefill expert-union batching (ablation switches)
     std::string sw_dense = "multi";       // metal: shuffle-wide dense kernels (bitwise the per-token kernel; REPORT-spec-decode.md)
                                           // multi = forwards of 2..8 tokens (speculative verify) | all = also n = 1 decode | off
@@ -317,6 +324,12 @@ struct Engine {
     std::function<void(int, int64_t)> on_forward_end;   // installed on the tracer by load()
     diag::Level token_level = diag::Level::Info;
     bool prefix_rollback = false;  // path B (plain decode; --spec auto with the model's prefix bank)
+    // serve, model.advanced.prefix_spill (perf2-prefix-spill): called by Generator::start (plain
+    // decoding) right before it drops cached ids of the active slot -- a path-c reset (keep 0) or
+    // a path-k checkpoint rollback (keep = the checkpoint position) -- while E.cached / E.snap and
+    // the model slot still hold them. Exceptions are swallowed; its wall time is not counted as
+    // prefill. Empty (chat / bench / feature off): never called.
+    std::function<void(int64_t keep)> on_prefix_drop;
     struct Snapshot {
         bool valid = false;
         std::vector<int32_t> ids;  // the prompt whose prefill ended at the snapshot
@@ -423,6 +436,19 @@ PrefixPersistResult save_prefix_state(Engine& E, int slot, const PrefixSlot& s, 
 // into model slot `slot`; *out gets ids / snapshot / aux. Any failure after the model was touched
 // resets the slot (cold). Never throws.
 PrefixPersistResult load_prefix_state(Engine& E, int slot, const std::string& path, PrefixSlot* out);
+// The two phases of load_prefix_state (prefix spill: the evicted state is written between them).
+// check_prefix_state opens `path` into *rd and validates it against the loaded model for slot
+// `slot` -- the file's own slot must equal it unless any_slot (a spill file restores into any KV
+// slot: every slot has the same layout) -- without touching the model. import_prefix_state then
+// streams the validated state into model slot `slot`; any failure resets the slot (cold). Both
+// fill *r (ok, missing, error, bytes, tokens, ...; ms accumulates) and never throw.
+bool check_prefix_state(Engine& E, int slot, bool any_slot, const std::string& path, PrefixStateReader* rd,
+                        PrefixPersistResult* r);
+bool import_prefix_state(Engine& E, int slot, PrefixStateReader* rd, PrefixSlot* out, PrefixPersistResult* r);
+// Prefix spill bank (serve, model.advanced.prefix_spill): ~/.cache/nemo-engine/prefix-spill.bin,
+// entry k at <prefix_spill_file or default>.<k>.
+std::string default_prefix_spill_path();
+std::string prefix_spill_path(const Opts& o, int entry);
 
 // Serve: save the warm-start snapshot (when enabled; trigger "unload"), destroy the model and
 // the weight store. The tokenizer and template stay. Returns false if the snapshot save failed.

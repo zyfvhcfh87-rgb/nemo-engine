@@ -136,6 +136,9 @@ public struct NemoConfig: Sendable, Equatable {
         public var prefetchFirstMoe = false
         public var demoteUnusedPrefetch = true
         public var mtpAppendKvOnly = false    // cache-only MTP rows (bitwise the same)
+        public var prefixSpill = false        // spill a long prefix cache to disk before a request replaces it (spec off)
+        public var prefixSpillFile = ""       // "" = ~/.cache/nemo-engine/prefix-spill.bin; bank entry k: <file>.<k>
+        public var prefixSpillMinTokens = 1024  // only caches at least this long are spilled (1–1048576)
         public init() {}
     }
 
@@ -233,6 +236,8 @@ extension NemoConfig {
             ("arena_policy", .string(a.arenaPolicy.rawValue)), ("arena_slru_protected", .double(a.arenaSlruProtected)),
             ("prefix_persist", .bool(a.prefixPersist)), ("prefix_persist_file", .string(a.prefixPersistFile)),
             ("prefix_checkpoints", .int(Int64(a.prefixCheckpoints))),
+            ("prefix_spill", .bool(a.prefixSpill)), ("prefix_spill_file", .string(a.prefixSpillFile)),
+            ("prefix_spill_min_tokens", .int(Int64(a.prefixSpillMinTokens))),
             ("prefetch_vote", .int(Int64(a.prefetchVote))), ("prefetch_vote_min_n", .int(Int64(a.prefetchVoteMinN))),
             ("prefetch_top_b", .int(Int64(a.prefetchTopB))), ("prefetch_budget", .int(Int64(a.prefetchBudget))),
             ("prefetch_first_moe", .bool(a.prefetchFirstMoe)), ("demote_unused_prefetch", .bool(a.demoteUnusedPrefetch)),
@@ -373,6 +378,9 @@ extension NemoConfig {
         r.read(adv, "model.advanced.prefix_persist", &a.prefixPersist)
         r.read(adv, "model.advanced.prefix_persist_file", &a.prefixPersistFile)
         r.read(adv, "model.advanced.prefix_checkpoints", &a.prefixCheckpoints)
+        r.read(adv, "model.advanced.prefix_spill", &a.prefixSpill)
+        r.read(adv, "model.advanced.prefix_spill_file", &a.prefixSpillFile)
+        r.read(adv, "model.advanced.prefix_spill_min_tokens", &a.prefixSpillMinTokens)
         r.read(adv, "model.advanced.prefetch_vote", &a.prefetchVote)
         r.read(adv, "model.advanced.prefetch_vote_min_n", &a.prefetchVoteMinN)
         r.read(adv, "model.advanced.prefetch_top_b", &a.prefetchTopB)

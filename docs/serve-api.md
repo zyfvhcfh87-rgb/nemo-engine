@@ -352,7 +352,7 @@ usable from `curl`.
 | `POST /admin/unload` | idle: 202 `{"status":"unloading",…}`; 200 if not loaded; busy (a request active or queued): 202 `{"status":"draining",…}`, unloads once that work has finished ([graceful drain](#graceful-drain)). `?force=1` or the body `{"force":true}` cancels the work and unloads at once (reason `unload`); 409 while stopping |
 | `POST /admin/reload` | unload + load with the pending `model.*` config (`config_pending.needs_reload`). Idle: 202 `{"status":"reloading",…}`; not loaded: 202 `{"status":"loading",…}` (a load); busy: 202 `{"status":"draining",…}` like unload. `?force=1` / `{"force":true}` cancels the work (reason `reload`) and reloads at once; 409 while stopping |
 | `POST /admin/cancel` | 200 `{"cancelled":"req_…"}` or `{"cancelled":null}` |
-| `POST /admin/reset-cache` | 200 `{"status":"ok","message":"cache reset"}`; 409 when not loaded. Drops the KV / prefix cache |
+| `POST /admin/reset-cache` | 200 `{"status":"ok","message":"cache reset"}`; 409 when not loaded (200 while unloaded with `prefix_persist` or `prefix_spill` on: their files are deleted). Drops the KV / prefix cache, and the prefix spill bank |
 | `POST /admin/shutdown` | 202, then a graceful stop (exit 0) |
 | `GET /admin/logs?tail=N` | `{"lines":[…]}`: the last N (default 200, max 2000) log events as JSON objects, level info and above |
 
@@ -465,6 +465,45 @@ slot's prefix cache, so the first request after a reload re-prefills its whole p
 - **Privacy.** The files hold the conversation's token ids (the prompt text, recoverable with the tokenizer) and
   the splice record (messages + reasoning text), mode `0600` in a `0700` directory. `POST /admin/reset-cache`
   while unloaded deletes them (`200`, "persisted prefix cache removed").
+
+**Prefix spill (opt-in, `model.advanced.prefix_spill`, default off; perf2-prefix-spill).** With one KV slot
+(`model.slots: 1`, the default) every request that does not continue the cached prompt resets the slot: a short
+side request (a client's title / summary call) wipes a long conversation's cache, and the conversation's next turn
+re-prefills everything (live: a 347-token title request cost the next turn a 93 564-token re-prefill, 526.6 s).
+With the key on, the long cache goes to disk first and comes back when its conversation returns:
+- **Save.** Right before a request drops at least `prefix_spill_min_tokens` (default 1024) cached tokens — a
+  reset (`prefix_path` `c`) or a rollback to a prefix checkpoint below them (`k`) — the slot's state (the same
+  file format as prefix persistence: ids, KV / indexer / GDP rows, rollback snapshot, splice record) is written to
+  a two-entry bank `<prefix_spill_file>.0` / `.1` (default `~/.cache/nemo-engine/prefix-spill.bin.{0,1}`). Target
+  entry: the one holding an older state of the same conversation (its ids a prefix of the new ones; identical:
+  nothing written), else an empty one, else the one a restore is just reading, else the one with the fewest tokens
+  — unless that holds more than twice as many tokens as the cache being dropped: then nothing is written, so a long
+  side prompt cannot push out a much longer main conversation. Path `b` (rollback to the previous prompt) keeps
+  the conversation in the slot and spills nothing. A failed write logs `save_failed` and the request goes on.
+  Write time is ~0.1–0.6 s at 100K tokens (the persist measurements); like a restore's read, it counts in the
+  request's `ttft_ms`, not in `prefill_ms`.
+- **Restore.** Before a request runs, if a bank entry serves its prompt better than the routed slot's own cache
+  (the entry's ids are a proper prefix of the prompt: path `a`; or its rollback snapshot is: path `b`; compared with
+  what the slot would reuse via `a` / `b` / `k`), the entry is validated (header / meta / state hashes, weights
+  manifest, `params.json`, ctx, dense / lm-head mode, chunk, backend, build, `spec: off`, layout — fail closed:
+  `reject`, file deleted, the request runs on the slot's own cache), the slot's current cache is spilled when it
+  qualifies, and the entry is imported into the slot with its ids, snapshot and splice record. Then the normal
+  `a` / `b` paths run: `cached_tokens` counts the restored prefix and the output is bitwise what the
+  uninterrupted conversation produces. Entries stay in the bank after a restore (a conversation may come back
+  more than once). A spilled conversation's splice record keeps serving prompt building, so its next turn is still
+  spliced even after a side request recorded its own.
+- **Lifetime.** `POST /admin/reset-cache` deletes the bank. Unload and clean shutdown delete it too, unless
+  `prefix_persist` is on (and the next load's config still reads the same bank): then it stays and the next load
+  re-validates both entries. A load with `prefix_persist` off deletes leftovers (a crash). `model.spec` other than
+  `off`: disabled with a warning (`prefix_spill` `action: load`, `enabled: false`) and stale files deleted.
+- **Disk.** At most two entries of ~5.3 KB per cached token + 63 MB each (≈ 0.6 GB per entry at 100K tokens, so
+  ≤ 1.2 GB), in the bank directory.
+- **Privacy.** Like prefix persistence, the files hold conversation token ids (the prompt text, recoverable with the
+  tokenizer) and the splice record (messages + reasoning text) — here *while the model is loaded*, not only while
+  unloaded. Mode `0600` in a `0700` directory; `POST /admin/reset-cache` deletes them.
+- **Log events** `prefix_spill`: `load`, `save`, `skip` (`unchanged`, `keep_larger`, `covered`), `save_failed`,
+  `restore` (`reuse` vs the slot's own `prev_reuse`, `kept`: whether the entry survived the swap), `reject`,
+  `remove`, `keep` (src/diag/log.hpp).
 
 ### Status document
 
@@ -631,6 +670,9 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.prefix_persist` | bool: keep each slot's prefix cache across unload / reload (below; `spec: off` only) | `false` | — | reload |
 | `model.advanced.prefix_persist_file` | path; `""` = `~/.cache/nemo-engine/prefix-state.bin`; slot k uses `<path>.slot<k>` | `""` | — | reload |
 | `model.advanced.prefix_checkpoints` | 0–64, 0 = off. GDP prefix checkpoints per slot (below); `model.spec: off` or `auto` (ignored with a warning otherwise). Each costs one GDP state copy: 31.65 MB on the real model (32 GDP layers × 0.99 MB), so N = 4 adds 127 MB per slot, reserved at load | `0` | `--prefix-checkpoints` | reload |
+| `model.advanced.prefix_spill` | bool: spill a long prefix cache to disk before a request drops it, restore it when its prompt returns (§9 "Prefix spill"; `spec: off` only) | `false` | `--prefix-spill on\|off` | reload |
+| `model.advanced.prefix_spill_file` | path; `""` = `~/.cache/nemo-engine/prefix-spill.bin`; bank entry k uses `<path>.<k>` (k = 0, 1) | `""` | `--prefix-spill-file` | reload |
+| `model.advanced.prefix_spill_min_tokens` | 1–1048576: only a drop of at least this many cached tokens is spilled | `1024` | `--prefix-spill-min-tokens` | reload |
 | `model.advanced.prefetch_vote` | 0–512; prefill lookahead keeps experts predicted by ≥ N chunk tokens (0/1 = every predicted expert). IO only, logits bitwise equal (REPORT-perf-prefetch-mtp.md) | `0` | `--prefetch-vote` | reload |
 | `model.advanced.prefetch_vote_min_n` | 1–65536; the vote / top-B / budget filter applies only to forwards of ≥ M tokens (decode / verify keep the union) | `16` | `--prefetch-vote-min-n` | reload |
 | `model.advanced.prefetch_top_b` | 0–512, 0 = no cap; at most B lookahead targets per layer, most votes first | `0` | `--prefetch-top-b` | reload |

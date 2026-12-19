@@ -211,12 +211,20 @@ std::vector<TurnRecord> Session::records() const {
     if (mru_ < int(recs_.size()) && recs_[size_t(mru_)].valid) out.push_back(recs_[size_t(mru_)]);
     for (size_t k = 0; k < recs_.size(); ++k)
         if (int(k) != mru_ && recs_[k].valid) out.push_back(recs_[k]);
+    // perf2-prefix-spill: the spilled conversations' records after the slots' own (empty when off)
+    for (const TurnRecord& r : spill_recs_) {
+        if (!r.valid) continue;
+        bool dup = false;
+        for (const TurnRecord& o : out) dup = dup || (o.prompt == r.prompt && o.gen == r.gen);
+        if (!dup) out.push_back(r);
+    }
     return out;
 }
 
 void Session::clear_record() {
     std::lock_guard<std::mutex> g(rec_mu_);
     for (TurnRecord& r : recs_) r = TurnRecord{};
+    for (TurnRecord& r : spill_recs_) r = TurnRecord{};
 }
 
 void Session::reset_slots(int n) {
@@ -229,8 +237,11 @@ void Session::reset_slots(int n) {
     E_.cached_emb.clear();
     E_.snap = app::Engine::Snapshot{};
     E_.cached_mtp = app::Engine::CachedMtp{};
+    spill_.clear();   // the spill bank belongs to one load (spill_load sets it up again)
+    spill_seq_ = 0;
     std::lock_guard<std::mutex> g(rec_mu_);
     recs_.assign(size_t(n), TurnRecord{});
+    spill_recs_.clear();
     mru_ = 0;
 }
 
@@ -369,6 +380,17 @@ void Session::run(Job& job) {
     g_active_cancel.store(&job.cancel);
     job.phase.store(Job::kPrefill);
     job.prefill_pos.store(0);
+    // perf2-prefix-spill (model.advanced.prefix_spill, spec off): a spilled prefix that serves this
+    // prompt better than the slot's own cache comes back first; Generator::start spills the slot's
+    // cache before it drops a long one (E.on_prefix_drop, cleared again when run() returns).
+    struct DropHook {
+        app::Engine& e;
+        ~DropHook() { e.on_prefix_drop = nullptr; }
+    } drop_hook{E};
+    if (spill_active()) {
+        spill_restore(s.prompt);
+        E.on_prefix_drop = [this](int64_t keep) { spill_save(keep > 0 ? "checkpoint" : "reset", keep, -1); };
+    }
     app::Generator g(E);
     g.set_sampling(s.sp, s.seed);
     g.set_checkpoint_hints(s.ckpt_hints);   // read only with --prefix-checkpoints N (spec off / auto)
@@ -827,6 +849,314 @@ int Session::remove_prefix_files() {
         removed += (remove_prefix_state(path) ? 1 : 0) + remove_prefix_temps(path);
     }
     return removed;
+}
+
+// ---- prefix spill (perf2-prefix-spill) ----------------------------------------------------
+namespace {
+bool is_prefix_of(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+    return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
+}
+}  // namespace
+
+bool Session::spill_active() const {
+    return E_.o.prefix_spill && E_.m && E_.spec == "off" && spill_.size() == size_t(kSpillBank);
+}
+
+std::vector<Session::SpillInfo> Session::spill_info() const {
+    std::vector<SpillInfo> v;
+    for (const SpillEntry& e : spill_) {
+        SpillInfo i;
+        i.valid = e.valid;
+        i.tokens = int64_t(e.ids.size());
+        i.snap_tokens = e.snap_len;
+        i.bytes = e.bytes;
+        i.from_slot = e.from_slot;
+        v.push_back(i);
+    }
+    return v;
+}
+
+size_t Session::active_reuse(const std::vector<int32_t>& prompt) const {
+    const std::vector<int32_t>& C = E_.cached;
+    for (const float* e : E_.cached_emb)
+        if (e) return 0;   // image rows: a serve prompt never matches them
+    size_t common = 0;
+    while (common < C.size() && common < prompt.size() && C[common] == prompt[common]) ++common;
+    if (common == C.size() && common < prompt.size()) return common;   // path a (0: an empty slot)
+    size_t best = 0;
+    NemoModel& m = *E_.m;
+    const app::Engine::Snapshot& S = E_.snap;
+    const size_t L = S.ids.size();
+    const int64_t pos = m.pos(E_.slot);
+    if (E_.prefix_rollback && S.valid && L > 0 && prompt.size() >= L && C.size() >= L && pos >= int64_t(L) &&
+        std::equal(S.ids.begin(), S.ids.end(), prompt.begin()))
+        best = L;   // path b
+    if (E_.prefix_rollback && m.prefix_checkpoint_capacity() > 0 && !prompt.empty()) {   // path k
+        const int64_t lim = std::min({int64_t(common), int64_t(prompt.size()) - 1, pos, int64_t(C.size())});
+        const int ck = m.prefix_checkpoint_find(E_.slot, lim);
+        if (ck >= 0) best = std::max(best, size_t(m.prefix_checkpoint_pos(E_.slot, ck)));
+    }
+    return best;
+}
+
+void Session::spill_drop_entry(int k) {
+    const std::string path = app::prefix_spill_path(E_.o, k);
+    remove_prefix_state(path);
+    remove_prefix_temps(path);
+    if (size_t(k) < spill_.size()) spill_[size_t(k)] = SpillEntry{};
+    std::lock_guard<std::mutex> g(rec_mu_);
+    if (size_t(k) < spill_recs_.size()) spill_recs_[size_t(k)] = TurnRecord{};
+}
+
+int Session::spill_save(const char* trigger, int64_t keep, int consumed) {
+    if (!spill_active()) return -1;
+    const std::vector<int32_t>& C = E_.cached;
+    const int64_t n = int64_t(C.size());
+    if (n <= 0 || n - keep < E_.o.prefix_spill_min_tokens) return -1;   // not worth a file
+    const int slot = E_.slot;
+    auto skip = [&](const char* reason) {
+        E_.log.emit(diag::Level::Info, "prefix_spill", diag::Json().str("action", "skip").str("trigger", trigger).i64("slot", slot)
+                                                          .i64("tokens", n).i64("keep", keep).str("reason", reason));
+        return -1;
+    };
+    for (const float* e : E_.cached_emb)
+        if (e) return skip("embedding overrides");
+    // a restore is about to bring back a prefix that contains this one
+    if (consumed >= 0 && spill_[size_t(consumed)].valid && is_prefix_of(C, spill_[size_t(consumed)].ids)) return skip("covered");
+    int target = -1;
+    const char* why = "";
+    for (int k = 0; k < kSpillBank; ++k) {   // (1) the same conversation, older (equal: nothing new)
+        const SpillEntry& e = spill_[size_t(k)];
+        if (!e.valid || !is_prefix_of(e.ids, C)) continue;
+        if (e.ids.size() == C.size()) return skip("unchanged");
+        if (target < 0 || e.ids.size() > spill_[size_t(target)].ids.size()) {
+            target = k;
+            why = "extends";
+        }
+    }
+    for (int k = 0; target < 0 && k < kSpillBank; ++k)   // (2) an unused entry
+        if (!spill_[size_t(k)].valid) {
+            target = k;
+            why = "empty";
+        }
+    if (target < 0 && consumed >= 0) {   // (3) the entry the restore is consuming
+        target = consumed;
+        why = "consumed";
+    }
+    if (target < 0) {   // (4) the fewest tokens, oldest first; never one more than twice as long
+        int v = 0;
+        for (int k = 1; k < kSpillBank; ++k) {
+            const SpillEntry &a = spill_[size_t(k)], &b = spill_[size_t(v)];
+            if (a.ids.size() < b.ids.size() || (a.ids.size() == b.ids.size() && a.seq < b.seq)) v = k;
+        }
+        if (int64_t(spill_[size_t(v)].ids.size()) > 2 * n) return skip("keep_larger");
+        target = v;
+        why = "smallest";
+    }
+    const std::string path = app::prefix_spill_path(E_.o, target);
+    app::PrefixSlot ps;
+    ps.cached = C;
+    ps.snap = E_.snap;
+    TurnRecord rec;
+    {
+        std::lock_guard<std::mutex> g(rec_mu_);
+        if (size_t(slot) < recs_.size()) rec = recs_[size_t(slot)];
+    }
+    if (rec.valid && !is_prefix_of(rec.prompt, C)) rec = TurnRecord{};   // another conversation's record
+    if (rec.valid) ps.aux = record_to_aux(rec);
+    const int64_t replaced = spill_[size_t(target)].valid ? int64_t(spill_[size_t(target)].ids.size()) : 0;
+    const app::PrefixPersistResult r = app::save_prefix_state(E_, slot, ps, path);
+    if (!r.ok) {
+        // write_prefix_state leaves the previous file untouched: that entry stays as it was
+        E_.log.emit(diag::Level::Warn, "prefix_spill",
+                    diag::Json().str("action", "save_failed").str("trigger", trigger).i64("slot", slot).i64("entry", target)
+                        .i64("tokens", n).i64("keep", keep).num("ms", r.ms).str("path", path).str("error", r.error));
+        return -1;
+    }
+    SpillEntry& e = spill_[size_t(target)];
+    e.valid = true;
+    e.ids = C;
+    e.snap_len = r.snap_tokens;
+    e.bytes = r.bytes;
+    e.seq = ++spill_seq_;
+    e.from_slot = slot;
+    e.created_unix = int64_t(std::time(nullptr));
+    {
+        std::lock_guard<std::mutex> g(rec_mu_);
+        spill_recs_[size_t(target)] = ps.aux.empty() ? TurnRecord{} : rec;
+    }
+    E_.log.emit(diag::Level::Info, "prefix_spill",
+                diag::Json().str("action", "save").str("trigger", trigger).i64("slot", slot).i64("entry", target).str("reason", why)
+                    .i64("tokens", n).i64("keep", keep).i64("snap_tokens", r.snap_tokens).i64("replaced", replaced)
+                    .u64("bytes", r.bytes).num("ms", r.ms).num("hash_ms", r.hash_ms).b("record", !ps.aux.empty()).str("path", path));
+    return target;
+}
+
+void Session::spill_restore(const std::vector<int32_t>& prompt) {
+    const size_t cur = active_reuse(prompt);
+    // what each entry would reuse once restored: path a (its ids are a proper prefix of the
+    // prompt) or path b (its rollback snapshot is a prefix); the longest wins, the newest on ties
+    auto reuse_of = [&](const SpillEntry& e) -> size_t {
+        if (!e.valid || e.ids.empty()) return 0;
+        if (e.ids.size() < prompt.size() && std::equal(e.ids.begin(), e.ids.end(), prompt.begin())) return e.ids.size();
+        const size_t L = size_t(e.snap_len);
+        if (E_.prefix_rollback && L > 0 && L <= prompt.size() && std::equal(e.ids.begin(), e.ids.begin() + std::ptrdiff_t(L), prompt.begin()))
+            return L;
+        return 0;
+    };
+    int best = -1;
+    size_t best_r = 0;
+    for (int k = 0; k < kSpillBank; ++k) {
+        const size_t r = reuse_of(spill_[size_t(k)]);
+        if (r > best_r || (r > 0 && r == best_r && spill_[size_t(k)].seq > spill_[size_t(best)].seq)) {
+            best = k;
+            best_r = r;
+        }
+    }
+    if (best < 0 || best_r <= cur) return;   // the slot's own cache does at least as well
+    const int slot = E_.slot;
+    const std::string path = app::prefix_spill_path(E_.o, best);
+    const Clock::time_point t0 = Clock::now();
+    PrefixStateReader rd;
+    app::PrefixPersistResult r;
+    bool ok = app::check_prefix_state(E_, slot, true, path, &rd, &r);
+    if (ok && (rd.meta().ids != spill_[size_t(best)].ids || rd.meta().snap_len != spill_[size_t(best)].snap_len)) {
+        ok = false;
+        r.error = "file content changed";
+    }
+    auto reject = [&](const char* stage) {
+        E_.log.emit(diag::Level::Warn, "prefix_spill",
+                    diag::Json().str("action", "reject").str("stage", stage).i64("slot", slot).i64("entry", best).u64("bytes", r.bytes)
+                        .num("ms", ms_between(t0, Clock::now())).str("path", path).str("error", r.error));
+    };
+    if (!ok) {   // fail closed: the entry is gone, the request runs on the slot's own cache
+        reject("check");
+        spill_drop_entry(best);
+        return;
+    }
+    TurnRecord rec;   // the entry's splice record (the swap below may overwrite the entry)
+    {
+        std::lock_guard<std::mutex> g(rec_mu_);
+        rec = spill_recs_[size_t(best)];
+    }
+    // The slot's cache is replaced: spill it first when it qualifies. `rd` keeps the entry's file
+    // open, so the evicted state may take over this very entry (a swap).
+    const int wrote = spill_save("restore", 0, best);
+    app::PrefixSlot ps;
+    if (!app::import_prefix_state(E_, slot, &rd, &ps, &r)) {   // the slot was reset: cold
+        E_.cached.clear();
+        E_.cached_emb.clear();
+        E_.snap = app::Engine::Snapshot{};
+        E_.cached_mtp = app::Engine::CachedMtp{};
+        reject("import");
+        if (wrote != best) spill_drop_entry(best);
+        return;
+    }
+    E_.cached = std::move(ps.cached);
+    E_.cached_emb.clear();
+    E_.snap = std::move(ps.snap);
+    E_.cached_mtp = app::Engine::CachedMtp{};
+    if (rec.valid) {
+        std::lock_guard<std::mutex> g(rec_mu_);
+        if (size_t(slot) < recs_.size()) recs_[size_t(slot)] = rec;
+        mru_ = slot;
+    }
+    E_.log.emit(diag::Level::Info, "prefix_spill",
+                diag::Json().str("action", "restore").i64("slot", slot).i64("entry", best).i64("tokens", r.tokens)
+                    .i64("snap_tokens", r.snap_tokens).i64("reuse", int64_t(best_r)).i64("prev_reuse", int64_t(cur))
+                    .u64("bytes", r.bytes).num("ms", r.ms).num("hash_ms", r.hash_ms).num("total_ms", ms_between(t0, Clock::now()))
+                    .b("record", rec.valid).b("kept", wrote != best)
+                    .num("age_s", double(std::max<int64_t>(0, int64_t(std::time(nullptr)) - int64_t(ps.created_unix_us / 1000000))))
+                    .str("path", path));
+}
+
+Session::SpillReport Session::spill_load() {
+    SpillReport rep;
+    spill_.clear();
+    spill_seq_ = 0;
+    {
+        std::lock_guard<std::mutex> g(rec_mu_);
+        spill_recs_.clear();
+    }
+    if (!E_.o.prefix_spill || !E_.m) return rep;
+    const bool usable = E_.spec == "off";
+    const bool keep = usable && E_.o.prefix_persist;   // files kept by the last unload: the bank
+    std::vector<SpillEntry> bank(static_cast<size_t>(kSpillBank));
+    std::vector<TurnRecord> recs(static_cast<size_t>(kSpillBank));
+    std::vector<std::pair<uint64_t, int>> order;
+    for (int k = 0; k < kSpillBank; ++k) {
+        const std::string path = app::prefix_spill_path(E_.o, k);
+        rep.removed += remove_prefix_temps(path);   // a writer killed before its rename
+        if (!keep) {   // prefix_persist off (leftovers of a crash) or spec != off: never used
+            if (remove_prefix_state(path)) ++rep.removed;
+            continue;
+        }
+        PrefixStateReader rd;
+        app::PrefixPersistResult r;
+        if (!app::check_prefix_state(E_, 0, true, path, &rd, &r)) {
+            if (r.missing) continue;
+            if (remove_prefix_state(path)) ++rep.removed;
+            ++rep.rejected;
+            E_.log.emit(diag::Level::Warn, "prefix_spill", diag::Json().str("action", "reject").str("stage", "load").i64("entry", k)
+                                                              .u64("bytes", r.bytes).str("path", path).str("error", r.error));
+            continue;
+        }
+        const PrefixStateMeta& mt = rd.meta();
+        SpillEntry& e = bank[size_t(k)];
+        e.valid = true;
+        e.ids = mt.ids;
+        e.snap_len = mt.snap_len;
+        e.bytes = r.bytes;
+        e.from_slot = int(mt.slot);
+        e.created_unix = int64_t(mt.created_unix_us / 1000000);
+        record_from_aux(mt.aux, &recs[size_t(k)]);
+        order.emplace_back(mt.created_unix_us, k);
+        ++rep.entries;
+    }
+    std::sort(order.begin(), order.end());
+    for (const auto& o : order) bank[size_t(o.second)].seq = ++spill_seq_;
+    if (usable) {
+        spill_ = std::move(bank);
+        std::lock_guard<std::mutex> g(rec_mu_);
+        spill_recs_ = std::move(recs);
+    }
+    rep.enabled = usable;
+    const std::string reason = usable ? std::string() : "spec " + E_.spec + ": prefix spill needs plain decoding (spec off)";
+    E_.log.emit(usable ? diag::Level::Info : diag::Level::Warn, "prefix_spill",
+                diag::Json().str("action", "load").b("enabled", usable).str("reason", reason)
+                    .i64("entries", rep.entries).i64("rejected", rep.rejected).i64("removed", rep.removed)
+                    .i64("min_tokens", E_.o.prefix_spill_min_tokens).b("persist", E_.o.prefix_persist)
+                    .str("file", app::prefix_spill_path(E_.o, 0)));
+    return rep;
+}
+
+int Session::spill_remove(const char* trigger) {
+    int removed = 0, had = 0;
+    for (int k = 0; k < kSpillBank; ++k) {
+        const std::string path = app::prefix_spill_path(E_.o, k);
+        removed += (remove_prefix_state(path) ? 1 : 0) + remove_prefix_temps(path);
+    }
+    for (SpillEntry& e : spill_) {
+        had += e.valid ? 1 : 0;
+        e = SpillEntry{};
+    }
+    {
+        std::lock_guard<std::mutex> g(rec_mu_);
+        for (TurnRecord& r : spill_recs_) r = TurnRecord{};
+    }
+    E_.log.emit(diag::Level::Info, "prefix_spill",
+                diag::Json().str("action", "remove").str("trigger", trigger).i64("files", removed).i64("entries", had));
+    return removed;
+}
+
+void Session::spill_unload(const char* trigger, bool next_reads) {
+    if (next_reads && E_.o.prefix_persist && E_.spec == "off") {   // kept: the next load re-validates them as its bank
+        int n = 0;
+        for (const SpillEntry& e : spill_) n += e.valid ? 1 : 0;
+        E_.log.emit(diag::Level::Info, "prefix_spill", diag::Json().str("action", "keep").str("trigger", trigger).i64("entries", n));
+        return;
+    }
+    spill_remove(trigger);
 }
 
 }  // namespace server

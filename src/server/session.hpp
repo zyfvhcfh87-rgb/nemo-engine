@@ -205,8 +205,71 @@ public:
     static std::string record_to_aux(const TurnRecord& r);
     static bool record_from_aux(const std::string& aux, TurnRecord* r);
 
+    // ---- prefix spill (model.advanced.prefix_spill; REPORT-perf2-prefix-spill.md) ----------
+    // A small on-disk bank of slot prefix caches (kSpillBank entries, app::prefix_spill_path(E.o,
+    // k), the prefix_persist file format) so a request that would drop a long cached prefix (a
+    // side request on model.slots 1) does not cost a full re-prefill when the old prompt returns.
+    //   save    Generator::start, plain decoding, right before it drops >= prefix_spill_min_tokens
+    //           cached ids (path c reset; path k rollback below the dropped part): the active
+    //           slot's state + its splice record (when that record's prompt is a prefix of the
+    //           ids) go to one entry: (1) an entry whose ids are a prefix of the evicted ids (the
+    //           same conversation, older; equal ids: nothing written), else (2) an unused entry,
+    //           else (3) the entry a restore is consuming, else (4) the entry with the fewest
+    //           tokens (oldest first) -- unless it holds more than twice the evicted tokens:
+    //           then nothing is written (a long side prompt does not push out a much longer
+    //           main conversation). A failed write logs save_failed; the request goes on.
+    //   restore Session::run, before Generator::start: when an entry's ids are a proper prefix
+    //           of the prompt (path a) or its rollback snapshot is (path b) and that reuses more
+    //           than the routed slot's own cache would (paths a / b / k), the entry is validated
+    //           (header / meta / state hashes, descriptor, manifest, layout; fail closed: reject,
+    //           file removed), the slot's current cache is spilled when it qualifies, and the
+    //           entry is imported into the slot with its ids, snapshot and splice record. Entries
+    //           stay on disk after a restore (a conversation can come back more than once).
+    //   records every valid entry's splice record is offered to prompt building after the slots'
+    //           own (records()), so a continuation of a spilled conversation is still spliced.
+    //   lifetime /admin/reset-cache removes the files. Unload / clean exit remove them unless
+    //           prefix_persist is on (then they stay and the next load re-validates them as the
+    //           bank); a load with prefix_persist off removes leftovers. spec != off: disabled.
+    // Engine thread only (records: rec_mu_). Every action logs a "prefix_spill" event.
+    static constexpr int kSpillBank = 2;
+    struct SpillReport {
+        bool enabled = false;
+        int entries = 0, rejected = 0, removed = 0;
+    };
+    struct SpillInfo {
+        bool valid = false;
+        int64_t tokens = 0, snap_tokens = 0;
+        uint64_t bytes = 0;
+        int from_slot = 0;
+    };
+    bool spill_active() const;
+    SpillReport spill_load();                     // after reset_slots(n) (+ restore_prefix) of a load
+    int spill_remove(const char* trigger);        // files + entries; returns files removed
+    // before an unload / exit: remove unless prefix_persist (and next_reads: the next load's config
+    // reads this bank again)
+    void spill_unload(const char* trigger, bool next_reads = true);
+    std::vector<SpillInfo> spill_info() const;    // tests / diagnostics
+
 private:
     void activate(int k);
+    // what Generator::start would reuse from the active slot for `prompt` (paths a / b / k)
+    size_t active_reuse(const std::vector<int32_t>& prompt) const;
+    void spill_restore(const std::vector<int32_t>& prompt);
+    // Writes the active slot's cache to a bank entry per the policy above. keep: ids the caller
+    // keeps (path k); consumed: the entry a restore is reading (-1: none). Returns the entry
+    // written (-1: none).
+    int spill_save(const char* trigger, int64_t keep, int consumed);
+    void spill_drop_entry(int k);                 // file + entry + record
+    struct SpillEntry {
+        bool valid = false;
+        std::vector<int32_t> ids;   // the spilled slot's cached ids (as written)
+        int64_t snap_len = 0;       // its rollback snapshot: ids[0, snap_len) (0 = none)
+        uint64_t bytes = 0;
+        uint64_t seq = 0;           // write order (oldest first among equals)
+        int from_slot = 0;
+        int64_t created_unix = 0;
+    };
+    std::vector<SpillEntry> spill_;   // kSpillBank entries while loaded with the feature on
     struct Slot {
         std::vector<int32_t> cached;
         std::vector<const float*> cached_emb;
@@ -220,8 +283,10 @@ private:
     std::vector<Slot> slots_;       // slots_[active_]'s cached / emb / snap / cached_mtp are held by E_
     int active_ = 0;
     uint64_t use_seq_ = 0;
-    mutable std::mutex rec_mu_;     // guards recs_ / mru_ (connection threads read them)
+    mutable std::mutex rec_mu_;     // guards recs_ / mru_ / spill_recs_ (connection threads read them)
     std::vector<TurnRecord> recs_;  // per slot
+    std::vector<TurnRecord> spill_recs_;   // per spill entry
+    uint64_t spill_seq_ = 0;
     int mru_ = 0;
 };
 

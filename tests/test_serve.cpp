@@ -6184,6 +6184,544 @@ static void test_core_drain() {
     unsetenv("NEMO_TEST_DECODE_DELAY_MS");
 }
 
+// =====================================================================================
+// perf2-prefix-spill: a long slot cache dropped by a request is written to disk first and
+// restored when its prompt returns (model.advanced.prefix_spill). Synthetic only.
+// =====================================================================================
+namespace {
+// lines of event `ev` holding every needle
+int count_ev(Captured& c, const char* ev, std::initializer_list<const char*> needles = {}) {
+    std::lock_guard<std::mutex> g(c.mu);
+    int n = 0;
+    for (const std::string& l : c.lines) {
+        if (l.compare(0, std::strlen(ev) + 1, std::string(ev) + " ") != 0) continue;
+        bool all = true;
+        for (const char* x : needles) all = all && l.find(x) != std::string::npos;
+        n += all ? 1 : 0;
+    }
+    return n;
+}
+void clear_ev(Captured& c) {
+    std::lock_guard<std::mutex> g(c.mu);
+    c.lines.clear();
+}
+void rm_dir_files(const std::string& dir) {   // the files of dir, and its sub-directories (re-runs)
+    for (const std::string& f : ls(dir)) {
+        const std::string p = dir + "/" + f;
+        struct stat st;
+        if (::lstat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            ::chmod(p.c_str(), 0700);
+            rm_dir_files(p);
+            ::rmdir(p.c_str());
+        } else {
+            ::unlink(p.c_str());
+        }
+    }
+}
+// An engine + session on the synthetic model (ctx 256, chunk 16) with the spill bank on at
+// min_tokens 32 (or off), events captured.
+struct SpillRig {
+    app::Engine E;
+    std::unique_ptr<Session> S;
+    Captured cap;
+    SpillRig(const std::string& base, bool spill = true, int ckpts = 0, int slots = 1,
+             const std::function<void(app::Engine&)>& tweak = nullptr) {
+        E.o.prefix_spill = spill;
+        E.o.prefix_spill_file = base;
+        E.o.prefix_spill_min_tokens = 32;
+        E.n_slots = slots;
+        if (tweak) tweak(E);
+        E.log.set_stderr_mirror(false);
+        init_engine(E, 256, ckpts);
+        E.log.set_sink([this](diag::Level, const char* ev, const std::string& l) { cap.add(ev, l); }, diag::Level::Info);
+        S.reset(new Session(E));
+        S->reset_slots(slots);
+        S->spill_load();
+    }
+    ~SpillRig() {
+        S.reset();
+        E.log.set_sink(nullptr, diag::Level::Info);
+    }
+    JobResult run(const std::vector<int32_t>& prompt, int n, bool record = false, const std::vector<int64_t>& hints = {}) {
+        auto j = mkjob(prompt, n, record ? Api::Chat : Api::Completion);
+        if (record) {
+            j->spec.record_turn = true;
+            j->spec.msgs = {chat::Message::user("turn")};
+            j->spec.effort = "high";
+        }
+        j->spec.ckpt_hints = hints;
+        S->run(*j);
+        return j->result();
+    }
+    Session::SpillInfo entry(int k) const { return S->spill_info().at(size_t(k)); }
+};
+JobResult run_plain(Session& s, const std::vector<int32_t>& prompt, int n, const std::vector<int64_t>& hints = {}) {
+    auto j = mkjob(prompt, n);
+    j->spec.ckpt_hints = hints;
+    s.run(*j);
+    return j->result();
+}
+uint32_t file_mode(const std::string& p) {
+    struct stat st;
+    return ::stat(p.c_str(), &st) == 0 ? uint32_t(st.st_mode & 0777) : 0;
+}
+}  // namespace
+
+static void test_prefix_spill_session() {
+    const std::string dir = g_dir + "/spill_session";
+    mkdir(dir.c_str(), 0700);
+    rm_dir_files(dir);
+    const std::string base = dir + "/spill.bin", F0 = base + ".0", F1 = base + ".1";
+    {
+        app::Opts o;
+        CHECK(has(app::prefix_spill_path(o, 1), "/.cache/nemo-engine/prefix-spill.bin.1"));
+        o.prefix_spill_file = base;
+        CHECK_STR(app::prefix_spill_path(o, 0), F0);
+    }
+    SpillRig X(base);                       // spill on
+    SpillRig D(dir + "/off.bin", false);    // spill off: the old behaviour, side requests included
+    app::Engine R;                          // the main conversation alone (never a side request)
+    init_engine(R);
+    Session SR(R);
+    CHECK(X.S->spill_active() && !D.S->spill_active() && X.S->spill_info().size() == size_t(Session::kSpillBank));
+    CHECK(count_ev(X.cap, "prefix_spill", {"\"action\":\"load\"", "\"enabled\":true", "\"entries\":0"}) == 1);
+    const std::vector<int32_t> A = cat({1}, ids_range(81, 80));      // 81 tokens: 6 prefill chunks
+    const std::vector<int32_t> side = cat({1}, ids_range(82, 12));   // 13 tokens: below min_tokens
+    // 1. the main turn: cold everywhere
+    const JobResult x1 = X.run(A, 6, true), d1 = D.run(A, 6, true), r1 = run_plain(SR, A, 6);
+    CHECK(x1.ok && x1.path == 'c' && d1.path == 'c' && r1.path == 'c' && x1.gen == d1.gen && x1.gen == r1.gen);
+    CHECK_EQ(X.E.cached.size(), A.size() + 5);
+    // 2. a side request (it records its own turn): X spills the main cache before the reset
+    const JobResult x2 = X.run(side, 4, true), d2 = D.run(side, 4, true);
+    CHECK(x2.ok && x2.path == 'c' && d2.path == 'c' && x2.gen == d2.gen);
+    CHECK(exists(F0) && !exists(F1) && file_mode(F0) == 0600);
+    CHECK(count_ev(X.cap, "prefix_spill", {"\"action\":\"save\"", "\"trigger\":\"reset\"", "\"entry\":0", "\"reason\":\"empty\"",
+                                            "\"tokens\":86", "\"keep\":0", "\"snap_tokens\":81", "\"record\":true"}) == 1);
+    CHECK(X.entry(0).valid && X.entry(0).tokens == 86 && X.entry(0).snap_tokens == 81 && !X.entry(1).valid);
+    CHECK(ls(dir) == std::vector<std::string>{"spill.bin.0"});   // no temp left, nothing for D
+    {   // the main record survives in the bank (offered after the slot's own); D lost it
+        const std::vector<TurnRecord> rx = X.S->records(), rd = D.S->records();
+        CHECK(rx.size() == 2 && rx[0].prompt == side && rx[1].prompt == A && rx[1].gen == x1.gen);
+        CHECK(rd.size() == 1 && rd[0].prompt == side);
+    }
+    // 3. the conversation continues (A + its reply + a new message): restore + path a, tail only
+    const std::vector<int32_t> A2 = cat(cat(A, x1.gen), ids_range(83, 9));
+    const JobResult x3 = X.run(A2, 5), d3 = D.run(A2, 5), r3 = run_plain(SR, A2, 5);
+    CHECK(x3.ok && x3.path == 'a' && x3.usage.cached == 86 && x3.prefilled == int64_t(A2.size()) - 86);
+    CHECK(d3.path == 'c' && d3.usage.cached == 0 && r3.path == 'a' && r3.usage.cached == 86);
+    CHECK(x3.gen == r3.gen && x3.gen == d3.gen);   // == the uninterrupted engine == a cold prefill
+    CHECK(count_ev(X.cap, "prefix_spill", {"\"action\":\"restore\"", "\"entry\":0", "\"tokens\":86", "\"snap_tokens\":81", "\"reuse\":86",
+                                            "\"prev_reuse\":0", "\"record\":true", "\"kept\":true"}) == 1);
+    CHECK(exists(F0) && X.entry(0).valid);   // kept: the conversation may come back again
+    CHECK(X.S->record().valid && X.S->record().prompt == A);   // the restored slot's record
+    // 4. the side request again: the extended main cache replaces its older entry ("extends")
+    clear_ev(X.cap);
+    CHECK(X.run(side, 4, true).gen == x2.gen && D.run(side, 4, true).gen == x2.gen);
+    const int64_t n4 = int64_t(A2.size()) + 4;
+    CHECK(count_ev(X.cap, "prefix_spill", {"\"action\":\"save\"", "\"entry\":0", "\"reason\":\"extends\"", "\"replaced\":86"}) == 1);
+    CHECK(X.entry(0).tokens == n4 && X.entry(0).snap_tokens == int64_t(A2.size()) && !X.entry(1).valid);
+    // 5. regenerate: the prompt equals the entry's snapshot -> restore + path b from the kept logits
+    const JobResult x5 = X.run(A2, 5), d5 = D.run(A2, 5);
+    CHECK(x5.ok && x5.path == 'b' && x5.usage.cached == int64_t(A2.size()) && x5.prefilled == 0 && x5.gen == x3.gen);
+    CHECK(d5.path == 'c' && d5.gen == x3.gen);
+    // 6. an edited follow-up (A + another message): nothing of the bank applies -> path c, and the
+    //    slot's cache (== entry 0) is not written again ("unchanged")
+    clear_ev(X.cap);
+    const std::vector<int32_t> B = cat(A, ids_range(84, 7));
+    const JobResult x6 = X.run(B, 5), d6 = D.run(B, 5);
+    CHECK(x6.path == 'c' && x6.gen == d6.gen);
+    CHECK(count_ev(X.cap, "prefix_spill", {"\"action\":\"skip\"", "\"reason\":\"unchanged\""}) == 1);
+    CHECK(count_ev(X.cap, "prefix_spill", {"\"action\":\"restore\""}) == 0);
+    // ... then a side request spills it into the free entry, and its non-spliced follow-up (B + a
+    //    message) restores it through its snapshot: path b
+    CHECK(X.run(side, 4).ok && D.run(side, 4).ok);
+    CHECK(X.entry(1).valid && X.entry(1).tokens == int64_t(B.size()) + 4 && X.entry(1).snap_tokens == int64_t(B.size()));
+    const std::vector<int32_t> B2 = cat(B, ids_range(85, 5));
+    const JobResult x7 = X.run(B2, 4), d7 = D.run(B2, 4);
+    CHECK(x7.path == 'b' && x7.usage.cached == int64_t(B.size()) && x7.gen == d7.gen && d7.path == 'c');
+    CHECK(count_ev(X.cap, "prefix_spill", {"\"action\":\"restore\"", "\"entry\":1", "\"reuse\":88"}) == 1);
+    // 7. a full bank: the entry with the fewest tokens goes, never one > 2x the evicted cache
+    clear_ev(X.cap);
+    const std::vector<int32_t> N = cat({1}, ids_range(86, 39));   // 40 tokens
+    CHECK(X.run(N, 4).path == 'c');   // evicts B2's cache (96): entry 1 (92) < entry 0 (100)
+    CHECK(count_ev(X.cap, "prefix_spill", {"\"action\":\"save\"", "\"entry\":1", "\"reason\":\"smallest\"", "\"tokens\":96",
+                                            "\"replaced\":92"}) == 1);
+    CHECK(X.run(side, 4).ok);         // evicts N (43): entry 1 holds 96 > 2 x 43 -> kept
+    CHECK(count_ev(X.cap, "prefix_spill", {"\"action\":\"skip\"", "\"reason\":\"keep_larger\"", "\"tokens\":43"}) == 1);
+    CHECK(X.entry(0).tokens == n4 && X.entry(1).tokens == 96);
+    const std::vector<int32_t> M = cat({1}, ids_range(87, 54));   // 55 tokens
+    CHECK(X.run(M, 4).path == 'c' && X.run(side, 4).ok);   // evicts M (58): 96 <= 116 -> replaced
+    CHECK(count_ev(X.cap, "prefix_spill", {"\"action\":\"save\"", "\"entry\":1", "\"reason\":\"smallest\"", "\"tokens\":58"}) == 1);
+    CHECK(X.entry(1).tokens == 58);
+    // below min_tokens nothing is ever logged or written (the side cache: 16 tokens)
+    CHECK(count_ev(X.cap, "prefix_spill", {"\"tokens\":16"}) == 0);
+    // the spill-off engine never logged a prefix_spill event nor wrote a file
+    CHECK(D.cap.count("prefix_spill") == 0 && !exists(dir + "/off.bin.0") && !exists(dir + "/off.bin.1"));
+    // the records follow the bank: clear_record() drops them too
+    X.S->clear_record();
+    CHECK(X.S->records().empty());
+
+    // ---- rejections: fail closed (entry + file dropped), the request runs on what the slot has ----
+    {
+        SpillRig Y(dir + "/rej.bin");
+        const std::string G0 = dir + "/rej.bin.0";
+        auto respill = [&] {   // entry 0 = A's cache, the slot holds the side request
+            if (!Y.entry(0).valid) Y.run(A, 6);
+            if (Y.E.cached.size() != side.size() + 3) Y.run(side, 4);
+            return Y.entry(0).valid && exists(G0);
+        };
+        auto rejected = [&](const std::function<void()>& corrupt, const char* stage, const char* needle) {
+            if (!respill()) return false;
+            corrupt();
+            clear_ev(Y.cap);
+            const JobResult r = Y.run(A2, 5);
+            const bool logged = count_ev(Y.cap, "prefix_spill", {"\"action\":\"reject\"", stage, needle}) == 1;
+            const bool ok = r.ok && r.path == 'c' && r.usage.cached == 0 && r.gen == x3.gen && !Y.entry(0).valid && !exists(G0) && logged;
+            if (!ok) std::fprintf(stderr, "      spill reject (%s / %s): path %c logged %d\n", stage, needle, r.path, int(logged));
+            Y.run(side, 4);   // A2's cache goes to the bank: drop it, the next case starts from A again
+            Y.S->spill_remove("test");
+            return ok;
+        };
+        auto flip = [&](size_t off_from_end) {
+            std::string b = slurp(G0);
+            b[b.size() - off_from_end] ^= 1;
+            spit(G0, b);
+        };
+        CHECK(rejected([&] { flip(7); }, "\"stage\":\"import\"", "state hash mismatch"));
+        CHECK(rejected([&] { std::string b = slurp(G0); b[30] ^= 1; spit(G0, b); }, "\"stage\":\"check\"", "header hash mismatch"));
+        CHECK(rejected([&] { std::string b = slurp(G0); b.resize(b.size() / 2); spit(G0, b); }, "\"stage\":\"check\"", "file size"));
+        CHECK(rejected([&] { std::string b = slurp(G0); b[kPrefixHeaderBytes + 2] ^= 1; spit(G0, b); }, "\"stage\":\"check\"",
+                       "meta hash mismatch"));
+        CHECK(rejected([&] { ::unlink(G0.c_str()); }, "\"stage\":\"check\"", "missing"));
+        {   // a valid file for another context size (the same ids): descriptor mismatch
+            app::Engine Z;
+            Z.log.set_stderr_mirror(false);
+            init_engine(Z, 512);
+            Session SZ(Z);
+            run_plain(SZ, A, 6);
+            CHECK(Z.cached == std::vector<int32_t>(A2.begin(), A2.begin() + 86));
+            CHECK(rejected([&] { CHECK(app::save_prefix_state(Z, 0, app::PrefixSlot{Z.cached, Z.snap, "", 0}, G0).ok); },
+                           "\"stage\":\"check\"", "config mismatch: file 'capacity=512' vs model 'capacity=256'"));
+        }
+        {   // a valid file of this model holding other ids than the entry: content changed
+            app::Engine Z;
+            Z.log.set_stderr_mirror(false);
+            init_engine(Z);
+            Session SZ(Z);
+            run_plain(SZ, B, 6);
+            CHECK(rejected([&] { CHECK(app::save_prefix_state(Z, 0, app::PrefixSlot{Z.cached, Z.snap, "", 0}, G0).ok); },
+                           "\"stage\":\"check\"", "file content changed"));
+        }
+        // after all that the bank works again
+        CHECK(respill());
+        const JobResult ok = Y.run(A2, 5);
+        CHECK(ok.path == 'a' && ok.usage.cached == 86 && ok.gen == x3.gen);
+    }
+
+    // ---- a failed write never fails the request ----
+    {
+        const std::string blocker = dir + "/blocker";
+        spit(blocker, "a file, not a directory");
+        SpillRig W(blocker + "/spill.bin");
+        CHECK(W.run(A, 6).gen == x1.gen);
+        const JobResult w2 = W.run(side, 4);
+        CHECK(w2.ok && w2.path == 'c' && w2.gen == x2.gen);
+        CHECK(count_ev(W.cap, "prefix_spill", {"\"action\":\"save_failed\"", "\"error\":\"open tmp: Not a directory\""}) == 1);
+        CHECK(!W.entry(0).valid && !W.entry(1).valid);
+        const JobResult w3 = W.run(A2, 5);
+        CHECK(w3.ok && w3.path == 'c' && w3.gen == x3.gen);
+        // a read-only directory: the temp file cannot be created; nothing is left behind
+        const std::string ro = dir + "/ro";
+        mkdir(ro.c_str(), 0700);
+        SpillRig W2(ro + "/spill.bin");
+        ::chmod(ro.c_str(), 0500);
+        W2.run(A, 6);
+        const JobResult q = W2.run(side, 4);
+        ::chmod(ro.c_str(), 0700);
+        CHECK(q.ok && q.path == 'c' && q.gen == x2.gen);
+        CHECK(count_ev(W2.cap, "prefix_spill", {"\"action\":\"save_failed\"", "open tmp"}) == 1);
+        CHECK(ls(ro).empty());
+    }
+
+    // ---- spec != off: disabled at load (stale bank files removed), nothing spilled ----
+    {
+        const std::string lb = dir + "/lookup.bin";
+        spit(lb + ".0", "stale");
+        SpillRig L(lb, true, 0, 1, [](app::Engine& e) { e.o.spec = "lookup"; });
+        CHECK(L.E.spec == "lookup" && !L.S->spill_active() && !exists(lb + ".0"));
+        CHECK(count_ev(L.cap, "prefix_spill", {"\"action\":\"load\"", "\"enabled\":false", "spec lookup"}) == 1);
+        L.run(A, 4);
+        L.run(side, 3);
+        CHECK(!exists(lb + ".0") && !exists(lb + ".1") && count_ev(L.cap, "prefix_spill") == 1);
+    }
+
+    // ---- prefix checkpoints: a side task behind the same head rolls back to the head (path k);
+    //      the dropped part of the main cache is spilled and comes back ----
+    {
+        SpillRig K(dir + "/ck.bin", true, 3);
+        app::Engine RK;
+        init_engine(RK, 256, 3);
+        Session SRK(RK);
+        const std::vector<int32_t> head = cat({1}, ids_range(88, 39));   // 40 tokens
+        const std::vector<int32_t> Mn = cat(head, ids_range(89, 50)), T = cat(head, ids_range(90, 6));
+        const std::vector<int64_t> h = {40};
+        const JobResult k1 = K.run(Mn, 6, false, h), rk1 = run_plain(SRK, Mn, 6, h);
+        CHECK(k1.path == 'c' && k1.gen == rk1.gen);
+        const JobResult k2 = K.run(T, 3, false, h), rk2 = run_plain(SRK, T, 3, h);
+        CHECK(k2.path == 'k' && k2.usage.cached == 40 && rk2.path == 'k' && k2.gen == rk2.gen);
+        CHECK(count_ev(K.cap, "prefix_spill", {"\"action\":\"save\"", "\"trigger\":\"checkpoint\"", "\"keep\":40", "\"tokens\":95"}) == 1);
+        const std::vector<int32_t> M2 = cat(cat(Mn, k1.gen), ids_range(91, 6));
+        const JobResult k3 = K.run(M2, 5, false, h), rk3 = run_plain(SRK, M2, 5, h);
+        CHECK(k3.path == 'a' && k3.usage.cached == 95 && k3.gen == rk3.gen);
+        CHECK(count_ev(K.cap, "prefix_spill", {"\"action\":\"restore\"", "\"reuse\":95", "\"prev_reuse\":40"}) == 1);
+        // a path-k rollback that drops < min_tokens writes nothing: M3 (path a) leaves a tail
+        // checkpoint near its end; a prompt diverging a few tokens later rolls back to it
+        clear_ev(K.cap);
+        const std::vector<int32_t> M3 = cat(cat(M2, k3.gen), ids_range(92, 30));
+        const JobResult k4 = K.run(M3, 5, false, h);
+        CHECK(k4.path == 'a');
+        const int64_t held = int64_t(K.E.cached.size());
+        const std::vector<int32_t> M3e = cat(std::vector<int32_t>(M3.begin(), M3.begin() + 125), ids_range(99, 3));
+        const JobResult k5 = K.run(M3e, 2, false, h);
+        CHECK(k5.ok && k5.path == 'k' && held - k5.usage.cached < 32);
+        CHECK(count_ev(K.cap, "prefix_spill", {"\"action\":\"save\""}) == 0 && count_ev(K.cap, "prefix_spill", {"\"action\":\"restore\""}) == 0);
+    }
+
+    // ---- two slots: a restore lands in the routed (LRU) slot; the swap reuses the consumed entry ----
+    {
+        SpillRig T2(dir + "/two.bin", true, 0, 2);
+        app::Engine R2;
+        R2.n_slots = 2;
+        init_engine(R2);
+        Session SR2(R2);
+        SR2.reset_slots(2);
+        const std::vector<int32_t> P = cat({1}, ids_range(93, 50)), Q = cat({1}, ids_range(94, 45)), U = cat({1}, ids_range(95, 40));
+        const JobResult p1 = T2.run(P, 4), q1 = T2.run(Q, 4), u1 = T2.run(U, 4);
+        CHECK(p1.slot == 0 && q1.slot == 1 && u1.slot == 0 && u1.path == 'c');
+        CHECK(T2.entry(0).valid && T2.entry(0).tokens == 54 && T2.entry(0).from_slot == 0 && !T2.entry(1).valid);
+        run_plain(SR2, P, 4);
+        run_plain(SR2, Q, 4);
+        run_plain(SR2, U, 4);
+        const std::vector<int32_t> P2 = cat(cat(P, p1.gen), ids_range(96, 4)), Q2 = cat(cat(Q, q1.gen), ids_range(97, 4));
+        const JobResult p2 = T2.run(P2, 4), rp2 = run_plain(SR2, P2, 4);
+        CHECK(p2.slot == 1 && p2.path == 'a' && p2.usage.cached == 54 && p2.gen == rp2.gen);
+        CHECK(count_ev(T2.cap, "prefix_spill", {"\"action\":\"save\"", "\"trigger\":\"restore\"", "\"slot\":1", "\"entry\":1",
+                                                 "\"reason\":\"empty\"", "\"tokens\":49"}) == 1);
+        const JobResult q2 = T2.run(Q2, 4), rq2 = run_plain(SR2, Q2, 4);
+        CHECK(q2.slot == 0 && q2.path == 'a' && q2.usage.cached == 49 && q2.gen == rq2.gen);
+        // U (slot 0) took over the entry Q was restored from: the reader held the old file open
+        CHECK(count_ev(T2.cap, "prefix_spill", {"\"action\":\"save\"", "\"trigger\":\"restore\"", "\"slot\":0", "\"entry\":1",
+                                                 "\"reason\":\"consumed\"", "\"tokens\":44"}) == 1);
+        CHECK(count_ev(T2.cap, "prefix_spill", {"\"action\":\"restore\"", "\"slot\":0", "\"entry\":1", "\"kept\":false"}) == 1);
+        CHECK(T2.entry(1).tokens == 44 && T2.entry(0).tokens == 54);
+        const JobResult u2 = T2.run(cat(cat(U, u1.gen), ids_range(98, 3)), 4);
+        CHECK(u2.path == 'a' && u2.usage.cached == 44);
+    }
+}
+
+// The Core on the synthetic model: bank lifetime (reset-cache, unload, exit), the prefix_persist
+// alignment (kept across unload / exit, re-validated at load), feature off; config keys and flags.
+static void test_prefix_spill_core() {
+    const std::string dl = g_dir + "/spill_core_dev/.realrun.lockdir";
+    const std::string dir = g_dir + "/spill_core";
+    mkdir(dir.c_str(), 0700);
+    rm_dir_files(dir);
+    const std::string base = dir + "/spill.bin", pbase = dir + "/state.bin", S0 = base + ".0";
+    auto spill_on = [&](ServeConfig& c) {
+        c.eng.prefix_spill = true;
+        c.eng.prefix_spill_file = base;
+        c.eng.prefix_spill_min_tokens = 32;
+    };
+    auto both_on = [&](ServeConfig& c) {
+        spill_on(c);
+        c.eng.prefix_persist = true;
+        c.eng.prefix_persist_file = pbase;
+    };
+    const std::vector<int32_t> A = cat({1}, ids_range(101, 60)), side = cat({1}, ids_range(102, 10));
+    auto submit = [](CoreRig& R, const std::vector<int32_t>& prompt, int n) -> JobResult {
+        auto j = mkjob(prompt, n);
+        int ahead = 0;
+        bool autoload = false;
+        if (R.core->submit(j, &ahead, &autoload) != Core::kAdmitted) return JobResult{};
+        if (!wait_for([&] { return j->done(); }, 60)) return JobResult{};
+        return j->result();
+    };
+    // the reference: the main conversation on a plain engine (cold A, then A2 on path a)
+    app::Engine RE;
+    RE.log.set_stderr_mirror(false);
+    RE.o.dense_skip = serve_defaults().eng.dense_skip;   // the Core runs the serve defaults
+    init_engine(RE);
+    Session RS(RE);
+    const JobResult ra = run_plain(RS, A, 4);
+    const std::vector<int32_t> A2 = cat(cat(A, ra.gen), ids_range(103, 5));
+    const JobResult ra2 = run_plain(RS, A2, 4);
+    CHECK(ra.ok && ra2.ok && ra2.path == 'a');
+    // 1. spill on, persist off: the bank files go with reset-cache, unload and exit
+    {
+        rm_lockdir(dl);
+        CoreRig R(0, true, dl, true, 1, spill_on);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        CHECK(!R.cap.find("prefix_spill", {"\"action\":\"load\"", "\"enabled\":true", "\"min_tokens\":32"}).empty());
+        CHECK(submit(R, A, 4).gen == ra.gen && submit(R, side, 2).ok && exists(S0));
+        const JobResult b = submit(R, A2, 4);
+        CHECK(b.ok && b.path == 'a' && b.usage.cached == 64 && b.gen == ra2.gen);
+        std::string msg;
+        CHECK(R.core->reset_cache(&msg) && !exists(S0));
+        CHECK(!R.cap.find("prefix_spill", {"\"action\":\"remove\"", "\"trigger\":\"admin\"", "\"files\":1"}).empty());
+        CHECK(submit(R, A, 4).ok && submit(R, side, 2).ok && exists(S0));
+        CHECK(R.core->request_unload(false, &msg) == 202 && R.wait_state(State::Unloaded));
+        CHECK(!exists(S0) && !R.cap.find("prefix_spill", {"\"action\":\"remove\"", "\"trigger\":\"manual\"", "\"files\":1"}).empty());
+        CHECK(R.core->reset_cache(&msg) && has(msg, "0 files"));   // unloaded, spill on: 200, nothing left
+        CHECK(submit(R, A, 4).ok && submit(R, side, 2).ok && exists(S0));   // autoload
+        R.core->stop();
+        CHECK(!exists(S0) && !R.cap.find("prefix_spill", {"\"action\":\"remove\"", "\"trigger\":\"exit\""}).empty());
+        CHECK(ls(dir).empty());
+    }
+    // 2. with prefix_persist the bank stays across unload / exit and the next load re-validates it
+    {
+        rm_lockdir(dl);
+        CoreRig R(0.005, true, dl, true, 1, both_on);   // idle unload after 0.3 s
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        CHECK(submit(R, A, 4).gen == ra.gen && submit(R, side, 2).ok && exists(S0));
+        CHECK(R.wait_state(State::Unloaded, 10));
+        CHECK(exists(S0) && exists(pbase + ".slot0"));
+        CHECK(!R.cap.find("prefix_spill", {"\"action\":\"keep\"", "\"trigger\":\"idle\"", "\"entries\":1"}).empty());
+        const JobResult b = submit(R, A2, 4);   // autoload: persist restores the side cache, the bank comes back
+        CHECK(b.ok && b.path == 'a' && b.usage.cached == 64 && b.gen == ra2.gen);
+        CHECK(!R.cap.find("prefix_spill", {"\"action\":\"load\"", "\"entries\":1", "\"persist\":true"}).empty());
+        CHECK(!R.cap.find("prefix_spill", {"\"action\":\"restore\"", "\"reuse\":64"}).empty());
+        CHECK(R.wait_state(State::Unloaded, 10));
+        std::string msg;
+        CHECK(exists(S0) && R.core->reset_cache(&msg) && has(msg, "files") && !exists(S0) && !exists(pbase + ".slot0"));
+        CHECK(submit(R, A, 4).ok && submit(R, side, 2).ok && exists(S0));
+        R.core->stop();
+        CHECK(exists(S0) && !R.cap.find("prefix_spill", {"\"action\":\"keep\"", "\"trigger\":\"exit\""}).empty());
+        rm_dir_files(dir);
+    }
+    // 2b. a pending config that would not read the bank back (persist off, spill off, another
+    // file) makes the unload remove it instead of orphaning it on disk
+    for (const std::string& doc : {std::string(R"({"model":{"advanced":{"prefix_persist":false}}})"),
+                                   std::string(R"({"model":{"advanced":{"prefix_spill":false}}})"),
+                                   R"({"model":{"advanced":{"prefix_spill_file":")" + dir + R"(/elsewhere.bin"}}})"}) {
+        rm_lockdir(dl);
+        CoreRig R(0, true, dl, true, 1, both_on);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        CHECK(submit(R, A, 4).ok && submit(R, side, 2).ok && exists(S0));
+        CHECK(R.core->put_config(P4J(doc)).errors.empty());
+        std::string msg;
+        CHECK(R.core->request_unload(false, &msg) == 202 && R.wait_state(State::Unloaded));
+        CHECK(!exists(S0) && !R.cap.find("prefix_spill", {"\"action\":\"remove\"", "\"trigger\":\"manual\"", "\"files\":1"}).empty());
+        R.core->stop();
+        rm_dir_files(dir);
+    }
+    // 3. a corrupt kept file is rejected (and removed) at the next load
+    {
+        rm_lockdir(dl);
+        {
+            CoreRig R(0, true, dl, true, 1, both_on);
+            R.core->start(true);
+            CHECK(R.wait_state(State::Ready));
+            CHECK(submit(R, A, 4).ok && submit(R, side, 2).ok);
+            R.core->stop();
+        }
+        std::string b = slurp(S0);
+        CHECK(b.size() > 200);
+        b[100] ^= 1;
+        spit(S0, b);
+        rm_lockdir(dl);
+        CoreRig R(0, true, dl, true, 1, both_on);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        CHECK(!exists(S0) && !R.cap.find("prefix_spill", {"\"action\":\"reject\"", "\"stage\":\"load\""}).empty());
+        const JobResult c = submit(R, A2, 4);
+        CHECK(c.ok && c.path == 'c' && c.gen == ra2.gen);
+        R.core->stop();
+        rm_dir_files(dir);
+    }
+    // 4. off: no bank, no events, no files (the old behaviour)
+    {
+        rm_lockdir(dl);
+        CoreRig R(0, true, dl);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        CHECK(submit(R, A, 4).ok && submit(R, side, 2).ok);
+        const JobResult c = submit(R, A2, 4);
+        CHECK(c.ok && c.path == 'c' && c.gen == ra2.gen);
+        R.core->stop();
+        CHECK(R.cap.count("prefix_spill") == 0 && ls(dir).empty());
+    }
+    rm_lockdir(dl);
+    // config keys: off by default, round trip, ~ expansion, type / range errors, reload tier
+    {
+        ServeConfig c = serve_defaults();
+        CHECK(!c.eng.prefix_spill && c.eng.prefix_spill_file.empty() && c.eng.prefix_spill_min_tokens == 1024);
+        CHECK(apply_config_doc(P4J(kGuiDefaultDoc), &c).errors.empty() && !c.eng.prefix_spill);   // GUI doc: keys absent
+        CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_spill":true,"prefix_spill_file":"~/sp/x.bin",
+                                       "prefix_spill_min_tokens":2048}}})"), &c).errors.empty());
+        const char* home = std::getenv("HOME");
+        CHECK(c.eng.prefix_spill && c.eng.prefix_spill_file == std::string(home ? home : "") + "/sp/x.bin" &&
+              c.eng.prefix_spill_min_tokens == 2048);
+        const Value j = config_json(c);
+        const Value* adv = j.find("model")->find("advanced");
+        CHECK(adv->find("prefix_spill")->as_bool() && adv->find("prefix_spill_min_tokens")->as_int() == 2048 &&
+              adv->find("prefix_spill_file")->as_string() == c.eng.prefix_spill_file);
+        ServeConfig c2 = serve_defaults();
+        CHECK(apply_config_doc(j, &c2).errors.empty() && c2.eng.prefix_spill && c2.eng.prefix_spill_min_tokens == 2048);
+        CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_spill_file":""}}})"), &c).errors.empty() && c.eng.prefix_spill_file.empty());
+        const ConfigReport r = apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_spill":1,"prefix_spill_file":3}}})"), &c);
+        CHECK(has_err(r, "model.advanced.prefix_spill") && has_err(r, "model.advanced.prefix_spill_file"));
+        for (const char* bad : {"0", "-1", "1048577", "\"64\"", "1.5", "true"}) {
+            ServeConfig x = serve_defaults();
+            const ConfigReport e = apply_config_doc(P4J(std::string(R"({"model":{"advanced":{"prefix_spill_min_tokens":)") + bad + "}}}"), &x);
+            CHECK(has_err(e, "model.advanced.prefix_spill_min_tokens") && x.eng.prefix_spill_min_tokens == 1024);
+        }
+        ServeConfig cur = serve_defaults(), next;
+        const ConfigReport t = put_config(P4J(R"({"model":{"advanced":{"prefix_spill":true,"prefix_spill_file":"/x",
+                                              "prefix_spill_min_tokens":64}}})"), &cur, &next);
+        CHECK(contains(t.needs_reload, "model.advanced.prefix_spill") && contains(t.needs_reload, "model.advanced.prefix_spill_file") &&
+              contains(t.needs_reload, "model.advanced.prefix_spill_min_tokens") && !cur.eng.prefix_spill && next.eng.prefix_spill);
+    }
+    // the flags (serve only)
+    {
+        ServeConfig c = serve_defaults();
+        parse_args({"--weights-dir", "/w", "--prefix-spill", "on", "--prefix-spill-file", "/s/b.bin", "--prefix-spill-min-tokens", "4096"}, &c);
+        CHECK(c.eng.prefix_spill && c.eng.prefix_spill_file == "/s/b.bin" && c.eng.prefix_spill_min_tokens == 4096);
+        auto usage = [](std::vector<std::string> a) {
+            a.insert(a.begin(), {"--weights-dir", "/w"});
+            ServeConfig x = serve_defaults();
+            try {
+                parse_args(std::move(a), &x);
+            } catch (const app::UsageError&) {
+                return true;
+            }
+            return false;
+        };
+        CHECK(usage({"--prefix-spill", "maybe"}) && usage({"--prefix-spill-min-tokens", "0"}) &&
+              usage({"--prefix-spill-min-tokens", "1048577"}) && !usage({"--prefix-spill", "off"}) &&
+              !usage({"--prefix-spill-min-tokens", "1"}));
+        for (const char* cmd : {"chat", "bench"}) {
+            for (int which = 0; which < 3; ++which) {
+                app::Opts o;
+                o.cmd = cmd;
+                o.weights_dir = "/w";
+                if (which == 0) o.prefix_spill = true;
+                if (which == 1) o.prefix_spill_file = "/s";
+                if (which == 2) o.prefix_spill_min_tokens = 64;
+                bool threw = false;
+                try {
+                    app::validate_opts(o);
+                } catch (const app::UsageError& e) {
+                    threw = std::string(e.what()).find("prefix-spill") != std::string::npos;
+                }
+                CHECK(threw);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: test_serve <scratch dir> [test name ...]\n");
@@ -6236,6 +6774,8 @@ int main(int argc, char** argv) {
         {"prefix_ckpt_auto_config", test_prefix_ckpt_auto_config},
         // perf2-reload-drain: graceful admin unload / reload
         {"core_drain", test_core_drain},
+        // perf2-prefix-spill: prefix cache spilled to disk across in-serve slot replacement
+        {"prefix_spill_session", test_prefix_spill_session}, {"prefix_spill_core", test_prefix_spill_core},
     };
     int failed_tests = 0;
     int ran = 0;
