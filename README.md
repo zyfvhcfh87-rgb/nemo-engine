@@ -6,6 +6,7 @@
 ![Apple silicon](https://img.shields.io/badge/Apple%20silicon-Metal-blue)
 ![C++17 · Swift 6](https://img.shields.io/badge/C%2B%2B17%20%C2%B7%20Swift%206-555)
 ![version 0.1.0](https://img.shields.io/badge/version-0.1.0-informational)
+[![MIT license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 nemo-engine runs one model, **Mistral 5 Nano / NemoChonk-Nano-95B-A7B** (95.2B total / 6.7B active
 mixture-of-experts, MXFP4 weights, 1M-token context), and is built around that model's shape. The 63 GB of
@@ -285,6 +286,11 @@ Not there yet: images over the HTTP API, prebuilt releases, any model other than
 | [docs/live-run-2026-12-18.md](docs/live-run-2026-12-18.md), [docs/swarm-results-2026-12-18.md](docs/swarm-results-2026-12-18.md) | first real-weight run; first optimization round |
 | [docs/reports/](docs/reports) | one engineering report per branch: kernels, attention, routing, speculation, server, app |
 | [docs/research/](docs/research) | research notes behind individual levers |
+
+## License
+
+[MIT](LICENSE). The license covers this repository's code and documentation; the model weights are not part of
+it and come under their own terms (see the model card).
 
 ## References
 
