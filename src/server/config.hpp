@@ -114,8 +114,8 @@ ConfigReport put_config(const json::Value& doc, ServeConfig* cur, ServeConfig* n
 // The effective configuration in the config.json shape (no secrets).
 json::Value config_json(const ServeConfig& c);
 
-// Arena budget for --arena-mb auto (design §4): MiB. `slots` KV windows are planned.
-int64_t auto_arena_mb(const std::string& weights_dir, int64_t ctx, int slots = 1);
+// --arena-mb auto (design §4) is resolved by the engine at load (EngineConfig::arena_auto,
+// nemo::auto_arena_bytes): exact GPU dense + planned caches + prefill staging (perf2-budget-exact).
 constexpr int64_t kMaxCtxTwoSlots = 262144;   // design §5.4.9: 2 slots offered up to 256K
 std::string expand_home(const std::string& p);
 

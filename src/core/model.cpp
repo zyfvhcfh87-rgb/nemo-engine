@@ -24,6 +24,7 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/vm_statistics.h>
+#include <sys/sysctl.h>
 #endif
 
 #include "core/json_min.hpp"
@@ -52,9 +53,102 @@ uint64_t clamp_arena_budget(uint64_t requested_bytes, uint64_t avail_bytes, uint
     return requested_bytes;
 }
 
-uint64_t prefill_staging_bytes(int n_indexer_layers, int chunk, int64_t ctx) {
-    if (n_indexer_layers <= 0 || chunk <= 0 || ctx <= 0) return 0;
-    return uint64_t(n_indexer_layers) * uint64_t(chunk) * uint64_t(ctx) * 4ull;
+namespace {
+constexpr uint64_t kMiB = uint64_t(1) << 20;
+uint64_t al256(uint64_t b) { return (b + 255) / 256 * 256; }
+// grow_private / stage(): doubling from `min_cap` until >= bytes.
+uint64_t pow2_cap(uint64_t bytes, uint64_t min_cap) {
+    uint64_t c = min_cap;
+    while (c < bytes) c *= 2;
+    return c;
+}
+// A private reusable buffer at its largest: cap, plus the replaced half-size buffer that queued
+// work still references while the grown one is in use (grow_private keeps it alive via the
+// command buffer). No growth above the minimum -> no transient.
+uint64_t private_peak(uint64_t bytes, uint64_t min_cap) {
+    if (bytes == 0) return 0;
+    const uint64_t c = pow2_cap(bytes, min_cap);
+    return c > min_cap ? c + c / 2 : c;
+}
+}  // namespace
+
+StagingBound prefill_staging_bound(const StagingShape& s) {
+    StagingBound b;
+    if (s.chunk <= 0 || s.ctx <= 0) return b;
+    const uint64_t N = uint64_t(s.chunk), ctx = uint64_t(s.ctx);
+    const uint64_t rows_out = s.logits_rows < 0 ? N : uint64_t(s.logits_rows);
+    // ---- shared staging: what one forward still stages (backend_metal.mm Call::in/out/scratch) ----
+    //  * DSA sparse MQA lse (single-split route): N x HQ x 4 per DSA layer
+    //  * per MoE layer: experts() call tables (GroupTile / CallXY / MatvecCall, <= 48 B per call
+    //    in two pairs) + moe_combine token ids / weights (8 B per call); NC <= N x top_k
+    //  * per op: 256-B alignment of every staged argument -- 4 KiB of slack per layer
+    uint64_t D = 0;
+    D += uint64_t(std::max(0, s.n_dsa)) * al256(N * uint64_t(std::max(0, s.dsa_hq)) * 4);
+    const uint64_t nc = N * uint64_t(std::max(0, s.top_k));
+    D += uint64_t(std::max(0, s.n_moe)) * (2 * al256(nc * 32) + 2 * al256(nc * 16) + 2 * al256(nc * 4));
+    D += uint64_t(std::max(0, s.n_gdp) + std::max(0, s.n_dsa) + std::max(0, s.n_moe) + 4) * 4096;
+    b.shared_demand = D;
+    b.readout = rows_out * uint64_t(std::max(0, s.vocab)) * 4;
+    // stage(): a buffer is retired only when a request does not fit (cap_i < used_i + next need),
+    // so the buffers held before the readout sum to < 2 D plus the last one; the readout (the
+    // last staged request of a forward) adds at most one more buffer. Each cap is a doubling of
+    // 4 MiB that fits the largest request, and the buffer kept from an earlier forward is no
+    // larger (same shape): held <= 2 D + 2 C(max(D, readout)).
+    b.shared = 2 * D + 2 * pow2_cap(std::max(D, b.readout), 4 * kMiB);
+    // ---- private reusable buffers ----
+    // GDP mixer conv / gate / output planes (6 per call, 256-B aligned), one call at a time.
+    if (s.n_gdp > 0 && s.gdp_row > 0) b.gdp = private_peak(N * uint64_t(s.gdp_row) * 4 + 6 * 256, kMiB);
+    // Routed-expert hidden h: NC x hidden x 4 per experts() call.
+    if (s.n_moe > 0 && s.expert_hidden > 0) b.experts = private_peak(nc * uint64_t(s.expert_hidden) * 4, kMiB);
+    if (s.n_dsa > 0 && s.indexer) {
+        // indexer scores: passes of rows x ld(keys) x 4 <= dsa_scores_cap (one row at least)
+        const uint64_t ld = (ctx + 3) & ~uint64_t(3);
+        b.dsa_scores = private_peak(std::max(std::min(N * ld * 4, s.dsa_scores_cap), ld * 4), kMiB);
+        // multi-threadgroup top-k state: <= 16 rows x (5128 + 16 x 256 segments) x 4 B < 1 MiB
+        b.dsa_topk = kMiB;
+    }
+    if (s.n_dsa > 0 && s.mqa_split_keys > 0 && s.dsa_topk > 0 && s.dsa_hq > 0 && s.dsa_hd > 0) {
+        // split-K MQA partials: passes of <= 32 MiB (kMqaPartBytes), splits <= 64
+        const uint64_t ns = std::min<uint64_t>(64, std::max<uint64_t>(1, (uint64_t(s.dsa_topk) + uint64_t(s.mqa_split_keys) - 1) /
+                                                                             uint64_t(s.mqa_split_keys)));
+        const uint64_t hq = uint64_t(s.dsa_hq), hd = uint64_t(s.dsa_hd);
+        const uint64_t per_q = ns * hq * (hd + 1) * 4;
+        const uint64_t rows = std::min<uint64_t>(N, std::max<uint64_t>(1, (uint64_t(32) << 20) / per_q));
+        b.mqa = private_peak(al256(rows * ns * hq * hd * 4) + rows * ns * hq * 4, kMiB);
+    }
+    // split-K tensor-unit projections: n x rows x splits x 4 with rows x splits < 64 x 256
+    b.mma = private_peak(N * 65536, 16 * kMiB);
+    b.margin = 32 * kMiB;
+    b.total = b.shared + b.gdp + b.experts + b.dsa_scores + b.dsa_topk + b.mqa + b.mma + b.margin;
+    return b;
+}
+
+StagingShape released_staging_shape(int chunk, int64_t ctx) {
+    StagingShape s;
+    s.chunk = chunk;
+    s.ctx = ctx;
+    s.n_gdp = 32;
+    s.gdp_row = 24 * 128 + 24 * 3 * 128 + 24 * 3 * 64 + 24 * 3 + 24 + 24 * 64;   // 18,528 floats
+    s.n_dsa = 8;
+    s.dsa_hq = 16;
+    s.dsa_hd = 256;
+    s.dsa_topk = 2048;
+    s.indexer = true;
+    s.n_moe = 28;
+    s.top_k = 10;
+    s.expert_hidden = 4096;
+    s.vocab = 262144;
+    s.mqa_split_keys = BackendOptions{}.mqa_split_keys;
+    s.dsa_scores_cap = BackendOptions{}.dsa_scores_bytes;
+    return s;
+}
+
+uint64_t auto_arena_bytes(uint64_t ram_bytes, uint64_t dense_bytes, uint64_t planned_bytes, uint64_t staging_bytes) {
+    if (!ram_bytes) return kArenaLegacyMaxBytes;
+    constexpr double kGiB = double(1ull << 30);
+    double a = std::floor((0.60 * double(ram_bytes) - double(dense_bytes) - double(planned_bytes) - double(staging_bytes)) / kGiB);
+    a = std::max(8.0, std::min(24.0, a));
+    return uint64_t(a) << 30;
 }
 
 uint64_t auto_max_request_bytes(double target_gb, uint64_t planned_bytes) {
@@ -954,38 +1048,49 @@ void NemoModel::init_rest(const std::string& weights_dir) {
         uint64_t requested = cfg_.arena_budget;
         ArenaBudgetInfo bi;
         uint64_t effective = requested;
+        // One planned set for every path (perf2-budget-exact): KV + indexer + the whole GDP store
+        // (live, verify scratch, prefix checkpoints, prefix bank) + MTP caches when allocated,
+        // and the prefill scratch bound of this shape (Metal).
+        uint64_t planned = 0;
+        if (kv_) planned += kv_->reserved_bytes();
+        if (idx_) planned += idx_->reserved_bytes();
+        if (gdp_) planned += gdp_->reserved_bytes();
+        if (mtp_kv_) bi.mtp_bytes += mtp_kv_->reserved_bytes();
+        if (mtp_idx_) bi.mtp_bytes += mtp_idx_->reserved_bytes();
+        planned += bi.mtp_bytes;
+        bi.planned_bytes = planned;
+        bi.staging_bytes = cfg_.backend == BackendKind::Metal ? prefill_staging_bytes(staging_shape()) : 0;
+        bi.dense_bytes = dense_gpu_plan_bytes();
+        if (cfg_.arena_auto && !cfg_.arena_auto_max) {
+            // legacy "auto": the 60 % rule on exact numbers; <= 24 GiB -> the legacy clamp below
+            bi.policy = "auto";
+            bi.ram_bytes = cfg_.auto_ram_bytes;
+#ifdef __APPLE__
+            if (!bi.ram_bytes) {
+                uint64_t mem = 0;
+                size_t len = sizeof mem;
+                if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0) bi.ram_bytes = mem;
+            }
+#endif
+            requested = auto_arena_bytes(bi.ram_bytes, bi.dense_bytes, planned, bi.staging_bytes);
+            effective = requested;
+        }
         const bool extended = cfg_.arena_auto_max || requested > kArenaLegacyMaxBytes;
         if (!extended) {
-            // legacy path (auto / manual <= 24 GiB): unchanged
+            // legacy path (auto / manual <= 24 GiB): 6 GiB reserve, 8 GiB floor
             bi.requested_bytes = requested;
             bi.reserve_bytes = 6ull << 30;  // 6 GiB reserve
             if (sample_avail_bytes(&bi.avail_bytes)) {
                 bi.sampled = true;
-                uint64_t planned = 0;
-                if (kv_) planned += kv_->reserved_bytes();
-                if (idx_) planned += idx_->reserved_bytes();
-                if (gdp_) planned += gdp_->reserved_bytes();
-                bi.planned_bytes = planned;
                 bool clamped = false;
-                effective = clamp_arena_budget(requested, bi.avail_bytes, planned, true, &clamped);
+                effective = clamp_arena_budget(requested, bi.avail_bytes, planned + bi.staging_bytes, true, &clamped);
                 bi.clamped = clamped;
             }
             if (effective == 0) effective = requested;  // defensive (never disable the arena)
         } else {
-            // extended path (auto-max / > 24 GiB): planned incl. MTP caches + prefill staging, no floor
+            // extended path (auto-max / > 24 GiB): no floor
             bi.extended = true;
             bi.policy = cfg_.arena_auto_max ? "auto-max" : "manual";
-            uint64_t planned = 0;
-            if (kv_) planned += kv_->reserved_bytes();
-            if (idx_) planned += idx_->reserved_bytes();
-            if (gdp_) planned += gdp_->reserved_bytes();
-            if (mtp_kv_) bi.mtp_bytes += mtp_kv_->reserved_bytes();
-            if (mtp_idx_) bi.mtp_bytes += mtp_idx_->reserved_bytes();
-            planned += bi.mtp_bytes;
-            bi.planned_bytes = planned;
-            bi.staging_bytes = cfg_.backend == BackendKind::Metal
-                                   ? prefill_staging_bytes(sched_.n_indexer, cfg_.prefill_chunk, cfg_.capacity)
-                                   : 0;
             bi.reserve_bytes = cfg_.memory_reserve_bytes;
             bi.target_bytes = cfg_.memory_target_gb > 0 ? uint64_t(cfg_.memory_target_gb * double(1ull << 30)) : 0;
             if (cfg_.arena_auto_max) requested = auto_max_request_bytes(cfg_.memory_target_gb, planned);
@@ -1180,6 +1285,55 @@ uint64_t NemoModel::gpu_dense_bytes() const {
     if (wmem_) b += uint64_t(wmem_->mapped_bytes());
     if (qmem_) b += uint64_t(qmem_->mapped_bytes());
     return b;
+}
+
+// register_regions()' dense accounting, before it runs: the merged live dense.bin ranges with
+// dense quantization (bf16: the whole mapping) + the registered load-time copies.
+uint64_t NemoModel::dense_gpu_plan_bytes() {
+    uint64_t b = 0;
+    const auto dm = ws_.mapping("dense");
+    if (dm.first && dm.second) {
+        if (dq_info_.tensors > 0 && !cfg_.dense_check) {
+            for (const auto& [r0, r1] : dense_live_ranges()) b += uint64_t(r1 - r0);
+        } else {
+            b += uint64_t(dm.second);
+        }
+    }
+    if (wmem_) b += uint64_t(wmem_->mapped_bytes());
+    if (qmem_) b += uint64_t(qmem_->mapped_bytes());
+    return b;
+}
+
+StagingShape NemoModel::staging_shape() const {
+    StagingShape s;
+    s.chunk = cfg_.prefill_chunk;
+    s.ctx = cfg_.capacity;
+    s.n_gdp = sched_.n_gdp;
+    const ref::GdpDims& g = p_.gdp;
+    s.gdp_row = int64_t(g.cq()) + g.ck() + g.cv() + int64_t(g.H) * g.NH + g.H + int64_t(g.H) * g.DV;
+    s.n_dsa = sched_.n_dsa;
+    s.dsa_hq = p_.dsa.HQ;
+    s.dsa_hd = p_.dsa.HD;
+    s.dsa_topk = p_.dsa.topk;
+    s.indexer = sched_.n_indexer > 0;
+    s.n_moe = sched_.n_moe;
+    s.top_k = p_.top_k;
+    s.expert_hidden = p_.expert_hidden;
+    s.vocab = p_.vocab_size;
+    s.mqa_split_keys = std::max(0, cfg_.backend_opts.mqa_split_keys);
+    s.dsa_scores_cap = cfg_.backend_opts.dsa_scores_bytes;
+    // The MTP head's forward (DSA + MoE layer 72) runs after the main forward has synced: its
+    // own, smaller staging window. A DSA-only MTP head on a model without DSA layers still
+    // needs the DSA terms.
+    if (mtp_ && s.n_dsa == 0) {
+        s.n_dsa = 1;
+        s.dsa_hq = p_.mtp_dsa.HQ;
+        s.dsa_hd = p_.mtp_dsa.HD;
+        s.dsa_topk = p_.mtp_dsa.topk;
+        s.indexer = true;
+    }
+    if (mtp_ && mtp_->is_moe && s.n_moe == 0) s.n_moe = 1;
+    return s;
 }
 
 void NemoModel::register_regions() {

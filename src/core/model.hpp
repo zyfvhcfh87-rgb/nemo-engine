@@ -115,11 +115,50 @@ constexpr uint64_t kArenaExtWarnBytes = 8ull << 30;      // extended path: loud 
 constexpr uint64_t kArenaDefaultReserveBytes = 6ull << 30;
 constexpr int64_t kMaxCtxTokens = 1048576;               // params max_position_embeddings (no YaRN)
 
-// Worst-case prefill DSA indexer-scores staging (backend_metal.mm dsa_indexer_topk: one
-// scratch of chunk x ld(ctx) x 4 B per indexer layer, all alive until the chunk's command
-// buffer completes; the staging buffer keeps its grown capacity). Conservative until the
-// reusable scores buffer lands: n_indexer_layers x chunk x ctx x 4 B (8 x 64 x 1M x 4 = 2 GiB).
-uint64_t prefill_staging_bytes(int n_indexer_layers, int chunk, int64_t ctx);
+// ---- prefill scratch bound (perf2-budget-exact; REPORT-perf2-budget-exact.md §2) ----------
+// Worst-case Metal scratch memory of one prefill forward of `chunk` rows at a `ctx` window:
+// the shared staging buffer (backend_metal.mm stage(): reset only when the GPU is idle, i.e.
+// once per forward in deferred mode; grows by doubling from 4 MiB and keeps retired buffers
+// while queued work references them) plus every private reusable buffer (grow_private:
+// doubling from its minimum, the replaced buffer stays alive until its queued work completes).
+// The shape comes from the model (NemoModel::staging_shape()) or, for planning without the
+// weights, released_staging_shape(). Every term mirrors backend_metal.mm; tests/test_metal_equiv
+// measures Backend::scratch_stats() against it on synthetic models.
+struct StagingShape {
+    int chunk = 64;                 // rows per prefill forward
+    int64_t ctx = 0;                // window capacity: keys of the longest DSA call
+    int logits_rows = -1;           // rows read out to the host per forward (-1 = chunk: eval / probe worst case)
+    int n_gdp = 0;                  // GDP mixer layers
+    int64_t gdp_row = 0;            // GDP mixer scratch floats per row: cq + ck + cv + H*NH + H + H*DV
+    int n_dsa = 0, dsa_hq = 0, dsa_hd = 0, dsa_topk = 0;
+    bool indexer = false;           // DSA indexer layers present (private scores + top-k state)
+    int n_moe = 0, top_k = 0, expert_hidden = 0;
+    int vocab = 0;
+    int mqa_split_keys = 0;         // BackendOptions::mqa_split_keys (0: no split-K partials)
+    uint64_t dsa_scores_cap = uint64_t(64) << 20;   // BackendOptions::dsa_scores_bytes
+};
+struct StagingBound {
+    uint64_t shared_demand = 0;     // D: bytes staged per forward without the readout (256-aligned)
+    uint64_t readout = 0;           // the host logits readout request (logits_rows x vocab x 4)
+    uint64_t shared = 0;            // 2 D + 2 C(max request): stage buffers held at the peak
+    uint64_t gdp = 0, experts = 0, dsa_scores = 0, dsa_topk = 0, mqa = 0, mma = 0;   // private, growth transient incl.
+    uint64_t margin = 0;            // fixed safety margin
+    uint64_t total = 0;
+};
+StagingBound prefill_staging_bound(const StagingShape& s);
+inline uint64_t prefill_staging_bytes(const StagingShape& s) { return prefill_staging_bound(s).total; }
+// The released NemoChonk Nano dims (32 GDP layers H 24 / DK 128 / DV 64 / NH 3, 8 DSA layers HQ 16 /
+// HD 256 / top-k 2048 with indexers, 28 MoE layers top-10 x 4096, vocab 262144, Metal defaults):
+// what the GUI estimator and docs use before a load.
+StagingShape released_staging_shape(int chunk, int64_t ctx);
+
+// Legacy `arena_mb: "auto"` (serve default; --arena-mb auto), resolved by NemoModel at load with
+// the exact numbers it has then: min(24 GiB, floor_GiB(0.60 x RAM - GPU dense - planned caches -
+// prefill staging)), floor 8 GiB; 24 GiB when RAM is unknown. GPU dense = what
+// gpu_dense_bytes() reports after the load (int8 ~4.2 GiB on the real model, not the 12.72 GiB
+// dense.bin file); planned = KV + indexer + GDP store (live + verify + checkpoints + prefix bank)
+// + MTP caches when allocated. The result then goes through the legacy clamp, as before.
+uint64_t auto_arena_bytes(uint64_t ram_bytes, uint64_t dense_bytes, uint64_t planned_bytes, uint64_t staging_bytes);
 
 // auto-max request: target_gb > 0 -> min(38 GiB, floor_GiB(target - planned)) (0 when the
 // target does not cover the planned caches); else 38 GiB.
@@ -275,6 +314,11 @@ struct EngineConfig {
     // auto_max_request_bytes(memory_target_gb, planned) instead of arena_budget. Either flag or
     // arena_budget > 24 GiB selects the extended clamp; otherwise the legacy clamp, unchanged.
     bool arena_auto_max = false;
+    // Legacy "auto" (serve default): request auto_arena_bytes(RAM, GPU dense, planned, staging)
+    // instead of arena_budget; <= 24 GiB, so always the legacy clamp. auto_ram_bytes: 0 = the
+    // machine's hw.memsize (tests pass a fixed RAM size).
+    bool arena_auto = false;
+    uint64_t auto_ram_bytes = 0;
     double memory_target_gb = 0;         // auto-max: arena + planned caches target (0 = off)
     uint64_t memory_reserve_bytes = 6ull << 30;   // extended clamp reserve (legacy: fixed 6 GiB)
     // Allocate the MTP head's KV + indexer caches (660 B/token/slot). Library default true;
@@ -409,16 +453,20 @@ struct ArenaBudgetInfo {
     uint64_t requested_bytes = 0;
     uint64_t effective_bytes = 0;
     uint64_t avail_bytes = 0;
-    uint64_t planned_bytes = 0;   // kv + indexer + gdp reserved bytes
+    // kv + indexer + GDP store (live, verify scratch, prefix checkpoints, prefix bank) + MTP
+    // caches when allocated: every path (auto, legacy clamp, extended clamp) counts the same set
+    uint64_t planned_bytes = 0;
     uint64_t reserve_bytes = 0;
     bool sampled = false;         // host_statistics64 succeeded
     bool clamped = false;         // effective < requested
-    // extended policy (perf-arena-automax); legacy loads: policy "manual"/extended false
+    // extended policy (perf-arena-automax); legacy loads: policy "manual"/"auto", extended false
     bool extended = false;        // clamp_arena_budget_ext was used
-    std::string policy = "manual";   // "manual" | "auto-max" (serve "auto" arrives as a manual MiB value)
+    std::string policy = "manual";   // "manual" | "auto" (EngineConfig::arena_auto) | "auto-max"
     uint64_t target_bytes = 0;    // memory_target_gb in bytes (0 = off)
-    uint64_t staging_bytes = 0;   // prefill_staging_bytes counted by the extended clamp (Metal)
-    uint64_t mtp_bytes = 0;       // MTP caches reserved (included in planned_bytes on the extended path)
+    uint64_t staging_bytes = 0;   // prefill_staging_bytes(staging_shape()) (Metal; 0 on CPU), every path
+    uint64_t mtp_bytes = 0;       // MTP caches reserved (included in planned_bytes)
+    uint64_t dense_bytes = 0;     // GPU-bound dense set at the budget point (== gpu_dense_bytes())
+    uint64_t ram_bytes = 0;       // auto: the RAM size the 60 % rule used (0 = unknown -> 24 GiB)
     uint64_t headroom_bytes = 0;  // avail - planned - staging - reserve
     std::string reason;           // why effective != requested ("" = not clamped)
 };
@@ -709,6 +757,8 @@ public:
     // (FP8 codes, int8 lm head, int8 dense codes + scales). int8 dense + int8 head on the real
     // model: ~3.5 GiB, vs the 12.72 GiB dense.bin file the legacy 60 % guard counted.
     uint64_t gpu_dense_bytes() const;
+    // The prefill scratch shape of this model + config (prefill_staging_bound; Metal terms).
+    StagingShape staging_shape() const;
     const ArenaWarmInfo& warm_start_info() const { return warm_info_; }
     uint64_t manifest_hash() const { return manifest_hash_; }
     // Load-phase timestamps (relative to NemoModel ctor entry) for startup timing reports.
@@ -804,6 +854,9 @@ private:
     void join_dense_warm();                        // idempotent; first forward + destructor
     void load_mark(const char* name, double dur_us = 0.0);   // appends to load_phases_
     std::vector<std::pair<uintptr_t, uintptr_t>> dense_live_ranges();
+    // The dense bytes register_regions() binds for GPU reads (dq_info_.gpu_bytes) + wmem_ + qmem_:
+    // gpu_dense_bytes() before the regions exist (budget point).
+    uint64_t dense_gpu_plan_bytes();
     void drop_dead_dense_pages();
 
     const WeightStore& ws_;

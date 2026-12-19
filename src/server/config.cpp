@@ -62,7 +62,8 @@ const char* const kServeUsage =
     "  --lock-file PATH           single-instance lock (default ~/Library/Application Support/NemoEngine/\n"
     "                             server.lock; env NEMO_LOCK_FILE). Held by a live server -> exit 4\n"
     "engine options: the common options of `nemo help` with the same meaning; serve defaults differ:\n"
-    "  --backend metal  --ctx 1048576  --arena-mb auto (min(24 GiB, 60% RAM - dense - planned KV), floor 8 GiB)\n"
+    "  --backend metal  --ctx 1048576  --arena-mb auto (min(24 GiB, 60% RAM - GPU dense - planned caches -\n"
+    "                             prefill staging), floor 8 GiB; resolved by the engine at load)\n"
     "  --arena-mb auto-max        opt-in: up to 38 GiB, clamped at load to avail - planned caches - prefill\n"
     "                             staging - --memory-reserve-gb (default 6); fails the load below 2 GiB.\n"
     "                             Manual --arena-mb: 8192..38912 MiB in config.json (38 GiB = the largest\n"
@@ -104,18 +105,6 @@ bool ServeConfig::known_model(const std::string& m) const {
     if (m.empty() || accept_any_model) return true;
     const std::vector<std::string> ids = model_ids();
     return std::find(ids.begin(), ids.end(), m) != ids.end();
-}
-
-int64_t auto_arena_mb(const std::string& weights_dir, int64_t ctx, int slots) {
-    const double gib = double(1ull << 30);
-    const uint64_t ram = app::sysctl_u64("hw.memsize");
-    if (!ram) return 24576;
-    const double dense = double(app::file_size(weights_dir + "/dense.bin"));
-    // per slot: KV + indexer + MTP rows, GDP state
-    const double planned = double(std::max(1, slots)) * (double(ctx) * 5940.0 + 60.0 * double(1 << 20));
-    double a = std::floor((0.60 * double(ram) - dense - planned) / gib);
-    a = std::max(8.0, std::min(24.0, a));
-    return int64_t(a) * 1024;
 }
 
 // ---- config document ---------------------------------------------------------------

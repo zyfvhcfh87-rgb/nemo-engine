@@ -367,9 +367,13 @@ public:
     // Device scratch the backend holds (Metal; perf-dsa-indexer round), bytes: the shared staging
     // buffer (capacity; it is kept for the backend's lifetime) and its retired copies still
     // referenced by queued work, the peak of their sum, and the private reusable buffers (DSA
-    // indexer scores and multi-threadgroup top-k state, split-K MQA partials, split-K MMA planes).
+    // indexer scores and multi-threadgroup top-k state, split-K MQA partials, split-K MMA planes,
+    // GDP mixer planes and the routed-expert hidden, perf2-budget-exact). stage_demand_peak: the
+    // most bytes (256-B aligned) staged between two idle points (one deferred forward);
+    // stage_req_max: the largest single staged request. prefill_staging_bound() bounds all of it.
     struct ScratchStats {
         size_t stage = 0, stage_retired = 0, stage_peak = 0, dsa_scores = 0, dsa_topk = 0, mqa_part = 0, mma_part = 0;
+        size_t gdp_scratch = 0, expert_h = 0, stage_demand_peak = 0, stage_req_max = 0;
     };
     virtual ScratchStats scratch_stats() const { return {}; }
     // Metal tensor-unit prefill projections (BackendOptions::mma_dense_min): the threshold in

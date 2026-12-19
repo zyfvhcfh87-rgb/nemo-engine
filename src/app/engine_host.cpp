@@ -62,6 +62,10 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
         if (v == "auto-max") {
             o.arena_size_policy = "auto-max";
             o.arena_mb = kArenaMaxMB;   // the request ceiling; the load-time clamp decides
+        } else if (v == "auto") {
+            // the serve default: 60 % rule on the exact GPU dense + planned caches + staging, <= 24 GiB
+            o.arena_size_policy = "auto";
+            o.arena_mb = int64_t(kArenaLegacyMaxBytes >> 20);   // the ceiling; NemoModel resolves it at load
         } else {
             o.arena_mb = to_i64(a, v);
             o.arena_size_policy.clear();
@@ -360,17 +364,28 @@ GpuMemory gpu_memory(const Engine& E) {
     g.caches = (sc.n_dsa > 0 ? E.m->kv().reserved_bytes() : 0) + (sc.n_indexer > 0 ? E.m->indexer().reserved_bytes() : 0) +
                E.gdp_bytes();
     if (E.m->has_mtp_caches()) g.caches += E.m->mtp_kv().reserved_bytes() + E.m->mtp_indexer().reserved_bytes();
-    g.staging = abi.extended ? abi.staging_bytes
-                             : (E.m->backend().kind() == BackendKind::Metal
-                                    ? prefill_staging_bytes(sc.n_indexer, E.o.chunk, E.o.ctx) : 0);
+    g.staging = abi.staging_bytes;   // every budget path computes it (perf2-budget-exact)
     g.gpu_bound = g.gpu_dense + g.arena + g.caches;
     const Backend::StagingInfo st = E.m->backend().staging_info();
     g.staging_now = st.bytes;
     g.staging_peak = st.peak;
+    const Backend::ScratchStats ss = E.m->backend().scratch_stats();
+    g.scratch_private = uint64_t(ss.dsa_scores) + ss.dsa_topk + ss.mqa_part + ss.mma_part + ss.gdp_scratch + ss.expert_h;
+    g.stage_demand_peak = ss.stage_demand_peak;
     const Backend::UnboundRegions ub = E.m->backend().unbound_regions();
     g.unbound_regions = ub.count;
     g.unbound_largest = ub.largest;
     return g;
+}
+
+// The prefill scratch bound's terms (init.arena.staging_bound; zeros on CPU).
+static diag::Json staging_bound_json(const StagingShape& sh, BackendKind k) {
+    const StagingBound b = k == BackendKind::Metal ? prefill_staging_bound(sh) : StagingBound{};
+    diag::Json j;
+    j.i64("chunk", sh.chunk).i64("ctx", sh.ctx).u64("shared_demand", b.shared_demand).u64("readout", b.readout)
+        .u64("shared", b.shared).u64("gdp", b.gdp).u64("experts", b.experts).u64("dsa_scores", b.dsa_scores)
+        .u64("dsa_topk", b.dsa_topk).u64("mqa", b.mqa).u64("mma", b.mma).u64("margin", b.margin).u64("total", b.total);
+    return j;
 }
 
 diag::Json gpu_memory_json(const GpuMemory& g) {
@@ -378,6 +393,7 @@ diag::Json gpu_memory_json(const GpuMemory& g) {
     j.u64("gpu_dense_bytes", g.gpu_dense).u64("arena_bytes", g.arena).u64("caches_bytes", g.caches)
         .u64("gpu_bound_bytes", g.gpu_bound).u64("planned_staging_bytes", g.staging)
         .u64("staging_bytes", g.staging_now).u64("staging_peak_bytes", g.staging_peak)
+        .u64("scratch_private_bytes", g.scratch_private).u64("stage_demand_peak_bytes", g.stage_demand_peak)
         .u64("max_buffer_length", g.max_buffer).u64("recommended_working_set", g.recommended_working_set)
         .i64("wired_limit_mb", g.wired_limit_mb).u64("unbound_regions", g.unbound_regions)
         .u64("unbound_largest_bytes", g.unbound_largest);
@@ -667,6 +683,7 @@ Json summary_json(Engine& E) {
                 .u64("reserve_bytes", abi.reserve_bytes).b("sampled", abi.sampled).b("clamped", abi.clamped)
                 .str("policy", abi.policy).b("extended", abi.extended).u64("target_bytes", abi.target_bytes)
                 .u64("staging_bytes", abi.staging_bytes).u64("mtp_bytes", abi.mtp_bytes)
+                .u64("dense_bytes", abi.dense_bytes).u64("ram_bytes", abi.ram_bytes)
                 .u64("headroom_bytes", abi.headroom_bytes).str("reason", abi.reason);
             j.obj("arena_budget", bj);
             j.obj("gpu_memory", gpu_memory_json(gpu_memory(E)));
@@ -726,6 +743,7 @@ void load(Engine& E) {
     cfg.prefill_chunk = o.chunk;
     cfg.arena_budget = uint64_t(o.arena_mb) << 20;
     cfg.arena_auto_max = o.arena_size_policy == "auto-max";
+    cfg.arena_auto = o.arena_size_policy == "auto";
     cfg.memory_target_gb = o.memory_target_gb;
     cfg.memory_reserve_bytes = uint64_t(o.memory_reserve_gb * double(1ull << 30));
     // MTP caches (660 B/token/slot) only when a speculative mode (or the MTP probe) can use them:
@@ -886,6 +904,8 @@ void load(Engine& E) {
             .u64("planned_bytes", abi.planned_bytes).u64("reserve_bytes", abi.reserve_bytes)
             .str("budget_policy", abi.policy).b("budget_extended", abi.extended).u64("target_bytes", abi.target_bytes)
             .u64("staging_bytes", abi.staging_bytes).u64("mtp_bytes", abi.mtp_bytes)
+            .u64("budget_dense_bytes", abi.dense_bytes).u64("auto_ram_bytes", abi.ram_bytes)
+            .obj("staging_bound", staging_bound_json(E.m->staging_shape(), E.m->backend().kind()))
             .u64("headroom_bytes", abi.headroom_bytes).str("clamp_reason", abi.reason)
             .u64("capacity_bytes", a.capacity_bytes()).u64("slots", a.slot_count())
             .u64("slot_bytes", a.slot_bytes()).u64("expert_span_bytes", E.m->expert_layout().span)

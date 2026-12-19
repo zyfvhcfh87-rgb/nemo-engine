@@ -200,7 +200,9 @@ struct MemoryTable: View {
     var body: some View {
         let rows = model.estimator.presetTable(arena: model.config.model.arenaMB, slots: max(1, min(2, model.config.model.slots)),
                                                dense: model.config.model.dense, chunk: model.config.model.chunk,
-                                               targetGB: model.config.model.memoryTargetGB)
+                                               targetGB: model.config.model.memoryTargetGB,
+                                               lmHead: model.config.model.lmHead, spec: model.config.model.spec,
+                                               checkpoints: model.config.model.advanced.prefixCheckpoints)
         Grid(alignment: .trailing, horizontalSpacing: 14, verticalSpacing: 4) {
             GridRow {
                 Text("Preset").gridColumnAlignment(.leading)

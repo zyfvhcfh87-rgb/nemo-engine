@@ -417,6 +417,7 @@ public:
         }
         if (inflight_.empty() && !cb_) {      // nothing references the staging memory any more
             stage_used_ = 0;
+            stage_demand_ = 0;
             retired_.clear();
             retired_bytes_ = 0;
         }
@@ -706,8 +707,17 @@ public:
         const Arg alog = c.in(gp.A_log.data(), H * 4), dtb = c.in(gp.dt_bias.data(), H * 4), onw = c.in(gp.o_norm.data(), hv * 4);
         const Arg csq = c.io(st.conv_q, K1 * cq * 4), csk = c.io(st.conv_k, K1 * ck * 4), csv = c.io(st.conv_v, K1 * cv * 4);
         const Arg S = c.io(st.S, H * size_t(d.DK) * size_t(d.DV) * 4);
-        const Arg qc = c.scratch(N * cq * 4), kc = c.scratch(N * ck * 4), vc = c.scratch(N * cv * 4);
-        const Arg beta = c.scratch(N * nb * 4), g = c.scratch(N * H * 4), o = c.scratch(N * hv * 4);
+        // Conv outputs, gates and the recurrence output: dead once this call's out gate ran, so
+        // they live in ONE private buffer reused by every GDP call (perf2-budget-exact; the
+        // dsa_scores_ pattern: serial encoder + tracked hazards order the reuse). Staged, a
+        // deferred prefill chunk held all 32 layers' planes (N x 74 KB each on the real model)
+        // until its command buffer completed.
+        auto al = [](size_t b) { return (b + 255) / 256 * 256; };
+        const size_t oq = 0, ok = oq + al(N * cq * 4), ov = ok + al(N * ck * 4), ob = ov + al(N * cv * 4),
+                     og = ob + al(N * nb * 4), oo = og + al(N * H * 4), gtot = oo + al(N * hv * 4);
+        grow_private(gdp_scr_, gtot, size_t(1) << 20, "gdp scratch");
+        const Arg qc{gdp_scr_, NSUInteger(oq)}, kc{gdp_scr_, NSUInteger(ok)}, vc{gdp_scr_, NSUInteger(ov)};
+        const Arg beta{gdp_scr_, NSUInteger(ob)}, g{gdp_scr_, NSUInteger(og)}, o{gdp_scr_, NSUInteger(oo)};
         const Arg out = c.out(y, N * hv * 4);
         const ConvParams pq{u32(n), u32(cq)}, pk{u32(n), u32(ck)}, pv{u32(n), u32(cv)};
         const GateParams pg{u32(n), u32(d.H), u32(d.NH), 0u, gp.has_lower_bound ? 1u : 0u, gp.lower_bound};
@@ -1025,7 +1035,7 @@ public:
                 fits = b.x.off % 16 == 0 && b.w1.off % 8 == 0 && b.w2.off % 8 == 0;
             }
             if (fits) {
-                const Arg h = c.scratch(NC * H * 4);
+                const Arg h = expert_hidden(NC * H * 4);
                 std::vector<GroupTile> g1, g2;
                 std::vector<CallXY> xy1(NC), xy2(NC);
                 for (size_t i = 0; i < NC; ++i) {
@@ -1066,7 +1076,7 @@ public:
                 max_group = std::max(max_group, g);
             }
         if (one && max_group > 1) {
-            const Arg h = c.scratch(NC * H * 4);
+            const Arg h = expert_hidden(NC * H * 4);
             std::vector<GroupTile> g1, g2;
             std::vector<CallXY> xy1(NC), xy2(NC);
             for (size_t i = 0; i < NC; ++i) {
@@ -1100,7 +1110,7 @@ public:
             return;
         }
         if (one) {
-            const Arg h = c.scratch(NC * H * 4);
+            const Arg h = expert_hidden(NC * H * 4);
             std::vector<MatvecCall> t1(NC), t2(NC);
             for (size_t i = 0; i < NC; ++i) {
                 const Bound& b = bs[i];
@@ -1122,7 +1132,9 @@ public:
             return;
         }
         std::vector<Arg> hs;
-        for (size_t i = 0; i < NC; ++i) hs.push_back(c.scratch(H * 4));
+        const size_t hstride = (H * 4 + 255) / 256 * 256;
+        const Arg hb = expert_hidden(NC * hstride);
+        for (size_t i = 0; i < NC; ++i) hs.push_back(Arg{hb.buf, NSUInteger(i * hstride)});
         c.run([&](id<MTLComputeCommandEncoder> e) {
             for (size_t i = 0; i < NC; ++i) {
                 const Bound& b = bs[i];
@@ -1369,12 +1381,23 @@ public:
         s.dsa_topk = dsa_topk_ ? size_t(dsa_topk_.length) : 0;
         s.mqa_part = mqa_part_ ? size_t(mqa_part_.length) : 0;
         s.mma_part = mma_part_ ? size_t(mma_part_.length) : 0;
+        s.gdp_scratch = gdp_scr_ ? size_t(gdp_scr_.length) : 0;
+        s.expert_h = exp_h_ ? size_t(exp_h_.length) : 0;
+        s.stage_demand_peak = stage_demand_peak_;
+        s.stage_req_max = stage_req_max_;
         return s;
     }
 
 private:
     struct Region { uintptr_t base; size_t len; id<MTLBuffer> buf; NSUInteger off = 0; bool resident = false; int refs = 1; };
     struct Arg { id<MTLBuffer> buf; NSUInteger off; };
+    // The routed-expert hidden h of one experts() call (NC x hidden fp32): dead once the call's
+    // w2 ran, so one private buffer serves every call (perf2-budget-exact; was staged: a deferred
+    // prefill chunk held every MoE layer's NC x hidden x 4 B, 10.5 MB per layer at chunk 64).
+    Arg expert_hidden(size_t bytes) {
+        grow_private(exp_h_, bytes, size_t(1) << 20, "expert hidden");
+        return Arg{exp_h_, 0};
+    }
     // NEMO_CB_TRACE=<file>: one row per committed command buffer (host commit / completion time,
     // GPU start / end time, all in the mach host clock's seconds), written at teardown.
     struct CbTrace {
@@ -1658,6 +1681,9 @@ private:
         }
         Arg a{stage_buf_, NSUInteger(stage_used_)};
         stage_used_ += need;
+        stage_demand_ += need;
+        stage_demand_peak_ = std::max(stage_demand_peak_, stage_demand_);
+        stage_req_max_ = std::max(stage_req_max_, need);
         return a;
     }
 
@@ -1703,6 +1729,8 @@ private:
     static constexpr size_t kMqaPartBytes = size_t(32) << 20;   // one pass's partials at most
     id<MTLBuffer> dsa_scores_ = nil;   // indexer scores [rows, ld] fp32 (dsa_indexer_topk), reused by every call
     id<MTLBuffer> dsa_topk_ = nil;     // multi-threadgroup top-k state (histograms, slab counts), reused
+    id<MTLBuffer> gdp_scr_ = nil;      // GDP mixer conv / gate / recurrence planes (gdp_mixer), reused
+    id<MTLBuffer> exp_h_ = nil;        // routed-expert hidden NC x hidden (experts), reused
     static constexpr size_t kTmtMaxSeg = 256;   // segments per row (emit sums <= 8 x 256 slab counts)
     static constexpr size_t kTopkMtMaxRows = 16;   // multi-threadgroup top-k only for calls of <= this many rows
     bool scores_mma_ = false;          // dsa_indexer_scores_mma in use
@@ -1722,6 +1750,9 @@ private:
     size_t stage_used_ = 0;
     std::vector<id<MTLBuffer>> retired_;
     uint64_t stage_peak_ = 0;          // stage buffer + retired copies, max over the backend's life
+    size_t stage_demand_ = 0;          // bytes staged since the last idle reset (256-B aligned)
+    size_t stage_demand_peak_ = 0;     // max of stage_demand_ over the backend's life
+    size_t stage_req_max_ = 0;         // largest single staged request
     UnboundRegions unbound_;           // register_region() ranges that could not be bound
     void note_unbound(size_t rl) {
         ++unbound_.count;

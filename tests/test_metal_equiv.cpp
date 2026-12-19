@@ -3750,7 +3750,10 @@ static void test_arena_limits() {
     EngineConfig mc = cfg_of(BackendKind::Metal, 8);
     NemoModel legacy(ws, dir, pp, mc);
     CHECK(legacy.backend().bound_in_place(legacy.arena().base(), size_t(legacy.arena().capacity_bytes())));
-    CHECK(!legacy.arena_budget_info().extended && legacy.arena_budget_info().staging_bytes == 0);
+    // perf2-budget-exact: every path counts the same staging bound and the GPU dense set
+    CHECK(!legacy.arena_budget_info().extended && legacy.arena_budget_info().policy == "manual");
+    CHECK(legacy.arena_budget_info().staging_bytes == prefill_staging_bytes(legacy.staging_shape()));
+    CHECK(legacy.arena_budget_info().dense_bytes == legacy.gpu_dense_bytes() && legacy.gpu_dense_bytes() > 0);
     const uint64_t planned = legacy.arena_budget_info().planned_bytes;
     EngineConfig ec = mc;
     ec.arena_auto_max = true;
@@ -3760,7 +3763,8 @@ static void test_arena_limits() {
     NemoModel ext(ws, dir, pp, ec);
     const ArenaBudgetInfo& bi = ext.arena_budget_info();
     CHECK(bi.extended && bi.policy == "auto-max" && bi.requested_bytes == (2ull << 30));
-    CHECK(bi.staging_bytes == prefill_staging_bytes(ext.schedule().n_indexer, 8, 256));
+    CHECK(bi.staging_bytes == prefill_staging_bytes(ext.staging_shape()));
+    CHECK(ext.staging_shape().chunk == 8 && ext.staging_shape().ctx == 256);
     CHECK(bi.mtp_bytes == 0 && !ext.has_mtp_caches());
     CHECK(ext.backend().bound_in_place(ext.arena().base(), size_t(ext.arena().capacity_bytes())));
     CHECK(ext.gpu_dense_bytes() > 0);
@@ -3768,6 +3772,82 @@ static void test_arena_limits() {
     CHECK(lg.size() == size_t(pp.vocab_size));
     const Backend::StagingInfo st = ext.backend().staging_info();
     CHECK(st.peak >= st.bytes);
+}
+
+// perf2-budget-exact: Metal scratch actually held by prefill forwards (Backend::scratch_stats) vs
+// prefill_staging_bound(model.staging_shape()), term by term, on the synthetic model. Shapes: chunk
+// 16 / 64 (MMA dense + MMA experts routes) and a 1 row-per-pass DSA scores cap (8 KiB) so the
+// indexer runs its row passes; a multi-chunk prefill, a decode step and an eval-style forward
+// with every row's logits read out (the readout term). (The "auto" resolution at load is checked
+// on CPU in test_serve arena_automax: its 8 GiB floor is too big an arena to bind on Metal here.)
+static void test_staging_bound() {
+    const std::string dir = dir_of("model");
+    WeightStore ws(dir);
+    const ModelParams pp = ModelParams::load(dir + "/params.json");
+    const int V = pp.vocab_size;
+    struct Shape { int chunk; uint64_t cap; int64_t ctx; int prompt; };
+    // the last shape grows the private scores buffer past its 1 MiB minimum (64 rows x 5,000 keys)
+    for (const Shape& z : {Shape{16, uint64_t(64) << 20, 1024, 700}, Shape{16, uint64_t(8) << 10, 1024, 700},
+                           Shape{64, uint64_t(64) << 20, 1024, 700}, Shape{64, uint64_t(8) << 10, 1024, 700},
+                           Shape{64, uint64_t(64) << 20, 8192, 5000}}) {
+        {
+            const int chunk = z.chunk;
+            const uint64_t cap = z.cap;
+            EngineConfig c = cfg_of(BackendKind::Metal, chunk);
+            c.n_slots = 1;
+            c.capacity = z.ctx;
+            c.backend_opts.dsa_scores_bytes = cap;
+            NemoModel m(ws, dir, pp, c);
+            const StagingShape sh = m.staging_shape();
+            const StagingBound b = prefill_staging_bound(sh);
+            CHECK(sh.chunk == chunk && sh.ctx == z.ctx && sh.vocab == V && sh.n_gdp == m.schedule().n_gdp &&
+                  sh.n_moe == m.schedule().n_moe && sh.dsa_scores_cap == cap);
+            CHECK(m.arena_budget_info().staging_bytes == b.total);
+            m.prefill(make_prompt(z.prompt, 90 + uint64_t(chunk), V), 0);   // 11..79 chunks
+            m.decode_step(0, 1234);
+            std::vector<float> lg;
+            m.reset(0);
+            m.forward(make_prompt(chunk, 91, V).data(), chunk, 0, &lg, nullptr);   // eval: all rows read out
+            CHECK(lg.size() == size_t(chunk) * size_t(V));
+            const Backend::ScratchStats ss = m.backend().scratch_stats();
+            if (z.prompt > 4096) CHECK(ss.dsa_scores > (size_t(1) << 20));   // grown: the 1.5x transient term is live
+            std::printf("    chunk %d ctx %lld scores cap %llu KiB: staged demand %.2f / D+readout %.2f MiB (req max %.2f / readout %.2f), "
+                        "stage peak %.2f / %.2f MiB; private gdp %.2f/%.2f experts %.2f/%.2f scores %.2f/%.2f topk %.2f/%.2f "
+                        "mqa %.2f/%.2f mma %.2f/%.2f MiB; total bound %.1f MiB\n",
+                        chunk, (long long)z.ctx, (unsigned long long)(cap >> 10), ss.stage_demand_peak / 1048576.0,
+                        (b.shared_demand + b.readout) / 1048576.0, ss.stage_req_max / 1048576.0, b.readout / 1048576.0,
+                        ss.stage_peak / 1048576.0, b.shared / 1048576.0, ss.gdp_scratch / 1048576.0, b.gdp / 1048576.0,
+                        ss.expert_h / 1048576.0, b.experts / 1048576.0, ss.dsa_scores / 1048576.0, b.dsa_scores / 1048576.0,
+                        ss.dsa_topk / 1048576.0, b.dsa_topk / 1048576.0, ss.mqa_part / 1048576.0, b.mqa / 1048576.0,
+                        ss.mma_part / 1048576.0, b.mma / 1048576.0, b.total / 1048576.0);
+            CHECK(ss.stage_demand_peak <= b.shared_demand + b.readout);   // per-forward staged bytes
+            CHECK(ss.stage_req_max <= std::max(b.shared_demand, b.readout));
+            CHECK(ss.stage_peak <= b.shared);                             // buffers held, incl. retired
+            CHECK(ss.gdp_scratch > 0 && ss.gdp_scratch <= b.gdp);          // the planes really moved off staging
+            CHECK(ss.expert_h > 0 && ss.expert_h <= b.experts);
+            CHECK(ss.dsa_scores > 0 && ss.dsa_scores <= b.dsa_scores);
+            CHECK(ss.dsa_topk <= b.dsa_topk && ss.mqa_part <= b.mqa && ss.mma_part <= b.mma);
+            // the measured total stays under the planned term the clamp subtracts
+            CHECK(uint64_t(ss.stage_peak) + ss.gdp_scratch + ss.expert_h + ss.dsa_scores + ss.dsa_topk + ss.mqa_part +
+                      ss.mma_part <= b.total);
+        }
+    }
+    // without the eval readout (serve: last-row logits only) the staged demand is a few KiB
+    {
+        EngineConfig c = cfg_of(BackendKind::Metal, 64);
+        c.n_slots = 1;
+        c.capacity = 1024;
+        NemoModel m(ws, dir, pp, c);
+        m.prefill(make_prompt(300, 92, V), 0);
+        const Backend::ScratchStats ss = m.backend().scratch_stats();
+        StagingShape sh = m.staging_shape();
+        sh.logits_rows = 1;
+        const StagingBound b = prefill_staging_bound(sh);
+        std::printf("    serve-style prefill: staged demand %.1f KiB (bound D + 1 row %.1f KiB), stage peak %.2f MiB (bound %.2f)\n",
+                    ss.stage_demand_peak / 1024.0, (b.shared_demand + b.readout) / 1024.0, ss.stage_peak / 1048576.0,
+                    b.shared / 1048576.0);
+        CHECK(ss.stage_demand_peak <= b.shared_demand + b.readout && ss.stage_peak <= b.shared);
+    }
 }
 
 // perf-prefix-persist (item 7c): a slot's state exported to a file and imported into a FRESH
@@ -3898,6 +3978,7 @@ int main(int argc, char** argv) {
         {"vision decode: ImageIO PNG round trip == PIL composite", test_vision_decode},
         {"vision timing: real-dims attention + projections (synthetic)", test_vision_timing},
         {"prefix persist: export -> file -> import on Metal, bitwise path a / b", test_prefix_persist_metal},
+        {"staging bound: measured Metal scratch <= prefill_staging_bound (perf2-budget-exact)", test_staging_bound},
     };
     int passed = 0, ran = 0;
     const char* only = argc > 2 ? argv[2] : nullptr;   // optional: run only tests whose name contains this
