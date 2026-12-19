@@ -21,6 +21,11 @@ the routed experts from NVMe as the router asks for them. It is in the spirit of
 - **No dependencies** beyond the macOS toolchain: C++17, Objective-C++ and Metal for the engine, SwiftPM for the
   app, standard-library Python for the converter.
 
+<p align="center">
+  <img src="docs/images/nemoengine-dashboard.png" width="760"
+       alt="NemoEngine.app dashboard: the server generating, its OpenAI and Anthropic endpoints, and the memory split between dense weights, expert arena and KV cache">
+</p>
+
 ## Performance
 
 Measured on an Apple M5 Max with 64 GB, Metal backend, plain decode (no speculation), engine warmed.
