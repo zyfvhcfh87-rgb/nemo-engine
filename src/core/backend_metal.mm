@@ -1708,7 +1708,7 @@ private:
     bool scores_mma_ = false;          // dsa_indexer_scores_mma in use
     bool scores_probe_ = false;        // ... decided by the init probe (dsa_scores_mma = -1)
     int topk_mt_seg_ = 0;              // NEMO_DSA_TOPK_MT_SEG (tuning): fixed segment length, 0 = auto
-    size_t retired_bytes_ = 0, stage_peak_ = 0;
+    size_t retired_bytes_ = 0;
     id<MTLDevice> dev_ = nil;
     id<MTLCommandQueue> q_ = nil;
     size_t page_ = 16384;
