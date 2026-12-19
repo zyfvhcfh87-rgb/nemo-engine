@@ -127,20 +127,21 @@ final class ValidationTests: XCTestCase {
 
     func testPlannedMemoryWarnings() {
         var c = base()
-        // manual 24 GiB arena at 1M on 64 GB with bf16 dense: 12.7 + 24 + 5.8 + 0.06 = 42.6 GiB = 66.5 % → red (warning)
+        // manual 24 GiB arena at 1M on 64 GB with bf16 dense: 14.8 + 24 + 5.2 + 0.06 = 44.0 GiB = 68.8 % → red (warning)
         c.model.arenaMB = .mb(24576)
         c.model.dense = .bf16
         let i = Validator.validate(c, context: ctx())
         XCTAssertEqual(keys(i, .warning), ["model.arena_mb"])
         XCTAssertTrue(i[0].message.contains("60 %"), i[0].message)
         XCTAssertEqual(keys(i), [], "a warning, not a blocker (the engine still clamps)")
-        // int8 dense (the default) reads ~4.8 GB, not dense.bin's 12.7 GiB: 4.5 + 24 + 5.8 + 0.06 = 34.3 GiB = 54 % → fine
+        // int8 dense (the default) reads ~4.8 GB, not dense.bin's 12.7 GiB: 4.5 + 24 + 5.2 + 0.06 = 33.7 GiB = 52.6 % → fine
         c.model.dense = .int8
         XCTAssertEqual(Validator.validate(c, context: ctx()), [])
-        // auto at 1M on 64 GB = 19 GiB: fine. On 48 GB auto drops below 16 GiB → amber
+        // auto at 1M on 64 GB = 24 GiB (int8 dense): fine. 48 GB → 18 GiB, still fine; 40 GB drops below 16 GiB → amber
         c.model.arenaMB = .auto
         XCTAssertEqual(Validator.validate(c, context: ctx()), [])
-        let small = Validator.validate(c, context: ctx(ram: 48 << 30))
+        XCTAssertEqual(Validator.validate(c, context: ctx(ram: 48 << 30)), [])
+        let small = Validator.validate(c, context: ctx(ram: 40 << 30))
         XCTAssertEqual(keys(small, .warning), ["model.ctx"])
     }
 
@@ -195,7 +196,7 @@ final class ValidationTests: XCTestCase {
         let two = e.estimate(ctx: 262_144, arena: .auto, slots: 2)
         XCTAssertEqual(two.kvReservedBytes, 2 * one.kvReservedBytes)
         XCTAssertEqual(two.gdpBytes, 2 * one.gdpBytes)
-        // the auto arena subtracts one window per slot, like the server's auto_arena_mb(…, slots)
+        // the auto arena subtracts one window per slot, like the engine's auto_arena_bytes (planned caches × slots)
         XCTAssertEqual(two.arenaMB, e.autoArenaMB(ctx: 262_144, slots: 2))
         XCTAssertLessThanOrEqual(two.arenaMB, one.arenaMB)
         XCTAssertEqual(two.plannedSetBytes - one.plannedSetBytes,

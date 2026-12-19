@@ -77,7 +77,7 @@ struct Opts {
     // 38 GiB (or memory_target_gb - planned caches) and clamp it to the measured headroom at load:
     // avail - planned (KV + indexer + GDP + MTP caches) - prefill staging - memory_reserve_gb.
     // Manual --arena-mb above 24576 uses the same clamp; <= 24576 keeps the legacy clamp.
-    std::string arena_size_policy;        // "" = --arena-mb MiB | "auto-max"
+    std::string arena_size_policy;        // "" = --arena-mb MiB | "auto" (60 % rule, resolved at load) | "auto-max"
     double memory_target_gb = 0;          // auto-max: arena + planned caches target, GiB (0 = off)
     double memory_reserve_gb = 6;         // extended clamp reserve, GiB (4..16)
     int io_threads = 4;
@@ -374,6 +374,9 @@ struct GpuMemory {
     uint64_t gpu_bound = 0;          // gpu_dense + arena + caches
     uint64_t staging = 0;            // planned worst-case prefill staging (prefill_staging_bytes; Metal)
     uint64_t staging_now = 0, staging_peak = 0;   // backend staging held now / peak
+    // measured private reusable scratch (GDP planes, expert hidden, DSA scores + top-k, MQA / MMA
+    // partials) and the most bytes one forward staged (Backend::scratch_stats; Metal)
+    uint64_t scratch_private = 0, stage_demand_peak = 0;
     uint64_t max_buffer = 0, recommended_working_set = 0;   // Backend::mem_limits()
     int64_t wired_limit_mb = -1;     // sysctl iogpu.wired_limit_mb
     uint64_t unbound_regions = 0, unbound_largest = 0;

@@ -621,16 +621,46 @@ arena and dense pages out and every GPU submission faults them back). Three poli
 
 | `arena_mb` | Size | Load-time clamp |
 |---|---|---|
-| `"auto"` (default) | min(24 GiB, floor(0.60 × RAM − dense.bin − slots × planned KV)), floor 8 GiB | legacy: avail − kv − indexer − GDP − 6 GiB, never below 8 GiB |
-| manual ≤ 24576 | as given | legacy (unchanged) |
+| `"auto"` (default) | resolved by the engine at load: min(24 GiB, floor_GiB(0.60 × RAM − GPU dense − planned − staging)), floor 8 GiB (24 GiB if RAM is unknown) | legacy: avail − planned − staging − 6 GiB, never below 8 GiB |
+| manual ≤ 24576 | as given | legacy |
 | `"auto-max"` (opt-in) | 38 GiB, or min(38 GiB, `memory_target_gb` − planned caches) | **extended**, below |
 | manual 24577–38912 | as given | **extended**, below |
 
+**Planned caches** (one set, used by `auto`, the legacy clamp and the extended clamp; perf2-budget-exact):
+`planned = slots × ctx × (KV 4 224 + indexer 1 056 B) + MTP rows (slots × ctx × 660 B, only when the MTP caches are
+allocated, i.e. spec ≠ off) + the whole GDP store` — one 31 653 888 B recurrent state per slot, plus the prefix-bank
+slot when spec is on (`auto`), plus `prefix_checkpoints` states per slot (spec off). At 1M with 1 slot that is
+5.16 GiB (spec off) / 5.80 GiB (spec auto), the same bytes the engine allocates (`init.arena.planned_bytes`).
+
+**`auto`** is resolved in the engine at load (`EngineConfig::arena_auto`, `auto_arena_bytes` in `model.cpp`):
+`arena = clamp(floor_GiB(0.60 × hw.memsize − GPU dense − planned − staging), 8, 24) GiB`, where GPU dense is the
+dense set the GPU really reads for the configured `--dense` / `--lm-head` (int8 ≈ 4.5–4.8 GB; bf16 maps dense.bin) —
+not the 12.7 GiB dense.bin the server used before. It always goes through the legacy clamp afterwards and never
+switches to the extended clamp. 64 GB Mac, int8 dense, chunk 64:
+
+| slots | spec | 256K | 512K | 1M |
+|---|---|---|---|---|
+| 1 | off | 24 | 24 | 24 |
+| 1 | auto | 24 | 24 | 24 |
+| 2 | off | 24 | 24 | 23 |
+| 2 | auto | 24 | 24 | 21 |
+
+(Before: 1 slot 24 / 22 / 19, 2 slots 22 / 19 / 13 GiB. 2 slots + spec off + 8 checkpoints per slot at 1M: 22 GiB.)
+
+**Prefill staging** (`prefill_staging_bound(StagingShape)` in `model.cpp`, Metal only; derivation and measurements in
+`docs/reports/REPORT-perf2-budget-exact.md`). Deferred prefill encodes a whole chunk before it waits; the shared
+staging buffer is reset only at that wait, so everything staged per forward accumulates. The GDP-mixer scratch and the
+MoE expert hidden (formerly staged: ≈ 445 MB per chunk of 64, ≈ 1.8 GB at chunk 256) now live in private reusable
+buffers, like the DSA scores. The bound is
+`2·D + 2·pow2(max(D, readout))` for the shared buffer (D = per-forward staged demand; readout = logits rows × vocab ×
+4 B, rows = chunk for eval/probe), plus each private scratch's capacity + ½ growth transient (GDP planes, expert hidden,
+DSA scores ≤ 64 MiB cap, top-k state, split-K MQA partials, MMA partials), plus a 32 MiB margin. It no longer grows
+with ctx once the 64 MiB scores cap is reached: chunk 64 = 0.353 GiB (378 724 352 B) at 256K–1M (was 0.5 / 1 / 2 GiB),
+chunk 128 = 0.516 GiB (was up to 4), chunk 256 = 0.844 GiB (was up to 8); at 32K it is 0.271 GiB, where the old
+`8 × chunk × ctx × 4 B` (0.0625 GiB) under-counted. `test_metal_equiv` checks every measured term against it.
+
 **Extended clamp** (sampled after the dense weights are loaded and their dead pages dropped, before the arena exists):
-`avail = (free + inactive + speculative) × page_size`; `planned = KV + indexer + GDP + MTP caches` (the MTP head's
-caches exist only when a speculative mode is on); `staging = 8 × chunk × ctx × 4 B` (Metal: the prefill DSA
-indexer-scores scratch of one chunk, all 8 indexer layers alive until the chunk's command buffer completes —
-1 GiB at 512K, 2 GiB at 1M, 8 GiB at 1M with chunk 256; conservative until a reusable scores buffer lands);
+`avail = (free + inactive + speculative) × page_size`;
 `headroom = avail − planned − staging − memory_reserve_gb`; `arena = min(request, floor_GiB(headroom))`. There is no
 8 GiB floor: below 2 GiB the load **fails** with the numbers (`arena budget: … < 2 GiB minimum`), below 8 GiB it warns.
 Closing apps and reloading re-samples the headroom, so the next load gets a larger arena.
@@ -657,9 +687,13 @@ still be slow until it ends.
 
 **Diagnostics.** The `init` event's `arena` object adds `budget_policy`, `budget_extended`, `target_bytes`,
 `staging_bytes`, `mtp_bytes`, `headroom_bytes`, `clamp_reason` (`""`, `headroom`, `max_buffer`, `headroom_below_min`,
-`request_below_min`, `target_below_planned`); `init` and the exit summary carry `gpu_memory` (`gpu_dense_bytes` — what
+`request_below_min`, `target_below_planned`), `budget_dense_bytes` (the GPU dense set `auto` subtracted),
+`auto_ram_bytes` (`auto` only) and `staging_bound` (every term of the staging bound: `shared_demand`, `readout`,
+`shared`, `gdp`, `experts`, `dsa_scores`, `dsa_topk`, `mqa`, `mma`, `margin`, `total`; `budget_policy` is `auto` for
+auto loads); `init` and the exit summary carry `gpu_memory` (`gpu_dense_bytes` — what
 the GPU reads: int8 dense + int8 head ≈ 3.5 GiB, not dense.bin's 12.72 GiB —, `gpu_bound_bytes`, `planned_staging_bytes`,
-`staging_peak_bytes`, Metal limits, `wired_limit_mb`, `unbound_regions`); the summary's `arena_budget` gets the same
+`staging_peak_bytes`, `scratch_private_bytes`, `stage_demand_peak_bytes`, Metal limits, `wired_limit_mb`,
+`unbound_regions`); the summary's `arena_budget` gets the same
 policy fields. The 60 % "GPU-bound set" warning now counts the GPU-read dense bytes, applies to legacy loads only
 (extended loads log an `arena_budget` info line instead) and the 85 % guard is unchanged.
 

@@ -714,7 +714,12 @@ void Core::do_load() {
         }
         if (test_load_delay_ms_ > 0) std::this_thread::sleep_for(std::chrono::milliseconds(test_load_delay_ms_));
         app::Opts o = n.eng;
-        if (n.arena_auto) o.arena_mb = auto_arena_mb(o.weights_dir, o.ctx, n.slots);
+        if (n.arena_auto) {
+            // "auto": NemoModel applies the 60 % rule at load on the GPU dense set it measures, the
+            // caches it allocated (incl. MTP / checkpoints / prefix bank) and the prefill staging bound
+            o.arena_size_policy = "auto";
+            o.arena_mb = int64_t(kArenaLegacyMaxBytes >> 20);
+        }
         // "auto-max": o.arena_policy carries it; NemoModel sizes the request and clamps it to the
         // headroom it measures after the dense load (no 60 % rule, no 24 GiB cap; 38 GiB max)
         // the engine's log/sink and stop hooks stay; only the model options change

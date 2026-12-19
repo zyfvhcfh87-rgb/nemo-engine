@@ -194,36 +194,43 @@ scheduling only (logits bitwise equal); their defaults are the pre-A/B behaviour
 Help-text drift fixed in `main.cpp`: `--prefetch-width` now says "default 0"; `--demote-unused-prefetch` takes
 `on|off` (default on; perf2-prefetch-budget added the off switch).
 
-**Context window and memory (shown live in the Model tab).** Per token the engine reserves KV 8 DSA layers × 528 B =
-4 224 B + indexer 8 × 132 B = 1 056 B + MTP-head cache 660 B ≈ **5.9 kB/token**, plus ~60 MB GDP state; KV is anonymous
-mmap, so it only becomes resident as the context fills, but the engine's guards count the full reservation. The GUI
-uses these constants before the first load and the engine's own `kv_bytes_per_token` / `planned_bytes` afterwards.
-`arena = auto` applies the measured 60 % rule (`main.cpp:942`; 28 GiB arena = 64 % collapsed to 0.3 tok/s):
-`arena = min(24 GiB, floor(0.60 × RAM − dense 12.7 GiB − planned(ctx)))`, floor 8 GiB; the engine's load-time clamp
-(`avail − planned − 6 GiB`) still applies on top and the GUI surfaces "clamped to X" from `/admin/status`.
+**Context window and memory (shown live in the Model tab).** Per token and slot the engine reserves KV 8 DSA layers ×
+528 B = 4 224 B + indexer 8 × 132 B = 1 056 B = **5 280 B/token**, plus the MTP-head cache 660 B only when spec ≠ off
+(5 940 B), plus the GDP store (31.65 MB per slot; + the prefix-bank slot with spec `auto`; + `prefix_checkpoints` states
+per slot with spec off); KV is anonymous mmap, so it only becomes resident as the context fills, but the engine's guards
+count the full reservation. The GUI uses these constants before the first load and the engine's own
+`kv_bytes_per_token` / `planned_bytes` afterwards. `arena = auto` applies the measured 60 % rule (28 GiB arena = 64 %
+collapsed to 0.3 tok/s) and is now resolved by the engine at load (`auto_arena_bytes`, `model.cpp`; perf2-budget-exact):
+`arena = min(24 GiB, floor(0.60 × RAM − GPU dense − planned caches − prefill staging))`, floor 8 GiB, where GPU dense is
+what the GPU reads for `model.dense` / `model.lm_head` (int8 ≈ 4.8 GB, bf16 ≈ 14.8 GiB), not dense.bin's 12.7 GiB; the
+engine's legacy load-time clamp (`avail − planned − staging − 6 GiB`) still applies on top and the GUI surfaces
+"clamped to X" from `/admin/status`. Prefill staging is the engine's exact `prefill_staging_bound` (0.353 GiB at
+chunk 64 from 256K up; 0.516 / 0.844 GiB at chunk 128 / 256), mirrored by `StagingBound` in `MemoryEstimator.swift`.
 
 | Preset | KV caches reserved | Auto arena | Planned set (guard math) | Cold prefill of a full window (lower bound, extrapolated from 512-token runs) |
 |---|---|---|---|---|
-| 8K | 0.05 GiB | 24 GiB | 36.8 GiB (57 %) | ~25 s |
-| 32K | 0.18 GiB | 24 GiB | 37.0 GiB | ~1.7 min |
-| 128K | 0.73 GiB | 24 GiB | 37.5 GiB | ~7 min |
-| 256K | 1.45 GiB | 24 GiB | 38.2 GiB (59.7 %) | ~14 min |
-| 512K | 2.90 GiB | 22 GiB | 37.7 GiB | ~27 min |
-| **1M (default)** | 5.80 GiB | 19 GiB | 37.6 GiB | ~55 min |
+| 8K | 0.04 GiB | 24 GiB | 28.6 GiB (44.6 %) | ~25 s |
+| 32K | 0.16 GiB | 24 GiB | 28.7 GiB | ~1.7 min |
+| 128K | 0.64 GiB | 24 GiB | 29.2 GiB | ~7 min |
+| 256K | 1.29 GiB | 24 GiB | 29.8 GiB | ~14 min |
+| 512K | 2.58 GiB | 24 GiB | 31.1 GiB | ~27 min |
+| **1M (default)** | 5.16 GiB | 24 GiB | 33.7 GiB (52.6 %) | ~55 min |
 
-Measured physical footprint at defaults is lower than the planned set (~29–31 GB at 8K: int8 dense drops the BF16
-originals). Validation: red if planned > 60 % of RAM with a manual arena; amber if `auto` had to go below 16 GiB.
+Defaults: int8 dense + int8 head, 1 slot, spec off, chunk 64 (planned set = GPU dense + arena + KV + GDP). With spec
+`auto` the auto arena stays 24 GiB through 1M; 2 slots give 23 GiB (spec off) / 21 GiB (spec auto) at 1M; bf16 dense
+gives 20 / 18 GiB at 512K / 1M. Validation: red if planned > 60 % of RAM with a manual arena (1M + bf16 + 24 GiB =
+68.8 %); amber if `auto` had to go below 16 GiB (32 GB Macs from 128K, 40 GB Macs at 1M).
 Caveats shown in the UI: contexts beyond a few thousand tokens have not been run on real weights yet, and int8 `idx_k`
 was only validated below 2 048 tokens (round 2) — Advanced offers `--dense-skip router,idx_k` for long contexts.
 
 **Arena policy auto-max (perf-arena-automax, docs/serve-api.md "Arena memory policy").** The Model tab's arena
 picker offers *Automatic (60 % rule, ≤ 24 GiB)* — the default above, unchanged —, *Use available memory up to 38 GiB
 (auto-max)* and *Manual* (8 192–38 912 MiB). auto-max (and any manual value above 24 576) is clamped by the engine at
-load to `available − planned caches (KV + indexer + GDP + MTP when spec is on) − prefill staging (8 × chunk × ctx × 4 B)
-− reserve` (`model.memory_reserve_gb`, default 6), never above 38 GiB (Metal's single-buffer limit, `maxBufferLength`
+load to `available − planned caches (KV + indexer + GDP store + MTP when spec is on) − prefill staging
+(`prefill_staging_bound`, above) − reserve` (`model.memory_reserve_gb`, default 6), never above 38 GiB (Metal's single-buffer limit, `maxBufferLength`
 38.88 GiB) and never below 2 GiB (the load fails instead). The estimator mirrors the engine: dense counts what the GPU
-reads for `model.dense` (int8 ≈ 4.8 GB, bf16 = dense.bin) once a quant is given (the table above keeps dense.bin), a
-staging term is added, and the "GPU-bound" line is compared with Metal's working-set ceiling (0.81 × RAM before a load,
+reads for `model.dense` (int8 ≈ 4.8 GB, bf16 ≈ 14.8 GiB with its FP8 copies and head), the staging bound is
+added, and the "GPU-bound" line is compared with Metal's working-set ceiling (0.81 × RAM before a load,
 51.84 GiB on the 64 GB M5 Max; `/admin/status.memory.recommended_working_set` afterwards). Only when GPU-bound exceeds
 that ceiling does the GUI show the `sudo sysctl iogpu.wired_limit_mb=49152` hint (a session-only ceiling, resets on
 reboot; leave ≥ 10 GiB for macOS) — on the 64 GB Mac no safe budget needs it. Apps opened after a load can still push a
@@ -638,7 +645,7 @@ curl http://127.0.0.1:<port>/v1/models
 
 ## 10. Answers from Razvan (2026-12-18) — accepted decisions
 
-1. **Default context window: 1M** (`model.ctx = 1 048 576`). At 1M the auto arena drops to 19 GiB and the planned set is 37.6 GiB (58.7 % of 64 GB) — within the guard. Long-context real-weight validation (16K–1M) is still a gap: a real-weight long-prompt smoke belongs to the acceptance gates (parent-run), and `--dense-skip router,idx_k` stays available in Advanced for long contexts.
+1. **Default context window: 1M** (`model.ctx = 1 048 576`). At 1M the auto arena stays at 24 GiB (int8 dense; 19 GiB before perf2-budget-exact counted the GPU-read dense set and the exact staging bound) and the planned set is 33.7 GiB (52.6 % of 64 GB) — within the guard. Long-context real-weight validation (16K–1M) is still a gap: a real-weight long-prompt smoke belongs to the acceptance gates (parent-run), and `--dense-skip router,idx_k` stays available in Advanced for long contexts.
 2. **Tool calling: yes, P2** on both APIs as designed. Primary targets are the OpenAI-style agents (Hermes, OpenCode, pi, omp); Claude Code is best-effort ("works when the model cooperates").
 3. **Reasoning in history: prefer cache hits — splice the server's own reasoning tokens back.** Add `reasoning.history` (`splice` default | `verbatim`). The session layer remembers the thinking token ids it generated for the last assistant turn it produced; when the next request's history contains that assistant message *without* its reasoning (or without a thinking block), the server re-renders the stored `[THINK]…[/THINK]` before the visible text so the prompt is a strict extension of the cached prefix (reuse path A instead of B). If the client supplies its own thinking/reasoning content that differs, honour the client (path B rollback still applies). Never leak stored reasoning to a different conversation: match on the full prior prompt + response text.
 4. **Quit:** the app quits the server too — unload the model (save the warm-start snapshot), stop `nemo serve`, exit. No background daemon in v1.

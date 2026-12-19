@@ -151,7 +151,7 @@ public enum Validator {
         if (2048...1_048_576).contains(m.ctx) {
             let est = MemoryEstimator(ramBytes: x.ramBytes).estimate(
                 ctx: m.ctx, arena: m.arenaMB, slots: max(1, min(2, m.slots)), dense: m.dense, chunk: m.chunk,
-                targetGB: m.memoryTargetGB)
+                targetGB: m.memoryTargetGB, lmHead: m.lmHead, spec: m.spec, checkpoints: m.advanced.prefixCheckpoints)
             switch est.level {
             case .red:
                 warn("model.arena_mb",

@@ -768,7 +768,9 @@ static void test_config() {
     cur.api_key = "sk-secret";
     CHECK(json::dump(config_json(cur)).find("sk-secret") == std::string::npos);
     CHECK_STR(expand_home("/abs"), "/abs");
-    CHECK(auto_arena_mb(g_dir + "/nope", 131072) >= 8192 && auto_arena_mb(g_dir + "/nope", 131072) <= 24576);
+    // "auto" is resolved by the engine at load (perf2-budget-exact): 8..24 GiB, 24 GiB when RAM is unknown
+    CHECK(auto_arena_bytes(0, 0, 0, 0) == kArenaLegacyMaxBytes);
+    CHECK(auto_arena_bytes(1ull << 30, 0, 0, 0) == (8ull << 30));
 }
 
 // =====================================================================================
@@ -3240,8 +3242,8 @@ static void test_config_p4() {
         parse_args({"--weights-dir", "/w", "--config", cfgp, "--ctx", "8192", "--slots", "1", "--idle-min", "3"}, &c);   // flags > file
         CHECK(c.slots == 1 && c.idle_min == 3);
     }
-    // 7. arena auto plans one context window per slot
-    CHECK(auto_arena_mb("/nonexistent", 262144, 2) <= auto_arena_mb("/nonexistent", 262144, 1));
+    // 7. arena auto plans one context window per slot (exact planned bytes: see test_arena_automax)
+    CHECK(auto_arena_bytes(64ull << 30, 4800000000ull, 2 * 5599789056ull, 0) <= auto_arena_bytes(64ull << 30, 4800000000ull, 5599789056ull, 0));
 }
 
 // P5 (design §11): app.updates.* are GUI keys the server validates, keeps (restart tier) and writes back.
@@ -4092,18 +4094,84 @@ static void test_arena_automax() {
     CHECK_EQ(clamp_arena_budget(24 * G, 10 * G, 2 * G, true, &cl), 8 * G);    // floor 8 GiB (can over-commit)
     CHECK_EQ(clamp_arena_budget(24 * G, 0, 0, false, &cl), 24 * G);
     CHECK(!cl);
-    // ---- staging + auto-max request ----
-    CHECK_EQ(prefill_staging_bytes(8, 64, 1048576), 2 * G);
-    CHECK_EQ(prefill_staging_bytes(8, 64, 524288), 1 * G);
-    CHECK_EQ(prefill_staging_bytes(8, 256, 1048576), 8 * G);
-    CHECK_EQ(prefill_staging_bytes(0, 64, 1048576), uint64_t(0));
+    // ---- prefill scratch bound (perf2-budget-exact), released dims, every term in bytes ----
+    {
+        constexpr uint64_t M = 1ull << 20;
+        const StagingBound b = prefill_staging_bound(released_staging_shape(64, 1048576));
+        CHECK_EQ(b.shared_demand, uint64_t(2191360));        // 8 lse + 28 MoE call tables + 4 KiB per layer
+        CHECK_EQ(b.readout, uint64_t(64) * 262144 * 4);       // eval-style readout of every row: 64 MiB
+        CHECK_EQ(b.shared, 2 * uint64_t(2191360) + 128 * M);
+        CHECK_EQ(b.gdp, 12 * M);          // 64 x 18,528 x 4 = 4.7 MB -> 8 MiB (+ 4 MiB transient)
+        CHECK_EQ(b.experts, 24 * M);      // 640 x 4096 x 4 = 10.5 MB -> 16 MiB (+ 8)
+        CHECK_EQ(b.dsa_scores, 96 * M);   // capped 64 MiB passes (+ 32)
+        CHECK_EQ(b.dsa_topk, 1 * M);
+        CHECK_EQ(b.mqa, 48 * M);          // 64 rows x 16 splits x 16 heads x 257 x 4 = 16.1 MB -> 32 MiB (+ 16)
+        CHECK_EQ(b.mma, 16 * M);
+        CHECK_EQ(b.margin, 32 * M);
+        CHECK_EQ(b.total, uint64_t(378724352));               // 0.353 GiB (was 8 x 64 x 1M x 4 = 2 GiB)
+        // ctx-independent once the scores passes hit the 64 MiB cap (>= 256K keys at chunk 64)
+        CHECK_EQ(prefill_staging_bytes(released_staging_shape(64, 524288)), uint64_t(378724352));   // was 1 GiB
+        CHECK_EQ(prefill_staging_bytes(released_staging_shape(64, 262144)), uint64_t(378724352));   // was 0.5 GiB
+        CHECK_EQ(prefill_staging_bytes(released_staging_shape(64, 131072)), uint64_t(328392704));   // scores 32 MiB
+        CHECK_EQ(prefill_staging_bytes(released_staging_shape(128, 1048576)), uint64_t(554483712)); // was 4 GiB
+        CHECK_EQ(prefill_staging_bytes(released_staging_shape(256, 1048576)), uint64_t(906002432)); // was 8 GiB
+        // short contexts: the old formula UNDER-counted (GDP planes + expert hidden were staged, ~0.45 GB)
+        CHECK(prefill_staging_bytes(released_staging_shape(64, 32768)) > 8ull * 64 * 32768 * 4);
+        // serve reads out one row: the readout term shrinks to 1 MiB
+        StagingShape one = released_staging_shape(64, 1048576);
+        one.logits_rows = 1;
+        CHECK_EQ(prefill_staging_bound(one).readout, uint64_t(1) * M);
+        CHECK(prefill_staging_bytes(one) < prefill_staging_bytes(released_staging_shape(64, 1048576)));
+        // monotone in chunk and ctx; degenerate shapes are 0
+        CHECK(prefill_staging_bytes(released_staging_shape(64, 65536)) <= prefill_staging_bytes(released_staging_shape(64, 131072)));
+        CHECK(prefill_staging_bytes(released_staging_shape(128, 131072)) <= prefill_staging_bytes(released_staging_shape(256, 131072)));
+        CHECK_EQ(prefill_staging_bytes(released_staging_shape(0, 1048576)), uint64_t(0));
+        CHECK_EQ(prefill_staging_bytes(StagingShape{}), uint64_t(0));
+        // no indexer / no MoE / no split-K: those terms vanish
+        StagingShape bare = released_staging_shape(64, 1048576);
+        bare.indexer = false;
+        bare.mqa_split_keys = 0;
+        bare.n_moe = 0;
+        const StagingBound bb = prefill_staging_bound(bare);
+        CHECK(bb.dsa_scores == 0 && bb.dsa_topk == 0 && bb.mqa == 0 && bb.experts == 0 && bb.gdp == 12 * M);
+    }
+    // ---- legacy "auto": the 60 % rule on exact GPU dense + planned caches + staging (perf2-budget-exact) ----
+    {
+        const uint64_t ram = 64 * G, int8_dense = 4800000000ull, bf16_dense = 13656862016ull;
+        const uint64_t st = prefill_staging_bytes(released_staging_shape(64, 1048576));
+        // planned = slots x (ctx x (KV 4224 + indexer 1056 [+ MTP 660]) + GDP slots x 31,653,888)
+        auto planned = [](int64_t ctx, uint64_t slots, bool spec_auto, int ckpt) {
+            return slots * (uint64_t(ctx) * (4224 + 1056 + (spec_auto ? 660 : 0)) +
+                            uint64_t(2 + ckpt + (spec_auto ? 1 : 0)) * 31653888ull);
+        };
+        CHECK_EQ(planned(524288, 1, false, 0), uint64_t(2831548416));   // == live init planned_bytes (2.64 GiB)
+        CHECK_EQ(planned(1048576, 1, false, 0), uint64_t(5599789056));  // == live init at 1M
+        // int8 dense (default): 24 GiB everywhere with one slot (was 24 / 22 / 19 at 256K / 512K / 1M)
+        for (const int64_t ctx : {int64_t(262144), int64_t(524288), int64_t(1048576)})
+            for (const bool sa : {false, true}) CHECK_EQ(auto_arena_bytes(ram, int8_dense, planned(ctx, 1, sa, 0), st), 24 * G);
+        CHECK_EQ(auto_arena_bytes(ram, int8_dense, planned(262144, 2, false, 0), st), 24 * G);   // was 22
+        CHECK_EQ(auto_arena_bytes(ram, int8_dense, planned(1048576, 2, false, 0), st), 23 * G);  // was 13
+        CHECK_EQ(auto_arena_bytes(ram, int8_dense, planned(1048576, 2, true, 0), st), 21 * G);
+        CHECK_EQ(auto_arena_bytes(ram, int8_dense, planned(1048576, 2, false, 8), st), 22 * G);  // + 16 checkpoints (0.47 GiB)
+        // bf16 dense: dense.bin really is GPU-bound (the old rule's case): 22 / 20 at 512K / 1M
+        CHECK_EQ(auto_arena_bytes(ram, bf16_dense, planned(524288, 1, false, 0), st), 22 * G);
+        CHECK_EQ(auto_arena_bytes(ram, bf16_dense, planned(1048576, 1, false, 0), st), 20 * G);
+        // the 24 GiB cap and the 8 GiB floor hold; unknown RAM keeps 24 GiB
+        CHECK_EQ(auto_arena_bytes(128 * G, 0, 0, 0), 24 * G);
+        CHECK_EQ(auto_arena_bytes(16 * G, int8_dense, planned(1048576, 1, false, 0), st), 8 * G);
+        CHECK_EQ(auto_arena_bytes(0, int8_dense, 0, 0), kArenaLegacyMaxBytes);
+        // auto never selects the extended (no-floor) clamp: always <= the legacy maximum
+        CHECK(auto_arena_bytes(1024 * G, 0, 0, 0) <= kArenaLegacyMaxBytes);
+    }
+    // ---- auto-max request ----
     const uint64_t planned512 = 2831548416ull + 2 * 1 * 524288ull * 330ull;   // kv+idx+gdp + MTP rows (660 B/tok)
     CHECK_EQ(auto_max_request_bytes(0, planned512), 38 * G);
     CHECK_EQ(auto_max_request_bytes(48, planned512), 38 * G);                // 48 - 2.96 -> 45 -> cap 38
     CHECK_EQ(auto_max_request_bytes(30, 6292271104ull), 24 * G);             // 30 - 5.86 -> 24
     CHECK_EQ(auto_max_request_bytes(8, 9 * G), uint64_t(0));                 // target below planned
     // ---- extended clamp: memory REPORT §5.2 (B = other apps 10 / 15 / 22 GiB) ----
-    const uint64_t staging512 = prefill_staging_bytes(8, 64, 524288), staging1m = prefill_staging_bytes(8, 64, 1048576);
+    const uint64_t staging512 = prefill_staging_bytes(released_staging_shape(64, 524288)),
+                   staging1m = prefill_staging_bytes(released_staging_shape(64, 1048576));
     const uint64_t planned1m = 6292271104ull;   // kv 4.125 + idx 1.031 + MTP 0.645 + gdp 0.059 GiB
     ArenaExtClamp e = clamp_arena_budget_ext(38 * G, uint64_t(49.2 * double(G)), planned512, staging512, 6 * G, true);
     CHECK(e.effective == 38 * G && !e.clamped && !e.fail && !e.low && e.reason.empty());   // quiet box, 512K
@@ -4112,7 +4180,7 @@ static void test_arena_automax() {
     e = clamp_arena_budget_ext(38 * G, uint64_t(37.2 * double(G)), planned512, staging512, 6 * G, true);
     CHECK(e.effective == 27 * G && e.clamped);                                               // heavy
     e = clamp_arena_budget_ext(38 * G, uint64_t(37.2 * double(G)), planned1m, staging1m, 6 * G, true);
-    CHECK(e.effective == 23 * G && e.clamped);                                               // heavy, 1M (today's staging)
+    CHECK(e.effective == 24 * G && e.clamped);                                  // heavy, 1M (was 23 with the 2 GiB staging)
     CHECK(e.headroom == uint64_t(37.2 * double(G)) - planned1m - staging1m - 6 * G);
     e = clamp_arena_budget_ext(38 * G, 13 * G, planned512, staging512, 6 * G, true);         // 5.04 GiB headroom
     CHECK(e.effective == 3 * G && e.low && !e.fail);
@@ -4182,6 +4250,8 @@ static void test_arena_automax() {
         CHECK(took && o.arena_size_policy == "auto-max" && o.arena_mb == kArenaMaxMB);
         app::parse_common_option("--arena-mb", [] { return std::string("2048"); }, o);
         CHECK(o.arena_size_policy.empty() && o.arena_mb == 2048);
+        app::parse_common_option("--arena-mb", [] { return std::string("auto"); }, o);   // CLI parity with serve
+        CHECK(o.arena_size_policy == "auto" && o.arena_mb == 24576);
     }
     // ---- the synthetic model: extended path end to end (CPU; no staging) ----
     WeightStore ws(model_dir());
@@ -4225,7 +4295,9 @@ static void test_arena_automax() {
         cfg.arena_auto_max = true;
         cfg.memory_reserve_bytes = 0;
         cfg.mtp_caches = false;
-        NemoModel probe_planned(ws, model_dir(), p, base());   // legacy path: planned (kv+idx+gdp) from the info
+        EngineConfig pc = base();
+        pc.mtp_caches = false;
+        NemoModel probe_planned(ws, model_dir(), p, pc);   // legacy path: the same planned set (no MTP caches)
         const uint64_t planned = probe_planned.arena_budget_info().planned_bytes;
         cfg.memory_target_gb = double(planned + 2 * G + (G >> 1)) / double(G);   // floor(target - planned) = 2 GiB
         NemoModel m(ws, model_dir(), p, cfg);
@@ -4259,8 +4331,42 @@ static void test_arena_automax() {
         NemoModel m(ws, model_dir(), p, base());
         CHECK(m.has_mtp_caches() == m.has_mtp());
         const ArenaBudgetInfo& bi = m.arena_budget_info();
-        CHECK(!bi.extended && bi.policy == "manual" && bi.reserve_bytes == 6 * G && bi.staging_bytes == 0);
-        CHECK(m.gpu_dense_bytes() > 0);
+        CHECK(!bi.extended && bi.policy == "manual" && bi.reserve_bytes == 6 * G && bi.staging_bytes == 0);   // CPU
+        CHECK(m.gpu_dense_bytes() > 0 && bi.dense_bytes == m.gpu_dense_bytes());
+    }
+    {   // one planned set on every path: MTP caches, prefix checkpoints and the prefix bank all count
+        EngineConfig c0 = base();
+        c0.n_slots = 2;
+        c0.mtp_caches = false;
+        NemoModel m0(ws, model_dir(), p, c0);
+        const ArenaBudgetInfo b0 = m0.arena_budget_info();
+        const uint64_t stride = m0.gdp_state().slot_stride();
+        CHECK_EQ(b0.planned_bytes, m0.kv().reserved_bytes() + m0.indexer().reserved_bytes() + m0.gdp_state().reserved_bytes());
+        CHECK_EQ(m0.gdp_state().reserved_bytes(), (2ull * 2 * stride + 16383) / 16384 * 16384);
+        EngineConfig c1 = c0;
+        c1.mtp_caches = true;
+        c1.gdp_prefix_bank = true;
+        c1.prefix_checkpoints = 3;
+        NemoModel m1(ws, model_dir(), p, c1);
+        const ArenaBudgetInfo b1 = m1.arena_budget_info();
+        if (m1.has_mtp()) CHECK(b1.mtp_bytes == m1.mtp_kv().reserved_bytes() + m1.mtp_indexer().reserved_bytes() && b1.mtp_bytes > 0);
+        CHECK_EQ(m1.gdp_state().reserved_bytes(), ((2ull + 3 + 1) * 2 * stride + 16383) / 16384 * 16384);
+        CHECK_EQ(b1.planned_bytes, m1.kv().reserved_bytes() + m1.indexer().reserved_bytes() + m1.gdp_state().reserved_bytes() + b1.mtp_bytes);
+        CHECK(b1.planned_bytes > b0.planned_bytes + 4 * 2 * stride - 16384);
+    }
+    {   // "auto" resolved at load (CPU: the arena is a lazy reservation, never written here). A 1 GiB
+        // "machine": 0.6 GiB - dense - planned < 8 GiB -> the 8 GiB floor; legacy clamp, not extended.
+        EngineConfig cfg = base();
+        cfg.arena_auto = true;
+        cfg.auto_ram_bytes = 1 * G;
+        NemoModel m(ws, model_dir(), p, cfg);
+        const ArenaBudgetInfo& bi = m.arena_budget_info();
+        CHECK(bi.policy == "auto" && !bi.extended && bi.ram_bytes == 1 * G && bi.staging_bytes == 0);
+        CHECK(bi.dense_bytes == m.gpu_dense_bytes());
+        CHECK_EQ(bi.requested_bytes, auto_arena_bytes(bi.ram_bytes, bi.dense_bytes, bi.planned_bytes, bi.staging_bytes));
+        CHECK_EQ(bi.requested_bytes, 8 * G);
+        CHECK(bi.effective_bytes == 8 * G && bi.reserve_bytes == 6 * G);   // the legacy floor: never below 8 GiB
+        CHECK(m.arena().capacity_bytes() <= 8 * G);
     }
     // ---- engine host: spec off -> no MTP caches; summary carries the new budget fields ----
     {

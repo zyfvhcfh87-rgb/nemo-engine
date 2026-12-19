@@ -12,13 +12,15 @@ final class MemoryEstimatorTests: XCTestCase {
         let prefill: Double     // cold prefill of a full window, seconds (table: ~25 s … ~55 min)
     }
 
+    // Defaults: int8 dense + int8 head, spec off (no MTP caches), chunk 64. perf2-budget-exact: the auto rule counts
+    // the GPU-read dense set (≈ 4.5–4.8 GB, not the 12.7 GiB dense.bin), so it reaches the 24 GiB cap at every preset.
     let table: [Row] = [
-        Row(label: "8K", kvGiB: "0.05", autoArenaGiB: 24, plannedGiB: "36.8", prefill: 25),
-        Row(label: "32K", kvGiB: "0.18", autoArenaGiB: 24, plannedGiB: "37.0", prefill: 1.7 * 60),
-        Row(label: "128K", kvGiB: "0.73", autoArenaGiB: 24, plannedGiB: "37.5", prefill: 7 * 60),
-        Row(label: "256K", kvGiB: "1.45", autoArenaGiB: 24, plannedGiB: "38.2", prefill: 14 * 60),
-        Row(label: "512K", kvGiB: "2.90", autoArenaGiB: 22, plannedGiB: "37.7", prefill: 27 * 60),
-        Row(label: "1M", kvGiB: "5.80", autoArenaGiB: 19, plannedGiB: "37.6", prefill: 55 * 60),
+        Row(label: "8K", kvGiB: "0.04", autoArenaGiB: 24, plannedGiB: "28.6", prefill: 25),
+        Row(label: "32K", kvGiB: "0.16", autoArenaGiB: 24, plannedGiB: "28.7", prefill: 1.7 * 60),
+        Row(label: "128K", kvGiB: "0.64", autoArenaGiB: 24, plannedGiB: "29.2", prefill: 7 * 60),
+        Row(label: "256K", kvGiB: "1.29", autoArenaGiB: 24, plannedGiB: "29.8", prefill: 14 * 60),
+        Row(label: "512K", kvGiB: "2.58", autoArenaGiB: 24, plannedGiB: "31.1", prefill: 27 * 60),
+        Row(label: "1M", kvGiB: "5.16", autoArenaGiB: 24, plannedGiB: "33.7", prefill: 55 * 60),
     ]
 
     func testPresetTableMatchesDesign() {
@@ -35,41 +37,76 @@ final class MemoryEstimatorTests: XCTestCase {
             XCTAssertLessThan(e.plannedFraction, 0.60, want.label)
         }
         // the percentages quoted in §4 / §10.1
-        XCTAssertEqual(rows[0].estimate.plannedFraction, 0.575, accuracy: 0.001)   // "57 %" (36.83 / 64, truncated)
-        XCTAssertEqual(String(format: "%.1f", rows[3].estimate.plannedFraction * 100), "59.7")
-        XCTAssertEqual(String(format: "%.1f", rows[5].estimate.plannedFraction * 100), "58.7")
+        XCTAssertEqual(String(format: "%.1f", rows[0].estimate.plannedFraction * 100), "44.6")
+        XCTAssertEqual(String(format: "%.1f", rows[5].estimate.plannedFraction * 100), "52.6")
     }
 
-    func testConstantsMatchTheServer() throws {
+    func testConstantsMatchTheEngine() throws {
+        XCTAssertEqual(MemoryConstants.kvIdxBytesPerToken, 5280)
+        XCTAssertEqual(MemoryConstants.mtpBytesPerToken, 660)
         XCTAssertEqual(MemoryConstants.kvBytesPerToken, 5940)
-        let src = try Repo.text("src/server/config.cpp")
-        XCTAssertTrue(src.contains("double(ctx) * 5940.0 + 60.0 * double(1 << 20)"), "auto_arena_mb planned(ctx) changed")
-        XCTAssertTrue(src.contains("double(std::max(1, slots)) * (double(ctx) * 5940.0"), "auto_arena_mb per-slot rule changed")
-        XCTAssertTrue(src.contains("std::max(8.0, std::min(24.0, a))"), "auto_arena_mb clamp changed")
-        XCTAssertTrue(src.contains("0.60 * double(ram)"), "auto_arena_mb 60 % rule changed")
-        // /admin/status example in §5.3: kv_reserved at 128K
-        XCTAssertEqual(MemoryEstimator.reference.kvReserved(ctx: 131_072), 778_567_680)
+        XCTAssertEqual(MemoryConstants.gdpSlotBytes, 32 * 989_184)
+        // the engine owns the rule now (resolved at load on measured numbers); the GUI mirrors its source
+        let src = try Repo.text("src/core/model.cpp")
+        XCTAssertTrue(src.contains("0.60 * double(ram_bytes) - double(dense_bytes) - double(planned_bytes) - double(staging_bytes)"),
+                      "auto_arena_bytes rule changed")
+        XCTAssertTrue(src.contains("a = std::max(8.0, std::min(24.0, a));"), "auto_arena_bytes clamp changed")
+        XCTAssertTrue(src.contains("if (!ram_bytes) return kArenaLegacyMaxBytes;"), "auto_arena_bytes unknown-RAM rule changed")
+        XCTAssertTrue(src.contains("b.shared = 2 * D + 2 * pow2_cap(std::max(D, b.readout), 4 * kMiB);"), "staging shared term changed")
+        XCTAssertTrue(src.contains("b.margin = 32 * kMiB;"), "staging margin changed")
+        XCTAssertTrue(src.contains("s.gdp_row = 24 * 128 + 24 * 3 * 128 + 24 * 3 * 64 + 24 * 3 + 24 + 24 * 64;"),
+                      "released GDP scratch row changed")
+        XCTAssertFalse(try Repo.text("src/server/config.cpp").contains("dense.bin"), "the server no longer sizes auto from dense.bin")
+        // /admin/status example in §5.3: kv_reserved at 128K with spec on (KV + indexer + MTP rows)
+        XCTAssertEqual(MemoryEstimator.reference.kvReserved(ctx: 131_072, spec: .auto), 778_567_680)
+        XCTAssertEqual(MemoryEstimator.reference.kvReserved(ctx: 131_072), 692_060_160)
+    }
+
+    /// The same bytes tests/test_serve.cpp asserts for the engine's prefill_staging_bound(released_staging_shape).
+    func testStagingMirrorsTheEngine() {
+        XCTAssertEqual(StagingBound.bytes(chunk: 64, ctx: 1_048_576), 378_724_352)   // 0.353 GiB (was 2 GiB)
+        XCTAssertEqual(StagingBound.bytes(chunk: 64, ctx: 524_288), 378_724_352)     // was 1 GiB
+        XCTAssertEqual(StagingBound.bytes(chunk: 64, ctx: 262_144), 378_724_352)
+        XCTAssertEqual(StagingBound.bytes(chunk: 64, ctx: 131_072), 328_392_704)
+        XCTAssertEqual(StagingBound.bytes(chunk: 128, ctx: 1_048_576), 554_483_712)  // was 4 GiB
+        XCTAssertEqual(StagingBound.bytes(chunk: 256, ctx: 1_048_576), 906_002_432)  // was 8 GiB
+        XCTAssertGreaterThan(StagingBound.bytes(chunk: 64, ctx: 32768), 8 * 64 * 32768 * 4)   // the old rule under-counted
+        XCTAssertLessThan(StagingBound.bytes(chunk: 64, ctx: 1_048_576, logitsRows: 1), StagingBound.bytes(chunk: 64, ctx: 1_048_576))
+        XCTAssertEqual(StagingBound.bytes(chunk: 0, ctx: 1_048_576), 0)
     }
 
     func testAutoArenaRule() {
         let e = MemoryEstimator.reference
         XCTAssertEqual(e.autoArenaMB(ctx: 2048), 24576)
-        XCTAssertEqual(e.autoArenaMB(ctx: 1_048_576), 19 * 1024)
-        // 2 slots subtract two windows (server auto_arena_mb(…, slots)): 1M ≈ 5.9 GiB per window → 13 GiB
-        XCTAssertEqual(e.autoArenaMB(ctx: 1_048_576, slots: 2), 13 * 1024)
+        // int8 (default): 24 GiB through 1M (the old dense.bin rule gave 22 at 512K and 19 at 1M)
+        XCTAssertEqual(e.autoArenaMB(ctx: 524_288), 24 * 1024)
+        XCTAssertEqual(e.autoArenaMB(ctx: 1_048_576), 24 * 1024)
+        XCTAssertEqual(e.autoArenaMB(ctx: 1_048_576, spec: .auto), 24 * 1024)
+        // 2 slots subtract two windows: 1M → 23 GiB (spec off), 21 (spec auto: MTP rows + prefix bank)
+        XCTAssertEqual(e.autoArenaMB(ctx: 1_048_576, slots: 2), 23 * 1024)
+        XCTAssertEqual(e.autoArenaMB(ctx: 1_048_576, slots: 2, spec: .auto), 21 * 1024)
         XCTAssertEqual(e.autoArenaMB(ctx: 2048, slots: 2), 24576)
-        // floor 8 GiB on a small machine
+        // prefix checkpoints (spec off) are planned: 2 slots × 8 × 31.65 MB = 0.47 GiB
+        XCTAssertEqual(e.autoArenaMB(ctx: 1_048_576, slots: 2, checkpoints: 8), 22 * 1024)
+        XCTAssertEqual(e.autoArenaMB(ctx: 1_048_576, slots: 2, spec: .auto, checkpoints: 8), 21 * 1024)   // ignored with spec on
+        // bf16 dense maps dense.bin + FP8 copies + the head for the GPU (14.8 GiB): 20 / 18 GiB at 512K / 1M
+        XCTAssertEqual(e.autoArenaMB(ctx: 524_288, dense: .bf16), 20 * 1024)
+        XCTAssertEqual(e.autoArenaMB(ctx: 1_048_576, dense: .bf16), 18 * 1024)
+        // small machines: 32 GB → 9 GiB at 1M, 13 GiB at 128K (amber below 16 GiB); 24 GB → the 8 GiB floor
         let small = MemoryEstimator(ramBytes: 32 << 30)
-        XCTAssertEqual(small.autoArenaMB(ctx: 1_048_576), 8192)
+        XCTAssertEqual(small.autoArenaMB(ctx: 1_048_576), 9 * 1024)
         XCTAssertEqual(small.estimate(ctx: 1_048_576, arena: .auto).level, .amber)
-        // 48 GB: auto below 16 GiB → amber
-        XCTAssertEqual(MemoryEstimator(ramBytes: 48 << 30).estimate(ctx: 131_072, arena: .auto).level, .amber)
+        XCTAssertEqual(small.estimate(ctx: 131_072, arena: .auto).level, .amber)
+        XCTAssertEqual(MemoryEstimator(ramBytes: 24 << 30).autoArenaMB(ctx: 131_072), 8192)
+        // 48 GB: 23 GiB at 128K now (int8 dense) → no amber
+        XCTAssertEqual(MemoryEstimator(ramBytes: 48 << 30).estimate(ctx: 131_072, arena: .auto).level, .ok)
     }
 
     func testManualArenaGuard() {
         let e = MemoryEstimator.reference
-        XCTAssertEqual(e.estimate(ctx: 8192, arena: .mb(24576)).level, .ok)   // 36.8 GiB = 57.5 %
-        let over = e.estimate(ctx: 1_048_576, arena: .mb(24576))
+        XCTAssertEqual(e.estimate(ctx: 8192, arena: .mb(24576)).level, .ok)
+        XCTAssertEqual(e.estimate(ctx: 1_048_576, arena: .mb(24576)).level, .ok)   // int8: 33.7 GiB = 52.6 %
+        let over = e.estimate(ctx: 1_048_576, arena: .mb(24576), dense: .bf16)   // 44.0 GiB = 68.8 %
         XCTAssertEqual(over.level, .red)
         XCTAssertGreaterThan(over.plannedFraction, 0.60)
     }
@@ -79,37 +116,45 @@ final class MemoryEstimatorTests: XCTestCase {
         let e = MemoryEstimator.reference
         XCTAssertEqual(MemoryConstants.arenaMaxMB, 38912)
         XCTAssertEqual(MemoryConstants.arenaLegacyMaxMB, 24576)
-        // the §4 table (dense nil) keeps dense.bin; int8 / bf16 select the GPU-read dense set
-        XCTAssertEqual(e.estimate(ctx: 8192, arena: .auto).denseBytes, MemoryConstants.denseBytes)
+        // dense = the GPU-read set: nil = the default int8; bf16 = dense.bin + FP8 copies (+ the int8 head)
+        XCTAssertEqual(e.estimate(ctx: 8192, arena: .auto).denseBytes, 4_800_000_000)
         XCTAssertEqual(e.estimate(ctx: 8192, arena: .auto, dense: .int8).denseBytes, 4_800_000_000)
-        XCTAssertEqual(e.estimate(ctx: 8192, arena: .auto, dense: .bf16).denseBytes, MemoryConstants.denseBytes)
-        // the auto arena itself never changes with the quant (the server's auto_arena_mb uses dense.bin)
-        XCTAssertEqual(e.estimate(ctx: 1_048_576, arena: .auto, dense: .int8).arenaMB, 19 * 1024)
-        // staging: 8 × chunk × ctx × 4 B
-        XCTAssertEqual(e.stagingBytes(ctx: 1_048_576, chunk: 64), 2 << 30)
-        XCTAssertEqual(e.stagingBytes(ctx: 524_288, chunk: 64), 1 << 30)
-        XCTAssertEqual(e.stagingBytes(ctx: 1_048_576, chunk: 256), 8 << 30)
+        XCTAssertEqual(e.estimate(ctx: 8192, arena: .auto, dense: .int8, lmHead: .bf16).denseBytes, 5_600_000_000)
+        XCTAssertEqual(e.estimate(ctx: 8192, arena: .auto, dense: .bf16).denseBytes, 13_660_000_000 + 1_400_000_000 + 830_000_000)
+        XCTAssertEqual(e.estimate(ctx: 8192, arena: .auto, dense: .bf16, lmHead: .bf16).denseBytes, 15_060_000_000)
+        // the auto arena follows the quant (the engine resolves it on its measured GPU dense set)
+        XCTAssertEqual(e.estimate(ctx: 1_048_576, arena: .auto, dense: .int8).arenaMB, 24 * 1024)
+        XCTAssertEqual(e.estimate(ctx: 1_048_576, arena: .auto, dense: .bf16).arenaMB, 18 * 1024)
+        // staging: the engine's prefill_staging_bound (testStagingMirrorsTheEngine)
+        XCTAssertEqual(e.stagingBytes(ctx: 1_048_576, chunk: 64), 378_724_352)
+        XCTAssertEqual(e.stagingBytes(ctx: 1_048_576, chunk: 256), 906_002_432)
+        // planned caches: MTP rows only with spec on; prefix bank with auto; checkpoints with spec off
+        XCTAssertEqual(e.estimate(ctx: 524_288, arena: .auto, spec: .auto).kvReservedBytes, 524_288 * 5940)
+        XCTAssertEqual(e.estimate(ctx: 524_288, arena: .auto, spec: .auto).gdpBytes, 3 * 31_653_888)
+        XCTAssertEqual(e.estimate(ctx: 524_288, arena: .auto, checkpoints: 4).gdpBytes, 6 * 31_653_888)
+        XCTAssertEqual(e.estimate(ctx: 524_288, arena: .auto, spec: .mtp, checkpoints: 4).gdpBytes, 2 * 31_653_888)
         // auto-max request: 38 GiB, or min(38, floor(target − planned caches))
         XCTAssertEqual(e.autoMaxRequestMB(ctx: 524_288), 38912)
-        XCTAssertEqual(e.autoMaxRequestMB(ctx: 524_288, targetGB: 48), 38912)          // 48 − 2.96 → 45 → 38
-        XCTAssertEqual(e.autoMaxRequestMB(ctx: 1_048_576, targetGB: 30), 24 * 1024)     // 30 − 5.86 → 24
+        XCTAssertEqual(e.autoMaxRequestMB(ctx: 524_288, targetGB: 48), 38912)          // 48 − 2.64 → 45 → 38
+        XCTAssertEqual(e.autoMaxRequestMB(ctx: 1_048_576, targetGB: 30), 24 * 1024)     // 30 − 5.22 → 24
+        XCTAssertEqual(e.autoMaxRequestMB(ctx: 1_048_576, targetGB: 30, spec: .auto), 24 * 1024)   // 30 − 5.89 → 24
         XCTAssertEqual(e.autoMaxRequestMB(ctx: 1_048_576, targetGB: 4), 0)
         let am = e.estimate(ctx: 524_288, arena: .autoMax, dense: .int8)
         XCTAssertTrue(am.arenaIsAutoMax && !am.arenaIsAuto)
         XCTAssertEqual(am.arenaMB, 38912)
         XCTAssertEqual(am.level, .ok, "auto-max is clamped by the engine at load: never the red 60 % line")
-        // 38 GiB + 512K + int8 dense + staging = 4.47 + 38 + 2.96 + 0.06 + 1 = 46.5 GiB < 51.84 GiB → no hint
-        XCTAssertEqual(am.gpuBoundBytes, am.plannedSetBytes + (1 << 30))
+        // 38 GiB + 512K + int8 dense + staging = 4.47 + 38 + 2.58 + 0.06 + 0.35 = 45.5 GiB < 51.84 GiB → no hint
+        XCTAssertEqual(am.gpuBoundBytes, am.plannedSetBytes + 378_724_352)
         XCTAssertEqual(MemoryEstimate.gib(am.recommendedWorkingSetBytes), 51.84, accuracy: 0.01)
         XCTAssertFalse(am.exceedsWorkingSet)
         XCTAssertNil(am.ceilingHint)
-        // bf16 dense + 38 GiB @ 1M chunk 256: 12.7 + 38 + 5.9 + 8 = 64.6 GiB > 51.84 → hint with the sysctl value
+        // bf16 dense + 38 GiB @ 1M chunk 256: 14.8 + 38 + 5.2 + 0.06 + 0.84 = 58.9 GiB > 51.84 → hint with the sysctl value
         let big = e.estimate(ctx: 1_048_576, arena: .mb(38912), dense: .bf16, chunk: 256)
         XCTAssertTrue(big.exceedsWorkingSet)
         XCTAssertTrue(big.ceilingHint?.contains("sudo sysctl iogpu.wired_limit_mb=49152") == true)
         XCTAssertTrue(big.ceilingHint?.contains("resets on reboot") == true)
         XCTAssertEqual(big.level, .red)
-        // manual 32 GiB @ 512K int8: 4.47 + 32 + 2.96 + 0.06 = 39.5 GiB = 61.7 % → red warning (collapse risk under load)
+        // manual 32 GiB @ 512K int8: 4.47 + 32 + 2.58 + 0.06 = 39.1 GiB = 61.1 % → red warning (collapse risk under load)
         XCTAssertEqual(e.estimate(ctx: 524_288, arena: .mb(32768), dense: .int8).level, .red)
         XCTAssertEqual(e.estimate(ctx: 524_288, arena: .mb(28672), dense: .int8).level, .ok)
     }
@@ -121,7 +166,7 @@ final class MemoryEstimatorTests: XCTestCase {
         XCTAssertTrue(src.contains(#"d.field(mo, "model", "memory_reserve_gb", number_in(4, 16"#))
         let core = try Repo.text("src/core/model.hpp")
         XCTAssertTrue(core.contains("constexpr int64_t kArenaMaxMB = 38912;"), "GUI arenaMaxMB mirrors the engine cap")
-        XCTAssertTrue(core.contains("n_indexer_layers x chunk x ctx x 4 B"), "GUI staging mirrors prefill_staging_bytes")
+        XCTAssertTrue(core.contains("StagingBound prefill_staging_bound(const StagingShape& s);"), "GUI staging mirrors prefill_staging_bound")
     }
 
     func testFormatting() {
