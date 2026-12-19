@@ -138,10 +138,11 @@ class Plan:
     def topk(self, bsc, bidx, C, pos0, ld, K):
         self.step("dsa_topk", (C, 1, 1), (1024, 1, 1), [bsc, bidx], struct.pack("<4I", C, pos0, ld, K))
 
-    def mqa(self, bq, bkp, bvp, bidx, bo, blse, T, pos0, K, nsplit=1, dense=False, kernel=None):
+    def mqa(self, bq, bkp, bvp, bidx, bo, blse, T, pos0, K, nsplit=1, dense=False, kernel=None,
+            split_keys=0, split_min=0):
         kernel = kernel or MQA_DEFAULT
         self.step(kernel, (nsplit, T, 1), (MQA_THREADS[kernel], 1, 1), [bq, bkp, bvp, bidx, bo, blse],
-                  struct.pack("<5If", T, pos0, K, nsplit, int(dense), SM_LOG2))
+                  struct.pack("<5If2I", T, pos0, K, nsplit, int(dense), SM_LOG2, split_keys, split_min))
 
     def merge(self, bo, blse, bout, T, nsplit):
         self.step("dsa_mqa_merge", (HQ, T, 1), (256, 1, 1), [bo, blse, bout],
@@ -451,6 +452,90 @@ def test_attention(rng):
           f"max|d|/max|ref| {d:.2e}")
 
 
+def m_split_parts(q, planes, idx, pos0, nsplit, split_keys, split_min, kernel=None):
+    """Split-K MQA (mqa round) with the partials exposed: o_part [T, nsplit, 16, 256] pre-filled
+    with NaN (an empty split must never be written or read), lse_part [T, nsplit, 16], and the
+    dsa_mqa_merge output [T, 16, 256], one command buffer."""
+    T, K = idx.shape
+    P = Plan()
+    bq, bi = P.inp(q.astype(np.float32)), P.inp(idx.astype(np.int32))
+    bkp, bvp = P.inp(planes[0]), P.inp(planes[1])
+    bo = P.inp(np.full(T * nsplit * HQ * D, np.nan, np.float32), True)
+    bl = P.inp(np.full(T * nsplit * HQ, np.nan, np.float32), True)
+    bout = P.out(T * HQ * D * 4)
+    P.mqa(bq, bkp, bvp, bi, bo, bl, T, pos0, K, nsplit, False, kernel, split_keys, split_min)
+    P.merge(bo, bl, bout, T, nsplit)
+    r = P.run()
+    return (f32(r[bo]).reshape(T, nsplit, HQ, D), f32(r[bl]).reshape(T, nsplit, HQ),
+            f32(r[bout]).reshape(T, HQ, D))
+
+
+def host_merge(o, lse, weights="lse", drop=None):
+    """fp64 log-sum-exp merge of kernel partials (skipping lse = -inf splits), or a BROKEN one
+    (negative controls): weights="uniform" ignores lse; drop=s leaves out the first non-empty
+    split s; weights="shifted" pairs each split's o with the next split's lse."""
+    T, ns = lse.shape[:2]
+    out = np.zeros((T, HQ, D))
+    for t in range(T):
+        for h in range(HQ):
+            ls = lse[t, :, h].astype(np.float64)
+            live = [s for s in range(ns) if np.isfinite(ls[s])]
+            if drop is not None and len(live) > 1:
+                live = live[:drop] + live[drop + 1:]
+            if not live:
+                continue
+            M = max(ls[s] for s in live)
+            if weights == "uniform":
+                w = {s: 1.0 for s in live}
+            elif weights == "shifted":
+                w = {s: 2.0 ** (ls[live[(i + 1) % len(live)]] - M) for i, s in enumerate(live)}
+            else:
+                w = {s: 2.0 ** (ls[s] - M) for s in live}
+            out[t, h] = sum(w[s] * o[t, s, h].astype(np.float64) for s in live) / sum(w.values())
+    return out
+
+
+def test_split_k(rng):
+    """mqa round: split width ch = n <= split_min ? n : max(ceil(n / nsplit), split_keys), per
+    query, never from T / pos0; empty splits write only lse = -inf; exact merge identity."""
+    N, C, K = 1200, 8, 1000
+    pos0 = N - C
+    k = rng.standard_normal((N, D)).astype(np.float32)
+    v = rng.standard_normal((N, D)).astype(np.float32)
+    planes = ref.kv_planes_encode(k, v)
+    kd, vd = ref.kv_planes_decode(*planes)
+    q = (rng.standard_normal((C, HQ, D)) * 2).astype(np.float32)
+    idx = np.full((C, K), -1, np.int32)
+    for c in range(C):                                       # K of the pos0+c+1 visible keys, ascending;
+        m = K - 2 + c if c < 2 else K                        # rows 0, 1: K-2, K-1 entries then -1 padding
+        idx[c, :m] = np.sort(rng.choice(pos0 + c + 1, m, replace=False))
+    exp = ref.masked_dense_mqa(q, kd, vd, ref.idx_to_mask(idx, N))
+    for kern in ("dsa_sparse_mqa", "dsa_sparse_mqa_mma"):
+        tag = "scalar" if kern == "dsa_sparse_mqa" else "MMA"
+        o1, _ = m_attention(q, planes, idx, pos0, nsplit=1, kernel=kern)
+        for ns, sk in ((16, 64), (16, 128), (8, 128), (64, 16), (3, 0)):
+            o, lse, out = m_split_parts(q, planes, idx, pos0, ns, sk, 0, kern)
+            hm = host_merge(o, lse)
+            empty = ~np.isfinite(lse)
+            nan_unread = np.all(np.isfinite(out)) and np.isnan(o[np.broadcast_to(empty[..., None], o.shape)]).all()
+            check(f"[{tag}] split-K (nsplit={ns}, split_keys={sk}) + dsa_mqa_merge == masked dense reference",
+                  rel(out, exp) < REL_TOL and rel(out, hm) < REL_TOL and nan_unread,
+                  f"vs fp64 {rel(out, exp):.2e}, vs host fp64 merge of the kernel partials {rel(out, hm):.2e}; "
+                  f"{int(empty.sum())} empty (split, head) partials: lse=-inf, o_part never written (NaN) and never read")
+        # identity: split_min >= every key count -> bitwise the nsplit=1 kernel (merge path)
+        _, _, oid = m_split_parts(q, planes, idx, pos0, 16, 64, K, kern)
+        check(f"[{tag}] split_min >= key count: split launch + merge == nsplit=1 kernel bit-for-bit",
+              np.array_equal(oid.view(np.uint32), o1.view(np.uint32)), f"T={C}, nsplit=16")
+    # negative controls on the merge: each broken variant must miss the reference by far
+    o, lse, out = m_split_parts(q, planes, idx, pos0, 16, 64, 0)
+    for name, kw in (("lse ignored (uniform weights)", {"weights": "uniform"}),
+                     ("one split dropped", {"drop": 3}),
+                     ("lse paired with the wrong split", {"weights": "shifted"})):
+        bad = host_merge(o, lse, **kw)
+        check(f"merge negative control: {name} fails loudly", rel(bad, exp) > 100 * REL_TOL,
+              f"max|d|/max|ref| {rel(bad, exp):.2e} (correct merge {rel(out, exp):.2e})")
+
+
 def test_pipeline(rng):
     T, K = 320, 64
     Pn = ref.synth_inputs(rng, T)
@@ -613,6 +698,7 @@ def main():
     test_topk(rng)
     test_scores(rng)
     test_attention(rng)
+    test_split_k(rng)
     test_pipeline(rng)
 
     bench(rng, (4096,) if fast else (4096, 65536))

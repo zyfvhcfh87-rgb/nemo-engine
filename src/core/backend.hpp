@@ -103,6 +103,19 @@ struct BackendOptions {
     // Metal: GDP conv q/k/v + gates in one dispatch (gdp_prep; dense-wide round) -- bitwise the
     // four separate dispatches (test_metal_equiv); false = the four.
     bool gdp_fused_prep = true;
+    // Metal: split-K sparse MQA (mqa round, REPORT-mqa.md). Each query gets nsplit =
+    // min(kMqaMaxSplit, ceil(topk / mqa_split_keys)) threadgroups; a query with more than
+    // mqa_split_min selected keys is cut into splits of max(ceil(keys / nsplit), mqa_split_keys)
+    // keys, merged by dsa_mqa_merge (fp32 log-sum-exp). The split layout is a function of topk
+    // and the query's own key count only, never of the chunk, so a token's result does not depend
+    // on its chunk-mates (bitwise chunk invariance). A query with <= mqa_split_min keys is
+    // bitwise the single-threadgroup kernel (the pre-round path); so is everything with
+    // mqa_split_keys = 0 (off). Not bitwise the single-threadgroup kernel above mqa_split_min
+    // (summation regrouped: ~1e-7 relative). The environment overrides both for A/B runs:
+    // NEMO_MQA_SPLIT_KEYS, NEMO_MQA_SPLIT_MIN (integers; NEMO_MQA_SPLIT_KEYS=0 = off).
+    int mqa_split_keys = 128;
+    int mqa_split_min = 1024;
+    static constexpr int kMqaMaxSplit = 64;
 };
 
 // Projected GDP inputs of n tokens (see layouts above).
@@ -277,6 +290,10 @@ public:
     // smallest token count that uses them (0 = off). Default: no such kernels.
     virtual int sw_dense_min() const { return 0; }
     virtual void set_sw_dense_min(int /*n*/) {}
+    // Metal split-K sparse MQA in effect (BackendOptions::mqa_split_keys / mqa_split_min after
+    // the NEMO_MQA_SPLIT_* environment overrides; mqa round). keys 0 = one threadgroup per query.
+    struct MqaSplitInfo { int keys = 0, min = 0, nsplit_at_topk_2048 = 1; };
+    virtual MqaSplitInfo mqa_split_info() const { return {}; }
     // Metal tensor-unit prefill projections (BackendOptions::mma_dense_min): the threshold in
     // effect, 0 when the route is off or unavailable (no Metal 4 / MetalPerformancePrimitives).
     virtual int mma_dense_min() const { return 0; }

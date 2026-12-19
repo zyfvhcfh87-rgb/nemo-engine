@@ -23,7 +23,8 @@
 //   dsa_sparse_mqa           grid (nsplit, T), 512 thr: simdgroup = query head (16), lane =
 //                            8 of 256 dims; online softmax over the split's selected keys,
 //                            K/V decoded from fp8 on the fly. dense=1: implicit idx j = j.
-//   dsa_mqa_merge            grid (16, T), 256 thr: log-sum-exp combine of nsplit partials.
+//   dsa_mqa_merge            grid (16, T), 256 thr: log-sum-exp combine of nsplit partials (empty
+//                            splits, lse = -inf, are skipped; their o_part is never written).
 //   dsa_fp8_encode/decode, dsa_pow2_scale: elementwise test hooks for the helpers.
 
 #include <metal_stdlib>
@@ -307,7 +308,21 @@ kernel void dsa_topk(device const float* scores [[buffer(0)]],
 // < 0 or > pos0+t are skipped) or, dense = 1, over all keys 0..pos0+t in order. Split
 // `split` takes slots [split*ch, (split+1)*ch). Writes the split's normalized output and
 // its log2-sum-exp; with nsplit == 1 that IS the final output.
-struct MQAParams { uint T; uint pos0; uint K; uint nsplit; uint dense; float sm_scale_log2; };
+//
+// Split width ch (mqa_chunk, mqa round): a function of the query's own slot count n and of
+// nsplit / split_keys / split_min only -- never of T or pos0 -- so a query's arithmetic does
+// not depend on the chunk it is computed in (the engine picks all three from topk alone).
+//   n <= split_min  ch = n: split 0 holds every slot, the other splits are empty. Split 0's
+//                   output is then exactly the nsplit == 1 kernel's, and dsa_mqa_merge of one
+//                   non-empty split returns it bit for bit.
+//   otherwise       ch = max(ceil(n / nsplit), split_keys); split_keys = split_min = 0 is the
+//                   plain ceil(n / nsplit).
+struct MQAParams { uint T; uint pos0; uint K; uint nsplit; uint dense; float sm_scale_log2; uint split_keys; uint split_min; };
+
+inline uint mqa_chunk(uint n, uint nsplit, uint split_keys, uint split_min) {
+    if (n <= split_min || nsplit <= 1u) return max(n, 1u);
+    return max((n + nsplit - 1u) / nsplit, max(split_keys, 1u));
+}
 
 // e4m3 byte -> fp16 holding value * 2^-8, exactly (fp16 has e4m3's 3 mantissa bits and
 // covers its subnormals: m * 2^-9 * 2^-8 = m * 2^-17 is an fp16 subnormal). The 2^8 is
@@ -347,9 +362,13 @@ kernel void dsa_sparse_mqa(device const float* q [[buffer(0)]],
     const uint tabs = p.pos0 + t;
     const bool dense = p.dense != 0;
     const uint n = dense ? tabs + 1 : min(p.K, tabs + 1);
-    const uint ch = (n + p.nsplit - 1) / p.nsplit;
-    const uint j0 = min(split * ch, n), j1 = min(j0 + ch, n);
+    const uint ch = mqa_chunk(n, p.nsplit, p.split_keys, p.split_min);
+    const uint j0 = uint(min(ulong(split) * ch, ulong(n))), j1 = j0 + min(ch, n - j0);
     device const int* irow = idx + ulong(t) * p.K;
+    if (j0 == j1) {                       // empty split (uniform per threadgroup; never split 0): only
+        if (tid < HQ) lse_part[(ulong(t) * p.nsplit + split) * HQ + tid] = -INFINITY;   // lse = -inf,
+        return;                           // o_part untouched -- dsa_mqa_merge skips it unread
+    }
 
     float qv[8];
     {
@@ -456,9 +475,13 @@ kernel void dsa_sparse_mqa_mma(device const float* q [[buffer(0)]],
     const uint tabs = p.pos0 + t;
     const bool dense = p.dense != 0;
     const uint n = dense ? tabs + 1 : min(p.K, tabs + 1);
-    const uint ch = (n + p.nsplit - 1) / p.nsplit;
-    const uint j0 = min(split * ch, n), j1 = min(j0 + ch, n);
+    const uint ch = mqa_chunk(n, p.nsplit, p.split_keys, p.split_min);
+    const uint j0 = uint(min(ulong(split) * ch, ulong(n))), j1 = j0 + min(ch, n - j0);
     device const int* irow = idx + ulong(t) * p.K;
+    if (j0 == j1) {                       // empty split (uniform per threadgroup; never split 0): only
+        if (tid < HQ) lse_part[(ulong(t) * p.nsplit + split) * HQ + tid] = -INFINITY;   // lse = -inf,
+        return;                           // o_part untouched -- dsa_mqa_merge skips it unread
+    }
 
     Dg[tid >> 6][tid & 63] = 0.0f;                                   // 128 threads, 128 entries
     const uint g = sg >> 1, r = sg & 1;                              // QK role; also PV group
@@ -582,6 +605,12 @@ kernel void dsa_sparse_mqa_mma(device const float* q [[buffer(0)]],
     }
 }
 
+// Layout: o_part [T, nsplit, HQ, D], lse_part [T, nsplit, HQ] (the MQA kernels' outputs);
+// out [T, HQ, D]. out = sum_s w_s o_s / sum_s w_s, w_s = 2^(lse_s - max lse) in fp32 -- the
+// nsplit == 1 normalization regrouped (o_s = O_s / l_s, lse_s = m_s + log2 l_s). Empty splits
+// (lse = -inf) are skipped. A split at the maximum gets w = 1 exactly, so with ONE non-empty
+// split out == its o_s bit for bit (fma(1, o, 0) / 1): the engine relies on this to make the
+// split path's short-context queries identical to the nsplit == 1 kernel.
 struct MergeParams { uint T; uint nsplit; };
 
 kernel void dsa_mqa_merge(device const float* o_part [[buffer(0)]],
@@ -598,7 +627,9 @@ kernel void dsa_mqa_merge(device const float* o_part [[buffer(0)]],
     if (M != -INFINITY)
         for (uint s = 0; s < p.nsplit; ++s) {
             const ulong b = (ulong(t) * p.nsplit + s) * HQ + h;
-            const float ws = exp2(lse_part[b] - M);                  // empty split: exp2(-inf) = 0
+            const float ls = lse_part[b];
+            if (ls == -INFINITY) continue;                           // empty split: weight 0
+            const float ws = ls == M ? 1.0f : exp2(ls - M);
             num = fma(ws, o_part[b * D + d], num);
             den += ws;
         }

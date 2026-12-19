@@ -735,8 +735,11 @@ void load(Engine& E) {
     Json smp;
     smp.num("temperature", o.temp).num("top_p", o.top_p).num("min_p", o.min_p).u64("seed", o.seed);
     const diag::ProcMem pm = diag::proc_mem();
+    const Backend::MqaSplitInfo msi = E.m->backend().mqa_split_info();
+    Json mq;   // split-K sparse MQA in effect (mqa round; NEMO_MQA_SPLIT_KEYS / _MIN override it)
+    mq.i64("split_keys", msi.keys).i64("split_min", msi.min).i64("nsplit_at_topk_2048", msi.nsplit_at_topk_2048);
     Json j;
-    j.str("cmd", o.cmd).str("backend", E.m->backend().name()).str("weights_dir", o.weights_dir).obj("mmap", mm)
+    j.str("cmd", o.cmd).str("backend", E.m->backend().name()).str("weights_dir", o.weights_dir).obj("mmap", mm).obj("mqa", mq)
         .obj("arena", ar).obj("kv", kv).u64("gdp_bytes", E.gdp_bytes()).obj("schedule", sj).obj("mtp", mt)
         .obj("params", pj).obj("sampler", smp).i64("prefill_chunk", o.chunk)
         .str("lm_head", o.lm_head).str("lm_head_dtype", E.m->lm_head_weight().dt).str("dense", o.dense)

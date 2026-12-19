@@ -4,7 +4,7 @@
 // MTLMathModeSafe (same as the kernel harnesses that verified them):
 //   kernels/gdp/gdp_kernels.metal       gdp_conv_silu, gdp_gates, gdp_recurrence_f32_c{1,2,4}, gdp_out_gate
 //   kernels/dsa/dsa_kernels.metal       dsa_kv_append, dsa_indexer_k_append, dsa_indexer_scores_q{1,8},
-//                                       dsa_topk, dsa_sparse_mqa_mma
+//                                       dsa_topk, dsa_sparse_mqa_mma, dsa_mqa_merge (split-K, mqa round)
 //   kernels/mxfp4/mxfp4_kernels.metal   mxfp4_matvec_f32, mxfp4_matvec_f32_batched
 //   kernels/backend/backend_kernels.metal  dense_matvec_{bf16,f32,fp8,i8}, dense_matmul_{bf16,f32,fp8,i8}_t,
 //                                       dense_matvec_{bf16,i8,fp8}_wide_t{1,8} (readout-class: lm head,
@@ -85,7 +85,9 @@ struct KVAppendParams { uint32_t T, pos0; float amax_floor; };
 struct IKAppendParams { uint32_t T, pos0; float eps, amax_floor; uint32_t bf16, norm; };
 struct ScoreParams { uint32_t C, pos0, nkeys, ld; float weights_scale, q_amax_floor; };
 struct TopkParams { uint32_t C, pos0, ld, K; };
-struct MQAParams { uint32_t T, pos0, K, nsplit, dense; float sm_scale_log2; };
+struct MQAParams { uint32_t T, pos0, K, nsplit, dense; float sm_scale_log2; uint32_t split_keys, split_min; };
+static_assert(sizeof(MQAParams) == 32, "MQAParams must match dsa_kernels.metal");
+struct MergeParams { uint32_t T, nsplit; };
 struct MatvecParams { uint32_t N, K; };
 struct BatchedMatvecParams { uint32_t N, K, n_calls; };
 struct MatvecCall { uint64_t w, s, x, y; };
@@ -124,6 +126,15 @@ uint32_t u32(int64_t v) {
     return uint32_t(v);
 }
 
+// Integer environment override (A/B runs without a rebuild); unset / empty / unparsable: unchanged.
+void env_int(const char* name, int& v) {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return;
+    char* end = nullptr;
+    const long x = std::strtol(s, &end, 10);
+    if (end && *end == 0 && x >= INT32_MIN && x <= INT32_MAX) v = int(x);
+}
+
 // Threads per row for the per-token reductions: a multiple of 32, <= 256, >= the row
 // width when it is small.
 size_t row_threads(int D) { return std::min<size_t>(256, std::max<size_t>(32, (size_t(D) + 31) / 32 * 32)); }
@@ -141,6 +152,8 @@ public:
                 trace_ = true;
                 trace_path_ = tp;
             }
+            env_int("NEMO_MQA_SPLIT_KEYS", opt_.mqa_split_keys);
+            env_int("NEMO_MQA_SPLIT_MIN", opt_.mqa_split_min);
             std::string root = o.source_root;
             if (root.empty()) root = NEMO_SOURCE_ROOT;
             if (root.empty()) {
@@ -153,7 +166,7 @@ public:
                   "gdp_out_gate"});
             load(root + "/kernels/dsa/dsa_kernels.metal",
                  {"dsa_kv_append", "dsa_indexer_k_append", "dsa_indexer_scores_q1", "dsa_indexer_scores_q8", "dsa_topk",
-                  "dsa_sparse_mqa_mma"});
+                  "dsa_sparse_mqa_mma", "dsa_mqa_merge"});
             load(root + "/kernels/mxfp4/mxfp4_kernels.metal", {"mxfp4_matvec_f32", "mxfp4_matvec_f32_batched", "mxfp4_matvec_f32_grouped",
                                                                "mxfp4_matvec_f32_grouped_t2", "mxfp4_matvec_f32_grouped_t4"});
             load(root + "/kernels/backend/backend_kernels.metal",
@@ -687,19 +700,65 @@ public:
         });
     }
 
+    // Split-K (mqa round, BackendOptions::mqa_split_keys / mqa_split_min): the split layout
+    // comes from topk alone (mqa_split) and, inside the kernel, from each query's own key
+    // count (dsa_kernels.metal mqa_chunk) -- never from n or p0, so a token's arithmetic is
+    // the same in any chunk. A call whose queries all have <= split_min keys (short context)
+    // runs the single-split kernel straight into `out`: bitwise what the split launch + merge
+    // would give (split 0 holds every key, the merge of one split is exact), one dispatch.
+    // Otherwise grid (nsplit, rows) writes per-split partials into one private buffer reused by
+    // every call (serial encoder + tracked hazards order the reuse; at most kMqaPartBytes, so
+    // long prefill chunks run in passes of `rows` queries), then dsa_mqa_merge -> out.
+    struct MqaSplit { uint32_t nsplit, keys, min; };
+    MqaSplit mqa_split(int topk) const {
+        if (opt_.mqa_split_keys <= 0 || topk <= 0) return {1u, 0u, 0u};
+        const int64_t ns = (int64_t(topk) + opt_.mqa_split_keys - 1) / opt_.mqa_split_keys;
+        return {uint32_t(std::clamp<int64_t>(ns, 1, BackendOptions::kMqaMaxSplit)), uint32_t(opt_.mqa_split_keys),
+                uint32_t(std::max(0, opt_.mqa_split_min))};
+    }
+
     void dsa_sparse_mqa(const ref::DsaDims& d, int n, int64_t p0, const float* q, const uint8_t* k_rows,
                         const uint8_t* v_rows, size_t rb, const int32_t* idx, float* out) override {
         ++seq_;
         if (n <= 0) return;
-        const size_t N = size_t(n), nrows = size_t(p0) + N, qd = size_t(d.HQ) * size_t(d.HD);
+        const size_t N = size_t(n), nrows = size_t(p0) + N, qd = size_t(d.HQ) * size_t(d.HD), K = size_t(d.topk);
         Call c(*this);
         const Arg qa = c.in(q, N * qd * 4), kc = c.in(k_rows, nrows * rb), vc = c.in(v_rows, nrows * rb);
-        const Arg ix = c.in(idx, N * size_t(d.topk) * 4);
-        const Arg o = c.out(out, N * qd * 4), lse = c.scratch(N * size_t(d.HQ) * 4);
-        // nsplit = 1: the split's normalized output IS the final output (no merge pass).
-        const MQAParams p{u32(n), u32(p0), u32(d.topk), 1u, 0u, float(std::pow(double(d.HD), -0.5) * 1.4426950408889634)};
+        const Arg ix = c.in(idx, N * K * 4);
+        const Arg o = c.out(out, N * qd * 4);
+        const float sl2 = float(std::pow(double(d.HD), -0.5) * 1.4426950408889634);
+        const MqaSplit sp = mqa_split(d.topk);
+        const int64_t max_keys = std::min<int64_t>(int64_t(K), p0 + n);   // the last query's key count
+        if (sp.nsplit <= 1 || max_keys <= int64_t(sp.min)) {
+            // nsplit = 1: the split's normalized output IS the final output (no merge pass).
+            const Arg lse = c.scratch(N * size_t(d.HQ) * 4);
+            const MQAParams p{u32(n), u32(p0), u32(d.topk), 1u, 0u, sl2, 0u, 0u};
+            c.run([&](id<MTLComputeCommandEncoder> e) {
+                dispatch(e, "dsa_sparse_mqa_mma", {qa, kc, vc, ix, o, lse}, &p, sizeof p, MTLSizeMake(1, N, 1), MTLSizeMake(128, 1, 1));
+            });
+            return;
+        }
+        const size_t ns = sp.nsplit, HQ = size_t(d.HQ);
+        const size_t per_q = ns * HQ * (size_t(d.HD) + 1) * 4;   // o_part + lse_part bytes per query
+        const size_t rows = std::min(N, std::max<size_t>(1, kMqaPartBytes / per_q));
+        const size_t lse_off = (rows * ns * qd * 4 + 255) / 256 * 256, bytes = lse_off + rows * ns * HQ * 4;
+        if (!mqa_part_ || mqa_part_.length < bytes) {
+            size_t cap = mqa_part_ ? size_t(mqa_part_.length) : size_t(1) << 20;
+            while (cap < bytes) cap *= 2;
+            mqa_part_ = [dev_ newBufferWithLength:cap options:MTLResourceStorageModePrivate];   // old one: retained by queued work
+            if (!mqa_part_) fail("mqa partial buffer allocation failed");
+        }
+        const Arg op{mqa_part_, 0}, lp{mqa_part_, NSUInteger(lse_off)};
         c.run([&](id<MTLComputeCommandEncoder> e) {
-            dispatch(e, "dsa_sparse_mqa_mma", {qa, kc, vc, ix, o, lse}, &p, sizeof p, MTLSizeMake(1, N, 1), MTLSizeMake(128, 1, 1));
+            for (size_t r0 = 0; r0 < N; r0 += rows) {
+                const size_t m = std::min(rows, N - r0);
+                const Arg qr{qa.buf, qa.off + NSUInteger(r0 * qd * 4)}, ir{ix.buf, ix.off + NSUInteger(r0 * K * 4)};
+                const Arg orow{o.buf, o.off + NSUInteger(r0 * qd * 4)};
+                const MQAParams p{u32(int64_t(m)), u32(p0 + int64_t(r0)), u32(d.topk), sp.nsplit, 0u, sl2, sp.keys, sp.min};
+                const MergeParams mp{u32(int64_t(m)), sp.nsplit};
+                dispatch(e, "dsa_sparse_mqa_mma", {qr, kc, vc, ir, op, lp}, &p, sizeof p, MTLSizeMake(ns, m, 1), MTLSizeMake(128, 1, 1));
+                dispatch(e, "dsa_mqa_merge", {op, lp, orow}, &mp, sizeof mp, MTLSizeMake(HQ, m, 1), MTLSizeMake(size_t(d.HD), 1, 1));
+            }
         });
     }
 
@@ -1007,6 +1066,10 @@ public:
     int sw_dense_min() const override { return opt_.sw_dense_min; }
     void set_sw_dense_min(int n) override { opt_.sw_dense_min = std::max(0, n); }
     int mma_dense_min() const override { return mma_ok_ ? opt_.mma_dense_min : 0; }
+    MqaSplitInfo mqa_split_info() const override {
+        const MqaSplit s = mqa_split(2048);
+        return {s.nsplit > 1 ? int(s.keys) : 0, s.nsplit > 1 ? int(s.min) : 0, int(s.nsplit)};
+    }
 
 private:
     struct Region { uintptr_t base; size_t len; id<MTLBuffer> buf; NSUInteger off = 0; bool resident = false; int refs = 1; };
@@ -1325,6 +1388,8 @@ private:
     BackendOptions opt_;
     bool mma_ok_ = false;   // mma_kernels.metal compiled (Metal 4 device + MetalPerformancePrimitives)
     id<MTLBuffer> mma_part_ = nil;   // split-K partial planes (mma_matmul)
+    id<MTLBuffer> mqa_part_ = nil;   // split-K sparse MQA partials (dsa_sparse_mqa): o_part, lse_part
+    static constexpr size_t kMqaPartBytes = size_t(32) << 20;   // one pass's partials at most
     id<MTLDevice> dev_ = nil;
     id<MTLCommandQueue> q_ = nil;
     size_t page_ = 16384;

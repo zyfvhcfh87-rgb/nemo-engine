@@ -268,6 +268,8 @@ The script applies this rule and prints the decision.
   about **−5 ms/step (~12%) at ≥ 2K context**.
 - **Constraint:** nsplit must depend on the selected-key count only, never on n, to keep the
   bitwise chunk invariance the tests rely on.
+- **Done in REPORT-mqa.md** (branch `mqa`): split-K + merge wired, decode 706 → 56 µs per layer
+  (synthetic); the real-weight A/B is pending.
 
 **Indexer top-k.**
 - Per 64-token prefill chunk, the cost grows linearly with context: 0.3 ms at 8K, 0.6 ms at 32K,
