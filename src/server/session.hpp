@@ -41,7 +41,7 @@ using Clock = std::chrono::steady_clock;
 
 enum class Api : uint8_t { Chat, Completion, Messages };   // OpenAI chat / completions, Anthropic messages
 const char* api_name(Api a);   // openai.chat | openai.completions | anthropic.messages
-const char* cancel_name(int reason);   // Job::Cancel -> none | client | admin | shutdown | unload | overflow
+const char* cancel_name(int reason);   // Job::Cancel -> none | client | admin | shutdown | unload | overflow | reload
 
 struct PromptBuild {
     std::vector<int32_t> ids;
@@ -97,7 +97,7 @@ struct JobResult {
     bool ok = false;
     ApiError error;             // !ok
     bool cancelled = false;
-    int cancel_reason = 0;      // Job::Cancel (cancel_name: client | admin | shutdown | unload | overflow)
+    int cancel_reason = 0;      // Job::Cancel (cancel_name: client | admin | shutdown | unload | overflow | reload)
     const char* cancel_phase = "";   // cancelled: queued | prefill | decode
     std::string finish;         // stop | length | tool_calls (EOS after at least one tool call)
     std::string stop_sequence;  // the stop string that ended the turn ("" otherwise)
@@ -116,7 +116,7 @@ struct JobResult {
 
 class Job {
 public:
-    enum Cancel : int { kNone = 0, kClient = 1, kAdmin = 2, kShutdown = 3, kUnload = 4, kOverflow = 5 };
+    enum Cancel : int { kNone = 0, kClient = 1, kAdmin = 2, kShutdown = 3, kUnload = 4, kOverflow = 5, kReload = 6 };
     enum Phase : int { kQueued = 0, kPrefill = 1, kGenerating = 2, kDone = 3 };
     explicit Job(JobSpec s) : spec(std::move(s)) {}
     JobSpec spec;

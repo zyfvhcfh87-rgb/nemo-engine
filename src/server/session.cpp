@@ -33,6 +33,7 @@ const char* cancel_name(int reason) {
         case Job::kShutdown: return "shutdown";
         case Job::kUnload: return "unload";
         case Job::kOverflow: return "overflow";
+        case Job::kReload: return "reload";
     }
     return "?";
 }
@@ -328,6 +329,7 @@ void Session::run(Job& job) {
         r.cancel_reason = job.cancel.load();
         r.error = r.cancel_reason == Job::kShutdown ? api_error(503, "server shutting down: generation cancelled", "cancelled")
                   : r.cancel_reason == Job::kUnload ? api_error(503, "model unloaded: generation cancelled", "cancelled")
+                  : r.cancel_reason == Job::kReload ? api_error(503, "model reloading: generation cancelled", "cancelled")
                                                      : api_error(500, "generation cancelled", "cancelled", "", "server_error");
     };
     if (job.cancel.load() != Job::kNone) {

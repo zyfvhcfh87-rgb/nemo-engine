@@ -5139,6 +5139,311 @@ static void test_prefix_ckpt_config() {
     }
 }
 
+// perf2-reload-drain: graceful admin unload / reload through the Core on the synthetic model.
+// NEMO_TEST_PREFILL_DELAY_MS / NEMO_TEST_DECODE_DELAY_MS stretch the forwards so the admin
+// action lands mid-prefill / mid-generation. Covers: reload during prefill drains (no cancel, the
+// request completes, the reload applies the pending config, later admissions wait behind it);
+// unload during generation drains (prefix persist saves after the drain; autoload reloads);
+// autoload off: 503 while an unload is pending; load turns a pending unload into a reload; last
+// request wins; force keeps the immediate cancel; idle = immediate; a withdrawn queued request
+// releases the barrier; shutdown drops a pending drain without waiting.
+static void test_core_drain() {
+    setenv("NEMO_TEST_PREFILL_DELAY_MS", "15", 1);   // read by the Core constructor
+    setenv("NEMO_TEST_DECODE_DELAY_MS", "5", 1);
+    const std::string dl = g_dir + "/core_drain/.realrun.lockdir";
+    const std::vector<int32_t> P = cat({1}, ids_range(81, 150));   // ~10 prefill forwards (chunk 16) x 15 ms
+    auto sub = [](CoreRig& R, const std::vector<int32_t>& prompt, int n, const char* id) -> std::shared_ptr<Job> {
+        auto j = mkjob(prompt, n);
+        j->spec.request_id = id;
+        int ahead = 0;
+        bool autoload = false;
+        if (R.core->submit(j, &ahead, &autoload) != Core::kAdmitted) return nullptr;
+        return j;
+    };
+    auto in_prefill = [](const std::shared_ptr<Job>& j, int64_t pos) {
+        return wait_for([&] { return j->done() || (j->phase.load() == Job::kPrefill && j->prefill_pos.load() >= pos); }, 30) &&
+               !j->done();
+    };
+    auto generating = [](const std::shared_ptr<Job>& j, int64_t n) {
+        return wait_for([&] { return j->done() || (j->phase.load() == Job::kGenerating && j->generated.load() >= n); }, 30) &&
+               !j->done();
+    };
+    // index of the first captured line of event ev containing all needles (-1: none)
+    auto at = [](CoreRig& R, const char* ev, std::initializer_list<const char*> needles = {}) {
+        std::lock_guard<std::mutex> g(R.cap.mu);
+        for (size_t i = 0; i < R.cap.lines.size(); ++i) {
+            const std::string& l = R.cap.lines[i];
+            if (l.compare(0, std::strlen(ev) + 1, std::string(ev) + " ") != 0) continue;
+            bool all = true;
+            for (const char* n : needles) all = all && l.find(n) != std::string::npos;
+            if (all) return int(i);
+        }
+        return -1;
+    };
+    auto field = [](const Value& v, const char* k) -> const Value* { return v.is_object() ? v.find(k) : nullptr; };
+    // ---- 1. reload during an active prefill: drains, then reloads with the pending config ----
+    {
+        rm_lockdir(dl);
+        CoreRig R(1.0, true, dl, false);   // idle timer on (60 s): unload_at must vanish while draining
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        CHECK(R.core->status_json().find("drain")->is_null());
+        CHECK(R.core->status_json().find("idle")->find("unload_at")->is_integral());
+        CHECK(R.core->put_config(P4J(R"({"model":{"ctx":2048}})")).needs_reload == std::vector<std::string>{"model.ctx"});
+        auto j1 = sub(R, P, 4, "req_long");
+        CHECK(j1 && in_prefill(j1, 32));
+        if (!j1) return;
+        Core::AdminAnswer a = R.core->admin_reload(false);
+        CHECK(a.status == 202 && field(a.body, "status")->as_string() == "draining" && field(a.body, "action")->as_string() == "reload");
+        CHECK(field(a.body, "draining")->as_bool() && !field(a.body, "forced")->as_bool() && field(a.body, "replaced")->is_null());
+        CHECK(field(a.body, "waiting")->find("active")->as_string() == "req_long" && field(a.body, "waiting")->find("ahead")->as_int() == 1);
+        CHECK(has(field(a.body, "message")->as_string(), "nothing is cancelled"));
+        Value st = R.core->status_json();
+        const Value* d = st.find("drain");
+        CHECK(d && d->is_object() && d->find("action")->as_string() == "reload" && d->find("waiting_for")->as_string() == "req_long");
+        CHECK(d && d->find("ahead")->as_int() == 1 && d->find("queued_behind")->as_int() == 0 && d->find("since")->is_integral());
+        CHECK(st.find("idle")->find("unload_at")->is_null());   // no idle unload while a drain is pending
+        CHECK(st.find("state")->as_string() == "busy");
+        // a request admitted while draining waits behind the reload (no 503) and runs on the new model
+        ApiError e;
+        CHECK(R.core->admissible(&e));
+        auto j2 = sub(R, cat({1}, ids_range(82, 12)), 3, "req_after");
+        CHECK(j2 != nullptr);
+        CHECK(R.core->status_json().find("drain")->find("queued_behind")->as_int() == 1);
+        // a repeated reload folds into the pending one
+        a = R.core->admin_reload(false);
+        CHECK(a.status == 202 && field(a.body, "status")->as_string() == "draining" && field(a.body, "replaced")->is_null());
+        CHECK(wait_for([&] { return j1->done(); }, 60));
+        const JobResult& r1 = j1->result();
+        CHECK(r1.ok && !r1.cancelled && r1.usage.prompt == int64_t(P.size()) && r1.usage.completion > 0 && r1.prefill_ms > 0);
+        CHECK(j2 && wait_for([&] { return j2->done(); }, 60));
+        CHECK(j2 && j2->result().ok && j2->result().usage.completion > 0);
+        CHECK(R.wait_state(State::Ready));
+        st = R.core->status_json();
+        CHECK(st.find("model")->find("ctx")->as_int() == 2048 && st.find("drain")->is_null());
+        CHECK(st.find("config_pending")->find("needs_reload")->items().empty());
+        CHECK(st.find("totals")->find("cancelled")->as_int() == 0 && st.find("totals")->find("drains")->as_int() == 1);
+        CHECK(st.find("idle")->find("unload_at")->is_integral());   // the timer runs again after the reload
+        // log order: drain pending -> req_long ends (not cancelled) -> drain complete -> unload -> load -> req_after
+        const int i_pend = at(R, "admin_drain", {"\"action\":\"reload\"", "\"phase\":\"pending\"", "\"active\":\"req_long\""});
+        const int i_long = at(R, "request", {"\"id\":\"req_long\""});
+        const int i_done = at(R, "admin_drain", {"\"action\":\"reload\"", "\"phase\":\"complete\"", "\"waited_for\":\"req_long\"",
+                                                 "\"ran\":1", "\"requests\":2", "\"queued_behind\":1"});
+        const int i_unl = at(R, "unload");
+        const int i_load = at(R, "model_load", {"\"trigger\":\"admin\"", "\"waiting\":1"});
+        const int i_after = at(R, "request", {"\"id\":\"req_after\""});
+        CHECK(i_pend >= 0 && i_long > i_pend && i_done > i_long && i_unl > i_done && i_load > i_unl && i_after > i_load);
+        CHECK(at(R, "admin_drain", {"\"phase\":\"repeat\""}) > i_pend);
+        CHECK(R.cap.find("request", {"\"id\":\"req_long\""}).find("cancel_reason") == std::string::npos);
+        CHECK(R.cap.find("prefix", {"\"action\":\"cancelled_prefill\""}).empty());
+        CHECK(R.cap.count("idle_unload") == 0);
+        R.core->stop();
+    }
+    // ---- 2. unload during generation (prefix persist on): drains, saves, autoload brings it back ----
+    {
+        rm_lockdir(dl);
+        const std::string dir = g_dir + "/core_drain_pp";
+        mkdir(dir.c_str(), 0755);
+        const std::string base = dir + "/state.bin";
+        CoreRig R(0, true, dl, false, 1, [&](ServeConfig& c) {
+            c.eng.prefix_persist = true;
+            c.eng.prefix_persist_file = base;
+        });
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        auto j = sub(R, cat({1}, ids_range(83, 12)), 40, "req_gen");
+        CHECK(j && generating(j, 2));
+        if (!j) return;
+        Core::AdminAnswer a = R.core->admin_unload(false);
+        CHECK(a.status == 202 && field(a.body, "status")->as_string() == "draining" && field(a.body, "action")->as_string() == "unload");
+        CHECK(field(a.body, "waiting")->find("active")->as_string() == "req_gen");
+        CHECK(R.core->state() == State::Busy && R.core->loaded());
+        CHECK(wait_for([&] { return j->done(); }, 60));
+        CHECK(j->result().ok && !j->result().cancelled && j->result().usage.completion > 2);
+        CHECK(R.wait_state(State::Unloaded));
+        Value st = R.core->status_json();
+        CHECK(st.find("reason")->as_string() == "manual" && !st.find("model")->find("loaded")->as_bool() && st.find("drain")->is_null());
+        CHECK(exists(base + ".slot0"));
+        const int i_req = at(R, "request", {"\"id\":\"req_gen\""});
+        const int i_done = at(R, "admin_drain", {"\"action\":\"unload\"", "\"phase\":\"complete\"", "\"ran\":1"});
+        const int i_save = at(R, "prefix_persist", {"\"action\":\"save\"", "\"trigger\":\"manual\"", "\"ok\":true"});
+        CHECK(i_req >= 0 && i_done > i_req && i_save > i_done);
+        // autoload: the next request loads again (and restores the saved prefix)
+        auto k = R.run(84);
+        CHECK(k && k->result().ok);
+        CHECK(R.core->loaded() && !R.cap.find("model_load", {"\"trigger\":\"request\""}).empty());
+        CHECK(!R.cap.find("prefix_restore", {"\"restored\":1"}).empty());
+        R.core->stop();
+        remove_prefix_state(base + ".slot0");
+    }
+    // ---- 3. autoload off: 503 while an unload drains; load turns it into a reload; last wins ----
+    {
+        rm_lockdir(dl);
+        CoreRig R(0, false, dl, false);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        auto j = sub(R, P, 4, "req_a");
+        CHECK(j && in_prefill(j, 32));
+        if (!j) return;
+        std::string msg;
+        CHECK(R.core->request_unload(false, &msg) == 202 && has(msg, "unload pending"));
+        auto x = mkjob(cat({1}, ids_range(85, 12)), 2);
+        int ahead = 0;
+        CHECK(R.core->submit(x, &ahead) == Core::kNotLoaded);
+        ApiError e;
+        CHECK(!R.core->admissible(&e) && e.status == 503 && e.code == "model_not_loaded");
+        CHECK(has(e.message, "unload pending") && has(e.message, "autoload is off"));
+        CHECK(R.core->status_json().find("drain")->find("action")->as_string() == "unload");   // not corrupted by the 503
+        // POST /admin/load while the unload is pending: it becomes a reload
+        Core::AdminAnswer a = R.core->admin_load();
+        CHECK(a.status == 202 && field(a.body, "status")->as_string() == "draining" && field(a.body, "action")->as_string() == "reload");
+        CHECK(field(a.body, "replaced")->as_string() == "unload");
+        CHECK(R.core->status_json().find("drain")->find("action")->as_string() == "reload");
+        CHECK(R.core->admissible(&e));   // a pending reload admits (the request waits behind it)
+        // an unload after it: last request wins
+        a = R.core->admin_unload(false);
+        CHECK(a.status == 202 && field(a.body, "action")->as_string() == "unload" && field(a.body, "replaced")->as_string() == "reload");
+        a = R.core->admin_reload(false);
+        CHECK(a.status == 202 && field(a.body, "action")->as_string() == "reload" && field(a.body, "replaced")->as_string() == "unload");
+        CHECK(wait_for([&] { return j->done(); }, 60));
+        CHECK(j->result().ok && !j->result().cancelled);
+        CHECK(wait_for([&] { return R.cap.count("model_load") == 2; }, 30));
+        CHECK(R.wait_state(State::Ready));
+        CHECK(!R.cap.find("admin_drain", {"\"action\":\"reload\"", "\"phase\":\"complete\"", "\"requests\":4"}).empty());
+        CHECK(R.core->status_json().find("drain")->is_null());
+        // a request admitted behind a pending reload that an unload then replaced: 503 (nothing
+        // loads the model again with autoload off)
+        auto j2 = sub(R, P, 4, "req_b");
+        CHECK(j2 && in_prefill(j2, 32));
+        if (!j2) return;
+        CHECK(R.core->admin_reload(false).status == 202);
+        auto y = sub(R, cat({1}, ids_range(89, 12)), 2, "req_behind");
+        CHECK(y != nullptr);
+        if (!y) return;
+        a = R.core->admin_unload(false);
+        CHECK(a.status == 202 && field(a.body, "replaced")->as_string() == "reload");
+        CHECK(wait_for([&] { return y->done(); }, 60));
+        CHECK(j2->done() && j2->result().ok);
+        CHECK(!y->result().ok && y->result().error.status == 503 && y->result().error.code == "model_not_loaded");
+        CHECK(R.wait_state(State::Unloaded));
+        CHECK(R.cap.count("model_load") == 2);
+        R.core->stop();
+    }
+    // ---- 4. force: the immediate cancel (unchanged), also over a pending drain ----
+    {
+        rm_lockdir(dl);
+        CoreRig R(0, true, dl, false);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        // force reload: cancels (reason reload), then unload + load
+        auto j = sub(R, P, 4, "req_force");
+        CHECK(j && in_prefill(j, 32));
+        if (!j) return;
+        Core::AdminAnswer a = R.core->admin_reload(true);
+        CHECK(a.status == 202 && field(a.body, "status")->as_string() == "reloading" && field(a.body, "forced")->as_bool());
+        CHECK(field(a.body, "cancelled")->as_string() == "req_force" && field(a.body, "cancelled_queued")->as_int() == 0);
+        CHECK(wait_for([&] { return j->done(); }, 30));
+        CHECK(j->result().cancelled && j->result().cancel_reason == Job::kReload && std::string(j->result().cancel_phase) == "prefill");
+        CHECK(j->result().error.status == 503 && j->result().error.message == "model reloading: generation cancelled");
+        CHECK(j->result().usage.prompt == int64_t(P.size()) && j->result().prefilled > 0);
+        CHECK(wait_for([&] { return R.cap.count("model_load") == 2; }, 30));
+        CHECK(R.wait_state(State::Ready));
+        CHECK(has(R.cap.find("request", {"\"id\":\"req_force\""}), "\"cancel_reason\":\"reload\""));
+        CHECK(!R.cap.find("admin_action", {"\"action\":\"reload\"", "\"mode\":\"forced\"", "\"cancelled\":\"req_force\""}).empty());
+        // a drain pending, then force unload: the drain is dropped, the request cancelled (reason unload)
+        auto j2 = sub(R, P, 4, "req_force2");
+        CHECK(j2 && in_prefill(j2, 32));
+        if (!j2) return;
+        a = R.core->admin_unload(false);
+        CHECK(a.status == 202 && field(a.body, "status")->as_string() == "draining");
+        a = R.core->admin_unload(true);
+        CHECK(a.status == 202 && field(a.body, "status")->as_string() == "unloading" && field(a.body, "forced")->as_bool());
+        CHECK(wait_for([&] { return j2->done(); }, 30));
+        CHECK(j2->result().cancelled && j2->result().cancel_reason == Job::kUnload);
+        CHECK(j2->result().error.message == "model unloaded: generation cancelled");
+        CHECK(R.wait_state(State::Unloaded));
+        CHECK(R.core->status_json().find("drain")->is_null() && R.core->status_json().find("reason")->as_string() == "manual");
+        CHECK(!R.cap.find("admin_drain", {"\"action\":\"unload\"", "\"phase\":\"forced\""}).empty());
+        CHECK(R.core->status_json().find("totals")->find("drains")->as_int() == 0);
+        R.core->stop();
+    }
+    // ---- 5. idle: reload / unload act at once (unchanged), reload while unloaded = load ----
+    {
+        rm_lockdir(dl);
+        CoreRig R(0, true, dl, false);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        Core::AdminAnswer a = R.core->admin_reload(false);
+        CHECK(a.status == 202 && field(a.body, "status")->as_string() == "reloading" && !field(a.body, "draining")->as_bool());
+        CHECK(wait_for([&] { return R.cap.count("model_load") == 2; }, 30));
+        CHECK(R.wait_state(State::Ready));
+        CHECK(!R.cap.find("admin_action", {"\"action\":\"reload\"", "\"mode\":\"immediate\""}).empty());
+        CHECK(R.cap.find("admin_drain").empty());
+        a = R.core->admin_unload(false);
+        CHECK(a.status == 202 && field(a.body, "status")->as_string() == "unloading" && field(a.body, "message")->as_string() == "unloading");
+        CHECK(!field(a.body, "draining")->as_bool() && !field(a.body, "forced")->as_bool());
+        CHECK(R.wait_state(State::Unloaded));
+        std::string msg;
+        CHECK(R.core->request_unload(false, &msg) == 200 && msg == "not loaded");
+        a = R.core->admin_reload(false);
+        CHECK(a.status == 202 && field(a.body, "status")->as_string() == "loading");
+        CHECK(R.wait_state(State::Ready));
+        CHECK(R.cap.count("model_load") == 3);
+        R.core->stop();
+    }
+    // ---- 6. queued requests ahead of the drain run first; a withdrawn one releases the barrier ----
+    {
+        rm_lockdir(dl);
+        CoreRig R(0, true, dl, false);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        auto j1 = sub(R, P, 4, "req_q1");
+        CHECK(j1 && in_prefill(j1, 16));
+        auto j2 = sub(R, cat({1}, ids_range(86, 12)), 3, "req_q2");
+        auto j3 = sub(R, cat({1}, ids_range(87, 12)), 3, "req_q3");
+        CHECK(j1 && j2 && j3);
+        if (!j1 || !j2 || !j3) return;
+        Core::AdminAnswer a = R.core->admin_reload(false);
+        CHECK(a.status == 202 && field(a.body, "waiting")->find("ahead")->as_int() == 3);
+        auto j4 = sub(R, cat({1}, ids_range(88, 12)), 3, "req_q4");
+        CHECK(j4 != nullptr);
+        CHECK(R.core->withdraw(j3));   // the client of a request ahead of the drain went away
+        Value st = R.core->status_json();
+        CHECK(st.find("drain")->find("ahead")->as_int() == 2 && st.find("drain")->find("queued_behind")->as_int() == 1);
+        CHECK(j4 && wait_for([&] { return j4->done(); }, 60));
+        CHECK(j1->done() && j2->done() && j1->result().ok && j2->result().ok && j4->result().ok);
+        const int i2 = at(R, "request", {"\"id\":\"req_q2\""});
+        const int i_done = at(R, "admin_drain", {"\"phase\":\"complete\"", "\"ran\":2"});
+        const int i_load = at(R, "model_load", {"\"waiting\":1"});
+        const int i4 = at(R, "request", {"\"id\":\"req_q4\""});
+        CHECK(at(R, "request", {"\"id\":\"req_q1\""}) < i2 && i2 < i_done && i_done < i_load && i_load < i4);
+        CHECK(at(R, "request", {"\"id\":\"req_q3\""}) < 0);
+        R.core->stop();
+    }
+    // ---- 7. shutdown with a drain pending: no wait, the drain is dropped ----
+    {
+        rm_lockdir(dl);
+        CoreRig R(0, true, dl, false);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        auto j = sub(R, P, 4, "req_shut");
+        CHECK(j && in_prefill(j, 16));
+        if (!j) return;
+        CHECK(R.core->admin_reload(false).status == 202);
+        const auto t0 = std::chrono::steady_clock::now();
+        R.core->stop();
+        CHECK(since(t0) < 5.0);
+        CHECK(j->done() && j->result().cancelled && j->result().cancel_reason == Job::kShutdown);
+        CHECK(!R.cap.find("admin_drain", {"\"action\":\"reload\"", "\"phase\":\"dropped\"", "\"reason\":\"shutdown\""}).empty());
+        std::string msg;
+        CHECK(R.core->request_reload(false, &msg) == 409 && msg == "server is stopping");
+        CHECK(R.cap.count("model_load") == 1);
+        app::unload(R.E, false);
+    }
+    unsetenv("NEMO_TEST_PREFILL_DELAY_MS");
+    unsetenv("NEMO_TEST_DECODE_DELAY_MS");
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: test_serve <scratch dir> [test name ...]\n");
@@ -5182,6 +5487,8 @@ int main(int argc, char** argv) {
         // perf-prefix-ckpt: GDP prefix checkpoints (path k)
         {"prefix_ckpt_session", test_prefix_ckpt_session}, {"prefix_ckpt_long", test_prefix_ckpt_long},
         {"prefix_ckpt_config", test_prefix_ckpt_config},
+        // perf2-reload-drain: graceful admin unload / reload
+        {"core_drain", test_core_drain},
     };
     int failed_tests = 0;
     int ran = 0;

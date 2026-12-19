@@ -370,7 +370,7 @@ per launch, passed GUI → server in env `NEMO_ADMIN_TOKEN`), and every endpoint
 | `GET /admin/status` | snapshot (below) |
 | `GET /admin/events` | SSE: `state`, `load_phase`, `request_start/progress/end`, `warn`, `log` |
 | `GET` / `PUT /admin/config` | PUT validates the whole document; answers `{"applied":[…],"needs_reload":[…],"needs_restart":[…],"errors":[{"key","message"}]}` |
-| `POST /admin/load` · `/unload` · `/shutdown` | lifecycle (`unload` with `{"force":true}` cancels the active request) |
+| `POST /admin/load` · `/unload` · `/reload` · `/shutdown` | lifecycle. `unload` / `reload` on a busy engine drain: 202 `draining`, act after the work in flight (perf2-reload-drain); `?force=1` / `{"force":true}` cancels it and acts at once |
 | `POST /admin/cancel` · `/admin/reset-cache` | abort the active generation · drop KV (`reset(slot)`) |
 | `GET /admin/logs?tail=N` | last N lines of the in-memory ring (2 000 lines) |
 

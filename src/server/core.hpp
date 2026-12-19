@@ -113,9 +113,25 @@ public:
     int queued() const;
 
     // ---- admin commands -------------------------------------------------------------------
-    // 202 accepted, 200 already in that state, 409 conflict (busy without force / stopping).
+    // perf2-reload-drain (docs/serve-api.md §9 "Graceful drain"). Without force, an unload or
+    // reload requested while a request is active or queued cancels nothing: it becomes the
+    // pending admin action (one at a time, the last request wins) and runs on the engine thread
+    // once the requests that were active or queued at the first such request have finished
+    // (202, status "draining"). Requests admitted meanwhile wait behind it. force cancels the
+    // active and queued requests and acts at once (the P1 behaviour). Idle: acts at once.
+    // The answer: HTTP status + JSON body ({"status","message",...}); never blocks.
+    struct AdminAnswer {
+        int status = 200;
+        json::Value body;
+    };
+    AdminAnswer admin_load();
+    AdminAnswer admin_unload(bool force);
+    AdminAnswer admin_reload(bool force);
+    // The status + message of the answers above. 202 accepted / draining, 200 already in that
+    // state, 409 stopping.
     int request_load(std::string* msg);
     int request_unload(bool force, std::string* msg);
+    int request_reload(bool force, std::string* msg);
     // Synchronous (waits for the engine thread). false: not loaded / timed out.
     bool reset_cache(std::string* msg);
     // Cancels the active job (reason Job::kAdmin). Returns its id ("" if none).
@@ -155,6 +171,15 @@ private:
     // The idle deadline (under mu_): false when the timer is not running.
     bool idle_deadline_locked(Clock::time_point* dl) const;
     void fail_queued(const ApiError& e);   // engine thread: fail every queued job with e
+    // perf2-reload-drain helpers (under mu_)
+    bool live_locked() const;              // admissions run on the loaded (or loading / reloading) model
+    // Drain: records action a (kPendUnload / kPendReload) as the pending admin action; *ev / *bus
+    // get the diag fields and the /admin/events "drain" data. Returns the 202 "draining" answer.
+    AdminAnswer drain_locked(int a, diag::Json* ev, json::Value* bus);
+    // An immediate or forced action replaces a pending one: clears it (*ev: diag fields, else empty).
+    void drop_pending_locked(const char* why, diag::Json* ev);
+    // force: cancels the active and queued requests with reason r; returns the active id ("" if none).
+    std::string cancel_all_locked(int r, int* queued);
     void acquire_dev_lock(const ServeConfig& n);   // engine thread; throws on a held lock
     void release_dev_lock(bool log = true);
 
@@ -172,6 +197,17 @@ private:
     int printed_ = -1;                // last state printed on stdout
     bool want_load_ = false, want_unload_ = false, want_reset_ = false;
     std::string load_trigger_ = "startup";   // startup | admin | request (diag)
+    std::string unload_reason_ = "manual";   // reason of the next want_unload_ (manual | reload)
+    // perf2-reload-drain: the pending admin action (graceful drain)
+    enum Pending : int { kPendNone = 0, kPendUnload = 1, kPendReload = 2 };
+    int pend_ = kPendNone;
+    Clock::time_point pend_since_{};   // the first drain request of this drain
+    int drain_ahead_ = 0;              // queued jobs admitted before the drain (the front of queue_)
+    std::string pend_active_;          // the request active at the first drain request
+    int pend_ran_ = 0;                 // jobs that ended while the drain was pending
+    int pend_requests_ = 0;            // drain requests folded into this one
+    bool reloading_ = false;           // a reload's unload is scheduled / running: admissions wait for its load
+    int64_t totals_drains_ = 0;        // drains completed
     uint64_t reset_seq_ = 0, reset_done_ = 0;
     std::atomic<bool> stopping_{false};
     std::thread th_;
@@ -184,6 +220,7 @@ private:
     bool arena_dirty_ = false;        // engine thread: a request ran since the last snapshot save
     int test_load_delay_ms_ = 0;      // env NEMO_TEST_LOAD_DELAY_MS (tests only): sleep before each load
     int test_prefill_delay_ms_ = 0;   // env NEMO_TEST_PREFILL_DELAY_MS (tests only): sleep after each prefill forward
+    int test_decode_delay_ms_ = 0;    // env NEMO_TEST_DECODE_DELAY_MS (tests only): sleep after each decode forward
     // dev lock (engine thread mutates; status reads under mu_)
     DevLock dev_lock_;
     bool dev_held_ = false;

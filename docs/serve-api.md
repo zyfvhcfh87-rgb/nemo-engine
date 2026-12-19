@@ -302,7 +302,7 @@ counting. It needs only the tokenizer, so it works while the model is unloaded a
 | 500 | `server_error` | `server_error` | generation failed / internal error |
 | 500 | `server_error` | `cancelled` | cancelled by `POST /admin/cancel` |
 | 503 | `server_error` | `model_not_loaded` | model unloaded, or load failed |
-| 503 | `server_error` | `cancelled` | cancelled by a forced unload or shutdown |
+| 503 | `server_error` | `cancelled` | cancelled by a forced unload, a forced reload (`model reloading: generation cancelled`) or shutdown |
 | 503 | `server_error` | `server_shutting_down` | server is stopping |
 | 503 | `server_error` | `too_many_connections` | more than 64 open connections (`retry-after: 1`, no `x-request-id`) |
 
@@ -311,7 +311,7 @@ by an admin action gets the error status instead of a partial completion.
 
 The error text does not say who cancelled; the log does. The `request` log event of a cancelled request has
 `cancel_reason` (`client` = disconnect or a client that stopped reading, `admin` = `POST /admin/cancel`,
-`unload` = forced unload, `shutdown`, `overflow` = 1 MB output buffer full) and `cancel_phase` (`queued`,
+`unload` = forced unload, `reload` = forced reload, `shutdown`, `overflow` = 1 MB output buffer full) and `cancel_phase` (`queued`,
 `prefill`, `decode`). A request cancelled during prefill still reports the work done: `prompt_tokens`,
 `cached_tokens`, `path`, `prefill_ms`, `prefill_tok_s` and `prefilled_tokens` (tokens forwarded before the cancel;
 `ttft_ms` stays 0, no token was produced). A `prefix` event with `action:"cancelled_prefill"` adds `cached` (tokens
@@ -348,8 +348,9 @@ usable from `curl`.
 | `GET /admin/events` | SSE stream (below) |
 | `GET /admin/config` | the effective configuration in the `config.json` shape, without secrets |
 | `PUT /admin/config` | validates the document. 200 `{"applied":[…],"needs_reload":[…],"needs_restart":[…],"errors":[]}`; 400 with `errors:[{"key","message"}]` and nothing applied if any key is invalid |
-| `POST /admin/load` | 202 `{"status":"loading",…}`; 200 if already loaded; 409 while stopping |
-| `POST /admin/unload` | 202 `{"status":"unloading",…}`; 200 if not loaded; 409 while a request is active or queued, unless the body is `{"force":true}`, which cancels them |
+| `POST /admin/load` | 202 `{"status":"loading",…}`; 200 if already loaded; 409 while stopping. With an unload pending ([graceful drain](#graceful-drain)) the unload becomes a reload: 202 `{"status":"draining","action":"reload",…}` |
+| `POST /admin/unload` | idle: 202 `{"status":"unloading",…}`; 200 if not loaded; busy (a request active or queued): 202 `{"status":"draining",…}`, unloads once that work has finished ([graceful drain](#graceful-drain)). `?force=1` or the body `{"force":true}` cancels the work and unloads at once (reason `unload`); 409 while stopping |
+| `POST /admin/reload` | unload + load with the pending `model.*` config (`config_pending.needs_reload`). Idle: 202 `{"status":"reloading",…}`; not loaded: 202 `{"status":"loading",…}` (a load); busy: 202 `{"status":"draining",…}` like unload. `?force=1` / `{"force":true}` cancels the work (reason `reload`) and reloads at once; 409 while stopping |
 | `POST /admin/cancel` | 200 `{"cancelled":"req_…"}` or `{"cancelled":null}` |
 | `POST /admin/reset-cache` | 200 `{"status":"ok","message":"cache reset"}`; 409 when not loaded. Drops the KV / prefix cache |
 | `POST /admin/shutdown` | 202, then a graceful stop (exit 0) |
@@ -360,6 +361,55 @@ sorted by tier: `gen.*`, `reasoning.*`, `idle.*` and `network.{cors_origins,max_
 the next request; `model.*` is reported in `needs_reload` and used by the next `/admin/load` after an unload;
 `network.{host,port,api_key_enabled}` and `app.*` are reported in `needs_restart`. The server does not write the
 file; persisting it is the GUI's job (P3).
+
+### Graceful drain
+
+(perf2-reload-drain.) `POST /admin/unload` and `POST /admin/reload` never cancel work unless asked to:
+
+- **Idle** (nothing active or queued): they act at once, as before. 202 `{"status":"unloading"|"reloading",
+  "message","action","draining":false,"forced":false}`.
+- **Busy** (a request in prefill or generating, or queued): nothing is cancelled. The action becomes the
+  *pending admin action* and the answer comes at once (the handler never waits for the engine):
+
+  ```json
+  {"status":"draining","action":"reload","draining":true,"forced":false,
+   "message":"reload pending: waiting for 1 request in flight to finish (nothing is cancelled; …)",
+   "waiting":{"active":"req_…","ahead":1,"queued_behind":0},"replaced":null}
+  ```
+
+  The request active at that moment and the requests already queued (`ahead`) run to completion with their
+  normal usage, prefix and metrics. Then the engine thread unloads (reload: unloads and loads with the pending
+  `model.*` config). With `model.advanced.prefix_persist` on, the unload saves the prefix caches as usual. A queued
+  request whose client goes away no longer counts.
+- **Requests that arrive while draining** queue behind the action; they never jump ahead of it:
+  - pending **reload**: admitted (queue limits as usual) and run on the reloaded model; a stream gets its headers
+    and keep-alives while it waits.
+  - pending **unload**, `idle.autoload` on: admitted; the model unloads, then loads again for them (as for any
+    request that arrives during an unload).
+  - pending **unload**, `idle.autoload` off: 503 `model_not_loaded` with `retry-after: 5` ("model unload pending: …").
+  - `count_tokens`, `/health`, `/v1/models` and `/admin/*` keep answering.
+- **One pending action, the last request wins.** A second unload / reload while one is pending replaces its action
+  (`"replaced":"unload"|"reload"`) but keeps its barrier (it still runs when the work in flight at the *first*
+  request is done). `POST /admin/load` while an unload is pending turns it into a reload (so unload-then-load, the
+  GUI's "Reload to apply", still applies the new config without a cancel). Requests admitted behind a pending
+  reload that an unload then replaced: with `idle.autoload` on they load the model again after the unload; with
+  it off they get 503 `model_not_loaded` when the unload runs.
+- **Force** (`?force=1`, `?force=true`, or the JSON body `{"force":true}`; either form is enough; another `force`
+  query value is a 400 `invalid_parameter`): today's immediate path. The active and queued requests are cancelled
+  (`cancel_reason` `unload` or `reload`, 503 `cancelled`, full cancel metrics as in §7), a pending drain is dropped,
+  and the action runs at once. 202 adds `"forced":true,"cancelled":"req_…"|null,"cancelled_queued":N`.
+- **`POST /admin/cancel`** still cancels the active request (reason `admin`); a pending drain then proceeds with
+  the next request ahead of it, or acts at once.
+- **No idle unload** while an action is pending (`idle.unload_at` is `null`); the timer restarts after it.
+- **Shutdown** (`SIGTERM`, `/admin/shutdown`) never waits for a drain: the active request is cancelled (reason
+  `shutdown`) as before and the pending action is dropped (log `admin_drain` `phase:"dropped"`).
+- **Status and logs.** `/admin/status` has `drain` (below) and `totals.drains`. Log events: `admin_drain` with
+  `phase` `pending` | `repeat` | `replaced` (fields `action`, `active`, `ahead`, `queued_behind`), `complete`
+  (`waited_ms`, `waited_for`, `ran` = requests that ended while it waited, `requests` = drain requests folded in,
+  `queued_behind`), `forced` / `replaced` (a forced or immediate action dropped it) and `dropped` (shutdown);
+  `admin_action` (`action`, `mode` `immediate` | `forced`, `cancelled`, `cancelled_queued`) for the immediate
+  paths. `/admin/events` sends a `drain` event at `pending` / `repeat` / `replaced` / `complete` / `forced` / `dropped`.
+  During a reload the server passes through `unloading` → `unloaded` (reason `reload`) → `loading` → `ready`.
 
 **Unload** saves the warm-start snapshot (unless the interval save already holds this arena) and really frees the
 model and weight mappings. The process keeps listening, and the tokenizer stays loaded.
@@ -409,7 +459,8 @@ slot's prefix cache, so the first request after a reload re-prefills its whole p
  "queue":{"depth":0,"max":4},
  "request":{"id":"req_…","api":"openai.chat","phase":"generating","prompt_tokens":20480,"prefill_pos":20480,
             "cached_tokens":20112,"generated":412,"tok_s":74.1},
- "totals":{"requests":37,"generated_tokens":51234,"errors":0,"cancelled":2,"cancelled_prefill_ms":2410.5},
+ "totals":{"requests":37,"generated_tokens":51234,"errors":0,"cancelled":2,"cancelled_prefill_ms":2410.5,"drains":1},
+ "drain":null,
  "config_pending":{"needs_reload":["model.ctx"],"needs_restart":[]}}
 ```
 
@@ -418,7 +469,7 @@ The numbers above are illustrative.
 | Field | Meaning |
 |---|---|
 | `state` | `unloaded`, `loading`, `ready`, `busy`, `unloading`, `stopping`, `error` |
-| `reason` | for `unloaded`: `startup` (lazy start), `manual` or `idle` (P4); for `error`: `load_failed` or `dev_lock` (P4); else `null` |
+| `reason` | for `unloaded`: `startup` (lazy start), `manual`, `idle` (P4) or `reload` (between the unload and the load of `/admin/reload`); for `error`: `load_failed` or `dev_lock` (P4); else `null` |
 | `build` | git commit the binary was built from |
 | `model.ctx`, `backend`, `spec` | loaded values, or the configured ones while unloaded |
 | `model.load_ms` | last load time; `null` while unloaded |
@@ -437,7 +488,8 @@ The numbers above are illustrative.
 | `dev_lock` | P4: `respect` (`model.respect_dev_lock`), `held` (this server holds the lockdir), `owner` (our owner line while held, else the holder that refused the last load, or `null`), `path` |
 | `queue` | waiting requests and the limit |
 | `request` | the active request, live; `null` when idle. `phase`: `queued`, `prefill`, `generating`. `api`: `openai.chat`, `openai.completions` |
-| `totals` | since server start. `cancelled`: cancelled requests; `cancelled_prefill_ms`: prefill time spent on requests cancelled during prefill |
+| `totals` | since server start. `cancelled`: cancelled requests; `cancelled_prefill_ms`: prefill time spent on requests cancelled during prefill; `drains`: drained unloads / reloads completed |
+| `drain` | the pending admin action ([graceful drain](#graceful-drain)), else `null`: `{"action":"unload"\|"reload","since":<unix s>,"waited_ms","waiting_for":"req_…"\|null,"ahead","queued_behind","requests"}`. `ahead`: requests still to finish before it; `queued_behind`: requests admitted after it |
 | `config_pending` | keys changed by `PUT /admin/config` that still need a reload or restart |
 
 ### `GET /admin/events`
@@ -452,6 +504,7 @@ SSE with named events (`event: <name>` / `data: <json>`). The current `state` is
 | `request_start` | `{"id","api","model","stream","prompt_tokens"}` |
 | `request_progress` | once a second while a request is active: `{"id","phase","prompt_tokens","prefill_pos","cached_tokens","generated","tok_s"}` |
 | `request_end` | `{"id","finish","prompt_tokens","cached_tokens","generated","ttft_ms","decode_tok_s","total_ms"}` plus `error` on failure. `finish`: `stop`, `length`, `cancelled`, `error`. A cancelled request adds `cancel_reason`, `cancel_phase` and `prefill_ms` (§7) |
+| `drain` | the pending admin action changed: `{"action","phase"}` plus `ahead` / `replaced` (`pending`, `repeat`, `replaced`) or `waited_ms` / `ran` (`complete`); `forced` / `replaced` / `dropped` when it is dropped |
 | `warn` | a warn / error log line as JSON |
 | `log` | an info log line as JSON |
 

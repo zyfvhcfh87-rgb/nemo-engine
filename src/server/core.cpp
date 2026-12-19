@@ -115,6 +115,9 @@ Core::Core(ServeConfig cfg, app::Engine& E) : E_(E), session_(E), cfg_(cfg), nex
     // test aid (tests/test_serve.py t_cancel_prefill): sleep after every prefill forward so a
     // cancel can land mid-prefill on the fast synthetic model; never set in production
     if (const char* d = std::getenv("NEMO_TEST_PREFILL_DELAY_MS")) test_prefill_delay_ms_ = std::max(0, std::min(1000, std::atoi(d)));
+    // test aid (perf2-reload-drain): sleep after every decode forward so an admin action can land
+    // mid-generation on the fast synthetic model; never set in production
+    if (const char* d = std::getenv("NEMO_TEST_DECODE_DELAY_MS")) test_decode_delay_ms_ = std::max(0, std::min(1000, std::atoi(d)));
 }
 
 Core::~Core() {
@@ -190,7 +193,7 @@ void Core::arm_idle_locked() {
 bool Core::idle_deadline_locked(Clock::time_point* dl) const {
     const double s = idle_seconds(cfg_);
     if (!idle_armed_ || s <= 0 || state_ != State::Ready || !queue_.empty() || active_ || want_load_ || want_unload_ ||
-        want_reset_ || stopping_.load())
+        want_reset_ || pend_ != kPendNone || reloading_ || stopping_.load())
         return false;
     *dl = idle_since_ + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(s));
     return true;
@@ -199,12 +202,15 @@ bool Core::idle_deadline_locked(Clock::time_point* dl) const {
 void Core::start(bool load_now) {
     // engine hooks (engine thread only)
     E_.stop_pred = &Session::stop_predicate;
-    E_.on_forward_end = [delay = test_prefill_delay_ms_](int, int64_t pos) {
-        if (Job* j = g_active_job.load())
+    E_.on_forward_end = [delay = test_prefill_delay_ms_, ddelay = test_decode_delay_ms_](int, int64_t pos) {
+        if (Job* j = g_active_job.load()) {
             if (j->phase.load() == Job::kPrefill) {
                 j->prefill_pos.store(pos);
                 if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+            } else if (ddelay > 0 && j->phase.load() == Job::kGenerating) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(ddelay));
             }
+        }
     };
     E_.on_load_phase = [this](const char* phase, double at_ms, double ms) {
         Value d = Value::object();
@@ -245,7 +251,7 @@ Core::Admit Core::submit(const std::shared_ptr<Job>& j, int* ahead, bool* autolo
     std::lock_guard<std::mutex> g(mu_);
     if (autoload) *autoload = false;
     if (stopping_.load() || state_ == State::Stopping) return kStopping;
-    const bool live = (state_ == State::Ready || state_ == State::Busy || state_ == State::Loading) && !want_unload_;
+    const bool live = live_locked();
     if (!live) {
         // design §3 reload-on-request (idle.autoload); `error`: one retry per kAutoloadRetryS
         if (!cfg_.autoload) return kNotLoaded;
@@ -258,9 +264,11 @@ Core::Admit Core::submit(const std::shared_ptr<Job>& j, int* ahead, bool* autolo
     const bool idle = !active_ && queue_.empty();
     if (!idle && depth >= cfg_.queue) return kFull;
     *ahead = depth + (active_ ? 1 : 0);
-    queue_.push_back(j);
+    queue_.push_back(j);   // behind a pending drain's barrier (drain_ahead_ counts the jobs before it)
     idle_armed_ = false;
-    if (!live) {
+    // a pending (drained) unload: the job waits behind it and loads the model again after it
+    // (do_unload's tail), like a request admitted during any unload
+    if (!live && pend_ != kPendUnload) {
         if (autoload) *autoload = !want_load_;
         want_load_ = true;
         load_trigger_ = "request";
@@ -283,6 +291,10 @@ ApiError Core::not_loaded_error() const {
         }
         return api_error(503, m, "model_not_loaded");
     }
+    if (pend_ == kPendUnload)
+        return api_error(503, "model unload pending: an admin unload is waiting for the active request to finish "
+                              "(idle.autoload is off; load it again with POST /admin/load)",
+                         "model_not_loaded");
     return api_error(503, "model unloaded: load it from the NemoEngine menu or POST /admin/load (idle.autoload is off)",
                      "model_not_loaded");
 }
@@ -294,8 +306,7 @@ bool Core::admissible(ApiError* e) const {
             *e = api_error(503, "server is shutting down", "server_shutting_down");
             return false;
         }
-        const bool live = (state_ == State::Ready || state_ == State::Busy || state_ == State::Loading) && !want_unload_;
-        if (live) return true;
+        if (live_locked()) return true;
         if (cfg_.autoload && !(state_ == State::Error && load_failed_ && !want_load_ && secs_since(last_load_fail_) < kAutoloadRetryS))
             return true;
     }
@@ -307,6 +318,7 @@ bool Core::withdraw(const std::shared_ptr<Job>& j) {
     std::lock_guard<std::mutex> g(mu_);
     const auto it = std::find(queue_.begin(), queue_.end(), j);
     if (it == queue_.end()) return false;
+    if (it - queue_.begin() < drain_ahead_) --drain_ahead_;   // it was ahead of the pending drain
     queue_.erase(it);
     if (queue_.empty() && !active_ && state_ == State::Ready) arm_idle_locked();
     cv_.notify_all();
@@ -318,52 +330,239 @@ int Core::queued() const {
     return int(queue_.size());
 }
 
-int Core::request_load(std::string* msg) {
-    std::lock_guard<std::mutex> g(mu_);
-    if (stopping_.load()) {
-        *msg = "server is stopping";
-        return 409;
-    }
-    if ((state_ == State::Ready || state_ == State::Busy) && !want_unload_) {
-        *msg = "already loaded";
-        return 200;
-    }
-    if (state_ == State::Loading || want_load_) {
-        *msg = "already loading";
-        return 202;
-    }
-    want_load_ = true;
-    load_trigger_ = "admin";
-    cv_.notify_all();
-    *msg = "loading";
-    return 202;
+// ---- admin commands (perf2-reload-drain) ------------------------------------------------------
+namespace {
+const char* pend_name(int p) { return p == 1 ? "unload" : p == 2 ? "reload" : "none"; }
+Value answer_body(const char* status, const std::string& msg) {
+    Value v = Value::object();
+    v.set("status", status);
+    v.set("message", msg);
+    return v;
+}
+}  // namespace
+
+bool Core::live_locked() const {
+    // a reload's unload + load: the requests admitted meanwhile wait for its load (no 503, no
+    // extra load); a pending drained unload: like an unload (autoload queues, else 503)
+    if (reloading_) return true;
+    return (state_ == State::Ready || state_ == State::Busy || state_ == State::Loading) && !want_unload_ &&
+           pend_ != kPendUnload;
 }
 
-int Core::request_unload(bool force, std::string* msg) {
-    std::lock_guard<std::mutex> g(mu_);
-    if (stopping_.load()) {
-        *msg = "server is stopping";
-        return 409;
+std::string Core::cancel_all_locked(int r, int* queued) {
+    std::string id;
+    if (active_) {
+        active_->request_cancel(r);
+        id = active_->spec.request_id;
     }
-    if (state_ == State::Unloaded && !want_load_) {
-        *msg = "not loaded";
-        return 200;
+    for (auto& j : queue_) j->request_cancel(r);
+    *queued = int(queue_.size());
+    return id;
+}
+
+void Core::drop_pending_locked(const char* why, diag::Json* ev) {
+    if (pend_ == kPendNone) return;
+    ev->str("action", pend_name(pend_)).str("phase", why).num("waited_ms", ms_since(pend_since_));
+    pend_ = kPendNone;
+    drain_ahead_ = 0;
+    pend_active_.clear();
+}
+
+Core::AdminAnswer Core::drain_locked(int a, diag::Json* ev, Value* bus) {
+    const char* name = pend_name(a);
+    const int prev = pend_;
+    if (prev == kPendNone) {
+        // the barrier: the active request and everything queued now run first; later admissions
+        // queue behind the action
+        pend_since_ = Clock::now();
+        drain_ahead_ = int(queue_.size());
+        pend_active_ = active_ ? active_->spec.request_id : "";
+        pend_ran_ = 0;
+        pend_requests_ = 0;
     }
-    if ((active_ || !queue_.empty()) && !force) {
-        *msg = "a request is active or queued (use {\"force\":true} to cancel it)";
-        return 409;
-    }
-    if (force) {
-        if (active_) active_->request_cancel(Job::kUnload);
-        for (auto& j : queue_) j->request_cancel(Job::kUnload);
-    }
-    want_unload_ = true;
-    want_load_ = false;
+    pend_ = a;   // last request wins (the barrier of the first one stays)
+    ++pend_requests_;
     idle_armed_ = false;
     cv_.notify_all();
-    *msg = "unloading";
-    return 202;
+    const int ahead = drain_ahead_ + (active_ ? 1 : 0);
+    const int behind = int(queue_.size()) - drain_ahead_;
+    const std::string act = active_ ? active_->spec.request_id : "";
+    const char* phase = prev == kPendNone ? "pending" : prev == a ? "repeat" : "replaced";
+    *bus = Value::object();
+    bus->set("action", name);
+    bus->set("phase", phase);
+    bus->set("ahead", int64_t(ahead));
+    bus->set("replaced", prev != kPendNone && prev != a ? Value(pend_name(prev)) : Value());
+    ev->str("action", name).str("phase", phase)
+        .str("replaced", prev != kPendNone && prev != a ? pend_name(prev) : "").str("active", act).i64("ahead", ahead)
+        .i64("queued_behind", behind).num("waited_ms", ms_since(pend_since_));
+    AdminAnswer r;
+    r.status = 202;
+    std::string m = std::string(name) + " pending: waiting for " + std::to_string(ahead) + " request" + (ahead == 1 ? "" : "s") +
+                    " in flight to finish (nothing is cancelled; add force=1 or {\"force\":true} to cancel them and " + name +
+                    " now)";
+    if (prev != kPendNone && prev != a) m += "; replaces the pending " + std::string(pend_name(prev));
+    r.body = answer_body("draining", m);
+    r.body.set("action", name);
+    r.body.set("draining", true);
+    r.body.set("forced", false);
+    Value w = Value::object();
+    w.set("active", act.empty() ? Value() : Value(act));
+    w.set("ahead", int64_t(ahead));
+    w.set("queued_behind", int64_t(behind));
+    r.body.set("waiting", w);
+    r.body.set("replaced", prev != kPendNone && prev != a ? Value(pend_name(prev)) : Value());
+    return r;
 }
+
+namespace {
+// drain events: diag log + /admin/events "drain"
+void publish_drain(EventBus& bus, diag::EventLog& log, const char* ev, const diag::Json& j, const Value& d) {
+    if (j.empty()) return;
+    log.emit(Level::Info, ev, j);
+    if (!d.is_null()) bus.publish("drain", d);
+}
+Value drain_event(const char* action, const char* phase, double waited_ms) {
+    Value d = Value::object();
+    d.set("action", action);
+    d.set("phase", phase);
+    d.set("waited_ms", waited_ms);
+    return d;
+}
+}  // namespace
+
+Core::AdminAnswer Core::admin_load() {
+    AdminAnswer a;
+    diag::Json ev;
+    Value bev;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (stopping_.load()) return {409, answer_body("error", "server is stopping")};
+        if (pend_ != kPendNone) {
+            // a load after a pending (drained) unload: the unload becomes a reload (the model is
+            // loaded at the end, with the pending reload-tier config: GUI "Reload to apply")
+            a = drain_locked(kPendReload, &ev, &bev);
+        } else if ((state_ == State::Ready || state_ == State::Busy) && !want_unload_) {
+            return {200, answer_body("ok", "already loaded")};
+        } else if (state_ == State::Loading || want_load_) {
+            return {202, answer_body("loading", "already loading")};
+        } else {
+            want_load_ = true;
+            load_trigger_ = "admin";
+            cv_.notify_all();
+            return {202, answer_body("loading", "loading")};
+        }
+    }
+    publish_drain(bus_, E_.log, "admin_drain", ev, bev);
+    return a;
+}
+
+Core::AdminAnswer Core::admin_unload(bool force) {
+    AdminAnswer a;
+    diag::Json drop, ev;
+    const char* ev_name = "admin_action";
+    std::string dropped;
+    Value bev;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (stopping_.load()) return {409, answer_body("error", "server is stopping")};
+        const bool work = active_ || !queue_.empty();
+        if (state_ == State::Unloaded && !want_load_ && !reloading_ && pend_ == kPendNone) return {200, answer_body("ok", "not loaded")};
+        if (work && !force) {
+            a = drain_locked(kPendUnload, &ev, &bev);
+            ev_name = "admin_drain";
+        } else {
+            dropped = pend_name(pend_);
+            drop_pending_locked(force ? "forced" : "replaced", &drop);
+            int nq = 0;
+            std::string cid;
+            if (force) cid = cancel_all_locked(Job::kUnload, &nq);
+            want_unload_ = true;
+            want_load_ = false;
+            reloading_ = false;
+            idle_armed_ = false;
+            unload_reason_ = "manual";
+            cv_.notify_all();
+            a.status = 202;
+            a.body = answer_body("unloading", "unloading");
+            a.body.set("action", "unload");
+            a.body.set("draining", false);
+            a.body.set("forced", force);
+            if (force) {
+                a.body.set("cancelled", cid.empty() ? Value() : Value(cid));
+                a.body.set("cancelled_queued", int64_t(nq));
+            }
+            ev.str("action", "unload").str("mode", force ? "forced" : "immediate");
+            if (force) ev.str("cancelled", cid).i64("cancelled_queued", nq);
+        }
+    }
+    publish_drain(bus_, E_.log, "admin_drain", drop, drain_event(dropped.c_str(), force ? "forced" : "replaced", 0));
+    publish_drain(bus_, E_.log, ev_name, ev, bev);
+    return a;
+}
+
+Core::AdminAnswer Core::admin_reload(bool force) {
+    AdminAnswer a;
+    diag::Json drop, ev;
+    const char* ev_name = "admin_action";
+    std::string dropped;
+    Value bev;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (stopping_.load()) return {409, answer_body("error", "server is stopping")};
+        const bool work = active_ || !queue_.empty();
+        if (work && !force) {
+            a = drain_locked(kPendReload, &ev, &bev);
+            ev_name = "admin_drain";
+        } else {
+            dropped = pend_name(pend_);
+            drop_pending_locked(force ? "forced" : "replaced", &drop);
+            int nq = 0;
+            std::string cid;
+            if (force) cid = cancel_all_locked(Job::kReload, &nq);
+            idle_armed_ = false;
+            a.status = 202;
+            if ((state_ == State::Unloaded || state_ == State::Error) && !want_unload_ && !reloading_) {
+                // nothing loaded: a reload is a load
+                want_load_ = true;
+                load_trigger_ = "admin";
+                a.body = answer_body("loading", "not loaded: loading");
+            } else {
+                want_unload_ = true;
+                unload_reason_ = "reload";
+                want_load_ = true;
+                load_trigger_ = "admin";
+                reloading_ = true;
+                a.body = answer_body("reloading", "reloading");
+            }
+            cv_.notify_all();
+            a.body.set("action", "reload");
+            a.body.set("draining", false);
+            a.body.set("forced", force);
+            if (force) {
+                a.body.set("cancelled", cid.empty() ? Value() : Value(cid));
+                a.body.set("cancelled_queued", int64_t(nq));
+            }
+            ev.str("action", "reload").str("mode", force ? "forced" : "immediate");
+            if (force) ev.str("cancelled", cid).i64("cancelled_queued", nq);
+        }
+    }
+    publish_drain(bus_, E_.log, "admin_drain", drop, drain_event(dropped.c_str(), force ? "forced" : "replaced", 0));
+    publish_drain(bus_, E_.log, ev_name, ev, bev);
+    return a;
+}
+
+namespace {
+int answer_msg(const Core::AdminAnswer& a, std::string* msg) {
+    const Value* m = a.body.find("message");
+    *msg = m && m->is_string() ? m->as_string() : "";
+    return a.status;
+}
+}  // namespace
+
+int Core::request_load(std::string* msg) { return answer_msg(admin_load(), msg); }
+int Core::request_unload(bool force, std::string* msg) { return answer_msg(admin_unload(force), msg); }
+int Core::request_reload(bool force, std::string* msg) { return answer_msg(admin_reload(force), msg); }
 
 bool Core::reset_cache(std::string* msg) {
     std::unique_lock<std::mutex> lk(mu_);
@@ -513,6 +712,7 @@ void Core::do_load() {
     ServeConfig n;
     std::string trigger;
     int waiting;
+    bool loading_changed;
     {
         std::lock_guard<std::mutex> g(mu_);
         n = next_;
@@ -520,8 +720,11 @@ void Core::do_load() {
         trigger = load_trigger_;
         load_trigger_ = "admin";
         waiting = int(queue_.size());
+        // a reload's load: from here on admissions see `loading` (live) without the flag
+        reloading_ = false;
+        loading_changed = set_state_locked(State::Loading, nullptr);
     }
-    set_state(State::Loading, nullptr);
+    if (loading_changed) announce_state(State::Loading, nullptr);
     const char* fail_reason = "load_failed";
     try {
         if (n.respect_dev_lock) {
@@ -656,6 +859,7 @@ void Core::fail_queued(const ApiError& e) {
     {
         std::lock_guard<std::mutex> g(mu_);
         drop.swap(queue_);
+        drain_ahead_ = 0;   // a pending drain no longer waits for them
     }
     for (auto& j : drop) {
         JobResult r;
@@ -712,17 +916,60 @@ void Core::on_job_end(Job& j) {
 void Core::engine_main() {
     for (;;) {
         std::shared_ptr<Job> job;
-        enum { kNone, kLoad, kUnload, kIdle, kReset, kJob, kExit } what = kNone;
+        enum { kNone, kLoad, kUnload, kIdle, kReset, kJob, kDrain, kExit } what = kNone;
+        std::string unload_reason = "manual";
+        diag::Json drain_ev;
+        Value drain_bus;
+        std::deque<std::shared_ptr<Job>> drain_fail;   // admitted behind a reload that became an unload (autoload off)
         {
             std::unique_lock<std::mutex> lk(mu_);
             for (;;) {
                 if (stopping_.load()) { what = kExit; break; }
-                if (want_unload_) { what = kUnload; want_unload_ = false; break; }
+                if (want_unload_) {
+                    what = kUnload;
+                    want_unload_ = false;
+                    unload_reason = unload_reason_;
+                    unload_reason_ = "manual";
+                    break;
+                }
                 if (want_load_) { what = kLoad; want_load_ = false; break; }
                 if (want_reset_) { what = kReset; want_reset_ = false; break; }
+                if (pend_ != kPendNone && drain_ahead_ == 0) {
+                    // perf2-reload-drain: the requests in flight at the drain request have finished
+                    // (nothing is active here): the pending action becomes the immediate one, decided
+                    // under the admission lock (later admissions queue behind it, as for any unload)
+                    const bool reload = pend_ == kPendReload;
+                    const double waited = ms_since(pend_since_);
+                    drain_ev.str("action", pend_name(pend_)).str("phase", "complete").num("waited_ms", waited)
+                        .str("waited_for", pend_active_).i64("ran", pend_ran_).i64("requests", pend_requests_)
+                        .i64("queued_behind", int64_t(queue_.size()));
+                    drain_bus = Value::object();
+                    drain_bus.set("action", pend_name(pend_));
+                    drain_bus.set("phase", "complete");
+                    drain_bus.set("waited_ms", waited);
+                    drain_bus.set("ran", int64_t(pend_ran_));
+                    pend_ = kPendNone;
+                    pend_active_.clear();
+                    ++totals_drains_;
+                    idle_armed_ = false;
+                    want_unload_ = true;
+                    want_load_ = reload;
+                    unload_reason_ = reload ? "reload" : "manual";
+                    if (reload) {
+                        load_trigger_ = "admin";
+                        reloading_ = true;
+                    } else if (!cfg_.autoload) {
+                        // requests admitted while a reload was pending, before an unload replaced it:
+                        // with autoload off nothing loads the model again for them
+                        drain_fail.swap(queue_);
+                    }
+                    what = kDrain;
+                    break;
+                }
                 if (!queue_.empty() && (state_ == State::Ready || state_ == State::Busy)) {
                     job = queue_.front();
                     queue_.pop_front();
+                    if (drain_ahead_ > 0) --drain_ahead_;   // one of the jobs a pending drain waits for
                     active_ = job;
                     what = kJob;
                     break;
@@ -744,6 +991,20 @@ void Core::engine_main() {
             }
         }
         if (what == kExit) break;
+        if (what == kDrain) {
+            publish_drain(bus_, E_.log, "admin_drain", drain_ev, drain_bus);
+            for (auto& j : drain_fail) {
+                JobResult r;
+                r.ok = false;
+                r.error = api_error(503, "model unloaded by an admin unload (idle.autoload is off; POST /admin/load)",
+                                    "model_not_loaded");
+                r.queue_ms = ms_since(j->spec.t_received);
+                r.total_ms = r.queue_ms;
+                j->finish(std::move(r));
+                on_job_end(*j);
+            }
+            continue;   // want_unload_ (and want_load_ for a reload) are set: the next round acts
+        }
         if (what == kIdle) {
             announce_state(State::Unloading, nullptr);
             do_unload("idle");
@@ -764,7 +1025,7 @@ void Core::engine_main() {
                 on_job_end(*j);
             }
             if (E_.m) {
-                do_unload("manual");
+                do_unload(unload_reason.c_str());
             } else {
                 release_dev_lock();
                 {
@@ -774,7 +1035,7 @@ void Core::engine_main() {
                         load_trigger_ = "request";
                     }
                 }
-                set_state(State::Unloaded, "manual");
+                set_state(State::Unloaded, unload_reason.c_str());
             }
             continue;
         }
@@ -785,6 +1046,7 @@ void Core::engine_main() {
                 bool changed;
                 {
                     std::lock_guard<std::mutex> g(mu_);
+                    reloading_ = false;
                     changed = set_state_locked(State::Ready, nullptr);
                     if (queue_.empty() && !active_ && !idle_armed_) arm_idle_locked();
                 }
@@ -835,6 +1097,7 @@ void Core::engine_main() {
         {
             std::lock_guard<std::mutex> g(mu_);
             active_.reset();
+            if (pend_ != kPendNone) ++pend_ran_;
             idle = queue_.empty();
             if (idle) arm_idle_locked();   // the last generation finished: the idle period starts
         }
@@ -850,12 +1113,20 @@ void Core::engine_main() {
         }
         E_.log.flush();
     }
-    // shutdown: fail what is still queued (the active job was cancelled by stop())
+    // shutdown: fail what is still queued (the active job was cancelled by stop()); a pending
+    // drain is dropped (shutdown never waits for it)
     std::deque<std::shared_ptr<Job>> drop;
+    diag::Json dropped;
+    std::string dropped_name;
     {
         std::lock_guard<std::mutex> g(mu_);
         drop.swap(queue_);
+        dropped_name = pend_name(pend_);
+        drop_pending_locked("dropped", &dropped);
+        reloading_ = false;
     }
+    if (!dropped.empty()) dropped.str("reason", "shutdown");
+    publish_drain(bus_, E_.log, "admin_drain", dropped, drain_event(dropped_name.c_str(), "dropped", 0));
     for (auto& j : drop) {
         j->request_cancel(Job::kShutdown);
         session_.run(*j);
@@ -989,6 +1260,22 @@ Value Core::status_json() const {
     q.set("depth", int64_t(queue_.size()));
     q.set("max", cfg_.queue);
     s.set("queue", q);
+    // perf2-reload-drain: the pending admin action (null when none)
+    if (pend_ != kPendNone) {
+        Value d = Value::object();
+        d.set("action", pend_name(pend_));
+        const double waited = ms_since(pend_since_);
+        const double now_unix = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+        d.set("since", int64_t(std::floor(now_unix - waited / 1000.0)));
+        d.set("waited_ms", waited);
+        d.set("waiting_for", pend_active_.empty() ? Value() : Value(pend_active_));
+        d.set("ahead", int64_t(drain_ahead_ + (active_ ? 1 : 0)));
+        d.set("queued_behind", int64_t(queue_.size()) - drain_ahead_);
+        d.set("requests", int64_t(pend_requests_));
+        s.set("drain", d);
+    } else {
+        s.set("drain", Value());
+    }
     if (active_) {
         const Job& j = *active_;
         Value r = Value::object();
@@ -1010,6 +1297,7 @@ Value Core::status_json() const {
     t.set("errors", totals_errors_);
     t.set("cancelled", totals_cancelled_);
     t.set("cancelled_prefill_ms", totals_cancelled_prefill_ms_);
+    t.set("drains", totals_drains_);
     s.set("totals", t);
     Value p = Value::object();
     Value nr = Value::array(), ns = Value::array();
