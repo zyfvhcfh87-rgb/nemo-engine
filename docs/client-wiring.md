@@ -411,4 +411,4 @@ With `--json` that line is the only stdout line; without it a human-readable lin
 
 Limits of `chat --image`: one image per conversation, attached to the first user message; `/reset` drops it; it
 needs `--spec off` (the default) and is a usage error with `bench`. Any format ImageIO decodes works; PNG is
-decoded exactly, JPEG can differ by a few levels from a Pillow decode. Details: [REPORT-vision.md](../REPORT-vision.md).
+decoded exactly, JPEG can differ by a few levels from a Pillow decode. Details: [REPORT-vision.md](reports/REPORT-vision.md).

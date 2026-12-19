@@ -1,7 +1,7 @@
 # `nemo serve` — HTTP API reference
 
 Reference for the local API server. How to start it and wire clients: [client-wiring.md](client-wiring.md).
-Design: [design-gui-app.md](design-gui-app.md) §5. What P1 built and tested: [REPORT-serve.md](../REPORT-serve.md).
+Design: [design-gui-app.md](design-gui-app.md) §5. What P1 built and tested: [REPORT-serve.md](reports/REPORT-serve.md).
 
 **Status marks.** Unmarked sections describe P1 and were checked against the code in `src/server/` and a running
 server on the synthetic test model. **P2** marks the Anthropic API and tool calling, implemented on branch `p2`
