@@ -113,6 +113,11 @@ struct BackendOptions {
     // mqa_split_keys = 0 (off). Not bitwise the single-threadgroup kernel above mqa_split_min
     // (summation regrouped: ~1e-7 relative). The environment overrides both for A/B runs:
     // NEMO_MQA_SPLIT_KEYS, NEMO_MQA_SPLIT_MIN (integers; NEMO_MQA_SPLIT_KEYS=0 = off).
+    // Metal: wide dense kernels (matmul / matmul_group / matmul_ep) pass TB = 2 tokens for n = 2 and
+    // TB = 4 for n = 3..4 instead of the TB = 8 pass (perf-verify-gate round: speculative verify
+    // forwards are 2..4 tokens). Same per-token reduction code: bitwise the TB = 8 / TB = 1 passes
+    // (test_metal_equiv). false (default) = TB 8 for every n > 1 (the pre-round kernels).
+    bool wide_small_tb = false;
     int mqa_split_keys = 128;
     int mqa_split_min = 1024;
     static constexpr int kMqaMaxSplit = 64;

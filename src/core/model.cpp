@@ -2187,30 +2187,13 @@ void SpecTarget::verify(const std::vector<int32_t>& seq, const DraftProposal& d,
         p_out[i] = p_[i].data();
     }
     if (in_.size() >= 2) {
-        // Rows are independent processed distributions; compute them on worker threads (the
-        // main thread takes row 0). Bitwise identical per row: sampler_probs is deterministic.
-        std::vector<std::thread> workers;
-        workers.reserve(in_.size() - 1);
-        std::exception_ptr err;
-        std::mutex err_mu;
-        for (size_t i = 1; i < in_.size(); ++i) {
-            workers.emplace_back([&, i] {
-                try {
-                    sampler_probs(lg_.data() + i * size_t(V), V, sp_, p_[i].data(), &scratch_rows_[i]);
-                } catch (...) {
-                    std::lock_guard<std::mutex> lk(err_mu);
-                    if (!err) err = std::current_exception();
-                }
-            });
-        }
-        try {
-            sampler_probs(lg_.data(), V, sp_, p_[0].data(), &scratch_rows_[0]);
-        } catch (...) {
-            std::lock_guard<std::mutex> lk(err_mu);
-            if (!err) err = std::current_exception();
-        }
-        for (auto& t : workers) t.join();
-        if (err) std::rethrow_exception(err);
+        // Rows are independent processed distributions; row 0 on this thread, rows 1..n on the
+        // persistent RowPool helpers (no per-verify thread spawn). Bitwise identical per row:
+        // sampler_probs is deterministic and each row owns its output + scratch.
+        if (!pool_) pool_ = std::make_unique<RowPool>();
+        pool_->run(int(in_.size()), [this, V](int i) {
+            sampler_probs(lg_.data() + size_t(i) * size_t(V), V, sp_, p_[size_t(i)].data(), &scratch_rows_[size_t(i)]);
+        });
     } else {
         sampler_probs(lg_.data(), V, sp_, p_[0].data(), &scratch_);
     }
@@ -2264,20 +2247,39 @@ void LookupSession::propose(const std::vector<int32_t>& seq, int max_n, DraftPro
 
 AutoSession::AutoSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed, uint64_t verify_seed,
                          int max_lookup_depth, int max_ngram, int min_ngram, int cooldown_steps,
-                         float mtp_d2_thresh, float mtp_d2_q2_thresh, float mtp_d2_min_acc)
+                         float mtp_d2_thresh, float mtp_d2_q2_thresh, float mtp_d2_min_acc, const SpecGateConfig& gate)
     : m_(m), slot_(slot), sp_(sp), max_lookup_depth_(max_lookup_depth), max_ngram_(max_ngram),
       min_ngram_(min_ngram), cooldown_steps_(cooldown_steps), mtp_d2_thresh_(mtp_d2_thresh),
       mtp_d2_q2_thresh_(mtp_d2_q2_thresh), mtp_d2_min_acc_(mtp_d2_min_acc), t_(m, slot, sp), verify_rng_(verify_seed),
-      draft_rng_(draft_seed) {
+      draft_rng_(draft_seed), gate_(gate, m.has_mtp(), cooldown_steps / 2) {
     if (min_ngram < 1 || max_ngram < min_ngram) throw std::invalid_argument("AutoSession: bad n-gram range");
     if (max_lookup_depth < 1 || max_lookup_depth > kMaxDraft) throw std::invalid_argument("AutoSession: bad lookup depth");
     if (cooldown_steps < 0) throw std::invalid_argument("AutoSession: bad cooldown");
     if (mtp_d2_thresh < 0.f || mtp_d2_q2_thresh < 0.f || mtp_d2_min_acc < 0.f)
         throw std::invalid_argument("AutoSession: bad d2 threshold");
+    if (!gate.valid()) throw std::invalid_argument("AutoSession: bad MTP gate config");
     lookup_depth_ = 1;
     ast_.lookup_depth = lookup_depth_;
-    if (!m_.has_mtp()) mtp_active_ = false;
-    mtp_cooldown_steps_ = std::max(1, cooldown_steps_ / 2);
+    sync_gate_stats();
+}
+
+double AutoSession::now_us() const {
+    if (now_us_) return now_us_();
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void AutoSession::sync_gate_stats() {
+    ast_.mtp_calibrated = gate_.config().calibrate;
+    ast_.mtp_cost_d1 = gate_.cost(1);
+    ast_.mtp_cost_d2 = gate_.cost(2);
+    ast_.mtp_gain_close = gate_.close();
+    ast_.mtp_gain_ema = gate_.gain_ema();
+    ast_.plain_step_us = gate_.baseline() ? gate_.plain_us() : 0.0;
+    ast_.calib_plain_samples = gate_.plain_samples();
+    ast_.calib_d1_samples = gate_.drafted_samples(1);
+    ast_.calib_d2_samples = gate_.drafted_samples(2);
+    ast_.mtp_probes = gate_.probes();
+    ast_.mtp_cooldowns = gate_.cooldowns();
 }
 
 std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Sampler& first) {
@@ -2307,7 +2309,6 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
             frac = double(c) / double(n);
         }
         ast_.prompt_repeat_frac = frac;
-        mtp_gain_close_ = kMtpGainClose;
         if (frac >= 0.25) {
             prompt_repetitive_ = true;
             lookup_depth_ = max_lookup_depth_;
@@ -2317,14 +2318,13 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
             // prose bench prompt at 64 tokens: starting MTP at once 0.93x/0.95x plain (temp 1/0),
             // deferring 0.99x/1.05x. Half a window (not b002680's full one) keeps the later
             // predictable stretches of short replies.
-            mtp_active_ = false;
-            mtp_cd_until_ = mtp_cooldown_steps_;
-            ast_.mtp_deferred_start = true;
             // Prose MTP sits near break-even (d1 acceptance ~0.45-0.55 -> gain ~0.92-0.98), above
             // the generic close threshold: close near break-even instead (sampled raw prose
             // 0.97x -> 1.00x plain; predictable stretches, gain > 1.1, still stay open).
-            mtp_gain_close_ = kMtpGainCloseFlat;
+            gate_.set_flat_prompt();
+            ast_.mtp_deferred_start = true;
         }
+        sync_gate_stats();
         ast_.start_lookup_depth = lookup_depth_;
         ast_.lookup_depth = lookup_depth_;
     }
@@ -2350,16 +2350,6 @@ void AutoSession::disable_lookup() {
     lookup_active_ = false;
     lookup_cd_until_ = step_count_ + cooldown_steps_;
     ++ast_.lookup_cooldowns;
-}
-
-void AutoSession::disable_mtp() {
-    mtp_active_ = false;
-    // A probe that fails right after a failed probe waits twice as long (x2 max): content that
-    // stays unpredictable is probed every ~2 windows instead of every window.
-    const int mult = mtp_fail_streak_ > 0 ? kMtpBackoffMax : 1;
-    ++mtp_fail_streak_;
-    mtp_cd_until_ = step_count_ + mtp_cooldown_steps_ * mult;
-    ++ast_.mtp_cooldowns;
 }
 
 void AutoSession::flush_mtp_pending() {
@@ -2398,20 +2388,17 @@ void AutoSession::update_lookup_gate(const VerifyResult& r, int back_match) {
     if (lookup_obs_ >= 3 && lookup_acc_ema_ < 0.55) disable_lookup();
 }
 
-void AutoSession::update_mtp_gate(const VerifyResult& r) {
+void AutoSession::update_mtp_gate(const VerifyResult& r, double step_us) {
     ++ast_.mtp_drafted_steps;
     ast_.mtp_drafted += uint64_t(r.n_drafted);
     ast_.mtp_accepted += uint64_t(r.n_accepted);
-    const double k = r.n_drafted ? (r.n_accepted > 0 ? 1.0 : 0.0) : 0.0;   // d1 accepted
-    mtp_acc_ema_ = 0.65 * mtp_acc_ema_ + 0.35 * k;
     // Cost-normalized gain: tokens emitted / step cost in plain-step units. > 1 beats plain
     // decode. Its EMA closes the gate whatever the draft confidence: under sampling the MTP
     // head is often confident (high q_top) on prose it predicts poorly (REPORT-spec-chat.md).
-    const double cost = r.n_drafted >= 2 ? kMtpCostD2 : kMtpCostD1;
-    mtp_gain_ema_ = (1.0 - kMtpGainAlpha) * mtp_gain_ema_ + kMtpGainAlpha * double(r.n_tokens) / cost;
-    ++mtp_obs_;
-    if (mtp_obs_ >= kMtpMinObs && mtp_gain_ema_ < mtp_gain_close_) disable_mtp();
-    else if (mtp_obs_ >= 16 && mtp_gain_ema_ >= 1.0) mtp_fail_streak_ = 0;
+    // The cost is static (1.58 / 2.1) unless live calibration is on (spec_gate.hpp).
+    gate_.on_mtp_us(r.n_drafted, step_us);
+    gate_.update(step_count_, r.n_drafted, r.n_accepted, r.n_tokens);
+    sync_gate_stats();
 }
 
 int AutoSession::plain_step(std::vector<int32_t>& seq, Sampler& plain_sampler) {
@@ -2453,13 +2440,8 @@ int AutoSession::step(std::vector<int32_t>& seq, Sampler& plain_sampler) {
         ast_.lookup_depth = lookup_depth_;
         ++ast_.lookup_probes;
     }
-    if (!mtp_active_ && m_.has_mtp() && step_count_ >= mtp_cd_until_) {
-        mtp_active_ = true;
-        mtp_acc_ema_ = 0.62;
-        mtp_gain_ema_ = kMtpGainPrior;
-        mtp_obs_ = 0;
-        ++ast_.mtp_probes;
-    }
+    if (gate_.begin_step(step_count_)) sync_gate_stats();
+    const double step_t0 = now_us();
     if (m_.pos(slot_) != L - 1) throw std::logic_error("AutoSession: cache invariant broken (pos != L-1)");
     if (m_.has_mtp() && m_.mtp_len(slot_) + pend_rows_ != L - 2)
         throw std::logic_error("AutoSession: MTP rows != L-2");
@@ -2514,9 +2496,19 @@ int AutoSession::step(std::vector<int32_t>& seq, Sampler& plain_sampler) {
             }
         }
     }
-    if (!did_lookup && mtp_active_ && m_.has_mtp()) {
+    // Live cost calibration (off by default): while MTP stays open, take one plain reference
+    // step now and then so the plain-step baseline tracks the context (spec_gate.hpp).
+    const bool plain_ref = !did_lookup && gate_.active() && m_.has_mtp() && gate_.want_plain_reference(step_count_);
+    double flush_us = 0.0;
+    bool mtp_tried = false;
+    if (!did_lookup && gate_.active() && m_.has_mtp() && !plain_ref) {
+        mtp_tried = true;
         const int D = m_.params().dim;
+        // Deferred MTP rows of earlier plain / lookup steps: their cost belongs to those steps,
+        // not to this draft (excluded from the calibration sample).
+        const double tf0 = now_us();
         flush_mtp_pending();
+        flush_us = now_us() - tf0;
         if (m_.mtp_len(slot_) != L - 2) throw std::logic_error("AutoSession: MTP rows != L-2 (propose)");
         const auto t0 = std::chrono::steady_clock::now();
         q_mtp_.resize(size_t(V));
@@ -2527,12 +2519,13 @@ int AutoSession::step(std::vector<int32_t>& seq, Sampler& plain_sampler) {
         sampler_probs_ids(mtp_lg_.data(), V, sp_, q_mtp_.data(), &mtp_scratch_, &q_mtp_ids_, &q_top);
         phase_us_[0] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
         last_.q1 = q_top;
-        if (mtp_obs_ == 0 && q_top < 0.30f) {
+        if (gate_.obs() == 0 && q_top < 0.30f) {
             // Unproven MTP probe whose draft distribution is nearly flat: do not pay for the
             // verify forward. Undo the speculative MTP row and take a plain step; cooldown.
             m_.mtp_truncate(slot_, L - 2);
             ++ast_.mtp_lowconf_skips;
-            disable_mtp();
+            gate_.disable(step_count_);
+            sync_gate_stats();
         } else {
             const int32_t tok = sample_from_probs_ids(q_mtp_.data(), q_mtp_ids_, draft_rng_.uniform());
             d.n = 1;
@@ -2548,7 +2541,7 @@ int AutoSession::step(std::vector<int32_t>& seq, Sampler& plain_sampler) {
             // cover the ~0.5 plain-step extra cost), so a fresh or failing probe stays depth 1.
             // (0.6 measured: greedy code +2.5%, but sampled code at temp 1.0 -4% -- marginal d2
             // misses drag the gain EMA under the close threshold.)
-            if (mtp_d2_thresh_ > 0.f && q_top >= mtp_d2_thresh_ && mtp_acc_ema_ >= mtp_d2_min_acc_ &&
+            if (mtp_d2_thresh_ > 0.f && q_top >= mtp_d2_thresh_ && gate_.acc_ema() >= mtp_d2_min_acc_ &&
                 m_.params().mtp_depth >= 2) {
                 const auto t2 = std::chrono::steady_clock::now();
                 q_mtp2_.resize(size_t(V));
@@ -2572,7 +2565,17 @@ int AutoSession::step(std::vector<int32_t>& seq, Sampler& plain_sampler) {
             }
         }
     }
-    if (!did_lookup && !did_mtp) return plain_step(seq, plain_sampler);
+    if (!did_lookup && !did_mtp) {
+        const int nt = plain_step(seq, plain_sampler);
+        if (plain_ref) ++ast_.calib_plain_refs;
+        // A pure plain step (no MTP draft attempted -- a low-confidence skip paid an mtp_step)
+        // is the calibration's plain-step reference.
+        if (!mtp_tried) {
+            gate_.on_plain_us(step_count_, now_us() - step_t0);
+            if (gate_.config().calibrate) sync_gate_stats();
+        }
+        return nt;
+    }
     last_.src = did_lookup ? 'l' : 'm';
 
     std::vector<float> pre_h;
@@ -2608,7 +2611,7 @@ int AutoSession::step(std::vector<int32_t>& seq, Sampler& plain_sampler) {
             m_.mtp_truncate(slot_, L - 1);
             m_.mtp_append(slot_, t_.hidden().data(), seq.data() + L, r.n_accepted);
         }
-        update_mtp_gate(r);
+        update_mtp_gate(r, now_us() - step_t0 - flush_us);
     }
     phase_us_[2] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc0).count();
     return r.n_tokens;

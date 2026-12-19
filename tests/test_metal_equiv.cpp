@@ -2053,6 +2053,190 @@ static void test_dense_group() {
     }
 }
 
+// perf-verify-gate round: BackendOptions::wide_small_tb -- the wide dense kernels pass 2 tokens
+// (n == 2) / 4 tokens (n == 3..4) instead of 8 (speculative verify forwards). Must be BITWISE the
+// TB 8 path for every n (matmul, matmul_group grouped + per-weight fallback, matmul_ep), the
+// model's prefill / decode / AutoSession transcripts identical, and n == 1 untouched. Plus a
+// synthetic GPU timing of the verify-sized shapes (informational; no real weights).
+static void test_wide_small_tb() {
+    BackendOptions on = metal_opts(), off = metal_opts();
+    on.wide_small_tb = true;
+    auto mo = make_backend(BackendKind::Metal, off), mn = make_backend(BackendKind::Metal, on);
+    Gauss G(5150);
+    const int C = 3072, Gp = 128;
+    // int8 [4099 x C] (rows not a multiple of NSG), fp8 (1, 32) blocks [1152 x C], wide bf16 [96 x C]
+    const int Ri = 4099, Rf = 1152, Rb = 96;
+    Pages ip(size_t(Ri) * C), isp(size_t(Ri) * (C / Gp) * 4), fp(size_t(Rf) * C), fsp(size_t(Rf) * (C / 32) * 4),
+        bp(size_t(Rb) * C * 2), xp(size_t(16) * C * 4), yp(size_t(16) * Ri * 4);
+    for (Backend* b : {mo.get(), mn.get()})
+        for (Pages* pg : {&ip, &isp, &fp, &fsp, &bp, &xp, &yp}) b->register_region(pg->p, pg->n);
+    {
+        const std::vector<uint8_t> w = rand_bf16(G, size_t(Ri) * C, 0.02f);
+        ref::quantize_i8_rows(w.data(), Ri, C, Gp, reinterpret_cast<int8_t*>(ip.p), reinterpret_cast<float*>(isp.p));
+        float blk[32];
+        float* fs = reinterpret_cast<float*>(fsp.p);
+        for (int r = 0; r < Rf; ++r)
+            for (int b = 0; b < C / 32; ++b) {
+                for (float& x : blk) x = G() * 0.02f;
+                fs[size_t(r) * (C / 32) + size_t(b)] = ref::quantize_group(blk, 32, fp.p + size_t(r) * C + size_t(b) * 32);
+            }
+        const std::vector<uint8_t> wb = rand_bf16(G, size_t(Rb) * C, 0.02f);
+        std::memcpy(bp.p, wb.data(), wb.size());
+    }
+    float* X = reinterpret_cast<float*>(xp.p);
+    {
+        const std::vector<float> xv = G.vec(size_t(16) * C);
+        std::copy(xv.begin(), xv.end(), X);
+    }
+    const ref::DenseW Wi{ip.p, ref::WDType::I8, Ri, C, reinterpret_cast<const float*>(isp.p), Ri, C / Gp, true};
+    const ref::DenseW Wf{fp.p, ref::WDType::F8E4M3, Rf, C, reinterpret_cast<const float*>(fsp.p), Rf, C / 32, true};
+    ref::DenseW Wb0{bp.p, ref::WDType::BF16, Rb, C, nullptr, 1, 1};
+    Wb0.wide = true;
+    const ref::DenseW Wb = Wb0;
+    int cases = 0, bitwise = 0;
+    auto run_mm = [&](Backend& b, const ref::DenseW& W, int n) {
+        float* Y = reinterpret_cast<float*>(yp.p);
+        std::fill(Y, Y + size_t(n) * size_t(W.rows), -3.f);
+        b.matmul(W, X, n, Y);
+        b.flush();
+        return std::vector<float>(Y, Y + size_t(n) * size_t(W.rows));
+    };
+    // (a) matmul, registered operands (the model's in-place weights), n = 1..9
+    for (const ref::DenseW* W : {&Wi, &Wf, &Wb})
+        for (int n = 1; n <= 9; ++n) {
+            const std::vector<float> a = run_mm(*mo, *W, n), b = run_mm(*mn, *W, n);
+            ++cases;
+            bitwise += a == b && same_bits(a.data(), b.data(), a.size() * 4);
+        }
+    // (b) matmul_group: the grouped kernel (3 weights, <= 6 slots) and staged outputs
+    for (int n = 1; n <= 9; ++n) {
+        const ref::DenseW* Ws[3] = {&Wi, &Wf, &Wb};
+        std::vector<float> ya[3], yb[3];
+        float* pa[3];
+        float* pb[3];
+        for (int i = 0; i < 3; ++i) {
+            ya[i].assign(size_t(n) * size_t(Ws[i]->rows), -1.f);
+            yb[i].assign(ya[i].size(), -2.f);
+            pa[i] = ya[i].data();
+            pb[i] = yb[i].data();
+        }
+        mo->matmul_group(Ws, pa, 3, X, n);
+        mo->flush();
+        mn->matmul_group(Ws, pb, 3, X, n);
+        mn->flush();
+        bool same = true;
+        for (int i = 0; i < 3; ++i) same &= same_bits(ya[i].data(), yb[i].data(), ya[i].size() * 4);
+        ++cases;
+        bitwise += same;
+    }
+    // (c) matmul_ep: act + add (staged add / add_out), n = 1..9, every dtype
+    for (const ref::DenseW* W : {&Wi, &Wf, &Wb})
+        for (int n = 1; n <= 9; ++n) {
+            const size_t cnt = size_t(n) * size_t(W->rows);
+            const std::vector<float> addv = G.vec(cnt, 0.3f);
+            std::vector<float> ya(cnt, -1.f), yb(cnt, -2.f), aoa(cnt, -1.f), aob(cnt, -2.f);
+            MatmulEpilogue ea;
+            ea.act = true;
+            ea.act_clamp = 16.f;
+            ea.add = addv.data();
+            ea.add_out = aoa.data();
+            MatmulEpilogue eb = ea;
+            eb.add_out = aob.data();
+            mo->matmul_ep(*W, X, n, ya.data(), ea);
+            mo->flush();
+            mn->matmul_ep(*W, X, n, yb.data(), eb);
+            mn->flush();
+            ++cases;
+            bitwise += same_bits(ya.data(), yb.data(), cnt * 4) && same_bits(aoa.data(), aob.data(), cnt * 4);
+        }
+    CHECK(bitwise == cases);
+    std::printf("    wide_small_tb on vs off: %d/%d cases bitwise (matmul i8 [%d x %d] / fp8 (1,32) / bf16 wide, matmul_group, "
+                "matmul_ep act+add; n = 1..9)\n", bitwise, cases, Ri, C);
+    // (d) model: int8 dense + wide kernels, chunk 3 prefill (n = 3 -> TB 4 tiles) and AutoSession
+    //     greedy / sampled transcripts (verify forwards n = 2..7) identical with the option on / off.
+    {
+        const std::string dir = dir_of("model");
+        WeightStore ws(dir);
+        const ModelParams p = ModelParams::load(dir + "/params.json");
+        auto q = [&](bool small, int chunk) {
+            EngineConfig c = cfg_of(BackendKind::Metal, chunk);
+            c.dense_quant = DenseQuant::Int8;
+            c.dense_wide = true;
+            c.backend_opts.mma_dense_min = 0;
+            c.backend_opts.wide_small_tb = small;
+            return c;
+        };
+        NemoModel m_off(ws, dir, p, q(false, 3)), m_on(ws, dir, p, q(true, 3)), m_on1(ws, dir, p, q(true, 1));
+        const std::vector<int32_t> prompt = make_prompt(23, 99, p.vocab_size);
+        const Trace a = run_trace(m_off, 0, prompt, 10), b = run_trace(m_on, 0, prompt, 10, &a.tokens),
+                    c1 = run_trace(m_on1, 0, prompt, 10, &a.tokens);
+        bool logits_same = a.logits.size() == b.logits.size() && a.logits.size() == c1.logits.size();
+        for (size_t i = 0; logits_same && i < a.logits.size(); ++i)
+            logits_same = same_bits(a.logits[i].data(), b.logits[i].data(), a.logits[i].size() * 4) &&
+                          same_bits(b.logits[i].data(), c1.logits[i].data(), b.logits[i].size() * 4);
+        CHECK(logits_same);
+        bool auto_same = true;
+        uint64_t drafted_steps = 0;
+        for (const SamplerParams& sp : {SamplerParams{0.f, 1.f, 0.f}, SamplerParams{}}) {
+            std::vector<int32_t> out[2];
+            NemoModel* ms[2] = {&m_off, &m_on};
+            for (int v = 0; v < 2; ++v) {
+                AutoSession s(*ms[v], 0, sp, 17, 19, 6, 3, 1, 8, 0.01f, 0.0f, 0.0f);
+                Sampler first(sp, 3), plain(sp, 4);
+                out[v] = s.start(prompt, first);
+                while (out[v].size() < prompt.size() + 24) s.step(out[v], plain);
+                if (v == 1) drafted_steps += s.auto_stats().mtp_drafted_steps + s.auto_stats().lookup_drafted_steps;
+            }
+            auto_same &= out[0] == out[1];
+        }
+        CHECK(auto_same && drafted_steps > 0);
+        std::printf("    model (int8 wide, mma off): chunk-3 prefill + decode logits off == on == on/chunk 1 bitwise %s; "
+                    "AutoSession greedy + sampled transcripts identical %s (%llu drafted steps)\n",
+                    logits_same ? "yes" : "NO", auto_same ? "yes" : "NO", static_cast<unsigned long long>(drafted_steps));
+    }
+    // (e) synthetic GPU timing, verify-sized n: one command buffer of 64 matmuls per point,
+    //     best of 5 (informational: the decision needs the real-weight verify fwd A/B).
+    {
+        const int Rl = 32768;   // lm-head-like stripe
+        Pages lp(size_t(Rl) * C), lsp(size_t(Rl) * (C / Gp) * 4), ly(size_t(8) * Rl * 4);
+        for (Backend* b : {mo.get(), mn.get()})
+            for (Pages* pg : {&lp, &lsp, &ly}) b->register_region(pg->p, pg->n);
+        {
+            int8_t* codes = reinterpret_cast<int8_t*>(lp.p);
+            float* sc = reinterpret_cast<float*>(lsp.p);
+            for (size_t i = 0; i < size_t(Rl) * C; ++i) codes[i] = int8_t(int((uint32_t(i) * 2654435761u) >> 25) - 64);
+            for (size_t i = 0; i < size_t(Rl) * (C / Gp); ++i) sc[i] = 1e-3f;
+        }
+        const ref::DenseW Wl{lp.p, ref::WDType::I8, Rl, C, reinterpret_cast<const float*>(lsp.p), Rl, C / Gp, true};
+        auto time_us = [&](Backend& b, const ref::DenseW& W, int n, float* Y) {
+            double best = 1e30;
+            for (int rep = 0; rep < 5; ++rep) {
+                b.set_deferred(true);
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < 64; ++i) b.matmul(W, X, n, Y);
+                b.wait(b.submit());
+                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 64.0;
+                b.set_deferred(false);
+                best = std::min(best, us);
+            }
+            return best;
+        };
+        struct Shape { const char* name; const ref::DenseW* W; float* Y; };
+        const Shape shapes[] = {{"i8 4099x3072", &Wi, reinterpret_cast<float*>(yp.p)},
+                                {"fp8 1152x3072", &Wf, reinterpret_cast<float*>(yp.p)},
+                                {"i8 32768x3072", &Wl, reinterpret_cast<float*>(ly.p)}};
+        for (const Shape& sh : shapes) {
+            std::printf("    timing %-14s us/call (TB8 -> small TB):", sh.name);
+            for (int n = 1; n <= 4; ++n) {
+                time_us(*mo, *sh.W, n, sh.Y);   // warm
+                const double t8 = time_us(*mo, *sh.W, n, sh.Y), ts = time_us(*mn, *sh.W, n, sh.Y);
+                std::printf("  n%d %.1f -> %.1f (%+.0f%%)", n, t8, ts, 100.0 * (ts - t8) / t8);
+            }
+            std::printf("\n");
+        }
+    }
+}
+
 static void test_dense_model() {
     const std::string dir = dir_of("model");
     WeightStore ws(dir);
@@ -3065,6 +3249,7 @@ int main(int argc, char** argv) {
         {"dense ops: wide fp8 (exact decode), int8 fallback kernels", test_dense_ops},
         {"dense group: matmul_group bitwise per-weight matmul, all routes", test_dense_group},
         {"dense model: int8 projections across backends, chunking, check", test_dense_model},
+        {"wide small TB (verify n = 2..4): bitwise TB 8, model, timing", test_wide_small_tb},
         {"prefill mma: tensor-unit int8/fp8 projections, tails, split K, model", test_dense_mma},
         {"GDP decay lower bound on both backends", test_lower_bound},
         {"timing: cpu vs metal per-op vs metal batched, by op class", test_timing},

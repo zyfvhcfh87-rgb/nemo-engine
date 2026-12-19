@@ -177,7 +177,11 @@ public:
                   "dense_matmul_bf16_sw2r1", "dense_matmul_bf16_sw4r1", "dense_matmul_fp8_sw1r2", "dense_matmul_fp8_sw2r2",
                   "dense_matmul_fp8_sw4r2", "dense_group_wide_t1", "dense_group_wide_t8", "dense_matvec_i8_wide_ep_t1",
                   "dense_matvec_i8_wide_ep_t8", "dense_matvec_fp8_wide_ep_t1", "dense_matvec_fp8_wide_ep_t8",
-                  "dense_matvec_bf16_wide_ep_t1", "dense_matvec_bf16_wide_ep_t8"});
+                  "dense_matvec_bf16_wide_ep_t1", "dense_matvec_bf16_wide_ep_t8", "dense_matvec_bf16_wide_t2",
+                  "dense_matvec_bf16_wide_t4", "dense_matvec_i8_wide_t2", "dense_matvec_i8_wide_t4",
+                  "dense_matvec_fp8_wide_t2", "dense_matvec_fp8_wide_t4", "dense_group_wide_t2", "dense_group_wide_t4",
+                  "dense_matvec_i8_wide_ep_t2", "dense_matvec_i8_wide_ep_t4", "dense_matvec_fp8_wide_ep_t2",
+                  "dense_matvec_fp8_wide_ep_t4", "dense_matvec_bf16_wide_ep_t2", "dense_matvec_bf16_wide_ep_t4"});
             load(root + "/kernels/backend/glue_kernels.metal",
                  {"wide_read_norm", "wide_read_norm2", "wide_write", "rmsnorm_rows", "layer_norm_rows", "vec_add", "moe_combine", "vec_copy16"});
             load(root + "/kernels/vision/vision_kernels.metal",
@@ -404,11 +408,13 @@ public:
         const char* k = nullptr;
         uint32_t NSG = 4, gy = 0, TB = 1;
         if (wide) {
-            TB = n > 1 ? 8 : 1;
+            TB = wide_tb(n);
             NSG = 8;   // probe (REPORT-lmhead.md §2): 8 simdgroups per threadgroup is best or tied at 262144 x 3072
-            k = i8 ? (TB == 1 ? "dense_matvec_i8_wide_t1" : "dense_matvec_i8_wide_t8")
-                : f8 ? (TB == 1 ? "dense_matvec_fp8_wide_t1" : "dense_matvec_fp8_wide_t8")
-                     : (TB == 1 ? "dense_matvec_bf16_wide_t1" : "dense_matvec_bf16_wide_t8");
+            static const char* const kW[3][4] = {
+                {"dense_matvec_i8_wide_t1", "dense_matvec_i8_wide_t2", "dense_matvec_i8_wide_t4", "dense_matvec_i8_wide_t8"},
+                {"dense_matvec_fp8_wide_t1", "dense_matvec_fp8_wide_t2", "dense_matvec_fp8_wide_t4", "dense_matvec_fp8_wide_t8"},
+                {"dense_matvec_bf16_wide_t1", "dense_matvec_bf16_wide_t2", "dense_matvec_bf16_wide_t4", "dense_matvec_bf16_wide_t8"}};
+            k = kW[i8 ? 0 : f8 ? 1 : 2][tb_index(TB)];
             gy = (p.n + TB - 1) / TB;
         } else if (opt_.sw_dense_min > 0 && n >= opt_.sw_dense_min && n <= BackendOptions::kSwDenseMaxN &&
                    (W.dt == ref::WDType::BF16 || W.dt == ref::WDType::F8E4M3) && W.cols % 4 == 0 &&
@@ -440,6 +446,15 @@ public:
             dispatch(e, k, {w, sc, x, y}, &p, sizeof p, MTLSizeMake((p.rows + NSG - 1) / NSG, gy, 1), MTLSizeMake(32 * NSG, 1, 1));
         });
     }
+
+    // Tokens per pass of the wide kernels for an n-token projection: 1 (decode), 8 (n > 1), or
+    // with wide_small_tb 2 (n == 2) / 4 (n == 3..4) -- bitwise the same per-token results.
+    uint32_t wide_tb(int n) const {
+        if (n <= 1) return 1;
+        if (opt_.wide_small_tb) return n == 2 ? 2 : n <= 4 ? 4 : 8;
+        return 8;
+    }
+    static int tb_index(uint32_t tb) { return tb == 1 ? 0 : tb == 2 ? 1 : tb == 4 ? 2 : 3; }
 
     // matmul()'s wide route for W read at byte offset `woff` with X at `xoff`: the grouped
     // kernel's dtype index (0 int8, 1 fp8, 2 bf16), or -1 when matmul() takes another kernel.
@@ -501,7 +516,7 @@ public:
         Call c(*this);
         const Arg x = c.in(X, size_t(n) * size_t(cols) * 4);
         constexpr uint32_t NSG = 8;   // == matmul()'s wide grid
-        const uint32_t TB = n > 1 ? 8 : 1;
+        const uint32_t TB = wide_tb(n);
         GroupParams gp{};
         gp.n_entries = uint32_t(k);
         struct One { Arg w, sc, y; DenseParams p; int kind; };
@@ -541,14 +556,19 @@ public:
             if (slots.size() <= kGroupSlots) {
                 Arg b[kGroupSlots];
                 for (size_t j = 0; j < kGroupSlots; ++j) b[j] = Arg{slots[j < slots.size() ? j : 0], 0};
-                dispatch(e, TB == 1 ? "dense_group_wide_t1" : "dense_group_wide_t8", {b[0], b[1], b[2], b[3], b[4], b[5], x},
+                static const char* const kG[] = {"dense_group_wide_t1", "dense_group_wide_t2", "dense_group_wide_t4",
+                                                 "dense_group_wide_t8"};
+                dispatch(e, kG[tb_index(TB)], {b[0], b[1], b[2], b[3], b[4], b[5], x},
                          &gp, sizeof gp, MTLSizeMake(tg, gy, 1), MTLSizeMake(32 * NSG, 1, 1));
                 return;
             }
-            static const char* const kT1[] = {"dense_matvec_i8_wide_t1", "dense_matvec_fp8_wide_t1", "dense_matvec_bf16_wide_t1"};
-            static const char* const kT8[] = {"dense_matvec_i8_wide_t8", "dense_matvec_fp8_wide_t8", "dense_matvec_bf16_wide_t8"};
+            static const char* const kT[4][3] = {
+                {"dense_matvec_i8_wide_t1", "dense_matvec_fp8_wide_t1", "dense_matvec_bf16_wide_t1"},
+                {"dense_matvec_i8_wide_t2", "dense_matvec_fp8_wide_t2", "dense_matvec_bf16_wide_t2"},
+                {"dense_matvec_i8_wide_t4", "dense_matvec_fp8_wide_t4", "dense_matvec_bf16_wide_t4"},
+                {"dense_matvec_i8_wide_t8", "dense_matvec_fp8_wide_t8", "dense_matvec_bf16_wide_t8"}};
             for (const One& o : ones)
-                dispatch(e, (TB == 1 ? kT1 : kT8)[o.kind], {o.w, o.sc, x, o.y}, &o.p, sizeof o.p,
+                dispatch(e, kT[tb_index(TB)][o.kind], {o.w, o.sc, x, o.y}, &o.p, sizeof o.p,
                          MTLSizeMake((o.p.rows + NSG - 1) / NSG, gy, 1), MTLSizeMake(32 * NSG, 1, 1));
         });
     }
@@ -588,15 +608,18 @@ public:
             e.r[s] = 1.f - ep.ww_max_forget * ref::sigmoid(-ep.ww_retention[s]);
         }
         constexpr uint32_t NSG = 8;   // == matmul()'s wide grid
-        const uint32_t TB = n > 1 ? 8 : 1;
-        static const char* const kT1[] = {"dense_matvec_i8_wide_ep_t1", "dense_matvec_fp8_wide_ep_t1", "dense_matvec_bf16_wide_ep_t1"};
-        static const char* const kT8[] = {"dense_matvec_i8_wide_ep_t8", "dense_matvec_fp8_wide_ep_t8", "dense_matvec_bf16_wide_ep_t8"};
+        const uint32_t TB = wide_tb(n);
+        static const char* const kT[4][3] = {
+            {"dense_matvec_i8_wide_ep_t1", "dense_matvec_fp8_wide_ep_t1", "dense_matvec_bf16_wide_ep_t1"},
+            {"dense_matvec_i8_wide_ep_t2", "dense_matvec_fp8_wide_ep_t2", "dense_matvec_bf16_wide_ep_t2"},
+            {"dense_matvec_i8_wide_ep_t4", "dense_matvec_fp8_wide_ep_t4", "dense_matvec_bf16_wide_ep_t4"},
+            {"dense_matvec_i8_wide_ep_t8", "dense_matvec_fp8_wide_ep_t8", "dense_matvec_bf16_wide_ep_t8"}};
         c.run([&](id<MTLComputeCommandEncoder> enc) {
             [enc setBytes:&e length:sizeof e atIndex:5];
             [enc setBuffer:a.buf offset:a.off atIndex:6];
             [enc setBuffer:ao.buf offset:ao.off atIndex:7];
             [enc setBuffer:st.buf offset:st.off atIndex:8];
-            dispatch(enc, (TB == 1 ? kT1 : kT8)[kind], {w, sc, x, y}, &p, sizeof p,
+            dispatch(enc, kT[tb_index(TB)][kind], {w, sc, x, y}, &p, sizeof p,
                      MTLSizeMake((p.rows + NSG - 1) / NSG, (p.n + TB - 1) / TB, 1), MTLSizeMake(32 * NSG, 1, 1));
         });
     }

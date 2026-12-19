@@ -49,6 +49,7 @@ The round-by-round speed story is in [`../decode-speed-round*.md`](..); the desi
 | [REPORT-adaptive-spec.md](REPORT-adaptive-spec.md) | Adaptive speculative decoding (`--spec auto`) |
 | [REPORT-spec-chat.md](REPORT-spec-chat.md) | `--spec auto` under sampled chat, MTP depth-2 thresholds |
 | [REPORT-spec-polish.md](REPORT-spec-polish.md) | `--spec auto` polish: verify IO, adaptive MTP depth 2 |
+| [REPORT-perf-verify-gate.md](REPORT-perf-verify-gate.md) | `--spec auto` gate cost calibration, verify-row pool, small-n verify kernels, prefetch-width A/B tool |
 
 ## Metal backend and prefill
 
