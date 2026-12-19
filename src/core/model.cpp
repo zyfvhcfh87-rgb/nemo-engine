@@ -946,6 +946,9 @@ void NemoModel::init_rest(const std::string& weights_dir) {
         if (mtp_ && mtp_->is_moe) ac.moe_layers.push_back(72);
         const std::string path = weights_dir + "/experts.bin";
         ac.demote_unused_prefetch = cfg_.demote_unused_prefetch;
+        ac.policy = cfg_.arena_policy;
+        ac.slru_protected = cfg_.arena_slru_protected;
+        ac.trace_path = cfg_.arena_trace;
         if (cfg_.io_threads > 0) reader_ = std::make_shared<ThreadedPreadReader>(path, cfg_.io_threads, cfg_.io_nocache);
         else reader_ = std::make_shared<PreadReader>(path, cfg_.io_nocache);
         arena_ = std::make_unique<ExpertArena>(ac, span_resolver(ws), reader_);

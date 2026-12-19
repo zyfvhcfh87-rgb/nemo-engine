@@ -168,6 +168,11 @@ struct EngineKnobs: View {
             GridRow { Text("Kernels dir"); TextField("bundled Resources", text: a.kernelsDir) }
             GridRow { Text("Tokenizer (tekken.json)"); TextField("<weights>/tekken.json", text: a.tekken) }
             GridRow { Text("Stall factor"); DoubleField(title: "Stall factor", value: a.stallFactor) }
+            GridRow {
+                Text("Arena policy")
+                Picker("", selection: a.arenaPolicy) { ForEach(ArenaPolicy.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
+            }
+            GridRow { Text("SLRU protected share"); DoubleField(title: "SLRU protected share", value: a.arenaSlruProtected) }
         }
         .padding(.vertical, 6)
         IssueRows(issues: model.issues.filter { $0.key.hasPrefix("model.advanced.") })

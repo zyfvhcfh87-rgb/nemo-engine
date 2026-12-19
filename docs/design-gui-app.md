@@ -171,7 +171,8 @@ Tiers: **live** (next request), **reload** (model reload ~6 s, KV lost; GUI show
 `--mma-dense` (16) · `--mma-xs` (off) · `--spec-depth` (0 → auto 6 / lookup 3 / mtp 1) · `--lookup-ngram` (3) /
 `--lookup-min-ngram` (2) · `--mtp2-thresh` (0.6) / `--mtp2-q2-thresh` (0.35) · `--arena-warm-file`
 (`~/.cache/nemo-engine/arena-warmstart.bin`, shared with the CLI; the manifest hash makes that safe) ·
-`--arena-warm-interval` (60) · `--kernels-dir` · `--tekken` · `--stall-factor` (3).
+`--arena-warm-interval` (60) · `--kernels-dir` · `--tekken` · `--stall-factor` (3) · `--arena-policy` (lru; slru =
+segmented LRU, REPORT-perf-arena-slru.md) · `--arena-slru-protected` (0.67).
 **Not exposed** (diagnostics): `--lm-head-check`, `--dense-check`, `--logits-dump/-ref`, `--mtp-probe`, `--io-nocache`,
 `--no-demand-request`, `--expert-waves`, `--grouped-experts`, `--tiled-dense`, `--dense-wide`, `--kernel-events`.
 Help-text drift to fix while touching `main.cpp`: `--prefetch-width` says "default 16" (code: 0);

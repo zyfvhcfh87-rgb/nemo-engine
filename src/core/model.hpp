@@ -212,6 +212,11 @@ struct EngineConfig {
     bool demand_request = true;          // arena.request(): a layer's misses read in parallel, Demand priority
     bool demote_unused_prefetch = false; // mispredicted prefetches -> LRU end at end of their layer
     bool io_nocache = false;             // F_NOCACHE on experts.bin reads (bypass the page cache)
+    // Arena replacement policy (pure IO scheduling; REPORT-perf-arena-slru.md). Lru = the
+    // historical behavior; Slru = segmented LRU with a protected cap of slru_protected x slots.
+    ArenaPolicy arena_policy = ArenaPolicy::Lru;
+    double arena_slru_protected = 0.67;
+    std::string arena_trace;             // non-empty: arena access trace file (tools/arena_policy_sim)
     // Warm-start arena (docs/research/warm-start-arena-design.md): save the arena slot map on
     // clean exit and restore it at load by re-reading the spans from experts.bin with a
     // private F_NOCACHE reader BEFORE make_resident. Library default off (tests unchanged).

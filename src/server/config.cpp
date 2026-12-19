@@ -325,6 +325,9 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross
                 d.field(adv, "model.advanced", "kernels_dir", path_or_start(c->start_kernels_dir, [&e](const std::string& s) { e.kernels_dir = s; }));
                 d.field(adv, "model.advanced", "tekken", path_or_start(c->start_tekken, [&e](const std::string& s) { e.tekken = s; }));
                 d.field(adv, "model.advanced", "stall_factor", number_in(1, 1000, [&e](double x) { e.stall_factor = x; }));
+                // expert-arena replacement policy (REPORT-perf-arena-slru.md); IO scheduling only
+                d.field(adv, "model.advanced", "arena_policy", one_of({"lru", "slru"}, [&e](const std::string& s) { e.arena_policy = s; }));
+                d.field(adv, "model.advanced", "arena_slru_protected", number_in(0.05, 0.95, [&e](double x) { e.arena_slru_protected = x; }));
             }
         }
     }
@@ -469,6 +472,8 @@ json::Value config_json(const ServeConfig& c) {
     adv->set("kernels_dir", e.kernels_dir == c.start_kernels_dir ? std::string() : e.kernels_dir);
     adv->set("tekken", e.tekken == c.start_tekken ? std::string() : e.tekken);
     adv->set("stall_factor", e.stall_factor);
+    adv->set("arena_policy", e.arena_policy);
+    adv->set("arena_slru_protected", e.arena_slru_protected);
     Value& g = sec("gen");
     g.set("temperature", c.gen.temperature);
     g.set("top_p", c.gen.top_p);

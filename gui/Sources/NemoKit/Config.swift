@@ -25,6 +25,8 @@ public enum History: String, CaseIterable, Sendable, Codable { case splice, verb
 public enum LoadOnStart: String, CaseIterable, Sendable, Codable { case eager, lazy }
 public enum LogLevel: String, CaseIterable, Sendable, Codable { case warn, info, debug }
 public enum SwDense: String, CaseIterable, Sendable, Codable { case off, multi, all }
+/// `model.advanced.arena_policy`: expert-arena replacement (IO scheduling only; REPORT-perf-arena-slru.md).
+public enum ArenaPolicy: String, CaseIterable, Sendable, Codable { case lru, slru }
 /// `app.updates.check` (design §11): no automatic check, once after launch, or at most once a day.
 public enum UpdateCheckMode: String, CaseIterable, Sendable, Codable { case off, launch, daily }
 /// `app.updates.channel`: tagged GitHub releases, or commits on `main` (source builds; v1 default).
@@ -112,6 +114,8 @@ public struct NemoConfig: Sendable, Equatable {
         public var kernelsDir = ""            // "" = the app bundle's Resources (or the engine's built-in root)
         public var tekken = ""                // "" = <weights_dir>/tekken.json
         public var stallFactor = 3.0
+        public var arenaPolicy: ArenaPolicy = .lru
+        public var arenaSlruProtected = 0.67  // slru: protected segment share of the slots (0.05–0.95)
         public init() {}
     }
 
@@ -206,6 +210,7 @@ extension NemoConfig {
             ("mtp2_thresh", .double(a.mtp2Thresh)), ("mtp2_q2_thresh", .double(a.mtp2Q2Thresh)),
             ("arena_warm_file", .string(a.arenaWarmFile)), ("arena_warm_interval", .double(a.arenaWarmInterval)),
             ("kernels_dir", .string(a.kernelsDir)), ("tekken", .string(a.tekken)), ("stall_factor", .double(a.stallFactor)),
+            ("arena_policy", .string(a.arenaPolicy.rawValue)), ("arena_slru_protected", .double(a.arenaSlruProtected)),
         ]
         let modelJ: [(String, JSONValue)] = [
             ("weights_dir", .string(model.weightsDir)), ("backend", .string(model.backend.rawValue)),
@@ -332,6 +337,8 @@ extension NemoConfig {
         r.read(adv, "model.advanced.kernels_dir", &a.kernelsDir)
         r.read(adv, "model.advanced.tekken", &a.tekken)
         r.read(adv, "model.advanced.stall_factor", &a.stallFactor)
+        r.readEnum(adv, "model.advanced.arena_policy", &a.arenaPolicy)
+        r.read(adv, "model.advanced.arena_slru_protected", &a.arenaSlruProtected)
         model.advanced = a
 
         r.read(ge, "gen.temperature", &gen.temperature)

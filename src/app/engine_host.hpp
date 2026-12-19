@@ -78,6 +78,9 @@ struct Opts {
     bool demand_request = true;
     bool demote_unused = true;            // demote mispredicted prefetches to LRU (same report)
     bool io_nocache = false;
+    std::string arena_policy = "lru";     // lru | slru (REPORT-perf-arena-slru.md; parent decides any flip)
+    double arena_slru_protected = 0.67;   // slru: protected segment fraction of the slots, (0, 1)
+    std::string arena_trace;              // arena access trace file (offline policy sim); empty = off
     // warm-start arena (CLI default ON; EngineConfig default off so tests are unchanged)
     bool arena_warm = true;
     std::string arena_warm_file;          // empty = ~/.cache/nemo-engine/arena-warmstart.bin

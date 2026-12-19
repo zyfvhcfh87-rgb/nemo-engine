@@ -1404,6 +1404,22 @@ static void test_metal_properties(const char* model, bool cross) {
     };
     const std::vector<int32_t> gm = greedy(m, 14), gc = cross ? greedy(c, 14) : gm;
     CHECK(gm == gc);
+    // Arena replacement policy is IO scheduling only (REPORT-perf-arena-slru.md): SLRU on the Metal
+    // waves path, at the test budget and at a reuse-heavy 240 slots -> the same greedy transcript.
+    for (uint64_t slots : {uint64_t(48), uint64_t(240)}) {
+        EngineConfig sc = cfg_of(BackendKind::Metal, 8);
+        sc.arena_budget = slots * 16384;
+        sc.arena_policy = ArenaPolicy::Slru;
+        sc.arena_slru_protected = 0.5;
+        NemoModel ms(ws, dir, p, sc);
+        const std::vector<int32_t> gs = greedy(ms, 14);
+        const ArenaStats ast = ms.arena().stats();
+        CHECK(gs == gm && ms.arena().check_invariants().empty() && ms.arena().pinned_slots() == 0 && ast.exhausted == 0);
+        if (slots == 240) CHECK(ast.seg_promotions > 0);
+        std::printf("    slru 0.5 @ %llu slots on metal: greedy transcript %s; misses %llu, promotions %llu\n",
+                    (unsigned long long)slots, gs == gm ? "== lru" : "!= LRU", (unsigned long long)ast.misses,
+                    (unsigned long long)ast.seg_promotions);
+    }
     // (a) prefetch(N+1) strictly before fetch(N+1) in a Metal forward
     {
         m.reset(0);
