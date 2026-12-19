@@ -38,6 +38,7 @@ public enum EngineArgs {
         "--spec": true, "--spec-depth": true, "--lookup-ngram": true, "--lookup-min-ngram": true,
         "--mtp2-thresh": true, "--mtp2-q2-thresh": true, "--temp": true, "--top-p": true, "--min-p": true,
         "--seed": true, "--kernels-dir": true, "--tekken": true, "--stall-factor": true,
+        "--arena-policy": true, "--arena-slru-protected": true, "--arena-trace": true,
     ]
 
     /// Everything `nemo serve` accepts (flag → takes a value).
@@ -52,6 +53,7 @@ public enum EngineArgs {
         "io_threads", "prefetch", "prefetch_depth", "prefetch_width", "dense_skip", "dense_warm_threads",
         "resident_at_load", "sw_dense", "mma_dense", "mma_xs", "spec_depth", "lookup_ngram", "lookup_min_ngram",
         "mtp2_thresh", "mtp2_q2_thresh", "arena_warm_file", "arena_warm_interval", "kernels_dir", "tekken", "stall_factor",
+        "arena_policy", "arena_slru_protected",
     ].map { "model.advanced." + $0 }
 
     /// P1–P3 servers (src/server/config.cpp before P4) read only io_threads, prefetch, prefetch_depth,
@@ -62,7 +64,7 @@ public enum EngineArgs {
     public static let legacyFlagOnlyConfigKeys: Set<String> = Set([
         "dense_warm_threads", "resident_at_load", "sw_dense", "mma_dense", "mma_xs", "spec_depth", "lookup_ngram",
         "lookup_min_ngram", "mtp2_thresh", "mtp2_q2_thresh", "arena_warm_file", "arena_warm_interval", "kernels_dir",
-        "tekken", "stall_factor",
+        "tekken", "stall_factor", "arena_policy", "arena_slru_protected",
     ].map { "model.advanced." + $0 })
 
     /// `model.*` keys a P1–P3 server ignores (no reload or restart applies them there). A P4 server acts on
@@ -114,6 +116,8 @@ public enum EngineArgs {
         if a.arenaWarmInterval != d.arenaWarmInterval { f += ["--arena-warm-interval", number(a.arenaWarmInterval)] }
         if !a.tekken.isEmpty { f += ["--tekken", expandTilde(a.tekken, home: home)] }
         if a.stallFactor != d.stallFactor { f += ["--stall-factor", number(a.stallFactor)] }
+        if a.arenaPolicy != d.arenaPolicy { f += ["--arena-policy", a.arenaPolicy.rawValue] }
+        if a.arenaSlruProtected != d.arenaSlruProtected { f += ["--arena-slru-protected", number(a.arenaSlruProtected)] }
         return f
     }
 

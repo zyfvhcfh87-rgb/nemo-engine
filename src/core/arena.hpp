@@ -1,5 +1,5 @@
 // ExpertArena: fixed-budget cache of routed-expert byte spans (experts.bin) with
-// LRU eviction and next-layer prefetch.
+// LRU (default) or segmented-LRU eviction and next-layer prefetch.
 //
 // Layout. One page-aligned allocation of `budget_bytes`, cut into equal slots of
 // `slot_bytes` (the largest expert span, rounded up to `slot_align`, 16 KiB =
@@ -124,6 +124,19 @@ SpanResolver span_resolver(const Store& s) {
     };
 }
 
+// Replacement policy (pure IO scheduling: which slot a miss evicts; never what a kernel
+// reads, so model outputs are bitwise the same under every policy).
+//   Lru   one recency list; a miss evicts the least recently used evictable slot.
+//   Slru  segmented LRU (scan resistant): a slot enters PROBATION; its second demand use
+//         (fetch / try_fetch / wave hit) while resident promotes it to PROTECTED, which
+//         holds at most `slru_protected` x slots (overflow: protected LRU tail -> probation
+//         MRU). Victims come from the probation tail first, then the protected tail.
+//         Prefetch / request() / restore insert without a use; their first fetch is use 1.
+// docs/reports/REPORT-perf-arena-slru.md has the design, invariants and simulation results.
+enum class ArenaPolicy : uint8_t { Lru = 0, Slru = 1 };
+const char* arena_policy_name(ArenaPolicy p);
+bool parse_arena_policy(const std::string& s, ArenaPolicy* out);  // "lru" | "slru"
+
 struct ArenaConfig {
     uint64_t budget_bytes = 0;     // hard cap on arena memory
     uint64_t slot_bytes = 0;       // >= the largest expert span
@@ -135,7 +148,38 @@ struct ArenaConfig {
     // used (mispredictions) move to the LRU end, so they are the next victims instead
     // of displacing experts that were actually used. false = plain LRU.
     bool demote_unused_prefetch = false;
+    ArenaPolicy policy = ArenaPolicy::Lru;
+    // Slru: protected segment cap as a fraction of the slots, in (0, 1).
+    double slru_protected = 0.8;
+    // Optional access trace (empty = off): every public arena call is appended, in call order,
+    // to this file (format: ArenaTrace in arena.hpp). tools/arena_policy_sim replays it through
+    // any policy / capacity offline. Debug / measurement only: costs one buffered write per call.
+    std::string trace_path;
 };
+
+// ---- access trace (ArenaConfig::trace_path) -------------------------------------------------
+// File: 32 B header {"NEMOAT01", u32 version=1, u32 n_slots, u64 slot_bytes, u32 policy,
+// u32 reserved=0}, then 8 B little-endian records {u8 op, u8 flag, u16 layer, u32 arg}.
+// List calls (prefetch / request / wave_begin) are one header record (arg = count) followed
+// by `count` Id records (arg = expert). A file cut short (crash) replays up to the last
+// complete record.
+namespace arena_trace {
+enum Op : uint8_t {
+    Fetch = 1,       // flag = pin, arg = expert
+    TryFetch = 2,    // arg = expert
+    Release = 3,     // arg = expert
+    ReleaseAll = 4,
+    WaveBegin = 5,   // arg = count, then Id records
+    WaveFinish = 6,
+    WaveAbort = 7,
+    Prefetch = 8,    // arg = count, then Id records
+    Request = 9,     // arg = count, then Id records
+    EndLayer = 10,
+    Id = 11,         // arg = expert
+};
+constexpr size_t kHeaderBytes = 32;
+constexpr size_t kRecordBytes = 8;
+}  // namespace arena_trace
 
 struct ArenaStats {
     uint64_t hits = 0;              // fetch found the expert Ready (or Loading -> waited)
@@ -161,6 +205,9 @@ struct ArenaStats {
     uint64_t warm_bytes = 0;        // bytes loaded by restore reads that completed ok
     uint64_t warm_failed = 0;       // restore reads that failed (slot freed; key misses later)
     uint64_t warm_us = 0;           // wall time validating + submitting the restore
+    // Slru only (0 under Lru).
+    uint64_t seg_promotions = 0;    // probation -> protected (second demand use)
+    uint64_t seg_demotions = 0;     // protected overflow -> probation MRU
 };
 
 // Result of ExpertArena::restore_snapshot. All-or-nothing: ok=false leaves the arena
@@ -245,6 +292,9 @@ public:
     void wait_idle();  // block until no read is in flight
 
     // ---- warm-start snapshot (v1, little-endian: 96 B header + 16 B/record, LRU->MRU) ----
+    // Record byte 13 (reserved in v1, ignored by older readers): 0 under Lru; under Slru
+    // 0x80 | protected(0x01) | used(0x02). Restoring under Slru: a 0x80 record goes back to its
+    // segment; a legacy (0) record enters probation, counted as used unless prefetched-only.
     // Save the current slot map (only when idle). Atomic tmp+fsync+rename; returns false
     // (never throws) on any error, leaving a previous snapshot intact.
     bool save_snapshot(const std::string& path, uint64_t manifest_hash, uint64_t experts_bytes,
@@ -269,14 +319,22 @@ public:
     size_t used_slots() const;
     size_t pinned_slots() const;  // slots holding >= 1 caller pin
     ArenaStats stats() const;
-    // LRU order, least-recently-used first, as (layer, expert).
+    // Eviction order, first candidate first, as (layer, expert): Lru = least recently used
+    // first; Slru = probation LRU->MRU, then protected LRU->MRU.
     std::vector<std::pair<int, int>> lru_order() const;
+    ArenaPolicy policy() const { return cfg_.policy; }
+    // Slru: -1 not mapped, 0 probation, 1 protected (Lru: 0 for every mapped slot).
+    int segment(int layer, int expert) const;
+    size_t protected_slots() const;      // slots in the protected segment (0 under Lru)
+    size_t protected_cap() const { return prot_cap_; }
+    void flush_trace();                  // write the buffered trace records (also on destruction)
     // Structural self-check (map <-> slots <-> LRU <-> free list, counts >= 0).
     // Empty string if consistent, else a description of the first violation.
     std::string check_invariants() const;
 
 private:
     enum class St : uint8_t { Empty, Loading, Ready, Failed };
+    enum Seg : uint8_t { kProb = 0, kProt = 1 };
     struct Slot {
         uint64_t key = 0;
         St st = St::Empty;
@@ -288,16 +346,29 @@ private:
         uint64_t gen = 0;         // prefetch-call stamp
         uint64_t use = 0;         // touch counter stamp (0 = unknown)
         uint64_t nbytes = 0;
+        uint8_t seg = kProb;      // list holding it: lru_ (probation / the Lru list) or prot_
+        bool used = false;        // a demand use since it was inserted (Slru promotion state)
         std::list<int>::iterator lru;
     };
     static uint64_t key_of(int layer, int expert) {
         return (static_cast<uint64_t>(static_cast<uint32_t>(layer)) << 32) | static_cast<uint32_t>(expert);
     }
     uint8_t* slot_ptr(int s) const { return base_ + static_cast<uint64_t>(s) * slot_bytes_; }
+    // Recency touch without a demand use (prefetch / request of a resident key): MRU within
+    // its segment.
     void touch_locked(int s);
+    // A demand use (fetch / try_fetch / wave hit): Lru = touch; Slru = touch, or promote a
+    // probation slot that was already used.
+    void use_locked(int s);
+    std::list<int>& list_of(const Slot& sl) { return sl.seg == kProt ? prot_ : lru_; }
+    void unlink_locked(int s);              // remove a mapped slot from its list
+    void balance_locked();                  // Slru: protected over cap -> probation MRU
     int victim_locked(uint64_t gen_guard);  // -1 if none
-    // Claim a slot for `key` (state Loading). -1 if none evictable.
-    int claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard);
+    // Claim a slot for `key` (state Loading). -1 if none evictable. used = a demand miss.
+    int claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard, bool used);
+    // Trace (no-op unless cfg_.trace_path): one record / a list call.
+    void trace_locked(uint8_t op, uint8_t flag, int layer, uint32_t arg);
+    void trace_list_locked(uint8_t op, int layer, const std::vector<int>& ids);
     void submit(int s, uint64_t key, const ExpertRange& r, IoPrio prio);
     void note_evicted_locked(const Slot& v);
     void complete(int s, uint64_t key, bool ok);
@@ -317,7 +388,9 @@ private:
     std::condition_variable cv_;
     std::vector<Slot> slots_;
     std::vector<int> free_;
-    std::list<int> lru_;  // front = most recently used; only Loading/Ready slots
+    std::list<int> lru_;   // Lru: the recency list; Slru: probation. front = MRU; Loading/Ready only
+    std::list<int> prot_;  // Slru protected segment (front = MRU); always empty under Lru
+    size_t prot_cap_ = 0;  // Slru: max protected slots
     std::unordered_map<uint64_t, int> map_;
     size_t inflight_ = 0;
     size_t restore_pending_ = 0;  // restore reads not yet completed
@@ -325,6 +398,8 @@ private:
     uint64_t gen_ = 0;
     ArenaStats st_;
     std::unordered_map<int, std::vector<uint64_t>> pf_keys_;  // layer -> keys prefetched since its last end_layer
+    struct TraceSink;
+    std::unique_ptr<TraceSink> trace_;
 };
 
 }  // namespace nemo

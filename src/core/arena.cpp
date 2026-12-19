@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -230,6 +233,62 @@ void ThreadedPreadReader::worker() {
     }
 }
 
+// ---- policy names ------------------------------------------------------------------
+
+const char* arena_policy_name(ArenaPolicy p) {
+    return p == ArenaPolicy::Slru ? "slru" : "lru";
+}
+
+bool parse_arena_policy(const std::string& s, ArenaPolicy* out) {
+    if (s == "lru") *out = ArenaPolicy::Lru;
+    else if (s == "slru") *out = ArenaPolicy::Slru;
+    else return false;
+    return true;
+}
+
+// ---- access trace sink -------------------------------------------------------------
+
+struct ExpertArena::TraceSink {
+    FILE* f = nullptr;
+    std::vector<uint8_t> buf;
+    static constexpr size_t kFlushBytes = size_t(1) << 20;
+    ~TraceSink() {
+        flush();
+        if (f) std::fclose(f);
+    }
+    void put(uint8_t op, uint8_t flag, int layer, uint32_t arg) {
+        uint8_t r[arena_trace::kRecordBytes];
+        r[0] = op;
+        r[1] = flag;
+        put_u16(r, 2, uint16_t(layer));
+        put_u32(r, 4, arg);
+        buf.insert(buf.end(), r, r + arena_trace::kRecordBytes);
+        if (buf.size() >= kFlushBytes) flush();
+    }
+    void flush() {
+        if (f && !buf.empty()) {
+            (void)std::fwrite(buf.data(), 1, buf.size(), f);   // best effort (debug tool)
+            std::fflush(f);
+        }
+        buf.clear();
+    }
+};
+
+void ExpertArena::trace_locked(uint8_t op, uint8_t flag, int layer, uint32_t arg) {
+    if (trace_) trace_->put(op, flag, layer, arg);
+}
+
+void ExpertArena::trace_list_locked(uint8_t op, int layer, const std::vector<int>& ids) {
+    if (!trace_) return;
+    trace_->put(op, 0, layer, uint32_t(ids.size()));
+    for (int e : ids) trace_->put(arena_trace::Id, 0, layer, uint32_t(e));
+}
+
+void ExpertArena::flush_trace() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (trace_) trace_->flush();
+}
+
 // ---- ExpertArena -----------------------------------------------------------------
 
 ExpertArena::ExpertArena(const ArenaConfig& cfg, SpanResolver resolve, std::shared_ptr<ExpertReader> reader)
@@ -254,10 +313,39 @@ ExpertArena::ExpertArena(const ArenaConfig& cfg, SpanResolver resolve, std::shar
     free_.reserve(slots_.size());
     for (int s = static_cast<int>(slots_.size()) - 1; s >= 0; --s) free_.push_back(s);  // pop -> slot 0 first
     map_.reserve(slots_.size() * 2);
+    if (cfg.policy == ArenaPolicy::Slru) {
+        if (!(cfg.slru_protected > 0.0 && cfg.slru_protected < 1.0)) {
+            std::free(base_);
+            throw std::invalid_argument("ExpertArena: slru_protected must be in (0, 1)");
+        }
+        // Probation keeps at least one slot.
+        prot_cap_ = std::min<size_t>(slots_.size() - 1, size_t(std::floor(cfg.slru_protected * double(slots_.size()))));
+    } else if (cfg.policy != ArenaPolicy::Lru) {
+        std::free(base_);
+        throw std::invalid_argument("ExpertArena: unknown policy");
+    }
+    if (!cfg.trace_path.empty()) {
+        auto t = std::make_unique<TraceSink>();
+        t->f = std::fopen(cfg.trace_path.c_str(), "wb");
+        if (!t->f) {
+            std::free(base_);
+            throw std::runtime_error("ExpertArena: cannot open trace file " + cfg.trace_path);
+        }
+        uint8_t h[arena_trace::kHeaderBytes] = {};
+        std::memcpy(h, "NEMOAT01", 8);
+        put_u32(h, 8, 1);
+        put_u32(h, 12, uint32_t(slots_.size()));
+        put_u64(h, 16, slot_bytes_);
+        put_u32(h, 24, uint32_t(cfg.policy));
+        t->buf.reserve(TraceSink::kFlushBytes + arena_trace::kRecordBytes * 8);
+        t->buf.insert(t->buf.end(), h, h + arena_trace::kHeaderBytes);
+        trace_ = std::move(t);
+    }
 }
 
 ExpertArena::~ExpertArena() {
     wait_idle();
+    trace_.reset();  // flushes
     std::free(base_);
 }
 
@@ -272,21 +360,60 @@ void ExpertArena::wait_restore() {
 }
 
 void ExpertArena::touch_locked(int s) {
-    slots_[s].use = ++use_seq_;
-    lru_.splice(lru_.begin(), lru_, slots_[s].lru);
+    Slot& sl = slots_[s];
+    sl.use = ++use_seq_;
+    std::list<int>& l = list_of(sl);
+    l.splice(l.begin(), l, sl.lru);
+}
+
+void ExpertArena::use_locked(int s) {
+    Slot& sl = slots_[s];
+    if (cfg_.policy != ArenaPolicy::Slru || sl.seg == kProt) {
+        touch_locked(s);
+        return;
+    }
+    if (!sl.used) {  // first demand use since insertion: stays on probation (MRU)
+        sl.used = true;
+        touch_locked(s);
+        return;
+    }
+    sl.use = ++use_seq_;
+    prot_.splice(prot_.begin(), lru_, sl.lru);  // iterator stays valid across lists
+    sl.seg = kProt;
+    ++st_.seg_promotions;
+    balance_locked();
+}
+
+void ExpertArena::balance_locked() {
+    while (prot_.size() > prot_cap_) {
+        const int d = prot_.back();
+        lru_.splice(lru_.begin(), prot_, std::prev(prot_.end()));
+        slots_[d].seg = kProb;  // keeps used=true: its next demand use promotes it again
+        ++st_.seg_demotions;
+    }
+}
+
+void ExpertArena::unlink_locked(int s) {
+    Slot& sl = slots_[s];
+    list_of(sl).erase(sl.lru);
 }
 
 int ExpertArena::victim_locked(uint64_t gen_guard) {
-    for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
-        const Slot& sl = slots_[*it];
-        if (sl.st != St::Ready || sl.pins > 0 || sl.waiters > 0) continue;
-        if (gen_guard != 0 && sl.gen == gen_guard) continue;  // loaded by this prefetch call
-        return *it;
-    }
-    return -1;
+    auto pick = [&](const std::list<int>& l) {
+        for (auto it = l.rbegin(); it != l.rend(); ++it) {
+            const Slot& sl = slots_[*it];
+            if (sl.st != St::Ready || sl.pins > 0 || sl.waiters > 0) continue;
+            if (gen_guard != 0 && sl.gen == gen_guard) continue;  // loaded by this prefetch call
+            return *it;
+        }
+        return -1;
+    };
+    const int v = pick(lru_);  // Lru: the only list; Slru: probation first
+    if (v >= 0 || prot_.empty()) return v;
+    return pick(prot_);
 }
 
-int ExpertArena::claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard) {
+int ExpertArena::claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard, bool used) {
     int s;
     if (!free_.empty()) {
         s = free_.back();
@@ -297,7 +424,7 @@ int ExpertArena::claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard)
         Slot& v = slots_[s];
         note_evicted_locked(v);
         map_.erase(v.key);
-        lru_.erase(v.lru);
+        unlink_locked(s);
         ++st_.evictions;
     }
     Slot& sl = slots_[s];
@@ -311,6 +438,8 @@ int ExpertArena::claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard)
     sl.gen = gen_guard;
     sl.use = ++use_seq_;
     sl.nbytes = nbytes;
+    sl.seg = kProb;
+    sl.used = used;
     lru_.push_front(s);
     sl.lru = lru_.begin();
     map_[key] = s;
@@ -339,7 +468,7 @@ void ExpertArena::complete(int s, uint64_t key, bool ok) {
         } else {
             ++st_.warm_failed;
             map_.erase(key);
-            lru_.erase(sl.lru);
+            unlink_locked(s);
             if (sl.waiters == 0) {
                 sl = Slot{};
                 free_.push_back(s);
@@ -358,7 +487,7 @@ void ExpertArena::complete(int s, uint64_t key, bool ok) {
     } else {
         ++st_.io_errors;
         map_.erase(key);
-        lru_.erase(sl.lru);
+        unlink_locked(s);
         if (sl.waiters == 0) {
             sl = Slot{};
             free_.push_back(s);
@@ -373,6 +502,7 @@ void ExpertArena::complete(int s, uint64_t key, bool ok) {
 const uint8_t* ExpertArena::fetch(int layer, int expert, bool pin) {
     const uint64_t key = key_of(layer, expert);
     std::unique_lock<std::mutex> lk(mu_);
+    trace_locked(arena_trace::Fetch, pin ? 1 : 0, layer, uint32_t(expert));
     int s;
     bool late_prefetch = false;
     auto it = map_.find(key);
@@ -391,7 +521,7 @@ const uint8_t* ExpertArena::fetch(int layer, int expert, bool pin) {
             ++st_.prefetch_hits;
             sl.prefetched = false;
         }
-        touch_locked(s);
+        use_locked(s);
         ++sl.waiters;  // hold across a possible wait on Loading
         if (queued_prefetch) {
             // Needed now: if the prefetch read is still queued, move it ahead of other
@@ -404,7 +534,7 @@ const uint8_t* ExpertArena::fetch(int layer, int expert, bool pin) {
     } else {
         ExpertRange r;
         if (!resolve_(layer, expert, &r) || r.n > slot_bytes_) return nullptr;
-        s = claim_locked(key, r.n, 0);
+        s = claim_locked(key, r.n, 0, true);
         if (s < 0) {
             ++st_.exhausted;
             return nullptr;
@@ -439,6 +569,7 @@ const uint8_t* ExpertArena::fetch(int layer, int expert, bool pin) {
 const uint8_t* ExpertArena::try_fetch(int layer, int expert) {
     const uint64_t key = key_of(layer, expert);
     std::unique_lock<std::mutex> lk(mu_);
+    trace_locked(arena_trace::TryFetch, 0, layer, uint32_t(expert));
     auto it = map_.find(key);
     if (it != map_.end()) {
         Slot& sl = slots_[it->second];
@@ -453,12 +584,12 @@ const uint8_t* ExpertArena::try_fetch(int layer, int expert) {
             ++st_.prefetch_hits;
             sl.prefetched = false;
         }
-        touch_locked(it->second);
+        use_locked(it->second);
         return slot_ptr(it->second);
     }
     ExpertRange r;
     if (!resolve_(layer, expert, &r) || r.n > slot_bytes_) return nullptr;
-    int s = claim_locked(key, r.n, 0);
+    int s = claim_locked(key, r.n, 0, true);
     if (s < 0) {
         ++st_.exhausted;
         return nullptr;
@@ -471,12 +602,14 @@ const uint8_t* ExpertArena::try_fetch(int layer, int expert) {
 
 void ExpertArena::release(int layer, int expert) {
     std::lock_guard<std::mutex> lk(mu_);
+    trace_locked(arena_trace::Release, 0, layer, uint32_t(expert));
     auto it = map_.find(key_of(layer, expert));
     if (it != map_.end() && slots_[it->second].pins > 0) --slots_[it->second].pins;
 }
 
 void ExpertArena::release_all() {
     std::lock_guard<std::mutex> lk(mu_);
+    trace_locked(arena_trace::ReleaseAll, 0, 0, 0);
     for (auto& sl : slots_) sl.pins = 0;  // waiters (blocked fetches) are tracked separately
 }
 
@@ -499,6 +632,7 @@ void ExpertArena::wave_begin(int layer, const std::vector<int>& ids, ExpertWave&
     std::vector<Pending> todo;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        trace_list_locked(arena_trace::WaveBegin, layer, ids);
         ++st_.waves;
         std::vector<int> slot_of(ids.size(), -1);
         // Pass 1: hold the resident / in-flight part of the union and make it MRU, so the
@@ -513,7 +647,7 @@ void ExpertArena::wave_begin(int layer, const std::vector<int>& ids, ExpertWave&
                 ++st_.prefetch_hits;
                 sl.prefetched = false;
             }
-            touch_locked(s);
+            use_locked(s);
             ++sl.waiters;
             slot_of[i] = s;
         }
@@ -526,7 +660,7 @@ void ExpertArena::wave_begin(int layer, const std::vector<int>& ids, ExpertWave&
                 w.unknown.push_back(ids[i]);
                 continue;
             }
-            const int s = claim_locked(key, r.n, 0);
+            const int s = claim_locked(key, r.n, 0, true);
             if (s < 0) {
                 ++st_.exhausted;
                 w.deferred.push_back(ids[i]);
@@ -552,6 +686,7 @@ bool ExpertArena::wave_end(ExpertWave& w, bool pin, std::vector<const uint8_t*>*
     if (ptrs) ptrs->clear();
     if (!w.open) return false;
     std::unique_lock<std::mutex> lk(mu_);
+    trace_locked(pin ? arena_trace::WaveFinish : arena_trace::WaveAbort, 0, w.layer, 0);
     cv_.wait(lk, [&] {
         for (int s : w.slots)
             if (slots_[s].st == St::Loading) return false;
@@ -588,6 +723,7 @@ size_t ExpertArena::prefetch(int layer, const std::vector<int>& expert_ids) {
     std::vector<Pending> todo;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        trace_list_locked(arena_trace::Prefetch, layer, expert_ids);
         const uint64_t gen = ++gen_;
         for (int e : expert_ids) {
             const uint64_t key = key_of(layer, e);
@@ -605,7 +741,7 @@ size_t ExpertArena::prefetch(int layer, const std::vector<int>& expert_ids) {
                 ++st_.prefetch_skipped;
                 continue;
             }
-            int s = claim_locked(key, r.n, gen);
+            int s = claim_locked(key, r.n, gen, false);
             if (s < 0) {
                 ++st_.prefetch_skipped;
                 continue;
@@ -626,6 +762,7 @@ size_t ExpertArena::request(int layer, const std::vector<int>& expert_ids) {
     std::vector<const uint8_t*> promote;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        trace_list_locked(arena_trace::Request, layer, expert_ids);
         const uint64_t gen = ++gen_;
         const size_t max_inflight = std::max<size_t>(1, slots_.size() / 2);
         for (int e : expert_ids) {
@@ -641,7 +778,7 @@ size_t ExpertArena::request(int layer, const std::vector<int>& expert_ids) {
             if (inflight_ >= max_inflight) break;  // leave room for fetch() to make progress
             ExpertRange r;
             if (!resolve_(layer, e, &r) || r.n > slot_bytes_) continue;  // fetch() reports it
-            int s = claim_locked(key, r.n, gen);
+            int s = claim_locked(key, r.n, gen, false);
             if (s < 0) break;
             slots_[s].requested = true;
             ++st_.demand_issued;
@@ -659,8 +796,10 @@ size_t ExpertArena::request(int layer, const std::vector<int>& expert_ids) {
 }
 
 void ExpertArena::end_layer(int layer) {
-    if (!cfg_.demote_unused_prefetch) return;
+    if (!cfg_.demote_unused_prefetch && !trace_) return;
     std::lock_guard<std::mutex> lk(mu_);
+    trace_locked(arena_trace::EndLayer, 0, layer, 0);
+    if (!cfg_.demote_unused_prefetch) return;
     auto it = pf_keys_.find(layer);
     if (it == pf_keys_.end()) return;
     for (uint64_t key : it->second) {
@@ -670,7 +809,10 @@ void ExpertArena::end_layer(int layer) {
         if (!sl.prefetched) continue;   // fetched: a prefetch hit
         sl.prefetched = false;
         ++st_.prefetch_wasted;
-        lru_.splice(lru_.end(), lru_, sl.lru);  // next victim (once Ready)
+        // Next victim (once Ready): the LRU / probation tail. A never-used prefetch is always
+        // on probation; a protected one (restored from a crafted snapshot) leaves protected.
+        lru_.splice(lru_.end(), list_of(sl), sl.lru);
+        sl.seg = kProb;
     }
     it->second.clear();
 }
@@ -712,10 +854,15 @@ bool ExpertArena::save_snapshot(const std::string& path, uint64_t manifest_hash,
             if (slots_.empty()) return fail("arena has no slots");
             if (slots_.size() > 0xFFFFFFFEull) return fail("too many slots");
             n_slots = uint32_t(slots_.size());
-            body.reserve(lru_.size() * kSnapRecordBytes);
-            // Body order = LRU -> MRU (lru_ back -> front).
-            for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
-                const Slot& sl = slots_[*it];
+            body.reserve((lru_.size() + prot_.size()) * kSnapRecordBytes);
+            // Body order = eviction order, LRU -> MRU: lru_ back -> front (Slru: probation),
+            // then prot_ back -> front (Slru protected; empty under Lru).
+            std::vector<int> order;
+            order.reserve(lru_.size() + prot_.size());
+            for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) order.push_back(*it);
+            for (auto it = prot_.rbegin(); it != prot_.rend(); ++it) order.push_back(*it);
+            for (int s : order) {
+                const Slot& sl = slots_[s];
                 if (sl.st == St::Loading) return fail("arena not idle (loading slot)");
                 const uint32_t layer = uint32_t(sl.key >> 32);
                 const uint32_t expert = uint32_t(sl.key & 0xFFFFFFFFull);
@@ -725,11 +872,13 @@ bool ExpertArena::save_snapshot(const std::string& path, uint64_t manifest_hash,
                 if (sl.requested) flags |= 0x02;
                 if (sl.pins > 0) flags |= 0x04;
                 uint8_t rec[kSnapRecordBytes] = {};
-                put_u32(rec, 0, uint32_t(*it));
+                put_u32(rec, 0, uint32_t(s));
                 put_u16(rec, 4, uint16_t(layer));
                 put_u16(rec, 6, uint16_t(expert));
                 put_u32(rec, 8, uint32_t(sl.use));
                 rec[12] = flags;
+                if (cfg_.policy == ArenaPolicy::Slru)  // byte 13: v1-reserved, ignored by older readers
+                    rec[13] = uint8_t(0x80u | (sl.seg == kProt ? 0x01u : 0u) | (sl.used ? 0x02u : 0u));
                 body.insert(body.end(), rec, rec + kSnapRecordBytes);
             }
             n_entries = uint32_t(body.size() / kSnapRecordBytes);
@@ -834,6 +983,7 @@ ArenaRestoreResult ExpertArena::restore_snapshot(const std::string& path, uint64
         uint16_t layer, expert;
         uint32_t use;
         uint8_t flags;
+        uint8_t seg;  // byte 13 (see save_snapshot)
         ExpertRange range;
     };
     std::vector<Rec> recs(static_cast<size_t>(h_n_entries));
@@ -850,6 +1000,7 @@ ArenaRestoreResult ExpertArena::restore_snapshot(const std::string& path, uint64
             rec.expert = get_u16(rp, 6);
             rec.use = get_u32(rp, 8);
             rec.flags = rp[12];
+            rec.seg = rp[13];
             if (rec.slot >= h_n_slots) return reject("record slot out of range");
             if ((rec.flags & 0x07u) != rec.flags) return reject("unknown flag bits");
             if (!seen_slots.insert(rec.slot).second) return reject("duplicate slot");
@@ -875,7 +1026,7 @@ ArenaRestoreResult ExpertArena::restore_snapshot(const std::string& path, uint64
     std::vector<Job> jobs;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (inflight_ != 0 || !map_.empty() || !lru_.empty()) return reject("arena not empty");
+        if (inflight_ != 0 || !map_.empty() || !lru_.empty() || !prot_.empty()) return reject("arena not empty");
         // Capacity: keep the MRU m records (body tail), LRU-truncated on a smaller arena.
         std::vector<uint8_t> occupied(slots_.size(), 0);
         std::vector<int> target(size_t(m), -1);
@@ -896,6 +1047,7 @@ ArenaRestoreResult ExpertArena::restore_snapshot(const std::string& path, uint64
             target[size_t(j)] = s;
         }
         lru_.clear();
+        prot_.clear();
         map_.clear();
         free_.clear();
         use_seq_ = std::max(use_seq_, h_use_seq);
@@ -915,8 +1067,19 @@ ArenaRestoreResult ExpertArena::restore_snapshot(const std::string& path, uint64
             sl.gen = 0;
             sl.use = rec.use;
             sl.nbytes = rec.range.n;
-            lru_.push_front(s);
-            sl.lru = lru_.begin();
+            sl.seg = kProb;
+            sl.used = false;
+            if (cfg_.policy == ArenaPolicy::Slru) {
+                if (rec.seg & 0x80u) {  // saved under Slru: same segment / promotion state
+                    sl.seg = (rec.seg & 0x01u) ? kProt : kProb;
+                    sl.used = (rec.seg & 0x02u) != 0;
+                } else {                // legacy / Lru snapshot: probation; used unless prefetched-only
+                    sl.used = (rec.flags & 0x01u) == 0;
+                }
+            }
+            std::list<int>& l = list_of(sl);
+            l.push_front(s);
+            sl.lru = l.begin();
             map_[sl.key] = s;
             ++inflight_;
             ++restore_pending_;
@@ -926,6 +1089,11 @@ ArenaRestoreResult ExpertArena::restore_snapshot(const std::string& path, uint64
         }
         for (int k = int(slots_.size()) - 1; k >= 0; --k)
             if (!occupied[size_t(k)]) free_.push_back(k);
+        if (cfg_.policy == ArenaPolicy::Slru) {
+            const uint64_t d0 = st_.seg_demotions;
+            balance_locked();  // a smaller arena: protected LRU overflow -> probation
+            st_.seg_demotions = d0;  // restore bookkeeping, not a runtime demotion
+        }
         st_.warm_restored += res.entries;
         res.ok = true;
         res.created_us = created_us;
@@ -982,39 +1150,69 @@ ArenaStats ExpertArena::stats() const {
 std::vector<std::pair<int, int>> ExpertArena::lru_order() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<std::pair<int, int>> out;
-    for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
-        uint64_t k = slots_[*it].key;
+    out.reserve(lru_.size() + prot_.size());
+    auto put = [&](int s) {
+        const uint64_t k = slots_[s].key;
         out.emplace_back(static_cast<int>(k >> 32), static_cast<int>(static_cast<uint32_t>(k)));
-    }
+    };
+    for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) put(*it);
+    for (auto it = prot_.rbegin(); it != prot_.rend(); ++it) put(*it);
     return out;
+}
+
+int ExpertArena::segment(int layer, int expert) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = map_.find(key_of(layer, expert));
+    if (it == map_.end()) return -1;
+    return slots_[it->second].seg == kProt ? 1 : 0;
+}
+
+size_t ExpertArena::protected_slots() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return prot_.size();
 }
 
 std::string ExpertArena::check_invariants() const {
     std::lock_guard<std::mutex> lk(mu_);
-    if (free_.size() + lru_.size() != slots_.size()) return "free + lru != slots";
+    if (free_.size() + lru_.size() + prot_.size() != slots_.size()) return "free + lru + protected != slots";
+    if (cfg_.policy != ArenaPolicy::Slru && !prot_.empty()) return "protected segment used under Lru";
+    if (prot_.size() > prot_cap_ && cfg_.policy == ArenaPolicy::Slru) return "protected over cap";
     std::vector<int> seen(slots_.size(), 0);
     for (int s : free_) {
         if (seen[s]++) return "slot twice in free/lru";
         if (slots_[s].st != St::Empty) return "free slot not Empty";
     }
     size_t loading = 0;
-    for (int s : lru_) {
-        if (seen[s]++) return "slot twice in free/lru";
+    for (int s : prot_) {
+        if (seen[s]++) return "slot twice in free/lru/protected";
+        if (slots_[s].seg != kProt) return "protected-list slot not marked protected";
+    }
+    for (int s : lru_)
+        if (slots_[s].seg != kProb) return "lru-list slot marked protected";
+    auto mapped = [&](int s) -> const char* {
         const Slot& sl = slots_[s];
         if (sl.st != St::Ready && sl.st != St::Loading) return "lru slot not Ready/Loading";
         if (sl.restoring && sl.st != St::Loading) return "restoring slot not Loading";
         auto it = map_.find(sl.key);
         if (it == map_.end() || it->second != s) return "lru slot missing from map";
         if (sl.st == St::Loading) ++loading;
+        return nullptr;
+    };
+    for (int s : lru_) {
+        if (seen[s]++) return "slot twice in free/lru";
+        if (const char* e = mapped(s)) return e;
     }
-    if (map_.size() != lru_.size()) return "map size != lru size";
+    for (int s : prot_)
+        if (const char* e = mapped(s)) return e;
+    if (map_.size() != lru_.size() + prot_.size()) return "map size != lru size";
     for (const Slot& sl : slots_)
         if (sl.pins < 0 || sl.waiters < 0) return "negative pin/waiter count";
     if (loading != inflight_) return "Loading slots != in-flight reads";
     if (restore_pending_ > inflight_) return "restore_pending > in-flight reads";
     for (int s : free_) {
-        if (slots_[s].prefetched || slots_[s].requested || slots_[s].restoring)
-            return "free slot carries prefetched/requested/restoring";
+        if (slots_[s].prefetched || slots_[s].requested || slots_[s].restoring || slots_[s].used ||
+            slots_[s].seg != kProb)
+            return "free slot carries prefetched/requested/restoring/used/protected";
         if (slots_[s].st != St::Empty) return "free slot not Empty";
     }
     return "";

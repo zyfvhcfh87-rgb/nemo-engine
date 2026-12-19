@@ -441,6 +441,54 @@ static void test_arena_pipelining() {
                 (unsigned long long)st4.prefetch_wasted, (unsigned long long)st4.demand_issued,
                 (unsigned long long)st5.misses, (unsigned long long)st.misses);
     (void)s4; (void)s5;
+
+    // Replacement policy is pure IO scheduling too (REPORT-perf-arena-slru.md): SLRU (sync reader,
+    // and async + demote + depth 2) -> bitwise the LRU logits; invariants hold; the default is LRU.
+    CHECK(EngineConfig{}.arena_policy == ArenaPolicy::Lru);
+    for (double prot : {0.25, 0.67}) {
+        EngineConfig sl = base;
+        sl.arena_policy = ArenaPolicy::Slru;
+        sl.arena_slru_protected = prot;
+        std::vector<std::vector<float>> l_sl, l_sl2;
+        auto [st6, o6, w6, inv6, s6] = run(sl, l_sl, true);
+        same = l_sync.size() == l_sl.size();
+        for (size_t i = 0; same && i < l_sync.size(); ++i) same = same_bits(l_sync[i].data(), l_sl[i].data(), size_t(V));
+        CHECK(same && o6 == w6 && inv6.empty() && st6.exhausted == 0 && st6.io_errors == 0 && st6.evictions > 0);
+        EngineConfig sl2 = pol;
+        sl2.arena_policy = ArenaPolicy::Slru;
+        sl2.arena_slru_protected = prot;
+        auto [st7, o7, w7, inv7, s7] = run(sl2, l_sl2, true);
+        bool same2 = l_sync.size() == l_sl2.size();
+        for (size_t i = 0; same2 && i < l_sync.size(); ++i) same2 = same_bits(l_sync[i].data(), l_sl2[i].data(), size_t(V));
+        CHECK(same2 && o7 == w7 && inv7.empty() && st7.exhausted == 0 && st7.io_errors == 0);
+        std::printf("    slru %.2f: logits bitwise == lru (sync and async+depth2+width16+demote); misses %llu vs lru %llu, "
+                    "promotions %llu, demotions %llu\n",
+                    prot, (unsigned long long)st6.misses, (unsigned long long)st.misses,
+                    (unsigned long long)st6.seg_promotions, (unsigned long long)st6.seg_demotions);
+        (void)s6; (void)s7;
+    }
+    // 240 slots (< 464 experts): reuse across forwards, so SLRU promotes / demotes / evicts its
+    // own way -- logits still bitwise the same as LRU at the same budget.
+    {
+        EngineConfig lb = base;
+        lb.arena_budget = 240ull * 16384;
+        EngineConfig sb = lb;
+        sb.arena_policy = ArenaPolicy::Slru;
+        sb.arena_slru_protected = 0.5;
+        std::vector<std::vector<float>> l_lb, l_sb;
+        auto [st8, o8, w8, inv8, s8] = run(lb, l_lb, false);
+        auto [st9, o9, w9, inv9, s9] = run(sb, l_sb, false);
+        same = l_sync.size() == l_lb.size() && l_lb.size() == l_sb.size();
+        for (size_t i = 0; same && i < l_sync.size(); ++i)
+            same = same_bits(l_sync[i].data(), l_lb[i].data(), size_t(V)) && same_bits(l_lb[i].data(), l_sb[i].data(), size_t(V));
+        CHECK(same && inv8.empty() && inv9.empty() && st9.seg_promotions > 0 && st9.evictions > 0 && st9.exhausted == 0);
+        std::printf("    240 slots: lru misses %llu / evictions %llu; slru 0.5 misses %llu / evictions %llu, promotions %llu, "
+                    "demotions %llu; logits bitwise identical\n",
+                    (unsigned long long)st8.misses, (unsigned long long)st8.evictions, (unsigned long long)st9.misses,
+                    (unsigned long long)st9.evictions, (unsigned long long)st9.seg_promotions,
+                    (unsigned long long)st9.seg_demotions);
+        (void)o8; (void)w8; (void)s8; (void)o9; (void)w9; (void)s9;
+    }
 }
 
 // ---- perf-prefetch-mtp round: selective prefill lookahead + first-MoE cross-chunk prefetch ----

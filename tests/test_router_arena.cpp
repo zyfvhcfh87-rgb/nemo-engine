@@ -28,6 +28,7 @@
 
 #include "core/arena.hpp"
 #include "core/router.hpp"
+#include "../tools/arena_trace_replay.hpp"
 
 using namespace nemo;
 using router::Selection;
@@ -1449,6 +1450,408 @@ static void test_arena_snapshot_large_slot_counts() {
     std::remove(path.c_str());
 }
 
+// =============================== arena policy: SLRU ==============================
+// (REPORT-perf-arena-slru.md) Segmented LRU: probation -> protected on the second demand use;
+// victims from the probation tail first. Pure IO scheduling: pointers/bytes are the same.
+
+static ArenaConfig cfg_slru(const Synth& s, int n_slots, double prot) {
+    ArenaConfig c = cfg_slots(s, n_slots);
+    c.policy = ArenaPolicy::Slru;
+    c.slru_protected = prot;
+    return c;
+}
+
+static void test_slru_config() {
+    const Synth& s = *g_s;
+    ArenaPolicy p = ArenaPolicy::Slru;
+    CHECK(parse_arena_policy("lru", &p) && p == ArenaPolicy::Lru);
+    CHECK(parse_arena_policy("slru", &p) && p == ArenaPolicy::Slru);
+    CHECK(!parse_arena_policy("arc", &p) && !parse_arena_policy("", &p) && p == ArenaPolicy::Slru);
+    CHECK(std::string(arena_policy_name(ArenaPolicy::Lru)) == "lru" && std::string(arena_policy_name(ArenaPolicy::Slru)) == "slru");
+    CHECK(ArenaConfig{}.policy == ArenaPolicy::Lru);   // the default stays LRU
+    for (double bad : {0.0, 1.0, -0.5, 1.5, std::nan("")}) {
+        bool threw = false;
+        try { ExpertArena a(cfg_slru(s, 8, bad), resolver(s), std::make_shared<PreadReader>(g_synth)); }
+        catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw);
+    }
+    ExpertArena a(cfg_slru(s, 10, 0.67), resolver(s), std::make_shared<PreadReader>(g_synth));
+    CHECK(a.policy() == ArenaPolicy::Slru && a.protected_cap() == 6);
+    ExpertArena b(cfg_slru(s, 1, 0.9), resolver(s), std::make_shared<PreadReader>(g_synth));
+    CHECK(b.protected_cap() == 0);   // probation keeps >= 1 slot
+    CHECK(bytes_match(s, 1, 0, b.fetch(1, 0)) && bytes_match(s, 1, 0, b.fetch(1, 0)) && b.check_invariants().empty());
+    ExpertArena c(cfg_slots(s, 10), resolver(s), std::make_shared<PreadReader>(g_synth));
+    CHECK(c.policy() == ArenaPolicy::Lru && c.protected_cap() == 0);
+}
+
+static void test_slru_promote_evict_order() {
+    const Synth& s = *g_s;
+    ExpertArena a(cfg_slru(s, 6, 0.5), resolver(s), std::make_shared<PreadReader>(g_synth));   // protected cap 3
+    CHECK(a.protected_cap() == 3);
+    for (int e = 0; e < 4; ++e) CHECK(bytes_match(s, 1, e, a.fetch(1, e)));   // 4 misses -> probation
+    for (int e = 0; e < 4; ++e) CHECK(a.segment(1, e) == 0);
+    CHECK(a.segment(1, 9) == -1 && a.protected_slots() == 0);
+    a.fetch(1, 0);                       // second use -> protected
+    a.fetch(1, 1);
+    CHECK(a.segment(1, 0) == 1 && a.segment(1, 1) == 1 && a.protected_slots() == 2);
+    CHECK(a.stats().seg_promotions == 2 && a.stats().hits == 2 && a.stats().misses == 4);
+    a.fetch(1, 4);
+    a.fetch(1, 5);                       // full: probation e2 e3 e4 e5 (LRU->MRU), protected e0 e1
+    using P = std::pair<int, int>;
+    CHECK(a.lru_order() == (std::vector<P>{{1, 2}, {1, 3}, {1, 4}, {1, 5}, {1, 0}, {1, 1}}));
+    a.fetch(1, 6);                       // victim = probation tail e2, not the older protected e0
+    CHECK(!a.resident(1, 2) && a.resident(1, 0) && a.resident(1, 1) && a.stats().evictions == 1);
+    // Plain LRU on the same sequence evicts e2 too, but at the next miss takes e0 (oldest):
+    ExpertArena l(cfg_slots(s, 6), resolver(s), std::make_shared<PreadReader>(g_synth));
+    for (int e : {0, 1, 2, 3, 0, 1, 4, 5, 6, 7}) l.fetch(1, e);
+    a.fetch(1, 7);
+    CHECK(!l.resident(1, 3) && !a.resident(1, 3));          // both: e3
+    l.fetch(1, 8);
+    a.fetch(1, 8);
+    CHECK(!l.resident(1, 0) && a.resident(1, 0));           // LRU drops protected-worthy e0; SLRU keeps it
+    CHECK(l.protected_slots() == 0 && l.segment(1, 1) == 0 && l.stats().seg_promotions == 0);
+    // Protected overflow: promote e4.. until over cap 3 -> protected LRU tail demoted to probation MRU
+    a.fetch(1, 6);                       // e6 second use -> protected {e0,e1,e6}
+    CHECK(a.protected_slots() == 3 && a.stats().seg_demotions == 0);
+    a.fetch(1, 7);                       // e7 second use -> over cap: e0 (protected LRU) demoted
+    CHECK(a.protected_slots() == 3 && a.stats().seg_demotions == 1 && a.segment(1, 0) == 0);
+    CHECK(a.lru_order().back() == P(1, 7));                 // newest protected MRU
+    a.fetch(1, 0);                       // a demoted slot keeps its use: one more use re-promotes
+    CHECK(a.segment(1, 0) == 1 && a.stats().seg_demotions == 2 && a.check_invariants().empty());
+}
+
+static void test_slru_scan_resistance() {
+    // A hot set used twice, then a one-pass scan of 40 cold experts through 8 slots: SLRU keeps
+    // the hot set (protected), LRU loses all of it. Same pointers/bytes either way.
+    const Synth& s = *g_s;
+    auto run = [&](ArenaConfig c) {
+        ExpertArena a(c, resolver(s), std::make_shared<PreadReader>(g_synth));
+        for (int rep = 0; rep < 2; ++rep)
+            for (int e = 0; e < 4; ++e) CHECK(bytes_match(s, 9, e, a.fetch(9, e)));
+        for (int l : {1, 5})
+            for (int e = 0; e < 20; ++e) CHECK(bytes_match(s, l, e, a.fetch(l, e)));
+        const uint64_t m0 = a.stats().misses;
+        for (int e = 0; e < 4; ++e) CHECK(bytes_match(s, 9, e, a.fetch(9, e)));
+        CHECK(a.check_invariants().empty());
+        return a.stats().misses - m0;
+    };
+    const uint64_t lru = run(cfg_slots(s, 8)), slru = run(cfg_slru(s, 8, 0.5));
+    CHECK(lru == 4 && slru == 0);
+    std::printf("       hot 4 x2, scan 40 cold through 8 slots: hot re-misses LRU %llu, SLRU %llu\n",
+                (unsigned long long)lru, (unsigned long long)slru);
+}
+
+static void test_slru_pins_holds_loading() {
+    const Synth& s = *g_s;
+    {   // pinned probation slots are skipped; then the protected tail; all pinned -> exhausted
+        ExpertArena a(cfg_slru(s, 4, 0.5), resolver(s), std::make_shared<PreadReader>(g_synth));
+        a.fetch(5, 0);
+        a.fetch(5, 0);                                 // e0 protected
+        a.fetch(5, 1, true);
+        a.fetch(5, 2, true);
+        a.fetch(5, 3, true);                           // probation fully pinned
+        CHECK(a.fetch(5, 4) != nullptr);               // victim: protected e0 (probation all pinned)
+        CHECK(!a.resident(5, 0) && a.resident(5, 1) && a.resident(5, 2) && a.resident(5, 3));
+        CHECK(a.fetch(5, 4, true) != nullptr);         // e4 (protected now) pinned too
+        CHECK(a.fetch(5, 5) == nullptr && a.stats().exhausted == 1);
+        a.release(5, 2);
+        CHECK(bytes_match(s, 5, 5, a.fetch(5, 5)) && !a.resident(5, 2));
+        a.release_all();
+        CHECK(a.pinned_slots() == 0 && a.check_invariants().empty());
+    }
+    {   // in-flight (Loading) slots and wave holds are never victims, in either segment
+        auto gr = std::make_shared<GatedReader>(g_synth);
+        ExpertArena a(cfg_slru(s, 4, 0.5), resolver(s), gr);
+        ExpertWave w;
+        std::vector<const uint8_t*> ptrs;
+        a.wave_begin(1, {0, 1}, w);                    // 2 misses in flight
+        CHECK(gr->pending() == 2);
+        gr->fire_all();
+        CHECK(a.wave_finish(w, ptrs));
+        for (int e : w.ids) a.release(1, e);
+        a.wave_begin(1, {0, 1}, w);                    // second use: both promoted, held
+        CHECK(a.segment(1, 0) == 1 && a.segment(1, 1) == 1 && w.misses == 0);
+        CHECK(a.prefetch(5, {0, 1}) == 2);             // probation: 2 Loading prefetches
+        CHECK(a.prefetch(5, {2}) == 0 && a.stats().prefetch_skipped == 1);   // everything held / loading
+        CHECK(a.fetch(9, 0) == nullptr && a.stats().exhausted == 1);
+        gr->fire_all();
+        CHECK(a.wave_finish(w, ptrs) && bytes_match(s, 1, 0, ptrs[0]) && bytes_match(s, 1, 1, ptrs[1]));
+        const uint8_t* p90 = nullptr;                   // now a Ready unheld probation prefetch goes
+        std::thread t([&] { p90 = a.fetch(9, 0); });
+        while (gr->pending() == 0) std::this_thread::yield();
+        gr->fire_all();
+        t.join();
+        CHECK(bytes_match(s, 9, 0, p90));
+        CHECK(a.resident(1, 0) && a.resident(1, 1));   // the held/pinned protected union stayed
+        for (int e : w.ids) a.release(1, e);
+        CHECK(a.check_invariants().empty() && gr->pending() == 0);
+    }
+}
+
+static void test_slru_prefetch_demote() {
+    const Synth& s = *g_s;
+    ArenaConfig c = cfg_slru(s, 5, 0.6);   // protected cap 3
+    c.demote_unused_prefetch = true;
+    ExpertArena a(c, resolver(s), std::make_shared<PreadReader>(g_synth));
+    a.fetch(1, 0);
+    a.fetch(1, 0);                          // protected
+    a.fetch(1, 1);                          // probation, used once
+    CHECK(a.prefetch(5, {0, 1, 2}) == 3);   // probation, not used
+    CHECK(a.segment(5, 0) == 0 && a.segment(5, 1) == 0);
+    CHECK(a.prefetch(1, {0}) == 0 && a.segment(1, 0) == 1);   // resident protected: stays protected
+    a.fetch(5, 0);                          // first use of a prefetched slot: still probation
+    CHECK(a.segment(5, 0) == 0 && a.stats().prefetch_hits == 1);
+    a.end_layer(5);                         // (5,1) and (5,2) unused -> probation tail
+    using P = std::pair<int, int>;
+    auto o = a.lru_order();
+    CHECK(o.size() == 5 && (o[0] == P(5, 2) || o[0] == P(5, 1)) && (o[1] == P(5, 2) || o[1] == P(5, 1)));
+    CHECK(o.back() == P(1, 0) && a.stats().prefetch_wasted == 2);
+    a.fetch(9, 0);                          // next miss takes a misprediction, not (1,1)
+    CHECK(a.resident(1, 1) && a.resident(5, 0) && (!a.resident(5, 1) || !a.resident(5, 2)));
+    a.fetch(5, 0);                          // second use -> promoted
+    CHECK(a.segment(5, 0) == 1 && a.check_invariants().empty());
+    // request() is not a use either: the first fetch counts the miss and is use 1
+    ExpertArena b(cfg_slru(s, 4, 0.5), resolver(s), std::make_shared<PreadReader>(g_synth));
+    CHECK(b.request(1, {3}) == 1);
+    b.fetch(1, 3);
+    CHECK(b.stats().misses == 1 && b.segment(1, 3) == 0);
+    b.fetch(1, 3);
+    CHECK(b.segment(1, 3) == 1 && b.stats().hits == 1);
+}
+
+static void test_slru_snapshot() {
+    const Synth& s = *g_s;
+    const std::string path = g_synth + ".slru.bin", lpath = g_synth + ".slru_lru.bin";
+    const uint64_t mh = 0x5151, eb = 77;
+    using P = std::pair<int, int>;
+    std::vector<P> order;
+    {
+        ExpertArena a(cfg_slru(s, 8, 0.5), resolver(s), std::make_shared<PreadReader>(g_synth));   // cap 4
+        for (int e = 0; e < 5; ++e) a.fetch(1, e);
+        for (int e = 0; e < 3; ++e) a.fetch(1, e);          // e0..e2 protected
+        CHECK(a.prefetch(5, {7}) == 1);                       // prefetched-only, probation, unused
+        a.wait_idle();
+        order = a.lru_order();
+        CHECK(order == (std::vector<P>{{1, 3}, {1, 4}, {5, 7}, {1, 0}, {1, 1}, {1, 2}}));
+        CHECK(a.save_snapshot(path, mh, eb));
+        const std::vector<uint8_t> raw = read_bytes(path);
+        CHECK(raw.size() == 96 + 16 * 6);
+        if (raw.size() == 96 + 16 * 6) {
+            CHECK(raw[96 + 16 * 0 + 13] == 0x82 && raw[96 + 16 * 2 + 13] == 0x80);   // probation used / unused
+            CHECK(raw[96 + 16 * 3 + 13] == 0x83 && raw[96 + 16 * 5 + 13] == 0x83);   // protected (+used)
+            CHECK((raw[96 + 16 * 2 + 12] & 0x01) == 1);
+        }
+        // an LRU arena with the same history writes byte 13 = 0 (v1 bytes unchanged)
+        ExpertArena l(cfg_slots(s, 8), resolver(s), std::make_shared<PreadReader>(g_synth));
+        for (int e = 0; e < 5; ++e) l.fetch(1, e);
+        CHECK(l.save_snapshot(lpath, mh, eb));
+        const std::vector<uint8_t> lraw = read_bytes(lpath);
+        bool zero = lraw.size() == 96 + 16 * 5;
+        for (size_t i = 0; zero && i < 5; ++i) zero = lraw[96 + 16 * i + 13] == 0;
+        CHECK(zero);
+    }
+    {   // SLRU -> SLRU: same segments, same eviction order, same promotion state
+        auto cr = std::make_shared<CountingReader>(g_synth);
+        ExpertArena b(cfg_slru(s, 8, 0.5), resolver(s), cr);
+        CHECK(b.restore_snapshot(path, mh, eb, cr, true).ok);
+        b.wait_restore();
+        CHECK(b.lru_order() == order && b.protected_slots() == 3 && b.check_invariants().empty());
+        CHECK(b.segment(1, 0) == 1 && b.segment(1, 3) == 0 && b.segment(5, 7) == 0);
+        b.fetch(1, 3);                     // used before the save -> promoted now
+        CHECK(b.segment(1, 3) == 1);
+        b.fetch(5, 7);                     // prefetched-only -> first use, stays on probation
+        CHECK(b.segment(5, 7) == 0 && b.stats().prefetch_hits == 1 && b.stats().misses == 0);
+        CHECK(b.save_snapshot(path + ".2", mh, eb));
+    }
+    {   // SLRU snapshot -> LRU arena: one list in the saved eviction order
+        auto cr = std::make_shared<CountingReader>(g_synth);
+        ExpertArena c(cfg_slots(s, 8), resolver(s), cr);
+        CHECK(c.restore_snapshot(path, mh, eb, cr, true).ok);
+        c.wait_restore();
+        CHECK(c.lru_order() == order && c.protected_slots() == 0 && c.check_invariants().empty());
+    }
+    {   // legacy / LRU snapshot -> SLRU: probation; used unless prefetched-only
+        auto cr = std::make_shared<CountingReader>(g_synth);
+        ExpertArena d(cfg_slru(s, 8, 0.5), resolver(s), cr);
+        CHECK(d.restore_snapshot(lpath, mh, eb, cr, true).ok);
+        d.wait_restore();
+        CHECK(d.protected_slots() == 0 && d.check_invariants().empty());
+        d.fetch(1, 0);
+        CHECK(d.segment(1, 0) == 1);       // counted as used once before the save
+    }
+    {   // into a smaller SLRU arena: MRU-truncated, protected rebalanced under the smaller cap
+        auto cr = std::make_shared<CountingReader>(g_synth);
+        ExpertArena e(cfg_slru(s, 4, 0.5), resolver(s), cr);   // cap 2
+        ArenaRestoreResult rr = e.restore_snapshot(path, mh, eb, cr, true);
+        CHECK(rr.ok && rr.entries == 4);
+        e.wait_restore();
+        CHECK(e.protected_slots() == 2 && e.check_invariants().empty());
+        CHECK(e.lru_order() == (std::vector<P>{{5, 7}, {1, 0}, {1, 1}, {1, 2}}));   // (1,0) demoted to probation MRU
+        CHECK(e.segment(1, 0) == 0 && e.stats().seg_demotions == 0);
+    }
+    std::remove(path.c_str());
+    std::remove((path + ".2").c_str());
+    std::remove(lpath.c_str());
+}
+
+// Random op mix (fetch / pin / try_fetch / prefetch / request / waves / end_layer / release_all) on a
+// synchronous reader: deterministic. Same seed -> identical counters and eviction order; every
+// returned pointer holds the exact file bytes; invariants after every op.
+static std::tuple<ArenaStats, std::vector<std::pair<int, int>>, int, int> slru_fuzz(ArenaConfig c, uint64_t seed,
+                                                                                    std::shared_ptr<ExpertReader> rd) {
+    const Synth& s = *g_s;
+    ExpertArena a(c, resolver(s), std::move(rd));
+    std::mt19937_64 rng(seed);
+    int bad_bytes = 0, broken = 0;
+    std::vector<std::pair<int, int>> pins;
+    for (int it = 0; it < 3000; ++it) {
+        const int L = s.layers[rng() % 3];
+        const int e = int(rng() % uint64_t(s.experts));
+        switch (rng() % 8) {
+        case 0: case 1: {
+            const bool pin = rng() % 4 == 0;
+            const uint8_t* p = a.fetch(L, e, pin);
+            if (p && !bytes_match(s, L, e, p)) ++bad_bytes;
+            if (p && pin) pins.push_back({L, e});
+            break;
+        }
+        case 2: {
+            const uint8_t* p = a.try_fetch(L, e);
+            if (p && !bytes_match(s, L, e, p)) ++bad_bytes;
+            break;
+        }
+        case 3: a.prefetch(L, {e, (e + 3) % s.experts, (e + 7) % s.experts}); break;
+        case 4: a.request(L, {e, (e + 1) % s.experts}); break;
+        case 5: {
+            ExpertWave w;
+            std::vector<int> ids;
+            for (int k = 0; k < 5; ++k) ids.push_back((e + 5 * k) % s.experts);
+            a.wave_begin(L, ids, w);
+            std::vector<const uint8_t*> ptrs;
+            if (a.wave_finish(w, ptrs))
+                for (size_t k = 0; k < w.ids.size(); ++k) {
+                    if (!bytes_match(s, L, w.ids[k], ptrs[k])) ++bad_bytes;
+                    a.release(L, w.ids[k]);
+                }
+            break;
+        }
+        case 6: a.end_layer(L); break;
+        default:
+            if (!pins.empty() && rng() % 2) {
+                a.release(pins.back().first, pins.back().second);
+                pins.pop_back();
+            } else if (rng() % 16 == 0) {
+                a.release_all();
+                pins.clear();
+            }
+        }
+        if (!a.check_invariants().empty()) ++broken;
+    }
+    a.wait_idle();
+    return {a.stats(), a.lru_order(), bad_bytes, broken};
+}
+
+static void test_slru_fuzz_determinism() {
+    const Synth& s = *g_s;
+    for (bool demote : {false, true})
+        for (double prot : {0.25, 0.5, 0.8}) {
+            ArenaConfig c = cfg_slru(s, 12, prot);
+            c.demote_unused_prefetch = demote;
+            auto [st1, o1, b1, k1] = slru_fuzz(c, 42, std::make_shared<PreadReader>(g_synth));
+            auto [st2, o2, b2, k2] = slru_fuzz(c, 42, std::make_shared<PreadReader>(g_synth));
+            CHECK(b1 == 0 && k1 == 0 && b2 == 0 && k2 == 0);
+            CHECK(o1 == o2 && st1.misses == st2.misses && st1.hits == st2.hits && st1.evictions == st2.evictions);
+            CHECK(st1.seg_promotions == st2.seg_promotions && st1.seg_demotions == st2.seg_demotions);
+            CHECK(st1.prefetch_wasted == st2.prefetch_wasted && st1.exhausted == st2.exhausted);
+            CHECK(st1.seg_promotions > 0 && st1.io_errors == 0);
+        }
+    // async reader (3 IO threads): not deterministic, but bytes / invariants must hold
+    auto [st, o, b, k] = slru_fuzz(cfg_slru(s, 12, 0.5), 7, std::make_shared<ThreadedPreadReader>(g_synth, 3));
+    CHECK(b == 0 && k == 0 && st.io_errors == 0);
+    // LRU on the same op stream never touches the protected machinery
+    auto [lst, lo, lb, lk] = slru_fuzz(cfg_slots(s, 12), 42, std::make_shared<PreadReader>(g_synth));
+    CHECK(lb == 0 && lk == 0 && lst.seg_promotions == 0 && lst.seg_demotions == 0);
+    std::printf("       3000-op fuzz x6 configs (+async, +lru): bad bytes 0, invariant breaks 0, same-seed runs identical\n");
+    (void)o; (void)lo;
+}
+
+static void test_arena_trace_replay() {
+    // A recorded trace (ArenaConfig::trace_path) replayed through a fresh arena with the same
+    // config reproduces every counter and the final eviction order: the offline simulator
+    // (tools/arena_policy_sim) measures exactly what the engine's arena would do.
+    const Synth& s = *g_s;
+    const std::string tpath = g_synth + ".trace.bin";
+    for (ArenaPolicy pol : {ArenaPolicy::Lru, ArenaPolicy::Slru}) {
+        ArenaConfig c = pol == ArenaPolicy::Slru ? cfg_slru(s, 20, 0.6) : cfg_slots(s, 20);
+        c.demote_unused_prefetch = true;
+        ArenaConfig rec = c;
+        rec.trace_path = tpath;
+        std::mt19937_64 rng(11);
+        ArenaStats st0;
+        std::vector<std::pair<int, int>> o0;
+        {
+            ExpertArena a(rec, resolver(s), std::make_shared<PreadReader>(g_synth));
+            std::vector<int> prev;
+            int prev_layer = 0;
+            for (int tok = 0; tok < 40; ++tok)          // model.cpp's waves path, 3 MoE layers
+                for (size_t li = 0; li < s.layers.size(); ++li) {
+                    const int L = s.layers[li];
+                    for (int e : prev) a.release(prev_layer, e);
+                    std::set<int> u;
+                    while (u.size() < 6) u.insert(int(rng() % 12 + (rng() % 4 == 0 ? 12 : 0)));
+                    const std::vector<int> ids(u.begin(), u.end());
+                    ExpertWave w;
+                    a.wave_begin(L, ids, w);
+                    if (li + 1 < s.layers.size()) a.prefetch(s.layers[li + 1], {int(rng() % 24), int(rng() % 24)});
+                    std::vector<const uint8_t*> ptrs;
+                    CHECK(a.wave_finish(w, ptrs));
+                    a.end_layer(L);
+                    prev = w.ids;
+                    prev_layer = L;
+                }
+            a.fetch(1, 3, true);
+            a.try_fetch(5, 4);
+            a.request(9, {1, 2});
+            a.release_all();
+            st0 = a.stats();
+            o0 = a.lru_order();
+        }
+        uint32_t ns = 0;
+        const std::vector<arena_replay::Rec> recs = arena_replay::load_trace(tpath, &ns);
+        CHECK(ns == 20 && !recs.empty() && recs.front().op == arena_trace::WaveBegin);
+        ExpertArena b(c, resolver(s), std::make_shared<PreadReader>(g_synth));
+        const arena_replay::Result r = arena_replay::replay(recs, b);
+        const ArenaStats& st1 = r.marks.back();
+        CHECK(r.extra_pins_dropped == 0);
+        CHECK(st1.misses == st0.misses && st1.hits == st0.hits && st1.evictions == st0.evictions);
+        CHECK(st1.prefetch_issued == st0.prefetch_issued && st1.prefetch_wasted == st0.prefetch_wasted);
+        CHECK(st1.prefetch_hits == st0.prefetch_hits && st1.demand_issued == st0.demand_issued && st1.waves == st0.waves);
+        CHECK(st1.seg_promotions == st0.seg_promotions && st1.seg_demotions == st0.seg_demotions);
+        CHECK(b.lru_order() == o0 && b.check_invariants().empty());
+        if (pol == ArenaPolicy::Slru) CHECK(st0.seg_promotions > 0);
+        std::printf("       %s: %zu records replayed; misses %llu hits %llu evictions %llu promotions %llu -- identical\n",
+                    arena_policy_name(pol), recs.size(), (unsigned long long)st1.misses, (unsigned long long)st1.hits,
+                    (unsigned long long)st1.evictions, (unsigned long long)st1.seg_promotions);
+    }
+    // header + a cut-short file replays up to the last complete record
+    {
+        std::vector<uint8_t> raw = read_bytes(tpath);
+        CHECK(raw.size() >= 32 && std::memcmp(raw.data(), "NEMOAT01", 8) == 0 && snap_u32(raw, 8) == 1);
+        CHECK(snap_u32(raw, 24) == uint32_t(ArenaPolicy::Slru) && snap_u64(raw, 16) == 16384);
+        raw.resize(raw.size() - 3);
+        CHECK(write_bytes(tpath, raw));
+        CHECK(arena_replay::load_trace(tpath, nullptr).size() == (raw.size() - 32) / 8);
+    }
+    bool threw = false;
+    try {
+        ArenaConfig c = cfg_slots(s, 4);
+        c.trace_path = "/nonexistent-dir/x/trace.bin";
+        ExpertArena a(c, resolver(s), std::make_shared<PreadReader>(g_synth));
+    } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw);
+    std::remove(tpath.c_str());
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: test_router_arena <router_golden.txt> <synthetic experts file>\n");
@@ -1493,6 +1896,15 @@ int main(int argc, char** argv) {
     run("snapshot: 22..38 GiB slot counts (12,207 entries, truncating restore)", test_arena_snapshot_large_slot_counts);
     run("snapshot: smaller/larger arena, MRU truncation, eviction", test_arena_snapshot_budget);
     run("snapshot: atomic save, failed write leaves old intact", test_arena_snapshot_atomic);
+    std::printf("-- arena policy (slru) --\n");
+    run("policy config / validation / default lru", test_slru_config);
+    run("slru: probation -> protected, eviction order, overflow", test_slru_promote_evict_order);
+    run("slru: scan resistance (hot set survives a cold scan)", test_slru_scan_resistance);
+    run("slru: pins / wave holds / loading never evicted", test_slru_pins_holds_loading);
+    run("slru: prefetch / request not a use; demote interaction", test_slru_prefetch_demote);
+    run("slru: snapshot segments; lru<->slru restore; truncation", test_slru_snapshot);
+    run("slru: op fuzz -- determinism, bytes, invariants", test_slru_fuzz_determinism);
+    run("trace: record -> replay reproduces every counter", test_arena_trace_replay);
 
     std::printf("%d/%d tests passed, %d checks, %d failed checks\n", g_tests - g_tests_failed, g_tests, g_checks,
                 g_fail);

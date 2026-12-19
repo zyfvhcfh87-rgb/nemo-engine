@@ -103,7 +103,7 @@ final class EngineArgsTests: XCTestCase {
         XCTAssertEqual(EngineArgs.number(0.35), "0.35")
     }
 
-    /// The GUI writes exactly the 20 `model.advanced.*` keys of design §4 "Advanced" (the P4 contract's names),
+    /// The GUI writes exactly the 22 `model.advanced.*` keys of design §4 "Advanced" (the P4 contract's names),
     /// and nothing else under `model.advanced`.
     func testAdvancedKeysAreTheDesignTable() throws {
         guard case .object(let adv)? = NemoConfig().toJSON()["model"]?["advanced"] else { return XCTFail("advanced") }
@@ -152,6 +152,7 @@ final class EngineArgsTests: XCTestCase {
         c.model.advanced.arenaWarmInterval += 1; c.model.advanced.kernelsDir = "/k"; c.model.advanced.tekken = "/t.json"
         c.model.advanced.stallFactor += 1; c.model.advanced.mmaDense = c.model.advanced.mmaDense == 0 ? 1 : 0
         c.model.advanced.swDense = c.model.advanced.swDense == .off ? .multi : .off
+        c.model.advanced.arenaPolicy = .slru; c.model.advanced.arenaSlruProtected = 0.5
         let argv = try EngineArgs.build(c, configPath: "/c.json")
         for k in EngineArgs.legacyFlagOnlyConfigKeys {
             let flag = "--" + k.dropFirst("model.advanced.".count).replacingOccurrences(of: "_", with: "-")

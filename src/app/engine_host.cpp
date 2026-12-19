@@ -84,6 +84,9 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
     else if (a == "--no-demand-request") o.demand_request = false;
     else if (a == "--demote-unused-prefetch") o.demote_unused = true;
     else if (a == "--io-nocache") o.io_nocache = true;
+    else if (a == "--arena-policy") o.arena_policy = val();
+    else if (a == "--arena-slru-protected") o.arena_slru_protected = to_f64(a, val());
+    else if (a == "--arena-trace") o.arena_trace = val();
     else if (a == "--arena-warm") o.arena_warm = on_off(a, val());
     else if (a == "--no-arena-warm") o.arena_warm = false;
     else if (a == "--arena-warm-file") o.arena_warm_file = val();
@@ -221,6 +224,12 @@ void validate_opts(Opts& o) {
     if (o.prefetch_vote_min_n < 1) throw UsageError("--prefetch-vote-min-n must be >= 1");
     if (o.prefetch_top_b < 0) throw UsageError("--prefetch-top-b must be >= 0 (0 = no cap)");
     if (o.mtp_append != "full" && o.mtp_append != "kv") throw UsageError("--mtp-append must be full or kv");
+    {
+        ArenaPolicy ap;
+        if (!parse_arena_policy(o.arena_policy, &ap)) throw UsageError("--arena-policy must be lru or slru");
+    }
+    if (!(o.arena_slru_protected >= 0.05 && o.arena_slru_protected <= 0.95))
+        throw UsageError("--arena-slru-protected must be in 0.05..0.95");
     if (o.cmd == "bench" && (o.tokens <= 0 || o.prompt <= 0)) throw UsageError("--tokens and --prompt must be > 0");
     if (o.cmd == "chat" && o.max_tokens <= 0) throw UsageError("--max-tokens must be > 0");
     if (o.cmd == "vision" && (o.image.empty() || o.out.empty())) throw UsageError("vision needs --image and --out");
@@ -473,7 +482,8 @@ std::string arena_json(const ArenaStats& a) {
         .u64("prefetch_wasted", a.prefetch_wasted).u64("wait_us", a.wait_us).u64("wait_count", a.wait_count)
         .u64("wait_prefetch_us", a.wait_prefetch_us)
         .u64("warm_restored", a.warm_restored).u64("warm_bytes", a.warm_bytes)
-        .u64("warm_failed", a.warm_failed).u64("warm_us", a.warm_us);
+        .u64("warm_failed", a.warm_failed).u64("warm_us", a.warm_us)
+        .u64("seg_promotions", a.seg_promotions).u64("seg_demotions", a.seg_demotions);
     return j.text();
 }
 
@@ -708,6 +718,9 @@ void load(Engine& E) {
         cfg.demote_unused_prefetch = true;
     }
     cfg.io_nocache = o.io_nocache;
+    parse_arena_policy(o.arena_policy, &cfg.arena_policy);   // validated in validate_opts
+    cfg.arena_slru_protected = o.arena_slru_protected;
+    cfg.arena_trace = o.arena_trace;
     cfg.arena_warmstart = o.arena_warm;
     cfg.arena_warmstart_file = o.arena_warm_file.empty() ? default_arena_warmstart_path() : o.arena_warm_file;
     cfg.warm_io_threads = 8;
@@ -838,6 +851,8 @@ void load(Engine& E) {
             .i64("prefetch_vote", o.prefetch_vote).i64("prefetch_vote_min_n", o.prefetch_vote_min_n)
             .i64("prefetch_top_b", o.prefetch_top_b).b("prefetch_first_moe", o.prefetch_first_moe)
             .b("demand_request", o.demand_request).b("demote_unused_prefetch", o.demote_unused).b("reader_nocache", o.io_nocache)
+            .str("policy", arena_policy_name(a.policy())).num("slru_protected", o.arena_slru_protected)
+            .u64("protected_cap", a.protected_cap()).str("trace", o.arena_trace)
             .b("expert_waves", o.expert_waves).b("grouped_experts", o.grouped_experts).b("tiled_dense", o.tile_dense)
             .str("sw_dense", o.sw_dense).i64("mma_dense", o.mma_dense).b("mma_xs", o.mma_xs)
             .b("warmstart", wi.enabled).str("warmstart_path", wi.path).b("warm_ok", wi.ok)
