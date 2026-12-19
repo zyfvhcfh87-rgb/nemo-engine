@@ -498,7 +498,7 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.prefetch` | bool | `true` | `--no-prefetch` | reload |
 | `model.advanced.prefetch_depth` | 1–2 | `1` | `--prefetch-depth` | reload |
 | `model.advanced.prefetch_width` | 0–512 | `0` | `--prefetch-width` | reload |
-| `model.advanced.dense_skip` | class list | `router` | `--dense-skip` | reload |
+| `model.advanced.dense_skip` | class list | `router,idx_k` (serve/GUI default; chat CLI default `router`) | `--dense-skip` | reload |
 | `model.advanced.dense_warm_threads` | 0–64 (P4) | `8` | `--dense-warm-threads` | reload |
 | `model.advanced.resident_at_load` | bool (P4) | `true` | `--resident-at-load` | reload |
 | `model.advanced.sw_dense` | `off` \| `multi` \| `all` (P4) | `multi` | `--sw-dense` | reload |

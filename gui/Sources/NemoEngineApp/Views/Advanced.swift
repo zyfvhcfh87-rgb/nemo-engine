@@ -148,7 +148,7 @@ struct EngineKnobs: View {
             GridRow { Text("Prefetch"); Toggle("", isOn: a.prefetch).labelsHidden() }
             GridRow { Text("Prefetch depth (1–2)"); IntField(title: "Prefetch depth", value: a.prefetchDepth) }
             GridRow { Text("Prefetch width (0 = top-k per token)"); IntField(title: "Prefetch width", value: a.prefetchWidth) }
-            GridRow { Text("Dense skip (classes kept exact)"); TextField("router", text: a.denseSkip).frame(width: 160) }
+            GridRow { Text("Dense skip (classes kept exact)"); TextField("router,idx_k", text: a.denseSkip).frame(width: 160) }
             GridRow { Text("Dense warm threads"); IntField(title: "Dense warm threads", value: a.denseWarmThreads) }
             GridRow { Text("Resident at load"); Toggle("", isOn: a.residentAtLoad).labelsHidden() }
             GridRow {

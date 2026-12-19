@@ -89,7 +89,7 @@ public struct NemoConfig: Sendable, Equatable {
         public var prefetch = true
         public var prefetchDepth = 1
         public var prefetchWidth = 0
-        public var denseSkip = "router"
+        public var denseSkip = "router,idx_k"
         public var denseWarmThreads = 8
         public var residentAtLoad = true
         public var swDense: SwDense = .multi

@@ -79,6 +79,10 @@ ServeConfig serve_defaults() {
     c.eng.backend = "metal";
     c.eng.ctx = 1048576;
     c.eng.reasoning_effort = "high";
+    // Long-context validation (REPORT-longctx.md §8): keeping the DSA indexer K projection in
+    // BF16 costs ~10 us/step and removes the only long-context quant unknown; the chat CLI
+    // default stays "router" (engine default). Config doc / --dense-skip override both.
+    c.eng.dense_skip = "router,idx_k";
     c.gen = GenDefaults{};
     return c;
 }

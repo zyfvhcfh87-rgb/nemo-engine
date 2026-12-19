@@ -207,7 +207,7 @@ was only validated below 2 048 tokens (round 2) — Advanced offers `--dense-ski
   "model": { "weights_dir": "~/nemo-engine/weights", "backend": "metal", "ctx": 1048576, "arena_mb": "auto",
              "dense": "int8", "lm_head": "int8", "spec": "off", "chunk": 64, "warm_start": true, "slots": 1,
              "aliases": ["mistral-5-nano", "nemo"], "accept_any_model_name": true,
-             "advanced": { "io_threads": 4, "prefetch": true, "prefetch_depth": 1, "prefetch_width": 0, "dense_skip": "router" } },
+             "advanced": { "io_threads": 4, "prefetch": true, "prefetch_depth": 1, "prefetch_width": 0, "dense_skip": "router,idx_k" } },
   "gen": { "temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "seed": null, "max_tokens_default": 4096, "stop": [],
            "sampling_policy": "client" },
   "reasoning": { "default": "high", "policy": "client", "expose": "separate" },

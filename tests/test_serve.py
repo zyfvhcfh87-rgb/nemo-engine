@@ -344,6 +344,7 @@ def t_stream(S):
 def chat_ids_from_cli(text, max_tokens):
     log = out("parity_chat.jsonl")
     p = subprocess.run([ARGS.nemo, "chat", "--weights-dir", ARGS.model, "--backend", "cpu", *SMALL, "--temp", "0",
+                        "--dense-skip", "router,idx_k",   # the serve default (P4/longctx): keep the two paths comparable
                         "--max-tokens", str(max_tokens), "--arena-warm", "off", "--log-file", log],
                        input=text + "\n", capture_output=True, text=True, encoding="utf-8", errors="replace",
                        timeout=300, env=env_base())
