@@ -26,6 +26,7 @@
 #include "core/sampler.hpp"
 #include "core/schedule.hpp"
 #include "core/weights.hpp"
+#include "auto_resume_check.hpp"
 #include "mtp_append_check.hpp"
 #include "orch_ref.hpp"
 #include "orch_synth.hpp"
@@ -998,6 +999,67 @@ static void test_auto() {
     }
 }
 
+// ---- --spec auto prefix resume (perf-prefix-auto) ----------------------------------------
+// tests/auto_resume_check.hpp on CPU for both synthetic MTP heads (eagle-style default and the
+// checkpoint-shaped megatron + shortcut head): resumed == fresh, bitwise, on paths a / b,
+// greedy + sampled, after an interrupt, and the contract's rejections. Plus: a resumed greedy
+// transcript == the reference golden (plain decoding of the same prompt), and the prefix
+// bank's memory contract (one extra GDP slot stride per slot, only when configured).
+static void test_auto_resume() {
+    const std::vector<std::string> dirs = {model_dir(), mtpreal_dir()};
+    for (const std::string& dir : dirs) {
+        WeightStore ws(dir);
+        const ModelParams p = ModelParams::load(dir + "/params.json");
+        const int V = p.vocab_size;
+        StopAtObserver stop;
+        EngineConfig c = small_cfg();
+        c.gdp_prefix_bank = true;
+        c.observer = &stop;
+        NemoModel m(ws, dir, p, c);
+        CHECK(m.has_mtp() && m.prefix_snapshots());
+        std::printf("    [%s]\n", dir == model_dir() ? "default MTP head" : "checkpoint-shaped MTP head");
+        CHECK(auto_resume_matches_fresh(m, make_prompt(20, 71, V), make_prompt(21, 72, V), &stop));
+        if (dir != model_dir()) continue;
+        // memory contract: 2 banks by default (live + verify scratch), 3 with the prefix bank
+        NemoModel plain(ws, dir, p, small_cfg());
+        CHECK(plain.gdp_state().n_slots() == 2 * 2 && m.gdp_state().n_slots() == 3 * 2);
+        CHECK(!plain.prefix_snapshots());
+        CHECK_THROWS(plain.snapshot_prefix(0));
+        CHECK_THROWS(plain.restore_prefix(0));
+        std::printf("    prefix bank: GDP slots %d -> %d (+%llu B per KV slot); without it snapshot_prefix throws\n",
+                    plain.gdp_state().n_slots(), m.gdp_state().n_slots(), (unsigned long long)m.gdp_state().slot_stride());
+        // resumed greedy == reference golden of the full prompt (plain decoding semantics)
+        const LayerSchedule s = schedule_from_manifest(ManifestCensus::from_names(tensor_names(ws), 72));
+        const RefModel r{ws, p, s};
+        const SamplerParams greedy{0.f, 1.f, 0.f};
+        const std::vector<int32_t> p1 = make_prompt(17, 73, V);
+        AutoSession s1(m, 0, greedy, 11, 13, 6, 3, 1, 8, 0.01f, 0.0f, 0.0f);
+        Sampler f1(greedy, 1), pl1(greedy, 2);
+        std::vector<int32_t> seq = s1.start(p1, f1);
+        while (seq.size() < p1.size() + 7) s1.step(seq, pl1);
+        std::vector<float> ph;
+        std::vector<int32_t> pt;
+        s1.take_pending(ph, pt);
+        if (!pt.empty()) m.mtp_append(0, ph.data(), pt.data(), int(pt.size()));
+        std::vector<int32_t> P2(seq.begin(), seq.end() - 1);
+        const size_t R = P2.size();
+        const std::vector<int32_t> tail = make_prompt(11, 74, V);
+        P2.insert(P2.end(), tail.begin(), tail.end());
+        const int N = 14;
+        const Golden g = golden_greedy(r, P2, N);
+        AutoSession s2(m, 0, greedy, 11, 13, 6, 3, 1, 8, 0.01f, 0.0f, 0.0f);
+        Sampler f2(greedy, 1), pl2(greedy, 2);
+        std::vector<int32_t> seq2 = s2.start(P2, f2, R);
+        while (seq2.size() < g.seq.size()) s2.step(seq2, pl2);
+        const bool golden = std::equal(g.seq.begin(), g.seq.end(), seq2.begin());
+        CHECK(golden);
+        std::printf("    resumed greedy (reuse %zu of %zu, %d new tokens) %s reference golden; drafted %llu, accepted %llu\n", R,
+                    P2.size(), N, golden ? "==" : "!=", (unsigned long long)s2.stats().drafted,
+                    (unsigned long long)s2.stats().accepted);
+        m.reset(0);
+    }
+}
+
 // ---- MTP chaining contract (lever 1 regression) -----------------------------------------
 // Checkpoint-shaped MTP head (params mtp: norm_strategy megatron, shortcut_moe true -- the
 // released NemoChonk params.json) against the independent RefModel::MtpRef (fork
@@ -1605,6 +1667,7 @@ int main(int argc, char** argv) {
         {"MTP chaining contract: megatron + shortcut head vs reference", test_mtp_contract},
         {"spec decode: prompt lookup drafting + shared verify target", test_lookup},
         {"adaptive spec: auto lookup/mtp/plain gating + greedy identity", test_auto},
+        {"adaptive spec: prefix resume (paths a/b) == fresh prefill", test_auto_resume},
         {"chat template (Mistral v5 / tekken v15)", test_chat_template},
         {"chat -> tokens -> prefill -> sampled decode", test_chat_to_decode},
         {"params/manifest contract errors", test_contracts},

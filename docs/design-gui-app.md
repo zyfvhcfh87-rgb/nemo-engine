@@ -14,7 +14,7 @@ orchestrator,tokenizer}.md, docs/decode-speed-round7-levers.md. Toolchain checke
 | Default port / bind | `6366` ("NEMO" on a keypad; 8000/8080/8888/47831 are taken by other local servers here), `127.0.0.1` only. |
 | Concurrency | One engine thread, one generation at a time, FIFO queue (depth 4), then 429/529. Batching stays out of scope. |
 | Auto-idle | Default 15 min. Unload = destroy model in-process, keep the process listening; next request blocks while the model reloads (~6 s) with SSE keep-alives. |
-| Prefix reuse | Strict-extension reuse (as the chat REPL) + rollback to the last prompt via `truncate` + `restore_gdp`. Needs `--spec off` (spec sessions reset the slot). |
+| Prefix reuse | Strict-extension reuse (as the chat REPL) + rollback to the last prompt via `truncate` + `restore_gdp`. Works with `--spec off` and `--spec auto` (auto resumes its MTP rows and rolls back from a dedicated GDP prefix bank, REPORT-perf-prefix-auto.md); `mtp` / `lookup` reset the slot every request. |
 | Tools | Supported from P2 on both APIs (template already encodes tools/tool calls/results); P1 answers 400 to `tools`. |
 | GUI | SwiftPM package in `gui/`, `scripts/build_gui.sh` assembles `NemoEngine.app` (menu-bar extra + window), ad-hoc signed, no `.xcodeproj`. |
 
@@ -383,6 +383,11 @@ per launch, passed GUI → server in env `NEMO_ADMIN_TOKEN`), and every endpoint
    cancelled replies, stop-string cuts, and clients that drop or re-tokenize the assistant's reasoning — GDP state
    cannot be truncated, so without B each of those is a full re-prefill. B is a new use of existing primitives and needs
    a synthetic-weight bitwise test (rollback + prefill logits == fresh prefill logits).
+   *Update (perf-prefix-auto):* `--spec auto` takes the same A / B / C paths. Its speculative verify overwrites the
+   scratch snapshot slot every drafted step, so B uses a third GDP bank (`snapshot_prefix` / `restore_prefix`, +30.2
+   MiB per slot, allocated only for serve + auto) that also keeps the last hidden state; the MTP head's KV rows are
+   truncated to the reuse point and only the new tail's rows are appended (`AutoSession::start(prompt, first, reuse)`).
+   A slot whose MTP rows do not cover the cached prefix (filled by plain / mtp / lookup) starts auto cold.
    `--spec auto|mtp|lookup` sessions call `reset(slot)` in `start()` (`model.cpp:2166, 2210, 2550`): **no reuse**, every
    request re-prefills. Hence `spec = off` by default; the GUI labels the other modes "disables prompt cache".
 4. **Sampling.** A fresh `Sampler{SamplerParams, seed}` per request (the engine has no global sampler state; `Generator`

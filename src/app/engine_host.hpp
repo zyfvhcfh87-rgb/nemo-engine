@@ -13,6 +13,10 @@
 //                                every plain prefill (+ its logits); a prompt that is not a strict
 //                                extension of the cached ids but starts with the snapshot's ids
 //                                rolls back with truncate + restore_gdp and prefills the rest.
+//                                --spec auto (perf-prefix-auto): the same paths A / B / C, with the
+//                                snapshot in the model's GDP prefix bank (snapshot_prefix: verify
+//                                overwrites the scratch slot) and the MTP rows kept in step
+//                                (Engine::cached_mtp, AutoSession::start(.., reuse)).
 //   * Engine::token_level        level of the per-step "token" event (serve: debug).
 //   * Engine::stop_pred / on_forward_end   tracer stop predicate and per-forward progress hook.
 //   * Generator::set_sampling    per-request SamplerParams + seed (fresh Sampler).
@@ -251,13 +255,28 @@ struct Engine {
     bool (*stop_pred)() = stop_in_prefill;       // installed on the tracer by load()
     std::function<void(int, int64_t)> on_forward_end;   // installed on the tracer by load()
     diag::Level token_level = diag::Level::Info;
-    bool prefix_rollback = false;  // path B (plain decode only)
+    bool prefix_rollback = false;  // path B (plain decode; --spec auto with the model's prefix bank)
     struct Snapshot {
         bool valid = false;
         std::vector<int32_t> ids;  // the prompt whose prefill ended at the snapshot
-        std::vector<float> logits; // its last-token logits (plain regenerate)
+        std::vector<float> logits; // its last-token logits (regenerate)
         std::vector<const float*> emb;   // its embedding overrides (empty = none)
+        // --spec auto snapshot: GDP + last hidden in the model's prefix bank
+        // (NemoModel::snapshot_prefix; speculative verify overwrites the scratch bank that
+        // plain snapshots use). Restored with restore_prefix by either decode mode.
+        bool prefix_bank = false;
     } snap;
+    // --spec auto prefix reuse: the MTP-head side of `cached` (it travels with `cached` /
+    // `snap` between serve slots). valid: the slot's MTP rows 0..cached.size()-2 are committed
+    // in the model, except the last session's deferred rows parked here (pend_*: appended by
+    // the next start that resumes; Generator::park_auto). False after anything that forwards
+    // without MTP rows (plain / mtp / lookup start) or resets: resuming would need the hidden
+    // states of the whole prefix, so auto then starts cold.
+    struct CachedMtp {
+        bool valid = false;
+        std::vector<float> pend_h;       // parked rows: h [n * dim]
+        std::vector<int32_t> pend_tok;   // parked rows: tokens [n]
+    } cached_mtp;
     double load_ms = 0;            // last load() wall
     // vision / chat --image: the encoded image (summary + the "vision" event)
     struct Vis {
@@ -333,23 +352,30 @@ public:
     // Serve: per-request sampling (a fresh Sampler; spec sessions derive their seeds from it).
     void set_sampling(const SamplerParams& sp, uint64_t seed);
 
-    // Prefill `prompt` (reusing the cached prefix when it is an exact prefix and MTP is
-    // off) and sample the first token. Returns it. emb: empty, or one embedding override per
-    // prompt token (non-null at the [IMG] positions; NemoModel::prefill) -- plain decoding
-    // only. Reuse compares ids and override pointers; the forwarded tail gets emb[reuse..].
+    // Prefill `prompt` (reusing the cached prefix when it is an exact prefix; plain decoding
+    // and --spec auto -- mtp / lookup always start cold) and sample the first token. Returns
+    // it. emb: empty, or one embedding override per prompt token (non-null at the [IMG]
+    // positions; NemoModel::prefill) -- plain decoding only. Reuse compares ids and override
+    // pointers; the forwarded tail gets emb[reuse..].
     int32_t start(const std::vector<int32_t>& prompt, const std::vector<const float*>& emb = {});
     // One decode step: forwards the pending token(s) and returns the newly emitted ones
     // (1 without MTP, 1..depth+1 with).
     std::vector<int32_t> step();
 
     // The last start(): prompt tokens served from the cache and how
-    // ('a' strict extension, 'b' rollback to the snapshot, 'c' reset / cold, 's' spec session).
+    // ('a' strict extension, 'b' rollback to the snapshot, 'c' reset / cold -- plain and auto;
+    // 's' mtp / lookup session, always cold).
     size_t last_reuse() const { return last_reuse_; }
     char last_path() const { return last_path_; }
     double last_prefill_us() const { return last_prefill_us_; }
 
 private:
     void accumulate_mtp(const MtpStats& now, const MtpStats& last);
+    int32_t start_auto(const std::vector<int32_t>& prompt, size_t& reuse);
+    // Hands the current AutoSession's deferred MTP rows to E.cached_mtp (host only, no GPU
+    // work: safe in the destructor) and drops the session. Rows are kept only while
+    // E.cached_mtp.valid (the cache they extend is still the slot's).
+    void park_auto() noexcept;
 
     Engine& E_;
     SamplerParams sp_;

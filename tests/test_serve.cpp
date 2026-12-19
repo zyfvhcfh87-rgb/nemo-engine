@@ -1339,6 +1339,283 @@ static void test_generator_overrides() {
 }
 
 // =====================================================================================
+// --spec auto prefix reuse through Generator + Session (perf-prefix-auto)
+// =====================================================================================
+// serve + auto: load() gives the model the GDP prefix bank; path b follows server/core.cpp's rule.
+static void init_engine_auto(app::Engine& E, int64_t ctx = 256) {
+    E.o.spec = "auto";
+    init_engine(E, ctx);
+    E.prefix_rollback = E.spec == "off" || (E.spec == "auto" && E.m->prefix_snapshots());
+}
+
+static std::shared_ptr<Job> mkjob_sampled(const std::vector<int32_t>& prompt, int64_t max_tokens, uint64_t seed) {
+    auto j = mkjob(prompt, max_tokens);
+    j->spec.sp = SamplerParams{};   // temperature 1
+    j->spec.seed = seed;
+    return j;
+}
+
+// Paths a / b / c and regenerate under auto, each request's output == a cold auto engine's and
+// (greedy) == a plain engine's on the same prompts; sampled requests deterministic per seed
+// through a resume; cancel mid-decode keeps the slot resumable (parked MTP rows).
+static void test_session_auto() {
+    app::Engine E;
+    init_engine_auto(E);
+    CHECK(E.m && E.spec == "auto" && E.m->has_mtp() && E.m->prefix_snapshots() && E.prefix_rollback);
+    Session S(E);
+    const std::vector<int32_t> P1 = cat({1}, ids_range(11, 30));
+    auto j1 = mkjob(P1, 6);
+    S.run(*j1);
+    const JobResult r1 = j1->result();
+    CHECK(r1.ok && r1.path == 'c' && r1.usage.cached == 0 && r1.gen.size() == 6);
+    // the slot holds the prompt + the forwarded reply (an auto step emits 1..n tokens: when the
+    // last one overshoots max_tokens the slot holds more than the reply minus its last token)
+    CHECK(E.cached.size() >= P1.size() + 5 && E.m->pos(0) == int64_t(E.cached.size()) && E.cached_mtp.valid);
+    CHECK(std::equal(P1.begin(), P1.end(), E.cached.begin()) && E.snap.valid && E.snap.prefix_bank && E.snap.ids == P1);
+    const size_t parked = E.cached_mtp.pend_tok.size();
+    CHECK(E.m->mtp_len(0) + int64_t(parked) == int64_t(E.cached.size()) - 1);
+    // path a: strict extension of what the slot holds (parked MTP rows appended first)
+    const std::vector<int32_t> P2 = cat(E.cached, ids_range(12, 5));
+    const size_t c1 = E.cached.size();
+    auto j2 = mkjob(P2, 4);
+    S.run(*j2);
+    CHECK(j2->result().ok && j2->result().path == 'a' && j2->result().usage.cached == int64_t(c1));
+    // path b: extends P2 but not its reply -> rollback to P2's prefix snapshot (verify ran since)
+    const std::vector<int32_t> P3 = cat(P2, ids_range(13, 4));
+    auto j3 = mkjob(P3, 5);
+    S.run(*j3);
+    CHECK(j3->result().ok && j3->result().path == 'b' && j3->result().usage.cached == int64_t(P2.size()));
+    const std::vector<int32_t> P4 = cat(P3, ids_range(14, 6));
+    auto j4 = mkjob(P4, 5);
+    S.run(*j4);
+    CHECK(j4->result().ok && j4->result().path == 'b' && j4->result().usage.cached == int64_t(P3.size()));
+    // regenerate: same prompt -> rollback to its snapshot, kept logits; greedy output identical
+    auto j5 = mkjob(P4, 5);
+    S.run(*j5);
+    CHECK(j5->result().ok && j5->result().path == 'b' && j5->result().usage.cached == int64_t(P4.size()));
+    CHECK(j5->result().gen == j4->result().gen);
+    // == a cold auto engine (bitwise state -> same greedy ids), == a plain engine (greedy identity)
+    {
+        app::Engine E2;
+        init_engine_auto(E2);
+        Session S2(E2);
+        for (const auto& [P, j] : {std::make_pair(P4, j4), std::make_pair(P3, j3), std::make_pair(P2, j2), std::make_pair(P1, j1)}) {
+            auto c = mkjob(P, int64_t(j->result().gen.size()));
+            S2.run(*c);
+            CHECK(c->result().ok && c->result().path == 'c' && c->result().gen == j->result().gen);
+        }
+        app::Engine E3;
+        init_engine(E3);
+        CHECK(E3.spec == "off");
+        Session S3(E3);
+        for (const auto& [P, j] : {std::make_pair(P1, j1), std::make_pair(P2, j2), std::make_pair(P3, j3), std::make_pair(P4, j4)}) {
+            auto c = mkjob(P, int64_t(j->result().gen.size()));
+            S3.run(*c);
+            CHECK(c->result().ok && c->result().gen == j->result().gen);
+        }
+    }
+    // sampled: a resumed request == the same request on a cold engine (same seed); seeds differ
+    {
+        const std::vector<int32_t> Q = cat(E.cached, ids_range(17, 4));
+        auto js = mkjob_sampled(Q, 10, 99);
+        S.run(*js);
+        CHECK(js->result().ok && js->result().path == 'a');
+        app::Engine E4;
+        init_engine_auto(E4);
+        Session S4(E4);
+        auto cs = mkjob_sampled(Q, 10, 99), cd = mkjob_sampled(Q, 10, 100);
+        S4.run(*cs);
+        S4.run(*cd);
+        CHECK(cs->result().path == 'c' && cs->result().gen == js->result().gen && cd->result().gen != cs->result().gen);
+    }
+    // unrelated prompt: reset
+    auto j6 = mkjob(cat({1}, ids_range(15, 20)), 3);
+    S.run(*j6);
+    CHECK(j6->result().ok && j6->result().path == 'c' && j6->result().usage.cached == 0);
+    // cancel mid-decode (client gone): the slot stays consistent and resumable
+    {
+        auto jc = mkjob(P1, 200);
+        std::thread t([&] { S.run(*jc); });
+        while (!jc->done() && jc->generated.load() < 3) std::this_thread::sleep_for(std::chrono::microseconds(200));
+        jc->request_cancel(Job::kClient);
+        t.join();
+        const JobResult& rc = jc->result();
+        CHECK(rc.cancelled && !rc.ok && rc.gen.size() >= 3 && rc.gen.size() < 200);
+        CHECK_EQ(E.cached.size(), P1.size() + rc.gen.size() - 1);
+        CHECK_EQ(E.m->pos(0), int64_t(E.cached.size()));
+        CHECK(E.cached_mtp.valid && E.m->mtp_len(0) + int64_t(E.cached_mtp.pend_tok.size()) == int64_t(E.cached.size()) - 1);
+        const std::vector<int32_t> N = cat(E.cached, ids_range(16, 3));
+        auto jn = mkjob(N, 4);
+        S.run(*jn);
+        CHECK(jn->result().ok && jn->result().path == 'a' && jn->result().usage.cached == int64_t(N.size() - 3));
+        app::Engine E5;
+        init_engine_auto(E5);
+        Session S5(E5);
+        auto cn = mkjob(N, 4);
+        S5.run(*cn);
+        CHECK(cn->result().gen == jn->result().gen);
+    }
+    std::printf("    auto: c -> a (reuse %zu, %zu parked MTP rows) -> b -> b -> regenerate b; == cold auto, == plain greedy;\n"
+                "    sampled resume == cold per seed; cancel mid-decode -> path a == cold\n",
+                c1, parked);
+}
+
+// cancel during an auto prefill: the completed chunks (+ their MTP rows) stay cached and the
+// next request continues from there (path a), == a cold run.
+static void test_prefill_cancel_auto() {
+    app::Engine E;
+    std::shared_ptr<Job> cur;
+    std::atomic<int64_t> hits{0};
+    E.on_forward_end = [&](int, int64_t pos) {
+        if (cur && pos >= 32 && cur->phase.load() == Job::kPrefill) {
+            ++hits;
+            cur->request_cancel(Job::kClient);
+        }
+    };
+    init_engine_auto(E);
+    Session S(E);
+    const std::vector<int32_t> P = cat({1}, ids_range(21, 120));
+    cur = mkjob(P, 4);
+    S.run(*cur);
+    const JobResult& r = cur->result();
+    CHECK(hits.load() >= 1);
+    CHECK(r.cancelled && !r.ok);
+    CHECK(E.cached.size() >= 32 && E.cached.size() < P.size() && E.cached_mtp.valid);
+    CHECK_EQ(int64_t(E.cached.size()), E.m->pos(0));
+    CHECK(E.m->mtp_len(0) >= int64_t(E.cached.size()) - 1);
+    CHECK(std::equal(E.cached.begin(), E.cached.end(), P.begin()));
+    const size_t kept = E.cached.size();
+    cur.reset();
+    auto again = mkjob(P, 4);
+    S.run(*again);
+    CHECK(again->result().ok && again->result().path == 'a' && again->result().usage.cached == int64_t(kept));
+    app::Engine E2;
+    init_engine_auto(E2);
+    Session S2(E2);
+    auto cold = mkjob(P, 4);
+    S2.run(*cold);
+    CHECK(cold->result().gen == again->result().gen);   // resumed prefill == cold prefill
+    std::printf("    auto prefill cancelled at %zu of %zu tokens; next request path a (reuse %zu) == cold\n", kept, P.size(), kept);
+}
+
+// Mode changes on one slot (Generator level; serve fixes the mode per load, this guards the
+// state rules): auto never resumes a slot it did not fill (no MTP rows -> cold), plain reuses
+// an auto slot (path a; path b from the auto snapshot via restore_prefix), mtp / lookup drop
+// the cache. Every result is bitwise the cold start of the same mode.
+static void test_generator_auto_modes() {
+    app::Engine E;
+    init_engine_auto(E);
+    NemoModel& m = *E.m;
+    const size_t V = size_t(m.vocab());
+    app::Generator g(E);
+    SamplerParams sp;
+    sp.temperature = 0.f;
+    g.set_sampling(sp, 1);
+    auto same = [&](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() == V && b.size() == V && std::memcmp(a.data(), b.data(), V * sizeof(float)) == 0;
+    };
+    auto mode = [&](const char* md) {   // as load() derives them
+        E.spec = md;
+        E.mtp_on = E.spec != "off";
+    };
+    auto cold = [&](const char* md, const std::vector<int32_t>& prompt) {
+        mode(md);
+        E.reset_cache();
+        g.start(prompt);
+        CHECK(g.last_path() == 'c' && g.last_reuse() == 0);
+        return m.last_logits();
+    };
+    const std::vector<int32_t> P1 = cat({1}, ids_range(51, 20));
+    // plain -> auto: the slot has no MTP rows for its prefix -> auto starts cold
+    cold("off", P1);
+    for (int i = 0; i < 3; ++i) g.step();
+    CHECK(!E.cached_mtp.valid && E.cached.size() == P1.size() + 3);
+    const std::vector<int32_t> A = cat(E.cached, ids_range(52, 6));
+    mode("auto");
+    g.start(A);
+    CHECK(g.last_path() == 'c' && g.last_reuse() == 0);
+    const std::vector<float> la = m.last_logits();
+    CHECK(same(la, cold("auto", A)));
+    // auto -> plain, path a: target state is mode-independent
+    cold("auto", P1);
+    for (int i = 0; i < 4; ++i) g.step();
+    CHECK(E.cached_mtp.valid && E.snap.prefix_bank);
+    const std::vector<int32_t> B = cat(E.cached, ids_range(53, 5));
+    mode("off");
+    g.start(B);
+    CHECK(g.last_path() == 'a' && g.last_reuse() == B.size() - 5 && !E.cached_mtp.valid);
+    const std::vector<float> lb = m.last_logits();
+    CHECK(same(lb, cold("off", B)));
+    // ... and plain path b from the auto snapshot (prefix bank: the verify scratch is stale)
+    cold("auto", P1);
+    for (int i = 0; i < 4; ++i) g.step();
+    const std::vector<int32_t> C = cat(P1, ids_range(54, 7));
+    mode("off");
+    g.start(C);
+    CHECK(g.last_path() == 'b' && g.last_reuse() == P1.size() && !E.snap.prefix_bank);
+    const std::vector<float> lc = m.last_logits();
+    CHECK(same(lc, cold("off", C)));
+    // after a plain start auto cannot resume (no MTP rows past the snapshot) -> cold
+    mode("auto");
+    g.start(cat(E.cached, ids_range(55, 3)));
+    CHECK(g.last_path() == 'c');
+    // auto path b, then a lookup session: the cache is dropped (lookup resets the slot)
+    cold("auto", P1);
+    for (int i = 0; i < 2; ++i) g.step();
+    g.start(cat(P1, ids_range(56, 4)));
+    CHECK(g.last_path() == 'b' && g.last_reuse() == P1.size());
+    mode("lookup");
+    g.start(P1);
+    CHECK(E.cached.empty() && !E.snap.valid && !E.cached_mtp.valid);
+    mode("off");
+    g.start(cat(P1, ids_range(57, 2)));
+    CHECK(g.last_path() == 'c');   // before: a stale `cached` let plain "reuse" a slot lookup had reset
+    mode("auto");
+    E.reset_cache();
+    CHECK(E.cached.empty() && !E.snap.valid && !E.cached_mtp.valid && E.cached_mtp.pend_tok.empty());
+    std::printf("    plain->auto cold, auto->plain a/b (restore_prefix) == cold plain, lookup drops the cache\n");
+}
+
+// Two slots under auto: each slot's cached / snapshot / parked MTP rows travel with it.
+static void test_slots_auto() {
+    const std::vector<int32_t> A1 = cat({1}, ids_range(61, 24));
+    const std::vector<int32_t> B1 = cat({1}, ids_range(62, 20));
+    app::Engine E;
+    E.n_slots = 2;
+    init_engine_auto(E);
+    Session S(E);
+    S.reset_slots(2);
+    auto a1 = mkjob(A1, 6);
+    S.run(*a1);
+    CHECK(a1->result().ok && a1->result().slot == 0 && a1->result().path == 'c');
+    const std::vector<int32_t> C0 = E.cached;   // slot 0's prefix, read while it is active
+    const size_t parked0 = E.cached_mtp.pend_tok.size();
+    auto b1 = mkjob(B1, 6);
+    S.run(*b1);
+    CHECK(b1->result().ok && b1->result().slot == 1 && b1->result().path == 'c' && E.slot == 1);
+    const std::vector<int32_t> A2 = cat(C0, ids_range(63, 5));
+    CHECK(S.route(A2) == 0);
+    auto a2 = mkjob(A2, 5);
+    S.run(*a2);
+    CHECK(a2->result().ok && a2->result().slot == 0 && a2->result().path == 'a' && a2->result().usage.cached == int64_t(C0.size()));
+    const std::vector<int32_t> B2 = cat(B1, ids_range(64, 3));   // path b in slot 1 (its own snapshot)
+    auto b2 = mkjob(B2, 5);
+    S.run(*b2);
+    CHECK(b2->result().ok && b2->result().slot == 1 && b2->result().path == 'b' && b2->result().usage.cached == int64_t(B1.size()));
+    app::Engine Ea;
+    init_engine_auto(Ea);
+    Session Sa(Ea);
+    auto x1 = mkjob(A1, 6), x2 = mkjob(A2, 5);
+    Sa.run(*x1);
+    Sa.run(*x2);
+    CHECK(x2->result().path == 'a' && x1->result().gen == a1->result().gen && x2->result().gen == a2->result().gen);
+    auto y2 = mkjob(B2, 5);
+    Sa.run(*y2);
+    CHECK(y2->result().gen == b2->result().gen);
+    std::printf("    two slots under auto: slot 0 path a after slot 1 ran (%zu parked MTP rows moved with it), slot 1 path b\n", parked0);
+}
+
+// =====================================================================================
 // P2: tool calling + the Anthropic Messages API
 // =====================================================================================
 // The tools of tests/tool_oracle.py (READ_FILE, GREP, NOARGS) in OpenAI and Anthropic form.
@@ -3563,6 +3840,9 @@ int main(int argc, char** argv) {
         {"http", test_http},       {"reuse_b_bitwise", test_reuse_b_bitwise},
         {"session", test_session}, {"prefill_cancel", test_prefill_cancel},
         {"generator_overrides", test_generator_overrides},
+        // perf-prefix-auto: --spec auto prefix reuse
+        {"session_auto", test_session_auto}, {"prefill_cancel_auto", test_prefill_cancel_auto},
+        {"generator_auto_modes", test_generator_auto_modes}, {"slots_auto", test_slots_auto},
         // P2: tools + Anthropic
         {"pyjson", test_pyjson},   {"tool_goldens", test_tool_goldens}, {"anthropic", test_anthropic},
         {"anthropic_response", test_anthropic_response}, {"tool_stream", test_tool_stream},

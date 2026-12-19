@@ -136,7 +136,7 @@ the history (a `tool` message must follow a tool call, else 400 `invalid_tool_me
 | `usage.prompt_tokens_details.cached_tokens` | prefix reused from the KV cache |
 | `usage.completion_tokens` | sampled tokens including reasoning; the end-of-sequence token is not counted |
 | `usage.completion_tokens_details.reasoning_tokens` | the reasoning span, markers included |
-| `x_nemo.prefix_path` | `a` = prompt extended the cache, only the tail was prefilled; `b` = rolled back to the previous prompt, then prefilled the rest; `c` = cold, full prefill |
+| `x_nemo.prefix_path` | `a` = prompt extended the cache, only the tail was prefilled; `b` = rolled back to the previous prompt, then prefilled the rest; `c` = cold, full prefill (`spec off` and `spec auto`); `s` = `spec mtp` / `lookup` session, always cold |
 
 ### Streaming (SSE)
 
@@ -487,7 +487,7 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.ctx` | 2048–1048576 | `1048576` | `--ctx` | reload |
 | `model.arena_mb` | `"auto"` \| 8192–24576 | `"auto"` = min(24 GiB, 60 % RAM − dense − slots × planned KV), floor 8 GiB | `--arena-mb` | reload |
 | `model.dense`, `model.lm_head` | `int8` \| `bf16` | `int8` | `--dense`, `--lm-head` | reload |
-| `model.spec` | `off` \| `auto` \| `mtp` \| `lookup`. Anything but `off` disables the prefix cache | `off` | `--spec` | reload |
+| `model.spec` | `off` \| `auto` \| `mtp` \| `lookup`. `off` and `auto` keep the prefix cache (paths a / b / c; `auto` adds one GDP state copy, 30.2 MiB, per slot for its rollback snapshot); `mtp` and `lookup` disable it (every request re-prefills the whole prompt) | `off` | `--spec` | reload |
 | `model.chunk` | 16–256 | `64` | `--chunk` | reload |
 | `model.warm_start` | bool | `true` | `--arena-warm on\|off` | reload |
 | `model.slots` | `1` \| `2` (P4; 2 needs `ctx` ≤ 262144 and reserves a KV window per slot: a side request no longer evicts the main conversation's cache) | `1` | `--slots` | reload |

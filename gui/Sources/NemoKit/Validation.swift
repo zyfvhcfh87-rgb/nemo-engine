@@ -134,8 +134,10 @@ public enum Validator {
         }
         if m.aliases.count > 32 { err("model.aliases", "At most 32 aliases") }
         if m.aliases.contains(where: { $0.isEmpty }) { err("model.aliases", "Aliases must not be empty") }
-        if m.spec != .off {
-            warn("model.spec", "Speculative modes disable the prompt cache (every request re-prefills)")
+        // auto keeps the prompt cache (prefix reuse + rollback, perf-prefix-auto); mtp / lookup
+        // still start every request cold
+        if m.spec == .mtp || m.spec == .lookup {
+            warn("model.spec", "mtp / lookup disable the prompt cache (every request re-prefills); auto keeps it")
         }
         if (2048...1_048_576).contains(m.ctx) {
             let est = MemoryEstimator(ramBytes: x.ramBytes).estimate(ctx: m.ctx, arena: m.arenaMB, slots: max(1, min(2, m.slots)))

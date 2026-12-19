@@ -81,7 +81,7 @@ struct ModelView: View {
                 }
                 Picker("Speculative decoding", selection: $model.config.model.spec) {
                     Text("off (prompt cache on)").tag(SpecMode.off)
-                    Text("auto — disables prompt cache").tag(SpecMode.auto)
+                    Text("auto (prompt cache on)").tag(SpecMode.auto)
                     Text("mtp — disables prompt cache").tag(SpecMode.mtp)
                     Text("lookup — disables prompt cache").tag(SpecMode.lookup)
                 }

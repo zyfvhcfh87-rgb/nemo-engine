@@ -511,7 +511,10 @@ void Core::do_load() {
         E_.o = o;
         E_.n_slots = n.slots;
         app::load(E_);
-        E_.prefix_rollback = E_.spec == "off";
+        // Path b (rollback to the previous prompt's snapshot): plain decode, and --spec auto
+        // with the model's GDP prefix bank (load() allocates it for serve + auto). mtp / lookup
+        // start every request cold.
+        E_.prefix_rollback = E_.spec == "off" || (E_.spec == "auto" && E_.m->prefix_snapshots());
         app::emit_model_phases(E_);
         {
             std::lock_guard<std::mutex> g(mu_);
