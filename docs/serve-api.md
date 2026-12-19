@@ -375,6 +375,23 @@ model and weight mappings. The process keeps listening, and the tokenizer stays 
   the load at most once per 5 s; within that window it gets 503 with the error at once.
 - **Autoload off.** 503 `model_not_loaded` with `retry-after: 5` until `/admin/load`.
 
+**Prefix persistence (opt-in, `model.advanced.prefix_persist`, default off).** Normally an unload drops every KV
+slot's prefix cache, so the first request after a reload re-prefills its whole prompt. With the key on:
+- **Save.** Every unload (idle and `/admin/unload`) and a clean shutdown writes each slot's cache to
+  `<prefix_persist_file>.slot<k>`: the cached ids, their KV / indexer / GDP / MTP rows, the path-B rollback
+  snapshot and the slot's reasoning-splice record (log event `prefix_persist` `action: save`; `idle_unload` gains
+  `prefix: saved|none|failed|off`). Only plain decoding (`model.spec: off`) has a prefix cache; a slot with image
+  embeddings is skipped. Size: ~5.3 KB per cached token + 63 MB (≈ 0.6 GB at 100K tokens); written in ~0.3–0.6 s.
+- **Restore.** The next load (autoload included) reads the files back before the first request runs (event
+  `prefix_restore`), so a request that continues the conversation reuses the prefix (`cached_tokens`, path `a`/`b`).
+  A file is restored only into the same weights (manifest hash, `params.json` hash), the same `model.ctx`, dense /
+  lm-head mode, chunk, backend, build and `spec: off`; anything else, or a corrupt / truncated file, is rejected
+  (`prefix_persist` `action: reject` with the reason) and the slot starts cold. Every file is deleted once read,
+  restored or not: the prompt ids live on disk only while the model is unloaded.
+- **Privacy.** The files hold the conversation's token ids (the prompt text, recoverable with the tokenizer) and
+  the splice record (messages + reasoning text), mode `0600` in a `0700` directory. `POST /admin/reset-cache`
+  while unloaded deletes them (`200`, "persisted prefix cache removed").
+
 ### Status document
 
 ```json
@@ -530,6 +547,8 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.kernels_dir` | path; `""` = the startup value (P4) | `""` | `--kernels-dir` | reload |
 | `model.advanced.tekken` | path; `""` = the startup value (P4) | `""` | `--tekken` | restart |
 | `model.advanced.stall_factor` | 1–1000 (P4) | `3` | `--stall-factor` | reload |
+| `model.advanced.prefix_persist` | bool: keep each slot's prefix cache across unload / reload (below; `spec: off` only) | `false` | — | reload |
+| `model.advanced.prefix_persist_file` | path; `""` = `~/.cache/nemo-engine/prefix-state.bin`; slot k uses `<path>.slot<k>` | `""` | — | reload |
 | `gen.temperature` | 0–2 | `1.0` | `--temp` | live |
 | `gen.top_p` | (0, 1] | `1.0` | `--top-p` | live |
 | `gen.min_p` | [0, 1) | `0.005` | `--min-p` | live |

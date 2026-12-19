@@ -64,7 +64,12 @@
 //                                          prompt / cached / path / prefill_ms / prefilled_tokens
 //                                          (work done before the cancel); ttft_ms stays 0
 //   unload      info   serve               ms (model + weight store teardown)
-//   idle_unload info   serve (P4)          idle_s, minutes, unload_ms, snapshot (saved|current|failed|off)
+//   idle_unload info   serve (P4)          idle_s, minutes, unload_ms, snapshot (saved|current|failed|off),
+//                                          prefix (saved|none|failed|off: model.advanced.prefix_persist)
+//   prefix_persist info|warn serve         action (save|restore|reject|skip), slot, trigger (idle|manual|exit;
+//                                          save/skip), ok, tokens, snap_tokens, mtp_rows, bytes, ms, hash_ms,
+//                                          record, path, error | reason (perf-prefix-persist)
+//   prefix_restore info serve (load)       restored, rejected, tokens, bytes, ms
 //   model_load  info   serve (P4)          trigger (startup|admin|request), ms, slots, waiting (queued requests)
 //   dev_lock    info   serve (P4)          action (acquired|released|refused), dir, owner
 //   shutdown    info   serve               trigger (signal|admin)

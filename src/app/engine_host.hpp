@@ -102,6 +102,11 @@ struct Opts {
     double arena_warm_interval = 0.0;     // chat: per-turn save interval seconds (default 60)
     bool arena_warm_interval_set = false;
     bool arena_warm_prefetched = true;
+    // serve: persist each KV slot's prefix cache (ids + KV / indexer / GDP / MTP rows + rollback
+    // snapshot) at unload and restore it after the next load (perf-prefix-persist; default OFF:
+    // model.advanced.prefix_persist / prefix_persist_file). Plain decoding (spec off) only.
+    bool prefix_persist = false;
+    std::string prefix_persist_file;      // empty = ~/.cache/nemo-engine/prefix-state.bin; slot k: <file>.slot<k>
     bool expert_waves = true, grouped_experts = true, tile_dense = true;   // prefill expert-union batching (ablation switches)
     std::string sw_dense = "multi";       // metal: shuffle-wide dense kernels (bitwise the per-token kernel; REPORT-spec-decode.md)
                                           // multi = forwards of 2..8 tokens (speculative verify) | all = also n = 1 decode | off
@@ -344,6 +349,38 @@ void emit_model_phases(Engine& E);
 
 // Loads weights + model + tokenizer (+ template) per E.o. Throws on failure.
 void load(Engine& E);
+// =====================================================================================
+// prefix-state persistence (serve; core/prefix_state.hpp, REPORT-perf-prefix-persist.md)
+// =====================================================================================
+// One KV slot's prefix cache outside the model (what Generator::start reuses).
+struct PrefixSlot {
+    std::vector<int32_t> cached;     // ids the slot holds (== model pos)
+    Engine::Snapshot snap;           // path-B rollback point (valid: GDP snapshot slot + logits)
+    std::string aux;                 // opaque caller blob (serve: the slot's splice record)
+    uint64_t created_unix_us = 0;    // load: when the file was written
+};
+struct PrefixPersistResult {
+    bool ok = false;
+    bool missing = false;            // load: no file (silent cold start)
+    std::string path, error;
+    uint64_t bytes = 0;              // file bytes
+    int64_t tokens = 0, snap_tokens = 0, mtp_rows = 0;
+    double ms = 0, hash_ms = 0;      // whole call / part spent hashing
+};
+std::string default_prefix_state_path();                 // ~/.cache/nemo-engine/prefix-state.bin
+std::string prefix_state_path(const Opts& o, int slot);  // <prefix_persist_file or default>.slot<k>
+// The descriptor a file must match: NemoModel::prefix_state_config() + params.json FNV + build
+// id + decoding mode.
+std::string prefix_state_config(const Engine& E);
+// Writes slot `slot` (s.cached.size() must equal the model position; spec off; no embedding
+// overrides -- the caller checks those) atomically to `path`. A snapshot that is not a prefix of
+// s.cached is dropped (path b then unavailable). Never throws.
+PrefixPersistResult save_prefix_state(Engine& E, int slot, const PrefixSlot& s, const std::string& path);
+// Validates `path` against the loaded model (descriptor, manifest hash, layout) and restores it
+// into model slot `slot`; *out gets ids / snapshot / aux. Any failure after the model was touched
+// resets the slot (cold). Never throws.
+PrefixPersistResult load_prefix_state(Engine& E, int slot, const std::string& path, PrefixSlot* out);
+
 // Serve: save the warm-start snapshot (when enabled; trigger "unload"), destroy the model and
 // the weight store. The tokenizer and template stay. Returns false if the snapshot save failed.
 bool unload(Engine& E, bool save_snapshot);

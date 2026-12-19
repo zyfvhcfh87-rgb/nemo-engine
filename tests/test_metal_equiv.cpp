@@ -3323,6 +3323,74 @@ static void test_arena_limits() {
     CHECK(st.peak >= st.bytes);
 }
 
+// perf-prefix-persist (item 7c): a slot's state exported to a file and imported into a FRESH
+// Metal model (another slot) continues bitwise like the uninterrupted model (path a + decode)
+// and like a fresh full prefill (path b on the restored GDP snapshot). The host writes the
+// imported rows straight into the no-copy KV / GDP buffers the kernels read.
+static void test_prefix_persist_metal() {
+    const std::string dir = dir_of("model");
+    WeightStore ws(dir);
+    const ModelParams p = ModelParams::load(dir + "/params.json");
+    const int V = p.vocab_size;
+    const EngineConfig mc = cfg_of(BackendKind::Metal, 16);
+    const std::vector<int32_t> P1 = make_prompt(32, 71, V), reply = make_prompt(5, 72, V), ext = make_prompt(13, 73, V),
+                               ext2 = make_prompt(9, 74, V), dec = make_prompt(4, 75, V);
+    auto same = [](const std::vector<float>& a, const std::vector<float>& b) { return a.size() == b.size() && same_bits(a.data(), b.data(), a.size() * 4); };
+    auto decode = [&](NemoModel& m, int slot) {
+        std::vector<float> all;
+        for (int32_t t : dec) {
+            const std::vector<float>& l = m.decode_step(slot, t);
+            all.insert(all.end(), l.begin(), l.end());
+        }
+        return all;
+    };
+    const std::string F = g_dir + "/prefix_state_metal.bin";
+    NemoModel m1(ws, dir, p, mc);
+    CHECK(m1.manifest_hash_ok() && m1.prefix_state_config().find("backend=metal\n") != std::string::npos);
+    const std::vector<float> l1 = m1.prefill(P1, 0);
+    m1.snapshot_gdp(0);
+    for (int32_t t : reply) m1.decode_step(0, t);
+    std::vector<int32_t> ids = P1;
+    ids.insert(ids.end(), reply.begin(), reply.end());
+    PrefixStateMeta meta;
+    meta.manifest_hash = m1.manifest_hash();
+    meta.capacity = mc.capacity;
+    meta.ids = ids;
+    meta.snap_len = int64_t(P1.size());
+    meta.snap_logits = l1;
+    meta.vocab = uint32_t(V);
+    meta.dim = uint32_t(p.dim);
+    meta.config = m1.prefix_state_config();
+    std::string err;
+    PrefixIoStats ws_st, rd_st;
+    CHECK(write_prefix_state(F, meta, m1.export_slot_state(0, int64_t(ids.size()), 0, true), &err, &ws_st));
+    const std::vector<float> la_ref = m1.prefill(ext, 0);
+    const std::vector<float> da_ref = decode(m1, 0);
+    NemoModel m2(ws, dir, p, mc);
+    PrefixStateReader rd;
+    CHECK(rd.open(F, &err));
+    CHECK(rd.meta().config == m2.prefix_state_config() && rd.meta().manifest_hash == m2.manifest_hash());
+    CHECK(rd.meta().region_bytes == m2.slot_state_layout(int64_t(ids.size()), 0, true));
+    CHECK(rd.read_state(m2.import_slot_state(1, int64_t(ids.size()), 0, true), &err, &rd_st));
+    CHECK(m2.pos(1) == int64_t(ids.size()) && m2.pos(0) == 0);
+    CHECK(same(m2.prefill(ext, 1), la_ref));        // path a, other slot of a fresh model
+    CHECK(same(decode(m2, 1), da_ref));
+    m2.truncate(1, int64_t(P1.size()));             // path b on the restored snapshot
+    m2.restore_gdp(1);
+    const std::vector<float> lb = m2.prefill(ext2, 1);
+    NemoModel m3(ws, dir, p, mc);
+    std::vector<int32_t> full = P1;
+    full.insert(full.end(), ext2.begin(), ext2.end());
+    CHECK(same(lb, m3.prefill(full, 0)));           // == a fresh full prefill on Metal
+    CHECK(same(decode(m2, 1), decode(m3, 0)));
+    NemoModel c(ws, dir, p, cfg_of(BackendKind::Cpu, 16));
+    CHECK(c.prefix_state_config() != m1.prefix_state_config());   // a CPU file never restores into Metal
+    std::printf("    %llu B file, %llu B state: write %.2f ms (hash %.2f), read %.2f ms (hash %.2f)\n",
+                static_cast<unsigned long long>(ws_st.bytes), static_cast<unsigned long long>(ws_st.state_bytes), ws_st.us / 1e3,
+                ws_st.hash_us / 1e3, rd_st.us / 1e3, rd_st.hash_us / 1e3);
+    ::unlink(F.c_str());
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_metal_equiv <scratch dir>\n"); return 2; }
     g_dir = argv[1];
@@ -3379,6 +3447,7 @@ int main(int argc, char** argv) {
         {"vision tower + image prefill: Metal vs CPU, release", test_vision_model},
         {"vision decode: ImageIO PNG round trip == PIL composite", test_vision_decode},
         {"vision timing: real-dims attention + projections (synthetic)", test_vision_timing},
+        {"prefix persist: export -> file -> import on Metal, bitwise path a / b", test_prefix_persist_metal},
     };
     int passed = 0;
     for (const auto& [name, fn] : tests) {

@@ -1506,6 +1506,163 @@ bool save_snapshot(Engine& E, const char* trigger) {
     return ok;
 }
 
+// ---- prefix-state persistence ------------------------------------------------------------
+#ifndef NEMO_BUILD_ID
+#define NEMO_BUILD_ID "dev"
+#endif
+
+std::string default_prefix_state_path() {
+    const char* home = std::getenv("HOME");
+    return std::string(home && *home ? home : ".") + "/.cache/nemo-engine/prefix-state.bin";
+}
+
+std::string prefix_state_path(const Opts& o, int slot) {
+    return (o.prefix_persist_file.empty() ? default_prefix_state_path() : o.prefix_persist_file) + ".slot" + std::to_string(slot);
+}
+
+std::string prefix_state_config(const Engine& E) {
+    std::string s = E.m ? E.m->prefix_state_config() : std::string();
+    uint64_t h = 0;
+    {
+        std::FILE* f = std::fopen((E.o.weights_dir + "/params.json").c_str(), "rb");
+        if (f) {
+            h = 14695981039346656037ull;
+            uint8_t buf[1 << 14];
+            size_t n;
+            while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) h = fnv1a64(buf, n, h);
+            std::fclose(f);
+        }
+    }
+    char hex[24];
+    std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(h));
+    s += std::string("params_fnv=") + hex + "\n";
+    s += std::string("build=") + NEMO_BUILD_ID + "\n";
+    s += "spec=" + E.spec + "\n";
+    return s;
+}
+
+PrefixPersistResult save_prefix_state(Engine& E, int slot, const PrefixSlot& s, const std::string& path) {
+    PrefixPersistResult r;
+    r.path = path;
+    const Clock::time_point t0 = Clock::now();
+    try {
+        if (!E.m) throw std::runtime_error("no model");
+        NemoModel& m = *E.m;
+        if (E.spec != "off") throw std::runtime_error("spec " + E.spec + ": only plain decoding keeps a prefix cache");
+        if (!m.manifest_hash_ok()) throw std::runtime_error("no manifest hash (manifest.json unreadable)");
+        const int64_t len = int64_t(s.cached.size());
+        if (len <= 0) throw std::runtime_error("empty slot");
+        if (m.pos(slot) != len) throw std::runtime_error("cached ids (" + std::to_string(len) + ") != model position (" +
+                                                         std::to_string(m.pos(slot)) + ")");
+        const size_t V = size_t(m.vocab());
+        bool with_snap = s.snap.valid && !s.snap.ids.empty() && s.snap.ids.size() <= s.cached.size() && s.snap.logits.size() == V &&
+                         std::equal(s.snap.ids.begin(), s.snap.ids.end(), s.cached.begin());
+        for (const float* e : s.snap.emb) with_snap = with_snap && e == nullptr;
+        const int64_t mtp_rows = m.has_mtp() && m.mtp_len(slot) <= len ? m.mtp_len(slot) : 0;
+        PrefixStateMeta meta;
+        meta.manifest_hash = m.manifest_hash();
+        meta.slot = uint32_t(slot);
+        meta.capacity = m.config().capacity;
+        meta.snap_len = with_snap ? int64_t(s.snap.ids.size()) : 0;
+        meta.mtp_len = mtp_rows;
+        meta.vocab = uint32_t(V);
+        meta.dim = uint32_t(m.params().dim);
+        meta.config = prefix_state_config(E);
+        meta.ids = s.cached;
+        if (with_snap) meta.snap_logits = s.snap.logits;
+        meta.aux = s.aux;
+        const std::vector<ByteRegion> regions = m.export_slot_state(slot, len, mtp_rows, with_snap);
+        std::string err;
+        PrefixIoStats st;
+        if (!write_prefix_state(path, std::move(meta), regions, &err, &st)) throw std::runtime_error(err);
+        r.ok = true;
+        r.bytes = st.bytes;
+        r.tokens = len;
+        r.snap_tokens = with_snap ? int64_t(s.snap.ids.size()) : 0;
+        r.mtp_rows = mtp_rows;
+        r.hash_ms = st.hash_us / 1e3;
+    } catch (const std::exception& e) {
+        r.ok = false;
+        r.error = e.what();
+    }
+    r.ms = us_since(t0) / 1e3;
+    return r;
+}
+
+PrefixPersistResult load_prefix_state(Engine& E, int slot, const std::string& path, PrefixSlot* out) {
+    PrefixPersistResult r;
+    r.path = path;
+    const Clock::time_point t0 = Clock::now();
+    bool touched = false;
+    try {
+        if (!E.m) throw std::runtime_error("no model");
+        NemoModel& m = *E.m;
+        PrefixStateReader rd;
+        std::string err;
+        if (!rd.open(path, &err)) {
+            r.missing = rd.missing();
+            throw std::runtime_error(err);
+        }
+        r.bytes = rd.file_bytes();
+        const PrefixStateMeta& mt = rd.meta();
+        if (E.spec != "off") throw std::runtime_error("spec " + E.spec + ": prefix cache off");
+        if (!m.manifest_hash_ok() || mt.manifest_hash != m.manifest_hash()) throw std::runtime_error("manifest hash mismatch");
+        const std::string want = prefix_state_config(E);
+        if (mt.config != want) {
+            // name the first differing line (the usual case: ctx / dense / build changed)
+            std::string a, b;
+            size_t i = 0, j = 0;
+            while (i < mt.config.size() || j < want.size()) {
+                const size_t ie = std::min(mt.config.find('\n', i), mt.config.size()), je = std::min(want.find('\n', j), want.size());
+                a = mt.config.substr(i, ie - i);
+                b = want.substr(j, je - j);
+                if (a != b) break;
+                i = ie + 1;
+                j = je + 1;
+            }
+            throw std::runtime_error("config mismatch: file '" + a + "' vs model '" + b + "'");
+        }
+        if (mt.slot != uint32_t(slot) || slot >= E.m->config().n_slots) throw std::runtime_error("slot mismatch");
+        if (mt.vocab != uint32_t(m.vocab()) || mt.dim != uint32_t(m.params().dim)) throw std::runtime_error("vocab / dim mismatch");
+        if (mt.capacity != m.config().capacity || mt.n_tokens() + kMaxDraft + 1 >= mt.capacity)
+            throw std::runtime_error("does not fit the context");
+        for (int32_t id : mt.ids)
+            if (id < 0 || id >= m.vocab()) throw std::runtime_error("token id out of range");
+        const bool with_snap = mt.snap_len > 0;
+        if (mt.region_bytes != m.slot_state_layout(mt.n_tokens(), mt.mtp_len, with_snap)) throw std::runtime_error("state layout mismatch");
+        touched = true;
+        const std::vector<ByteRegion> regions = m.import_slot_state(slot, mt.n_tokens(), mt.mtp_len, with_snap);
+        PrefixIoStats st;
+        if (!rd.read_state(regions, &err, &st)) throw std::runtime_error(err);
+        PrefixSlot ps;
+        ps.cached = mt.ids;
+        if (with_snap) {
+            ps.snap.valid = true;
+            ps.snap.ids.assign(mt.ids.begin(), mt.ids.begin() + std::ptrdiff_t(mt.snap_len));
+            ps.snap.logits = mt.snap_logits;
+        }
+        ps.aux = mt.aux;
+        ps.created_unix_us = mt.created_unix_us;
+        r.ok = true;
+        r.tokens = mt.n_tokens();
+        r.snap_tokens = mt.snap_len;
+        r.mtp_rows = mt.mtp_len;
+        r.hash_ms = st.hash_us / 1e3;
+        if (out) *out = std::move(ps);
+    } catch (const std::exception& e) {
+        r.ok = false;
+        r.error = e.what();
+        if (touched && E.m) {
+            try {
+                E.m->reset(slot);   // half-written state: cold
+            } catch (...) {
+            }
+        }
+    }
+    r.ms = us_since(t0) / 1e3;
+    return r;
+}
+
 bool unload(Engine& E, bool save) {
     bool ok = true;
     if (save && E.m && E.o.arena_warm && E.o.arena_warm_save) ok = save_snapshot(E, "unload");

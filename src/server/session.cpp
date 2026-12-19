@@ -1,9 +1,11 @@
 #include "server/session.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <ctime>
 
+#include "server/json.hpp"
 #include "server/pyjson.hpp"
 
 namespace nemo {
@@ -503,6 +505,278 @@ void Session::run(Job& job) {
     }
     res.gen = std::move(gen);
     done(res);
+}
+
+// ---- prefix persistence -------------------------------------------------------------
+namespace {
+using json::Value;
+
+Value ids_json(const std::vector<int32_t>& v) {
+    Value a = Value::array();
+    for (int32_t x : v) a.push(int64_t(x));
+    return a;
+}
+bool ids_from(const Value* v, std::vector<int32_t>* out) {
+    if (!v || !v->is_array()) return false;
+    out->clear();
+    for (const Value& x : v->items()) {
+        if (!x.is_int() || x.as_int() < INT32_MIN || x.as_int() > INT32_MAX) return false;
+        out->push_back(int32_t(x.as_int()));
+    }
+    return true;
+}
+bool str_from(const Value* v, std::string* out) {
+    if (!v || !v->is_string()) return false;
+    *out = v->as_string();
+    return true;
+}
+bool int_from(const Value* v, int64_t lo, int64_t hi, int64_t* out) {
+    if (!v || !v->is_int() || v->as_int() < lo || v->as_int() > hi) return false;
+    *out = v->as_int();
+    return true;
+}
+Value calls_json(const std::vector<chat::ToolCall>& c) {
+    Value a = Value::array();
+    for (const chat::ToolCall& t : c) {
+        Value o = Value::object();
+        o.set("id", t.id);
+        o.set("name", t.name);
+        o.set("arguments", t.arguments_json);
+        a.push(std::move(o));
+    }
+    return a;
+}
+bool calls_from(const Value* v, std::vector<chat::ToolCall>* out) {
+    if (!v || !v->is_array()) return false;
+    for (const Value& o : v->items()) {
+        chat::ToolCall t;
+        if (!o.is_object() || !str_from(o.find("id"), &t.id) || !str_from(o.find("name"), &t.name) ||
+            !str_from(o.find("arguments"), &t.arguments_json))
+            return false;
+        out->push_back(std::move(t));
+    }
+    return true;
+}
+// every string of the record is valid UTF-8 (the JSON writer would otherwise change it)
+bool record_utf8(const TurnRecord& r) {
+    auto ok = [](const std::string& s) { return json::valid_utf8(s); };
+    bool good = ok(r.effort) && ok(r.json_schema) && ok(r.tools_json) && ok(r.reasoning) && ok(r.content);
+    for (const chat::ToolCall& t : r.tool_calls) good = good && ok(t.id) && ok(t.name) && ok(t.arguments_json);
+    for (const chat::Message& m : r.msgs) {
+        good = good && ok(m.tool_call_id);
+        for (const chat::Chunk& c : m.content) good = good && ok(c.text);
+        for (const chat::ToolCall& t : m.tool_calls) good = good && ok(t.id) && ok(t.name) && ok(t.arguments_json);
+    }
+    return good;
+}
+}  // namespace
+
+std::string Session::record_to_aux(const TurnRecord& r) {
+    if (!r.valid || !record_utf8(r)) return "";
+    Value o = Value::object();
+    o.set("v", int64_t(1));
+    Value msgs = Value::array();
+    for (const chat::Message& m : r.msgs) {
+        Value mo = Value::object();
+        mo.set("role", int64_t(m.role));
+        Value ch = Value::array();
+        for (const chat::Chunk& c : m.content) {
+            Value co = Value::object();
+            co.set("kind", int64_t(c.kind));
+            co.set("text", c.text);
+            co.set("width", int64_t(c.width));
+            co.set("height", int64_t(c.height));
+            co.set("closed", c.closed);
+            ch.push(std::move(co));
+        }
+        mo.set("content", std::move(ch));
+        mo.set("tool_calls", calls_json(m.tool_calls));
+        mo.set("tool_call_id", m.tool_call_id);
+        mo.set("prefix", m.prefix);
+        msgs.push(std::move(mo));
+    }
+    o.set("msgs", std::move(msgs));
+    o.set("effort", r.effort);
+    o.set("json_schema", r.json_schema);
+    o.set("tools_json", r.tools_json);
+    o.set("prompt", ids_json(r.prompt));
+    o.set("gen", ids_json(r.gen));
+    o.set("has_think", r.has_think);
+    o.set("reasoning", r.reasoning);
+    o.set("content", r.content);
+    o.set("tool_calls", calls_json(r.tool_calls));
+    return json::dump(o);
+}
+
+bool Session::record_from_aux(const std::string& aux, TurnRecord* out) {
+    if (aux.empty()) return false;
+    Value o;
+    if (!json::parse(aux, &o) || !o.is_object()) return false;
+    int64_t v = 0;
+    if (!int_from(o.find("v"), 1, 1, &v)) return false;
+    TurnRecord r;
+    const Value* msgs = o.find("msgs");
+    if (!msgs || !msgs->is_array()) return false;
+    for (const Value& mo : msgs->items()) {
+        if (!mo.is_object()) return false;
+        chat::Message m;
+        int64_t role = 0;
+        if (!int_from(mo.find("role"), 0, 3, &role)) return false;
+        m.role = chat::Role(role);
+        const Value* ch = mo.find("content");
+        if (!ch || !ch->is_array()) return false;
+        for (const Value& co : ch->items()) {
+            chat::Chunk c;
+            int64_t kind = 0, w = 0, h = 0;
+            if (!co.is_object() || !int_from(co.find("kind"), 0, 2, &kind) || !str_from(co.find("text"), &c.text) ||
+                !int_from(co.find("width"), 0, INT32_MAX, &w) || !int_from(co.find("height"), 0, INT32_MAX, &h))
+                return false;
+            const Value* cl = co.find("closed");
+            if (!cl || !cl->is_bool()) return false;
+            c.kind = chat::Chunk::Kind(kind);
+            c.width = int(w);
+            c.height = int(h);
+            c.closed = cl->as_bool();
+            m.content.push_back(std::move(c));
+        }
+        if (!calls_from(mo.find("tool_calls"), &m.tool_calls) || !str_from(mo.find("tool_call_id"), &m.tool_call_id)) return false;
+        const Value* px = mo.find("prefix");
+        if (!px || !px->is_bool()) return false;
+        m.prefix = px->as_bool();
+        r.msgs.push_back(std::move(m));
+    }
+    const Value* ht = o.find("has_think");
+    if (!str_from(o.find("effort"), &r.effort) || !str_from(o.find("json_schema"), &r.json_schema) ||
+        !str_from(o.find("tools_json"), &r.tools_json) || !ids_from(o.find("prompt"), &r.prompt) || !ids_from(o.find("gen"), &r.gen) ||
+        !ht || !ht->is_bool() || !str_from(o.find("reasoning"), &r.reasoning) || !str_from(o.find("content"), &r.content) ||
+        !calls_from(o.find("tool_calls"), &r.tool_calls))
+        return false;
+    r.has_think = ht->as_bool();
+    r.valid = true;
+    *out = std::move(r);
+    return true;
+}
+
+Session::PersistReport Session::save_prefix(const char* trigger) {
+    PersistReport rep;
+    const Clock::time_point t0 = Clock::now();
+    const int n = int(slots_.size());
+    for (int k = 0; k < kMaxPersistSlots; ++k) {
+        const std::string path = app::prefix_state_path(E_.o, k);
+        std::string skip;
+        const std::vector<int32_t>* C = nullptr;
+        if (k >= n || !E_.m) {
+            skip = "no slot";
+        } else {
+            C = k == active_ ? &E_.cached : &slots_[size_t(k)].cached;
+            const std::vector<const float*>& emb = k == active_ ? E_.cached_emb : slots_[size_t(k)].cached_emb;
+            if (C->empty()) skip = "empty";
+            else if (E_.spec != "off") skip = "spec " + E_.spec;
+            for (const float* e : emb)
+                if (e && skip.empty()) skip = "embedding overrides";
+        }
+        if (!skip.empty()) {
+            if (remove_prefix_state(path)) ++rep.removed;
+            if (C && !C->empty())
+                E_.log.emit(diag::Level::Info, "prefix_persist", diag::Json().str("action", "skip").str("trigger", trigger).i64("slot", k)
+                                                                    .i64("tokens", int64_t(C->size())).str("reason", skip));
+            continue;
+        }
+        app::PrefixSlot ps;
+        ps.cached = *C;
+        ps.snap = k == active_ ? E_.snap : slots_[size_t(k)].snap;
+        {
+            std::lock_guard<std::mutex> g(rec_mu_);
+            if (size_t(k) < recs_.size()) ps.aux = record_to_aux(recs_[size_t(k)]);
+        }
+        const app::PrefixPersistResult r = app::save_prefix_state(E_, k, ps, path);
+        E_.log.emit(r.ok ? diag::Level::Info : diag::Level::Warn, "prefix_persist",
+                    diag::Json().str("action", "save").str("trigger", trigger).i64("slot", k).b("ok", r.ok).i64("tokens", r.tokens)
+                        .i64("snap_tokens", r.snap_tokens).i64("mtp_rows", r.mtp_rows).u64("bytes", r.bytes).num("ms", r.ms)
+                        .num("hash_ms", r.hash_ms).b("record", !ps.aux.empty()).str("path", r.path).str("error", r.error));
+        if (r.ok) {
+            ++rep.saved;
+            rep.bytes += r.bytes;
+            rep.tokens += r.tokens;
+        } else if (remove_prefix_state(path)) {   // never leave an older state behind a failed save
+            ++rep.removed;
+        }
+    }
+    rep.ms = ms_between(t0, Clock::now());
+    return rep;
+}
+
+Session::PersistReport Session::restore_prefix() {
+    PersistReport rep;
+    const Clock::time_point t0 = Clock::now();
+    const int n = int(slots_.size());
+    std::vector<std::pair<uint64_t, int>> order;   // (saved at, slot): LRU order of the restored slots
+    for (int k = 0; k < kMaxPersistSlots; ++k) {
+        const std::string path = app::prefix_state_path(E_.o, k);
+        if (k >= n || !E_.m) {
+            rep.removed += remove_prefix_temps(path);
+            if (remove_prefix_state(path)) {
+                ++rep.removed;
+                ++rep.rejected;
+                E_.log.emit(diag::Level::Warn, "prefix_persist", diag::Json().str("action", "reject").i64("slot", k)
+                                                                    .str("error", "slot not loaded (model.slots)").str("path", path));
+            }
+            continue;
+        }
+        rep.removed += remove_prefix_temps(path);   // a writer killed before its rename
+        app::PrefixSlot ps;
+        const app::PrefixPersistResult r = app::load_prefix_state(E_, k, path, &ps);
+        if (r.missing) continue;
+        if (remove_prefix_state(path)) ++rep.removed;   // consumed: restored or rejected
+        if (!r.ok) {
+            ++rep.rejected;
+            E_.log.emit(diag::Level::Warn, "prefix_persist", diag::Json().str("action", "reject").i64("slot", k).u64("bytes", r.bytes)
+                                                                .num("ms", r.ms).str("error", r.error).str("path", path));
+            continue;
+        }
+        TurnRecord rec;
+        const bool has_rec = record_from_aux(ps.aux, &rec);
+        Slot& sl = slots_[size_t(k)];
+        if (k == active_) {
+            E_.cached = std::move(ps.cached);
+            E_.cached_emb.clear();
+            E_.snap = std::move(ps.snap);
+        } else {
+            sl.cached = std::move(ps.cached);
+            sl.cached_emb.clear();
+            sl.snap = std::move(ps.snap);
+        }
+        sl.used_unix = int64_t(ps.created_unix_us / 1000000);
+        order.emplace_back(ps.created_unix_us, k);
+        if (has_rec) {
+            std::lock_guard<std::mutex> g(rec_mu_);
+            recs_[size_t(k)] = std::move(rec);
+        }
+        ++rep.restored;
+        rep.bytes += r.bytes;
+        rep.tokens += r.tokens;
+        E_.log.emit(diag::Level::Info, "prefix_persist",
+                    diag::Json().str("action", "restore").i64("slot", k).b("ok", true).i64("tokens", r.tokens).i64("snap_tokens", r.snap_tokens)
+                        .i64("mtp_rows", r.mtp_rows).u64("bytes", r.bytes).num("ms", r.ms).num("hash_ms", r.hash_ms).b("record", has_rec)
+                        .num("age_s", double(std::max<int64_t>(0, int64_t(std::time(nullptr)) - sl.used_unix))).str("path", path));
+    }
+    std::sort(order.begin(), order.end());
+    for (const auto& o : order) slots_[size_t(o.second)].used = ++use_seq_;
+    if (!order.empty()) {
+        std::lock_guard<std::mutex> g(rec_mu_);
+        mru_ = order.back().second;
+    }
+    rep.ms = ms_between(t0, Clock::now());
+    return rep;
+}
+
+int Session::remove_prefix_files() {
+    int removed = 0;
+    for (int k = 0; k < kMaxPersistSlots; ++k) {
+        const std::string path = app::prefix_state_path(E_.o, k);
+        removed += (remove_prefix_state(path) ? 1 : 0) + remove_prefix_temps(path);
+    }
+    return removed;
 }
 
 }  // namespace server

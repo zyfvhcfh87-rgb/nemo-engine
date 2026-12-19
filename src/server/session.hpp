@@ -172,6 +172,29 @@ public:
     // The active job's cancel flag for the tracer stop hook (engine thread).
     static bool stop_predicate();
 
+    // ---- prefix persistence (model.advanced.prefix_persist; REPORT-perf-prefix-persist.md) ----
+    // Engine thread, model loaded. save_prefix: every slot whose cache is persistable (non-empty,
+    // spec off, no embedding overrides, ids == model position) is written to
+    // app::prefix_state_path(E.o, k) with its splice record; the files of the other slots
+    // (k < kMaxPersistSlots) are removed. restore_prefix: right after reset_slots(n) on a fresh
+    // load, restores each slot k < n that has a valid file (ids, KV / indexer / GDP / MTP rows,
+    // rollback snapshot, splice record); every file is removed afterwards whether it was restored
+    // or rejected (consume-once: prompt ids are on disk only while the model is unloaded).
+    // remove_prefix_files: /admin/reset-cache. Each slot logs one "prefix_persist" event.
+    static constexpr int kMaxPersistSlots = 2;   // model.slots range
+    struct PersistReport {
+        int saved = 0, restored = 0, rejected = 0, removed = 0;
+        uint64_t bytes = 0;
+        int64_t tokens = 0;
+        double ms = 0;
+    };
+    PersistReport save_prefix(const char* trigger);
+    PersistReport restore_prefix();
+    int remove_prefix_files();
+    // The splice record as the persisted aux blob (JSON; "" when invalid / not encodable) and back.
+    static std::string record_to_aux(const TurnRecord& r);
+    static bool record_from_aux(const std::string& aux, TurnRecord* r);
+
 private:
     void activate(int k);
     struct Slot {

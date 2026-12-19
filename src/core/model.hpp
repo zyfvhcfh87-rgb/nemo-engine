@@ -76,6 +76,7 @@
 #include "core/kvcache.hpp"
 #include "core/mtp.hpp"
 #include "core/page_arena.hpp"
+#include "core/prefix_state.hpp"
 #include "core/router.hpp"
 #include "core/row_pool.hpp"
 #include "core/sampler.hpp"
@@ -573,6 +574,27 @@ public:
     void forward_verify(const int32_t* tokens, int n, int slot, std::vector<float>* logits_all,
                         std::vector<float>* hidden_all);
     void rollback_verify(int slot, int n_keep);
+
+    // ---- prefix-state persistence (prefix_state.hpp; nemo serve idle unload / reload) ------
+    // Canonical descriptor of everything that decides the bytes of a slot's cached state (dims,
+    // cache layouts, capacity, backend + numerics-relevant EngineConfig knobs); a persisted
+    // state is restored only into a model with the identical descriptor + manifest hash.
+    std::string prefix_state_config() const;
+    bool manifest_hash_ok() const { return manifest_hash_ok_; }
+    // Sizes of the slot-state regions for len tokens (+ mtp_len MTP rows, + the GDP rollback
+    // snapshot when with_snap), in this canonical order:
+    //   last_hidden [dim f32] | per DSA layer: K rows, V rows | per indexer layer: key rows,
+    //   scale rows | GDP live slot (slot_stride) | GDP snapshot slot (with_snap) |
+    //   MTP (mtp_len > 0): K rows, V rows, indexer key rows, indexer scale rows
+    std::vector<uint64_t> slot_state_layout(int64_t len, int64_t mtp_len, bool with_snap) const;
+    // Export: syncs the backend, then returns read pointers into the live caches (valid until
+    // the next model call). Requires len == pos(slot) (the live GDP state is at pos) and
+    // mtp_len <= mtp_len(slot). Throws std::out_of_range / std::logic_error otherwise.
+    std::vector<ByteRegion> export_slot_state(int slot, int64_t len, int64_t mtp_len, bool with_snap);
+    // Import: reset(slot), advance every KV / indexer cursor to len (MTP to mtp_len), pos = len,
+    // and return writable pointers in the same order. The caller fills every byte, or calls
+    // reset(slot) on failure. Throws when len / mtp_len exceed the capacity.
+    std::vector<ByteRegion> import_slot_state(int slot, int64_t len, int64_t mtp_len, bool with_snap);
 
     // Introspection
     const KVCache& kv() const { return *kv_; }
