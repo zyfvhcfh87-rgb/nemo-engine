@@ -49,6 +49,7 @@
 #include "core/mtp.hpp"
 #include "core/sampler.hpp"
 #include "core/weights.hpp"
+#include "auto_ckpt_check.hpp"
 #include "auto_resume_check.hpp"
 #include "mtp_append_check.hpp"
 #include "orch_synth.hpp"
@@ -2825,6 +2826,99 @@ static void test_prefix_ckpt() {
                 st.restore_us / 1000.0 / double(std::max<uint64_t>(1, st.restores)));
 }
 
+// perf2-ckpt-auto: prefix checkpoints under --spec auto on Metal (tests/auto_ckpt_check.hpp).
+// (A) TB route (chunk 8; the planner snaps hints to the grid when the device has tensor units):
+//     every case, interrupt included, bitwise. (B) the serve config (int8 + wide dense, chunk 32,
+//     tensor-unit projections for >= 16 rows): lengths chosen so that every forward AND every
+//     MTP-row batch of the planned / resumed prefills and of the fresh cold prefills is >= 16
+//     rows (the route class of the unplanned prefill; REPORT-perf2-ckpt-auto.md §7.1) -- then
+//     path k is bitwise a fresh prefill there too.
+static void test_metal_auto_prefix_ckpt() {
+    const std::string dir = dir_of("model");
+    WeightStore ws(dir);
+    const ModelParams p = ModelParams::load(dir + "/params.json");
+    const int V = p.vocab_size;
+    {
+        StopAtObserver stop;
+        EngineConfig c = cfg_of(BackendKind::Metal, 8);
+        c.gdp_prefix_bank = true;
+        c.prefix_checkpoints = 4;
+        c.observer = &stop;
+        NemoModel m(ws, dir, p, c);
+        CHECK(m.has_mtp() && m.prefix_snapshots() && m.gdp_state().n_slots() == 2 * 2 + 2 * 4 + 2);
+        std::printf("    (A) TB route, chunk 8:\n");
+        AutoCkptSpec sp;
+        sp.p1 = make_prompt(61, 81, V);
+        sp.hints = {20, 37};
+        sp.c2 = 45;
+        sp.t2 = make_prompt(20, 82, V);
+        sp.hints2 = {37, 50};
+        sp.c3 = 30;
+        sp.t3 = make_prompt(15, 83, V);
+        sp.xb = make_prompt(9, 84, V);
+        CHECK(auto_ckpt_matches_fresh(m, sp, &stop));
+        CHECK(m.arena().pinned_slots() == 0 && m.arena().check_invariants().empty());
+    }
+    {
+        EngineConfig c = cfg_of(BackendKind::Metal, 32);
+        c.dense_quant = DenseQuant::Int8;
+        c.dense_wide = true;
+        c.gdp_prefix_bank = true;
+        c.prefix_checkpoints = 4;
+        NemoModel m(ws, dir, p, c);
+        std::printf("    (B) serve config (int8 + wide, chunk 32, min piece %d = %s):\n", m.split_min_piece(),
+                    m.split_min_piece() > 1 ? "tensor units" : "TB kernels only");
+        AutoCkptSpec sp;
+        sp.p1 = make_prompt(96, 611, V);     // hints 50 / 75: pieces 32 18 25 21 (unsplit 32 x 3)
+        sp.hints = {50, 75};
+        sp.c2 = 80;                          // -> 75; resume 75..128: pieces 25 + 28 (fresh 32 x 4)
+        sp.t2 = make_prompt(48, 612, V);
+        sp.hints2 = {75, 100};
+        sp.c3 = 60;                          // -> 50; resume 50..114: 32 + 32 (fresh 32 x 3 + 18)
+        sp.t3 = make_prompt(54, 613, V);
+        sp.xb = make_prompt(32, 614, V);     // path b: 128..160, one 32-token forward
+        CHECK(auto_ckpt_matches_fresh(m, sp, nullptr));
+        // The caveat (informational, as the plain suite's unplanned splits): a 112-token prompt
+        // resumed at 50 forwards 32 + 30 (trunk: same tensor-unit class as the fresh 32 x 3 + 16 ->
+        // bitwise, CHECKed), but its last MTP batch has 29 rows where the fresh prefill's has 15
+        // (TB route): MTP rows 96..110 round differently -> drafts, never the target logits.
+        {
+            using namespace auto_resume_detail;
+            const int mp = m.split_min_piece();
+            const SamplerParams greedy{0.f, 1.f, 0.f};
+            const std::vector<int32_t> A = make_prompt(96, 621, V);
+            const CkptPrefillPlan pa = plan_checkpoint_prefill(0, 96, 32, mp, {50, 75}, 8);   // pieces 32 18 25 21
+            m.reset(0);
+            m.reset(1);
+            Sampler f0(greedy, 1), f1(greedy, 1), d0(greedy, 2), d1(greedy, 2);
+            make(m, 0, greedy, 3)->start(A, f0, 0, nullptr, &pa);
+            const int i50 = m.prefix_checkpoint_find(0, 60, true);
+            CHECK(i50 >= 0 && m.prefix_checkpoint_pos(0, i50) == 50);
+            m.prefix_checkpoint_restore(0, i50);
+            std::vector<int32_t> B(A.begin(), A.begin() + 60);
+            const std::vector<int32_t> tb = make_prompt(52, 622, V);
+            B.insert(B.end(), tb.begin(), tb.end());
+            const CkptPrefillPlan pb = plan_checkpoint_prefill(50, 112, 32, mp, {}, 8);
+            auto s0 = make(m, 0, greedy, 4), s1 = make(m, 1, greedy, 4);
+            std::vector<int32_t> q0 = s0->start(B, f0, 50, nullptr, &pb);
+            const std::vector<float> l0 = m.last_logits();
+            std::vector<int32_t> q1 = s1->start(B, f1);
+            const bool trunk = bitwise(l0, m.last_logits()) && main_caches_equal(m, 0, 1, 112) && m.last_hidden(0) == m.last_hidden(1);
+            const bool rows = mtp_rows_equal(m, 0, 1, 111);
+            while (q0.size() < B.size() + 12) s0->step(q0, d0);
+            while (q1.size() < B.size() + 12) s1->step(q1, d1);
+            CHECK(trunk);
+            std::printf("    caveat: resume 50 -> 112 (fresh: last MTP batch 15 rows, resumed: 29): trunk + logits bitwise %s, "
+                        "MTP rows bitwise %s, 12-token greedy transcript %s\n",
+                        trunk ? "yes" : "NO", rows ? "yes" : (mp > 1 ? "no (expected with tensor units)" : "NO"),
+                        q0 == q1 ? "identical" : "differs (near-tie flip after a different draft)");
+            m.reset(0);
+            m.reset(1);
+        }
+        CHECK(m.arena().pinned_slots() == 0 && m.arena().check_invariants().empty());
+    }
+}
+
 // =====================================================================================
 // 5. GDP decay lower bound
 // =====================================================================================
@@ -3889,6 +3983,7 @@ int main(int argc, char** argv) {
         {"wide small TB (verify n = 2..4): bitwise TB 8, model, timing", test_wide_small_tb},
         {"prefill mma: tensor-unit int8/fp8 projections, tails, split K, model", test_dense_mma},
         {"prefix checkpoints: GPU GDP copies, split prefill, restore + tail bitwise", test_prefix_ckpt},
+        {"prefix checkpoints under spec auto: path k == fresh (TB + serve config)", test_metal_auto_prefix_ckpt},
         {"GDP decay lower bound on both backends", test_lower_bound},
         {"arena limits: maxBufferLength, bound_in_place, extended budget (perf-arena-automax)", test_arena_limits},
         {"timing: cpu vs metal per-op vs metal batched, by op class", test_timing},

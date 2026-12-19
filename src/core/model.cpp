@@ -2392,17 +2392,23 @@ uint64_t NemoModel::prefix_checkpoint_bytes() const {
     return gdp_ ? uint64_t(cfg_.n_slots) * uint64_t(cfg_.prefix_checkpoints) * uint64_t(gdp_->slot_stride()) : 0;
 }
 
-int NemoModel::prefix_checkpoint_save(int slot) {
+int NemoModel::prefix_checkpoint_save(int slot, bool mtp_rows) {
     if (cfg_.prefix_checkpoints <= 0) throw std::logic_error("model: prefix checkpoints are off (EngineConfig::prefix_checkpoints = 0)");
     if (slot < 0 || slot >= cfg_.n_slots) throw std::out_of_range("model: bad slot");
     const int64_t P = pos_[size_t(slot)];
     if (P <= 0) throw std::invalid_argument("model: a prefix checkpoint needs at least one forwarded token");
     const int N = cfg_.prefix_checkpoints;
     // Same position, still valid: rows [0, P) were never truncated since, so the tokens and hence
-    // the state are the ones saved -- refresh, no copy.
+    // the state are the ones saved -- refresh, no copy. An auto save (mtp_rows) also vouches for
+    // the slot's current MTP rows: the record becomes an auto resume point (a plain refresh
+    // leaves the record's MTP claim as it was; mtp_truncate keeps it honest).
     for (int i = 0; i < N; ++i) {
         PrefixCkpt& c = ckpt_at(slot, i);
         if (c.valid && c.pos == P) {
+            if (mtp_rows) {
+                c.mtp_len = mtp_len(slot);
+                c.mtp_rows = true;
+            }
             c.used = ++ckpt_seq_;
             ++ckpt_stats_.refreshes;
             return i;
@@ -2433,6 +2439,7 @@ int NemoModel::prefix_checkpoint_save(int slot) {
     }
     c.pos = P;
     c.mtp_len = mtp_len(slot);
+    c.mtp_rows = mtp_rows;
     c.last_h = last_h_[size_t(slot)];
     c.used = ++ckpt_seq_;
     c.valid = true;
@@ -2441,11 +2448,19 @@ int NemoModel::prefix_checkpoint_save(int slot) {
     return pick;
 }
 
-int NemoModel::prefix_checkpoint_find(int slot, int64_t max_pos) const {
+bool NemoModel::prefix_checkpoint_resumable(int slot, int i) const {
+    const PrefixCkpt& c = ckpt_at(slot, i);
+    if (!c.valid) return false;
+    // AutoSession::start(reuse P): MTP rows 0..P-2 must be the prefix's (no MTP head: nothing to resume)
+    return !has_mtp() || (c.mtp_rows && c.mtp_len >= c.pos - 1);
+}
+
+int NemoModel::prefix_checkpoint_find(int slot, int64_t max_pos, bool resumable) const {
     int best = -1;
     for (int i = 0; i < cfg_.prefix_checkpoints; ++i) {
         const PrefixCkpt& c = ckpt_at(slot, i);
-        if (c.valid && c.pos <= max_pos && (best < 0 || c.pos > ckpt_at(slot, best).pos)) best = i;
+        if (!c.valid || c.pos > max_pos || (resumable && !prefix_checkpoint_resumable(slot, i))) continue;
+        if (best < 0 || c.pos > ckpt_at(slot, best).pos) best = i;
     }
     return best;
 }
@@ -2453,6 +2468,11 @@ int NemoModel::prefix_checkpoint_find(int slot, int64_t max_pos) const {
 int64_t NemoModel::prefix_checkpoint_pos(int slot, int i) const {
     const PrefixCkpt& c = ckpt_at(slot, i);
     return c.valid ? c.pos : -1;
+}
+
+int64_t NemoModel::prefix_checkpoint_mtp_len(int slot, int i) const {
+    const PrefixCkpt& c = ckpt_at(slot, i);
+    return c.valid ? c.mtp_len : -1;
 }
 
 void NemoModel::prefix_checkpoint_touch(int slot, int i) {
@@ -2506,30 +2526,8 @@ const std::vector<float>& NemoModel::prefill_split(const std::vector<int32_t>& t
     if (!emb.empty() && emb.size() != tokens.size()) throw std::invalid_argument("model: one embedding override slot per token");
     if (slot < 0 || slot >= cfg_.n_slots) throw std::out_of_range("model: bad slot");
     const int64_t p0 = pos_[size_t(slot)], end = p0 + int64_t(tokens.size());
-    // segments [cut_k, cut_{k+1}), each chunked from its own start; the plan is checked whole
-    // before the first forward
-    std::vector<int64_t> cuts{p0};
-    for (int64_t s : splits) {
-        if (s <= cuts.back() || s >= end) throw std::invalid_argument("model: prefill split outside (pos, pos+n) or unsorted");
-        cuts.push_back(s);
-    }
-    cuts.push_back(end);
-    std::vector<TokenRange> fw;
-    for (size_t k = 0; k + 1 < cuts.size(); ++k)
-        for (const TokenRange& r : chunk_ranges(cuts[k], cuts[k + 1] - cuts[k], cfg_.prefill_chunk)) fw.push_back(r);
-    {
-        size_t f = 0;
-        int64_t prev = -1;
-        for (int64_t s : saves) {
-            if (s <= prev || s < p0 || s > end) throw std::invalid_argument("model: prefix checkpoint save outside [pos, pos+n] or unsorted");
-            if (s <= 0) throw std::invalid_argument("model: prefix checkpoint save at position 0");
-            if (cfg_.prefix_checkpoints <= 0) throw std::logic_error("model: prefix checkpoints are off");
-            while (f < fw.size() && fw[f].end < s) ++f;
-            if (s != p0 && (f == fw.size() || fw[f].end != s))
-                throw std::invalid_argument("model: prefix checkpoint save not on a forward boundary");
-            prev = s;
-        }
-    }
+    // the plan is checked whole before the first forward
+    const std::vector<TokenRange> fw = split_forward_ranges(p0, end, splits, saves);
     size_t si = 0;
     if (si < saves.size() && saves[si] == p0) {
         prefix_checkpoint_save(slot);
@@ -2544,6 +2542,33 @@ const std::vector<float>& NemoModel::prefill_split(const std::vector<int32_t>& t
         }
     }
     return logits_;
+}
+
+std::vector<TokenRange> NemoModel::split_forward_ranges(int64_t p0, int64_t end, const std::vector<int64_t>& splits,
+                                                        const std::vector<int64_t>& saves) const {
+    if (p0 < 0 || end <= p0) throw std::invalid_argument("model: empty prefill range");
+    // segments [cut_k, cut_{k+1}), each chunked from its own start
+    std::vector<int64_t> cuts{p0};
+    for (int64_t s : splits) {
+        if (s <= cuts.back() || s >= end) throw std::invalid_argument("model: prefill split outside (pos, pos+n) or unsorted");
+        cuts.push_back(s);
+    }
+    cuts.push_back(end);
+    std::vector<TokenRange> fw;
+    for (size_t k = 0; k + 1 < cuts.size(); ++k)
+        for (const TokenRange& r : chunk_ranges(cuts[k], cuts[k + 1] - cuts[k], cfg_.prefill_chunk)) fw.push_back(r);
+    size_t f = 0;
+    int64_t prev = -1;
+    for (int64_t s : saves) {
+        if (s <= prev || s < p0 || s > end) throw std::invalid_argument("model: prefix checkpoint save outside [pos, pos+n] or unsorted");
+        if (s <= 0) throw std::invalid_argument("model: prefix checkpoint save at position 0");
+        if (cfg_.prefix_checkpoints <= 0) throw std::logic_error("model: prefix checkpoints are off");
+        while (f < fw.size() && fw[f].end < s) ++f;
+        if (s != p0 && (f == fw.size() || fw[f].end != s))
+            throw std::invalid_argument("model: prefix checkpoint save not on a forward boundary");
+        prev = s;
+    }
+    return fw;
 }
 
 CkptPrefillPlan plan_checkpoint_prefill(int64_t r0, int64_t end, int chunk, int min_piece, std::vector<int64_t> hints,
@@ -2887,11 +2912,21 @@ void AutoSession::sync_gate_stats() {
 }
 
 std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Sampler& first, size_t reuse,
-                                         const float* logits) {
+                                         const float* logits, const CkptPrefillPlan* ckpt) {
     if (prompt.empty()) throw std::invalid_argument("AutoSession: empty prompt");
     const int64_t R = int64_t(reuse);
     if (reuse > prompt.size()) throw std::invalid_argument("AutoSession: reuse beyond the prompt");
     if (reuse == prompt.size() && !logits) throw std::invalid_argument("AutoSession: regenerate needs the prompt's logits");
+    // The prefill's forwards: the plain chunk grid from R, or the checkpoint plan's (checked here,
+    // before the slot is touched).
+    const int64_t n = int64_t(prompt.size());
+    std::vector<TokenRange> fw;
+    if (ckpt && R == n && (!ckpt->splits.empty() || !ckpt->saves.empty()))
+        throw std::invalid_argument("AutoSession: a checkpoint plan needs tokens to forward");
+    if (R < n)
+        fw = ckpt ? m_.split_forward_ranges(R, n, ckpt->splits, ckpt->saves) : chunk_ranges(R, n - R, m_.config().prefill_chunk);
+    const std::vector<int64_t> no_saves;
+    const std::vector<int64_t>& saves = ckpt ? ckpt->saves : no_saves;
     if (reuse == 0) {
         m_.reset(slot_);
     } else {
@@ -2907,12 +2942,12 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
     // start at the full lookup depth instead of probing at depth 1. Score = fraction of
     // prompt tokens covered by a repeated 6-gram (prose 0, code ~0.06, repeated blocks ~0.55).
     {
-        const int n = int(prompt.size()), g = 6;
+        const int np = int(prompt.size()), g = 6;
         double frac = 0.0;
-        if (n >= 2 * g) {
+        if (np >= 2 * g) {
             std::unordered_set<uint64_t> seen;
-            std::vector<uint8_t> cov(size_t(n), 0);
-            for (int i = 0; i + g <= n; ++i) {
+            std::vector<uint8_t> cov(size_t(np), 0);
+            for (int i = 0; i + g <= np; ++i) {
                 uint64_t hv = 1469598103934665603ull;
                 for (int j = 0; j < g; ++j) {
                     hv ^= uint64_t(uint32_t(prompt[size_t(i + j)])) + 0x9e3779b97f4a7c15ull;
@@ -2923,7 +2958,7 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
             }
             int c = 0;
             for (uint8_t x : cov) c += x;
-            frac = double(c) / double(n);
+            frac = double(c) / double(np);
         }
         ast_.prompt_repeat_frac = frac;
         if (frac >= 0.25) {
@@ -2945,14 +2980,14 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
         ast_.start_lookup_depth = lookup_depth_;
         ast_.lookup_depth = lookup_depth_;
     }
-    const int64_t n = int64_t(prompt.size());
     std::vector<int32_t> seq = prompt;
     if (R == n) {   // regenerate: the slot already holds the whole prompt
         seq.push_back(first.sample(logits, V));
         return seq;
     }
     if (!m_.has_mtp()) {
-        const std::vector<float>& lg = m_.prefill(std::vector<int32_t>(prompt.begin() + std::ptrdiff_t(R), prompt.end()), slot_);
+        const std::vector<int32_t> rest(prompt.begin() + std::ptrdiff_t(R), prompt.end());
+        const std::vector<float>& lg = ckpt ? m_.prefill_split(rest, slot_, ckpt->splits, ckpt->saves) : m_.prefill(rest, slot_);
         seq.push_back(first.sample(lg.data(), V));
         return seq;
     }
@@ -2974,7 +3009,15 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
             m_.mtp_append(slot_, hid.data(), prompt.data() + r.begin + 1, int(rows));
         }
     };
-    for (const TokenRange& r : chunk_ranges(R, n - R, m_.config().prefill_chunk)) {   // [R, n)
+    // Prefix checkpoints (ckpt plan): a save at R comes before the first forward (MTP rows R-1,
+    // truncated above); every other one right after the forward ending there AND its MTP rows,
+    // so the record covers rows 0..P-1 (>= P-1: resumable). An interrupted forward saves nothing.
+    size_t si = 0;
+    if (si < saves.size() && saves[si] == R) {
+        m_.prefix_checkpoint_save(slot_, true);
+        ++si;
+    }
+    for (const TokenRange& r : fw) {   // [R, n)
         try {
             m_.forward(prompt.data() + r.begin, int(r.n()), slot_, nullptr, &hid);
         } catch (...) {
@@ -2991,6 +3034,10 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
             throw;
         }
         append_rows(r);
+        if (si < saves.size() && saves[si] == r.end) {
+            m_.prefix_checkpoint_save(slot_, true);
+            ++si;
+        }
     }
     seq.push_back(first.sample(m_.last_logits().data(), V));
     return seq;

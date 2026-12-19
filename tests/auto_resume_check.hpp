@@ -83,13 +83,15 @@ struct Run {
 };
 
 // Resumed session on slot 0 (state already at `reuse`) vs a fresh one on slot 1: start
-// prompt, compare, decode both to |prompt| + n_dec tokens, compare again.
+// prompt, compare, decode both to |prompt| + n_dec tokens, compare again. ckpt: the resumed
+// start's prefix-checkpoint plan (perf2-ckpt-auto); the fresh start never has one.
 inline Run resume_vs_fresh(NemoModel& m, const std::vector<int32_t>& prompt, size_t reuse, const SamplerParams& sp,
-                           uint64_t seed, int n_dec, const float* logits, Run* fresh_out) {
+                           uint64_t seed, int n_dec, const float* logits, Run* fresh_out,
+                           const CkptPrefillPlan* ckpt = nullptr) {
     Run r, f;
     auto sr = make(m, 0, sp, seed);
     Sampler first_r(sp, seed + 3), plain_r(sp, seed + 4);
-    r.seq = sr->start(prompt, first_r, reuse, logits);
+    r.seq = sr->start(prompt, first_r, reuse, logits, ckpt);
     r.first_logits = m.last_logits();
     m.reset(1);
     auto sf = make(m, 1, sp, seed);

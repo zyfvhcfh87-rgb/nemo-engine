@@ -14,7 +14,7 @@ orchestrator,tokenizer}.md, docs/decode-speed-round7-levers.md. Toolchain checke
 | Default port / bind | `6366` ("NEMO" on a keypad; 8000/8080/8888/47831 are taken by other local servers here), `127.0.0.1` only. |
 | Concurrency | One engine thread, one generation at a time, FIFO queue (depth 4), then 429/529. Batching stays out of scope. |
 | Auto-idle | Default 15 min. Unload = destroy model in-process, keep the process listening; next request blocks while the model reloads (~6 s) with SSE keep-alives. |
-| Prefix reuse | Strict-extension reuse (as the chat REPL) + rollback to the last prompt via `truncate` + `restore_gdp`. Works with `--spec off` and `--spec auto` (auto resumes its MTP rows and rolls back from a dedicated GDP prefix bank, REPORT-perf-prefix-auto.md); `mtp` / `lookup` reset the slot every request. |
+| Prefix reuse | Strict-extension reuse (as the chat REPL) + rollback to the last prompt via `truncate` + `restore_gdp`. Works with `--spec off` and `--spec auto` (auto resumes its MTP rows and rolls back from a dedicated GDP prefix bank, REPORT-perf-prefix-auto.md); with `--prefix-checkpoints N` both also roll back to message-boundary GDP checkpoints inside a partly shared prompt (path `k`, REPORT-perf-prefix-ckpt.md / REPORT-perf2-ckpt-auto.md); `mtp` / `lookup` reset the slot every request. |
 | Tools | Supported from P2 on both APIs (template already encodes tools/tool calls/results); P1 answers 400 to `tools`. |
 | GUI | SwiftPM package in `gui/`, `scripts/build_gui.sh` assembles `NemoEngine.app` (menu-bar extra + window), ad-hoc signed, no `.xcodeproj`. |
 
@@ -178,7 +178,8 @@ Tiers: **live** (next request), **reload** (model reload ~6 s, KV lost; GUI show
 (`~/.cache/nemo-engine/arena-warmstart.bin`, shared with the CLI; the manifest hash makes that safe) ·
 `--arena-warm-interval` (60) · `--kernels-dir` · `--tekken` · `--stall-factor` (3) · `--arena-policy` (lru; slru =
 segmented LRU, REPORT-perf-arena-slru.md) · `--arena-slru-protected` (0.67) · `--prefix-persist` (off) ·
-`--prefix-persist-file` · `--prefix-checkpoints` (0; message-boundary GDP checkpoints, REPORT-perf-prefix-ckpt.md).
+`--prefix-persist-file` · `--prefix-checkpoints` (0; message-boundary GDP checkpoints, `spec` off or auto,
+REPORT-perf-prefix-ckpt.md / REPORT-perf2-ckpt-auto.md).
 **Not exposed** (diagnostics): `--lm-head-check`, `--dense-check`, `--logits-dump/-ref`, `--mtp-probe`, `--io-nocache`,
 `--no-demand-request`, `--expert-waves`, `--grouped-experts`, `--tiled-dense`, `--dense-wide`, `--kernel-events`.
 Help-text drift to fix while touching `main.cpp`: `--prefetch-width` says "default 16" (code: 0);

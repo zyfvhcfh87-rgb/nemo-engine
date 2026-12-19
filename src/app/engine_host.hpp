@@ -150,10 +150,11 @@ struct Opts {
     int spec_depth = 0;                   // max drafts per step (0: mtp -> --mtp-depth; lookup -> 3; auto -> 6)
     int lookup_ngram = 3, lookup_min_ngram = 2;   // prompt lookup: longest / shortest suffix n-gram matched
     float mtp2_thresh = 0.6f, mtp2_q2_thresh = 0.35f;  // --spec auto: adaptive MTP depth-2 q_top gates (0 off)
-    // serve, plain decoding: GDP prefix checkpoints per KV slot (perf-prefix-ckpt round,
-    // REPORT-perf-prefix-ckpt.md). 0 = off (the path a / b / c prefix reuse of before, bit for
-    // bit). N > 0 reserves N x 31.65 MB (real model) per slot and lets a prompt that diverges
-    // from the cached one roll back to the deepest checkpoint <= the common prefix (path k).
+    // serve, --spec off or auto: GDP prefix checkpoints per KV slot (perf-prefix-ckpt round,
+    // REPORT-perf-prefix-ckpt.md; auto: REPORT-perf2-ckpt-auto.md). 0 = off (the path a / b / c
+    // prefix reuse of before, bit for bit). N > 0 reserves N x 31.65 MB (real model) per slot and
+    // lets a prompt that diverges from the cached one roll back to the deepest checkpoint <= the
+    // common prefix (path k). mtp / lookup: ignored (warning; those sessions always start cold).
     int prefix_checkpoints = 0;
     // --spec auto MTP gate cost model (perf-verify-gate round, core/spec_gate.hpp). Defaults = the
     // pre-round gate. CLI only (no config.json key yet: defaults pending the real-weight A/B).
@@ -440,8 +441,8 @@ std::vector<const float*> image_rows(const Engine& E, const chat::Encoded& enc, 
 // =====================================================================================
 class PhasedSession;
 
-// Prefix checkpoints (perf-prefix-ckpt): besides the message-boundary hints, every plain prefill
-// with checkpoints on saves one more at the last forward boundary <= prompt end - this many
+// Prefix checkpoints (perf-prefix-ckpt): besides the message-boundary hints, every prefill (plain
+// or --spec auto) with checkpoints on saves one more at the last forward boundary <= prompt end - this many
 // tokens (no extra forward). A successor that diverges in the last few tokens of the prompt (the
 // live log's "common = previous prompt - 2" template-tail case) then re-prefills <= chunk + 8.
 inline constexpr int64_t kPrefixCkptTailMin = 8;
@@ -457,8 +458,9 @@ public:
     void set_sampling(const SamplerParams& sp, uint64_t seed);
     // Serve (perf-prefix-ckpt): absolute positions of the next prompt worth a prefix checkpoint
     // (message boundaries: server/session.cpp checkpoint_hints). Read by the next start() only
-    // when the model has prefix checkpoints and E.prefix_rollback (plain decoding); a
-    // checkpoint near the prompt end (kPrefixCkptTailMin) is added on its own.
+    // when the model has prefix checkpoints and E.prefix_rollback (plain decoding, or --spec auto
+    // with the prefix bank: perf2-ckpt-auto); a checkpoint near the prompt end
+    // (kPrefixCkptTailMin) is added on its own.
     void set_checkpoint_hints(std::vector<int64_t> h) { ckpt_hints_ = std::move(h); }
 
     // Prefill `prompt` (reusing the cached prefix when it is an exact prefix; plain decoding
@@ -488,7 +490,7 @@ public:
 
 private:
     void accumulate_mtp(const MtpStats& now, const MtpStats& last);
-    int32_t start_auto(const std::vector<int32_t>& prompt, size_t& reuse);
+    int32_t start_auto(const std::vector<int32_t>& prompt, size_t& reuse, const std::vector<int64_t>& hints);
     // Hands the current AutoSession's deferred MTP rows to E.cached_mtp (host only, no GPU
     // work: safe in the destructor) and drops the session. Rows are kept only while
     // E.cached_mtp.valid (the cache they extend is still the slot's).

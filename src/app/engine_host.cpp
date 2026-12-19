@@ -780,10 +780,11 @@ void load(Engine& E) {
     cfg.dense_quant_skip = o.dense_skip;
     cfg.dense_wide = o.dense_wide;
     cfg.dense_check = o.dense_check;
-    // Prefix checkpoints serve plain decoding only (Generator path k); reserve their GDP slots
-    // only when the run is sure to decode plainly (--spec off, or no --spec and --mtp off).
+    // Prefix checkpoints serve plain decoding and --spec auto (Generator path k; perf2-ckpt-auto);
+    // reserve their GDP slots only for those (--spec off / auto, or no --spec and --mtp off).
+    // mtp / lookup sessions always start cold: nothing to roll back to.
     const bool plain_decode = o.spec.empty() ? o.mtp == "off" : o.spec == "off";
-    cfg.prefix_checkpoints = plain_decode ? o.prefix_checkpoints : 0;
+    cfg.prefix_checkpoints = plain_decode || o.spec == "auto" ? o.prefix_checkpoints : 0;
     cfg.backend = o.backend == "metal" ? BackendKind::Metal : BackendKind::Cpu;
     cfg.backend_opts.source_root = o.kernels_dir;
     const bool kev = o.kernel_events == "on" || (o.kernel_events == "auto" && o.backend == "metal");
@@ -971,7 +972,7 @@ void load(Engine& E) {
     t1 = Clock::now();
     for (const std::string& n : sc.notes) E.log.warn("schedule note", Json().str("note", n));
     if (o.prefix_checkpoints > 0 && E.m->prefix_checkpoint_capacity() == 0)
-        E.log.warn("prefix checkpoints need plain decoding (--spec off): disabled",
+        E.log.warn("prefix checkpoints need --spec off or --spec auto: disabled",
                    Json().i64("requested", o.prefix_checkpoints).str("spec", E.spec));
 
     // ---- budget sanity warnings (warn loudly, never refuse) ------------------------------
@@ -1202,6 +1203,35 @@ void Generator::set_sampling(const SamplerParams& sp, uint64_t seed) {
 // Override pointer at position i (null past the end: an empty vector = no overrides).
 static const float* emb_at(const std::vector<const float*>& v, size_t i) { return i < v.size() ? v[i] : nullptr; }
 
+// ---- prefix checkpoints (perf-prefix-ckpt; --spec auto: perf2-ckpt-auto) ----------------
+// The hinted checkpoints a prompt still shares (<= the reuse point r0) stay fresh: the
+// system/tools head of a conversation is touched by every request that reuses it.
+static void touch_hinted_checkpoints(NemoModel& m, int slot, const std::vector<int64_t>& hints, int64_t r0) {
+    for (int64_t h : hints) {
+        if (h <= 0 || h > r0) continue;
+        const int i = m.prefix_checkpoint_find(slot, h);
+        if (i >= 0 && m.prefix_checkpoint_pos(slot, i) == h) m.prefix_checkpoint_touch(slot, i);
+    }
+}
+// Checkpoints of the prefill of [r0, end): the hints + the tail save, on the backend's legal splits.
+static CkptPrefillPlan checkpoint_plan(const NemoModel& m, int64_t r0, int64_t end, const std::vector<int64_t>& hints) {
+    return plan_checkpoint_prefill(r0, end, m.config().prefill_chunk, m.split_min_piece(), hints, kPrefixCkptTailMin);
+}
+// The per-prefill "prefix_ckpt" info event (`before`: the model's counters before the prefill).
+static void emit_prefix_ckpt(Engine& E, char path, int64_t r0, int64_t end, size_t n_hints, const CkptPrefillPlan& plan,
+                             const NemoModel::PrefixCkptStats& before) {
+    const NemoModel& m = *E.m;
+    const NemoModel::PrefixCkptStats& after = m.prefix_checkpoint_stats();
+    E.log.emit(Level::Info, "prefix_ckpt",
+               Json().str("path", std::string(1, path)).i64("from", r0).i64("to", end)
+                   .i64("hints", int64_t(n_hints)).i64("splits", int64_t(plan.splits.size()))
+                   .raw("at", positions_json(plan.saves)).u64("copies", after.saves - before.saves)
+                   .u64("refreshed", after.refreshes - before.refreshes)
+                   .u64("evicted", after.evictions - before.evictions)
+                   .num("save_ms", (after.save_us - before.save_us) / 1e3)
+                   .raw("valid", positions_json(m.prefix_checkpoint_positions(E.slot))));
+}
+
 int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<const float*>& emb) {
     Engine& E = E_;
     NemoModel& m = *E.m;
@@ -1230,7 +1260,7 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
         E.cached_mtp = Engine::CachedMtp{};
     };
     if (E.spec == "auto") {
-        first = start_auto(prompt, reuse);
+        first = start_auto(prompt, reuse, hints);
     } else if (E.spec == "mtp") {
         drop_cache();
         sess_ = std::make_unique<MtpSession>(m, E.slot, sp_, seed_ ^ 0x9E3779B97F4A7C15ull);
@@ -1268,9 +1298,12 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
                     if (emb_at(E.snap.emb, i) != emb_at(emb, i)) return false;
                 return true;
             };
+            // reuse >= L: the slot's rows [0, L) still hold the snapshot's ids (perf2-ckpt-auto: a
+            // path-k restore below L that was cancelled mid-prefill leaves |cached| >= L with other
+            // ids there; the snapshot's GDP state would not match them)
             const bool b_ok = E.prefix_rollback && E.snap.valid && L > 0 && prompt.size() >= L && E.cached.size() >= L &&
-                              m.pos(E.slot) >= int64_t(L) && std::equal(E.snap.ids.begin(), E.snap.ids.end(), prompt.begin()) &&
-                              snap_emb_match();
+                              reuse >= L && m.pos(E.slot) >= int64_t(L) &&
+                              std::equal(E.snap.ids.begin(), E.snap.ids.end(), prompt.begin()) && snap_emb_match();
             // path k candidate: the deepest valid checkpoint inside the common prefix (ids and
             // overrides match below it) that still leaves >= 1 token to forward (the first token is
             // sampled from that forward's logits)
@@ -1299,6 +1332,7 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
                 m.prefix_checkpoint_restore(E.slot, ck);
                 E.cached.resize(size_t(ck_pos));
                 if (!E.cached_emb.empty()) E.cached_emb.resize(size_t(ck_pos));
+                if (size_t(ck_pos) < L) E.snap.valid = false;   // rows [ck_pos, L) get other ids now
                 reuse = size_t(ck_pos);
                 E.st.ckpt_reused += ck_pos;
                 last_path_ = 'k';
@@ -1325,29 +1359,14 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
             // tail; b: from the snapshot length L; k: from the checkpoint; c: everything from 0).
             const std::vector<float>* lgp = nullptr;
             if (ckpt_on) {
-                // The hinted checkpoints this prompt still shares stay fresh (the system/tools head
-                // of a conversation is touched by every request that reuses it).
                 const int64_t r0 = int64_t(reuse), end = int64_t(prompt.size());
-                for (int64_t h : hints) {
-                    if (h <= 0 || h > r0) continue;
-                    const int i = m.prefix_checkpoint_find(E.slot, h);
-                    if (i >= 0 && m.prefix_checkpoint_pos(E.slot, i) == h) m.prefix_checkpoint_touch(E.slot, i);
-                }
+                touch_hinted_checkpoints(m, E.slot, hints, r0);
                 const NemoModel::PrefixCkptStats before = m.prefix_checkpoint_stats();
-                const CkptPrefillPlan plan =
-                    plan_checkpoint_prefill(r0, end, m.config().prefill_chunk, m.split_min_piece(), hints, kPrefixCkptTailMin);
+                const CkptPrefillPlan plan = checkpoint_plan(m, r0, end, hints);
                 lgp = &m.prefill_split(rest, E.slot, plan.splits, plan.saves,
                                        emb.empty() ? std::vector<const float*>{}
                                                    : std::vector<const float*>(emb.begin() + std::ptrdiff_t(reuse), emb.end()));
-                const NemoModel::PrefixCkptStats& after = m.prefix_checkpoint_stats();
-                E.log.emit(Level::Info, "prefix_ckpt",
-                           Json().str("path", std::string(1, last_path_)).i64("from", r0).i64("to", end)
-                               .i64("hints", int64_t(hints.size())).i64("splits", int64_t(plan.splits.size()))
-                               .raw("at", positions_json(plan.saves)).u64("copies", after.saves - before.saves)
-                               .u64("refreshed", after.refreshes - before.refreshes)
-                               .u64("evicted", after.evictions - before.evictions)
-                               .num("save_ms", (after.save_us - before.save_us) / 1e3)
-                               .raw("valid", positions_json(m.prefix_checkpoint_positions(E.slot))));
+                emit_prefix_ckpt(E, last_path_, r0, end, hints.size(), plan, before);
             } else {
                 lgp = emb.empty() ? &m.prefill(rest, E.slot)
                                   : &m.prefill(rest, E.slot, std::vector<const float*>(emb.begin() + std::ptrdiff_t(reuse), emb.end()));
@@ -1411,11 +1430,17 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
 //   b: needs an auto snapshot (GDP + last hidden in the model's prefix bank -- the verify
 //      scratch bank that plain snapshots use is overwritten by every drafted step); KV /
 //      indexer are truncated to L, the MTP rows to L-1;
+//   k: (serve --prefix-checkpoints N, perf2-ckpt-auto) the deepest prefix checkpoint inside the
+//      common prefix that an auto prefill saved (its MTP rows cover it: prefix_checkpoint_find
+//      resumable) -- restore (KV / indexer to P, GDP + last hidden back, MTP rows to the
+//      record's count), then AutoSession::start resumes at P. b wins when its snapshot is at
+//      least as deep (as in plain decoding);
 //   c: AutoSession::start(reuse 0) resets the slot.
 // Anything else (rows missing, plain / mtp / lookup state, no prefix bank) starts cold, so a
 // resume never reads stale state. Auto takes no embedding overrides: a cached position that
-// has one (a plain image prompt) never matches.
-int32_t Generator::start_auto(const std::vector<int32_t>& prompt, size_t& reuse) {
+// has one (a plain image prompt) never matches. With checkpoints on, the prefill (any path)
+// saves checkpoints at the server's hints + the tail, as the plain path does.
+int32_t Generator::start_auto(const std::vector<int32_t>& prompt, size_t& reuse, const std::vector<int64_t>& hints) {
     Engine& E = E_;
     NemoModel& m = *E.m;
     const bool mtp = m.has_mtp();
@@ -1427,6 +1452,10 @@ int32_t Generator::start_auto(const std::vector<int32_t>& prompt, size_t& reuse)
            emb_at(E.cached_emb, reuse) == nullptr)
         ++reuse;
     const size_t common = reuse, L = E.snap.ids.size();
+    last_common_ = common;
+    // perf2-ckpt-auto: GDP prefix checkpoints (serve with the prefix bank). Off: paths a / b / c
+    // below run exactly as before.
+    const bool ckpt_on = E.prefix_rollback && m.prefix_checkpoint_capacity() > 0;
     bool resumed = false;
     if (cm.valid && reuse > 0 && reuse == E.cached.size() && reuse < prompt.size()) {   // path a
         const size_t D = size_t(m.params().dim), np = cm.pend_tok.size();
@@ -1438,9 +1467,21 @@ int32_t Generator::start_auto(const std::vector<int32_t>& prompt, size_t& reuse)
             resumed = true;
         }
     }
-    if (!resumed && E.prefix_rollback && E.snap.valid && E.snap.prefix_bank && E.snap.emb.empty() && L > 0 &&
-        prompt.size() >= L && E.cached.size() >= L && m.pos(slot) >= int64_t(L) &&
-        (!mtp || m.mtp_len(slot) >= int64_t(L) - 1) && std::equal(E.snap.ids.begin(), E.snap.ids.end(), prompt.begin())) {
+    // common >= L: the slot's rows [0, L) still hold the snapshot's ids (a cancelled path-k
+    // prefill can leave |cached| >= L with other ids there)
+    const bool b_ok = !resumed && E.prefix_rollback && E.snap.valid && E.snap.prefix_bank && E.snap.emb.empty() && L > 0 &&
+                      prompt.size() >= L && E.cached.size() >= L && common >= L && m.pos(slot) >= int64_t(L) &&
+                      (!mtp || m.mtp_len(slot) >= int64_t(L) - 1) && std::equal(E.snap.ids.begin(), E.snap.ids.end(), prompt.begin());
+    // path k candidate: the deepest auto-resumable checkpoint inside the common prefix that still
+    // leaves >= 1 token to forward (the first token is sampled from that forward's logits)
+    int ck = -1;
+    int64_t ck_pos = 0;
+    if (!resumed && ckpt_on) {
+        const int64_t lim = std::min({int64_t(common), int64_t(prompt.size()) - 1, m.pos(slot), int64_t(E.cached.size())});
+        ck = m.prefix_checkpoint_find(slot, lim, /*resumable=*/true);
+        if (ck >= 0) ck_pos = m.prefix_checkpoint_pos(slot, ck);
+    }
+    if (b_ok && (ck < 0 || int64_t(L) >= ck_pos)) {
         // path b: roll back to the snapshot taken right after the previous auto prefill
         E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(common))
                                              .str("action", "rollback").i64("to", int64_t(L)));
@@ -1451,6 +1492,20 @@ int32_t Generator::start_auto(const std::vector<int32_t>& prompt, size_t& reuse)
         E.cached_emb.clear();
         reuse = L;
         last_path_ = 'b';
+        resumed = true;
+    } else if (!resumed && ck >= 0) {
+        // path k: truncate to the checkpoint, its GDP state + last hidden back, MTP rows to the
+        // record's count (>= P-1; AutoSession::start cuts them to P-1 and appends row P-1 with
+        // the new token at P), then resume the prefill at P
+        E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(common))
+                                             .str("action", "rollback_checkpoint").i64("to", ck_pos));
+        m.prefix_checkpoint_restore(slot, ck);
+        E.cached.resize(size_t(ck_pos));
+        E.cached_emb.clear();
+        if (size_t(ck_pos) < L) E.snap.valid = false;   // rows [ck_pos, L) get other ids now
+        reuse = size_t(ck_pos);
+        E.st.ckpt_reused += ck_pos;
+        last_path_ = 'k';
         resumed = true;
     }
     if (!resumed) {   // path c: AutoSession::start resets the slot
@@ -1473,8 +1528,20 @@ int32_t Generator::start_auto(const std::vector<int32_t>& prompt, size_t& reuse)
         E.snap.valid = false;
         cm = Engine::CachedMtp{};
     };
+    // Checkpoints of this prefill (any path; none for a regenerate, which forwards nothing): the
+    // server's message-boundary hints + the tail save, on the backend's legal splits. Each save
+    // lands after its forward's MTP rows (an auto resume point for the next request's path k).
+    const bool plan_on = ckpt_on && reuse < prompt.size();
+    CkptPrefillPlan plan;
+    NemoModel::PrefixCkptStats before{};
+    if (plan_on) {
+        touch_hinted_checkpoints(m, slot, hints, int64_t(reuse));
+        plan = checkpoint_plan(m, int64_t(reuse), int64_t(prompt.size()), hints);
+        before = m.prefix_checkpoint_stats();
+    }
     try {
-        seq_ = asess_->start(prompt, sampler_, reuse, reuse == prompt.size() ? E.snap.logits.data() : nullptr);
+        seq_ = asess_->start(prompt, sampler_, reuse, reuse == prompt.size() ? E.snap.logits.data() : nullptr,
+                             plan_on ? &plan : nullptr);
     } catch (const diag::Interrupted&) {
         // serve cancel / SIGTERM: the tracer's stop hook fires after a completed forward, whose
         // MTP rows AutoSession::start still appends. The slot holds prompt[0, pos): keep it
@@ -1495,6 +1562,7 @@ int32_t Generator::start_auto(const std::vector<int32_t>& prompt, size_t& reuse)
     E.cached = prompt;
     E.cached_emb.clear();
     cm.valid = true;
+    if (plan_on) emit_prefix_ckpt(E, last_path_, int64_t(reuse), int64_t(prompt.size()), hints.size(), plan, before);
     if (E.prefix_rollback && m.prefix_snapshots() && reuse < prompt.size()) {   // serve: next request's rollback point
         m.snapshot_prefix(slot);
         E.snap.ids = prompt;
