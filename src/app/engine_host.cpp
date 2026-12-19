@@ -464,6 +464,9 @@ Json summary_json(Engine& E) {
         .i64("generated_tokens", s.generated).i64("steps", s.steps);
     if (E.o.cmd == "chat") j.i64("turns", s.turns);
     j.num("prefill_ms", s.prefill_us / 1e3).num("prefill_tok_s", s.prefill_us > 0 ? double(s.prefilled) / (s.prefill_us / 1e6) : 0.0);
+    // interrupted prefills (cancel / signal), not in prefilled_tokens / prefill_ms above
+    j.i64("cancelled_prefills", s.cancelled_prefills).i64("cancelled_prefilled_tokens", s.cancelled_prefilled)
+        .num("cancelled_prefill_ms", s.cancelled_prefill_us / 1e3);
     j.num("ttft_ms", s.ttft_us >= 0 ? s.ttft_us / 1e3 : -1.0);
     const int64_t dec_tok = std::max<int64_t>(0, s.generated - s.turns);   // first token of a turn comes from prefill
     j.num("decode_ms", s.decode_us / 1e3).num("decode_tok_s", s.decode_us > 0 ? double(dec_tok) / (s.decode_us / 1e6) : 0.0);
@@ -948,9 +951,27 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
     E.st.prompt_tokens = int64_t(prompt.size());
     const Clock::time_point t0 = Clock::now();
     size_t reuse = 0;
-    int32_t first;
+    int32_t first = 0;
     last_path_ = 's';
+    last_reuse_ = 0;
+    last_prefill_us_ = 0;
+    last_interrupted_ = false;
+    last_forwarded_ = 0;
+    last_common_ = 0;
+    try {   // diag::Interrupted bookkeeping at the end (body not re-indented)
     if (E.spec == "auto") {
+        // AutoSession::start resets the slot: what the cached ids described (a prefill kept by
+        // a cancel) is dropped here, so E.cached never outlives the KV it describes.
+        if (!E.cached.empty()) {
+            size_t c = 0;
+            while (c < E.cached.size() && c < prompt.size() && E.cached[c] == prompt[c]) ++c;
+            last_common_ = c;
+            E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(c))
+                                                 .str("action", "reset").str("spec", "auto"));
+        }
+        E.cached.clear();
+        E.cached_emb.clear();
+        E.snap = Engine::Snapshot{};
         asess_ = std::make_unique<AutoSession>(m, E.slot, sp_, seed_ ^ 0x9E3779B97F4A7C15ull, seed_ + 1,
                                                E.spec_depth, E.o.lookup_ngram, E.o.lookup_min_ngram, 64,
                                                E.o.mtp2_thresh, E.o.mtp2_q2_thresh);
@@ -980,6 +1001,7 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
         while (reuse < E.cached.size() && reuse < prompt.size() && E.cached[reuse] == prompt[reuse] &&
                emb_at(E.cached_emb, reuse) == emb_at(emb, reuse))
             ++reuse;
+        last_common_ = reuse;
         if (reuse < E.cached.size() || reuse == prompt.size()) {   // not a strict extension: start over
             const size_t L = E.snap.ids.size();
             auto snap_emb_match = [&] {
@@ -1035,6 +1057,20 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
         E.cached = prompt;
         E.cached_emb = emb;
         next_ = first;
+    }
+    } catch (const diag::Interrupted&) {
+        // A cancel / signal at a forward boundary (the tracer stop hook): record the prefill
+        // work done so far (the caller decides what the KV keeps), then pass it on.
+        const double us = us_since(t0);
+        const int64_t p = m.pos(E.slot);
+        last_reuse_ = reuse;
+        last_prefill_us_ = us;
+        last_interrupted_ = true;
+        last_forwarded_ = std::max<int64_t>(0, p - int64_t(reuse));
+        E.st.cancelled_prefills += 1;
+        E.st.cancelled_prefilled += last_forwarded_;
+        E.st.cancelled_prefill_us += us;
+        throw;
     }
     const double us = us_since(t0);
     const int64_t fwd_tok = int64_t(prompt.size() - reuse);

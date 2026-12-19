@@ -75,6 +75,7 @@ The round-by-round speed story is in [`../decode-speed-round*.md`](..); the desi
 | [REPORT-serve.md](REPORT-serve.md) | `nemo serve` P0 + P1: engine host, OpenAI-compatible API, admin API |
 | [REPORT-p2.md](REPORT-p2.md) | `nemo serve` P2: Anthropic Messages API and tool calling on both APIs |
 | [REPORT-p4.md](REPORT-p4.md) | `nemo serve` P4: auto-idle, `server.lock`, dev lock, advanced config, 2 KV slots, fuzz |
+| [REPORT-perf-cancel-metrics.md](REPORT-perf-cancel-metrics.md) | `nemo serve`: cancelled-prefill metrics, partial prefix kept under spec auto, cancel reason telemetry |
 | [REPORT-gui.md](REPORT-gui.md) | `NemoEngine.app` P3: SwiftUI menu-bar app and window |
 | [REPORT-p4-gui.md](REPORT-p4-gui.md) | `NemoEngine.app` P4: orphan adoption, memory-pressure unload, idle countdown, slots |
 | [REPORT-p5.md](REPORT-p5.md) | `NemoEngine.app` P5: update check and source-checkout Update & Restart (issue #11) |

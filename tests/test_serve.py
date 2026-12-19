@@ -984,6 +984,104 @@ def t_lifecycle():
           f"lifecycle lines on stdout: {states}")
 
 
+def t_cancel_prefill():
+    """perf-cancel-metrics: cancels DURING PREFILL (admin cancel, client disconnect) under spec off and
+    spec auto. NEMO_TEST_PREFILL_DELAY_MS stretches each prefill forward of the synthetic model so the
+    cancel lands mid-prefill. The request event must carry prompt / cached / prefilled tokens,
+    prefill_ms, path and the cancel reason; the summary and status totals count the cancelled
+    prefill; the retry works (spec off: continues from the kept prefix, path a)."""
+    text = " ".join(f"item{i} lorem ipsum dolor sit amet" for i in range(20))   # ~420 synthetic tokens
+    body = {"messages": [{"role": "user", "content": text}], "temperature": 0, "max_tokens": 4}
+    for spec in ("off", "auto"):
+        S = Server(f"cancel_{spec}", ctx=4096, extra=["--spec", spec], env={"NEMO_TEST_PREFILL_DELAY_MS": "20"})
+        cancelled = []
+        try:
+            kept = 0
+            for how in ("admin", "client"):
+                a = Streamer(S.port, dict(body, stream=True))
+                a.start()
+
+                def in_prefill():
+                    r = status(S)["request"]
+                    return r and r["phase"] == "prefill" and r["prefill_pos"] >= kept + 48
+                CHECK(wait_for(in_prefill, timeout=30), f"[{spec}/{how}] request in prefill")
+                if how == "admin":
+                    code, _, r = admin(S.port, "POST", "/admin/cancel")
+                    CHECK(code == 200 and r["cancelled"], f"[{spec}] admin cancel names the request ({r})")
+                    CHECK(a.done.wait(60), f"[{spec}] admin-cancelled stream ends")
+                    tail = sse_frames(a.buf.split(b"\r\n\r\n", 1)[1].replace(b"\r\n", b"\n")) if b"\r\n\r\n" in a.buf else []
+                    errs = [f for f in tail if f.startswith("{\"error\"")]
+                    CHECK(errs and json.loads(errs[-1])["error"]["code"] == "cancelled"
+                          and json.loads(errs[-1])["error"]["message"] == "generation cancelled",
+                          f"[{spec}] terminal error frame unchanged ({errs[-1:]})")
+                else:
+                    a.close()
+                CHECK(wait_for(lambda: state_of(S) == "ready", timeout=30), f"[{spec}/{how}] back to ready")
+
+                def ev():
+                    evs = [l for l in admin(S.port, "GET", "/admin/logs?tail=300")[2]["lines"]
+                           if l.get("ev") == "request" and l.get("finish") == "cancelled"]
+                    return evs[len(cancelled)] if len(evs) > len(cancelled) else None
+                CHECK(wait_for(lambda: ev() is not None, timeout=10), f"[{spec}/{how}] cancelled request event")
+                e = ev() or {}
+                cancelled.append(e)
+                CHECK(e.get("cancel_reason") == how and e.get("cancel_phase") == "prefill", f"[{spec}/{how}] reason/phase ({e})")
+                CHECK(e.get("prompt_tokens", 0) > 200 and e.get("prefill_ms", 0) > 0 and e.get("prefill_tok_s", 0) > 0,
+                      f"[{spec}/{how}] prompt_tokens / prefill_ms set ({e})")
+                CHECK(0 < e.get("prefilled_tokens", 0) < e["prompt_tokens"] - e.get("cached_tokens", 0),
+                      f"[{spec}/{how}] partial prefilled_tokens ({e})")
+                want_path = ("c" if how == "admin" else "a") if spec == "off" else "s"
+                CHECK(e.get("path") == want_path, f"[{spec}/{how}] path {want_path} ({e.get('path')})")
+                CHECK(e.get("cached_tokens") == (kept if spec == "off" else 0), f"[{spec}/{how}] cached_tokens ({e})")
+                CHECK(e.get("generated") == 0 and e.get("ttft_ms") == 0 and e.get("error") == "generation cancelled",
+                      f"[{spec}/{how}] no token, API error text unchanged ({e})")
+                pf = [l for l in events(S, "prefix") if l.get("action") == "cancelled_prefill" and l.get("id") == e.get("id")]
+                CHECK(pf and pf[-1].get("reason") == how and pf[-1].get("spec") == spec
+                      and pf[-1].get("tokens") == e.get("prefilled_tokens") and pf[-1].get("us", 0) > 0
+                      and pf[-1].get("prompt_tokens") == e.get("prompt_tokens") and "common" in pf[-1],
+                      f"[{spec}/{how}] cancelled_prefill prefix event ({pf[-1:]})")
+                # the partial prefix is kept under spec off AND auto (was: reset under auto)
+                CHECK(pf and pf[-1].get("cached") == e.get("cached_tokens", 0) + e.get("prefilled_tokens", 0),
+                      f"[{spec}/{how}] partial KV kept ({pf[-1:]})")
+                if spec == "auto":
+                    CHECK(pf and pf[-1].get("mtp_rows") == pf[-1].get("cached"), f"[auto/{how}] MTP rows aligned ({pf[-1:]})")
+                if spec == "off":
+                    kept += e.get("prefilled_tokens", 0)
+            st = status(S)
+            CHECK(st["totals"].get("cancelled") == 2 and st["totals"].get("cancelled_prefill_ms", 0) > 0
+                  and st["totals"]["errors"] == 0, f"[{spec}] status totals ({st['totals']})")
+            if spec == "off":
+                CHECK(st["cache"]["slot0_tokens"] == kept, f"[off] status cache holds the kept prefix ({st['cache']})")
+            # the retry works; spec off continues from the kept prefix
+            code, _, j = jreq(S.port, "POST", "/v1/chat/completions", body)
+            CHECK(code == 200 and j["choices"][0]["finish_reason"] in ("length", "stop"), f"[{spec}] retry after the cancels ({code})")
+            xn = j.get("x_nemo", {})
+            cached = j["usage"].get("prompt_tokens_details", {}).get("cached_tokens")
+            if spec == "off":
+                CHECK(xn.get("prefix_path") == "a" and cached == kept, f"[off] retry reuses the kept prefix ({xn}, cached {cached}, kept {kept})")
+            else:
+                CHECK(xn.get("prefix_path") == "s", f"[auto] retry runs from a reset slot ({xn})")
+            code, _, j2 = jreq(S.port, "POST", "/v1/chat/completions", body)
+            CHECK(code == 200 and j2["choices"][0]["message"] == j["choices"][0]["message"],
+                  f"[{spec}] greedy output stable after cancel + resume")
+            fresh = Server(f"cancel_{spec}_fresh", ctx=4096, extra=["--spec", spec])
+            try:
+                code, _, j3 = jreq(fresh.port, "POST", "/v1/chat/completions", body)
+                CHECK(code == 200 and j3["choices"][0]["message"] == j["choices"][0]["message"],
+                      f"[{spec}] resumed output == a fresh server's output")
+            finally:
+                fresh.stop()
+        finally:
+            rc = S.stop()
+        CHECK(rc == 0, f"[{spec}] exit 0 ({rc})")
+        sm = S.summary() or {}
+        tot = sum(e.get("prefilled_tokens", 0) for e in cancelled)
+        CHECK(sm.get("cancelled_prefills") == 2 and sm.get("cancelled_prefilled_tokens") == tot
+              and sm.get("cancelled_prefill_ms", 0) > 0, f"[{spec}] summary counts the cancelled prefills ({sm.get('cancelled_prefills')}, "
+              f"{sm.get('cancelled_prefilled_tokens')} vs {tot}, {sm.get('cancelled_prefill_ms')})")
+        CHECK("prefilled_tokens" in sm and "prefill_ms" in sm, f"[{spec}] summary keeps prefilled_tokens / prefill_ms")
+
+
 def t_http_raw(S):
     p = S.port
     # keep-alive: two requests on one connection
@@ -1599,7 +1697,9 @@ def main():
     shared = [t_basic, t_chat, t_stream, t_parity, t_errors, t_stop, t_reuse, t_messages, t_tools, t_admin, t_http_raw]
     alone = [t_auth, t_guards, t_lifecycle, t_lazy_and_cli, t_port_in_use, t_sigterm,
              # P4
-             t_idle, t_autoload_off, t_lazy_autoload, t_server_lock, t_dev_lock, t_config_advanced, t_slots]
+             t_idle, t_autoload_off, t_lazy_autoload, t_server_lock, t_dev_lock, t_config_advanced, t_slots,
+             # perf-cancel-metrics
+             t_cancel_prefill]
     if ARGS.only:
         keep = set(ARGS.only.split(","))
         shared = [t for t in shared if t.__name__ in keep]

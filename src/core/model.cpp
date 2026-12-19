@@ -2337,8 +2337,17 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
     const int64_t n = int64_t(prompt.size());
     std::vector<float> hid;
     for (const TokenRange& r : chunk_ranges(0, n, m_.config().prefill_chunk)) {
-        m_.forward(prompt.data() + r.begin, int(r.n()), slot_, nullptr, &hid);
         const int64_t rows = std::min(r.end, n - 1) - r.begin;
+        try {
+            m_.forward(prompt.data() + r.begin, int(r.n()), slot_, nullptr, &hid);
+        } catch (...) {
+            // A cancel interrupts at forward_end (tracer stop hook), after the forward completed:
+            // KV / GDP / hidden states are at r.end. Append the chunk's MTP rows too, so a kept
+            // partial prefill has its MTP rows aligned with the KV (serve: cancel keeps it).
+            if (m_.pos(slot_) == r.end && m_.mtp_len(slot_) == r.begin && rows > 0 && !hid.empty())
+                m_.mtp_append(slot_, hid.data(), prompt.data() + r.begin + 1, int(rows));
+            throw;
+        }
         if (rows > 0) m_.mtp_append(slot_, hid.data(), prompt.data() + r.begin + 1, int(rows));
     }
     std::vector<int32_t> seq = prompt;

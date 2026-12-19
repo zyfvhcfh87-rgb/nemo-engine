@@ -40,7 +40,12 @@
 //   bench       info   main                prompt_tokens, tokens, id_lo (synthetic prompt spec)
 //   prefix      info   main (chat), serve  cached, common, action ("reset": cached prefix unusable;
 //                                          serve: "rollback" + to (path B), "cancelled_prefill",
-//                                          "reset" + trigger admin)
+//                                          "reset" + trigger admin; spec auto: "reset" + spec auto
+//                                          when a prefix kept by a cancel is dropped). cancelled_prefill
+//                                          (perf-cancel-metrics): cached (ids kept = KV position), id,
+//                                          prompt_tokens, reused, common, tokens (forwarded before the
+//                                          cancel), us, tok_s, path (a|b|c|s), reason
+//                                          (client|admin|shutdown|unload|overflow), spec [, mtp_rows]
 //   reset       info   main (chat /reset)  -
 //   residency   info   main (exit)         dense/experts_resident_frac_{start,end} (mincore of the mmaps)
 //   arena_warm_save info main (warm-start) ok, trigger (exit|interval|unload), path, entries, us, error
@@ -48,7 +53,12 @@
 //   request     info   serve (per request) id, api, model, stream, prompt_tokens, cached_tokens, generated,
 //                                          reasoning_tokens, path (a|b|c|s), queue_ms, ttft_ms, prefill_ms,
 //                                          prefill_tok_s, decode_tok_s, total_ms, host_us, spliced,
-//                                          substituted, finish (stop|length|cancelled|error) [, error]
+//                                          substituted, finish (stop|length|cancelled|error),
+//                                          prefilled_tokens [, error] [, cancel_reason
+//                                          (client|admin|shutdown|unload|overflow), cancel_phase
+//                                          (queued|prefill|decode)]. A cancelled prefill reports its
+//                                          prompt / cached / path / prefill_ms / prefilled_tokens
+//                                          (work done before the cancel); ttft_ms stays 0
 //   unload      info   serve               ms (model + weight store teardown)
 //   idle_unload info   serve (P4)          idle_s, minutes, unload_ms, snapshot (saved|current|failed|off)
 //   model_load  info   serve (P4)          trigger (startup|admin|request), ms, slots, waiting (queued requests)
@@ -66,6 +76,9 @@
 //   warn        warn   anywhere            msg, ctx{..}
 //   error       error  anywhere            msg, ctx{..}
 //   summary     info   main (exit)         status (ok|error|usage_error|interrupted), cmd, exit_code, ...
+//                                          prefilled_tokens / prefill_ms: completed prefills only;
+//                                          cancelled_prefills, cancelled_prefilled_tokens,
+//                                          cancelled_prefill_ms: prefills interrupted by a cancel / signal
 //                                          (serve: exit_code 3 = port in use; a graceful stop is ok / 0)
 //
 // Levels: an event is written iff its level <= the configured level (error < warn < info

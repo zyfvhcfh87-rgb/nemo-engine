@@ -1180,10 +1180,12 @@ static void test_prefill_cancel() {
     app::Engine E;
     std::shared_ptr<Job> cur;
     std::atomic<int64_t> hits{0};
+    int64_t at = 32;                  // the tracer copies the hook at load: one hook, these knobs
+    int reason = Job::kClient;
     E.on_forward_end = [&](int, int64_t pos) {
-        if (cur && pos >= 32 && cur->phase.load() == Job::kPrefill) {
+        if (cur && pos >= at && cur->phase.load() == Job::kPrefill) {
             ++hits;
-            cur->request_cancel(Job::kClient);
+            cur->request_cancel(reason);
         }
     };
     init_engine(E);
@@ -1198,16 +1200,153 @@ static void test_prefill_cancel() {
     CHECK_EQ(int64_t(E.cached.size()), E.m->pos(0));
     CHECK(std::equal(E.cached.begin(), E.cached.end(), P.begin()));
     const size_t kept = E.cached.size();
+    // perf-cancel-metrics: the result carries the prefill work done before the cancel (was zeros / "-")
+    CHECK(r.cancel_reason == Job::kClient && std::string(r.cancel_phase) == "prefill");
+    CHECK(r.error.code == "cancelled" && r.error.message == "generation cancelled");   // API text unchanged
+    CHECK(r.usage.prompt == int64_t(P.size()) && r.usage.cached == 0 && r.usage.completion == 0);
+    CHECK(r.path == 'c' && r.prefilled == int64_t(kept) && r.prefill_ms > 0 && r.prefill_tok_s > 0);
+    CHECK(r.ttft_ms == 0 && r.decode_ms == 0);   // no token was produced
+    CHECK(E.st.cancelled_prefills == 1 && E.st.cancelled_prefilled == int64_t(kept) && E.st.cancelled_prefill_us > 0);
+    CHECK(E.st.prefilled == 0 && E.st.prefill_us == 0);   // completed-phase totals unchanged by the cancel
     cur.reset();
     auto again = mkjob(P, 4);
     S.run(*again);
     CHECK(again->result().ok && again->result().path == 'a' && again->result().usage.cached == int64_t(kept));
+    CHECK(again->result().prefilled == int64_t(P.size() - kept));
+    CHECK(E.st.prefilled == int64_t(P.size() - kept) && E.st.cancelled_prefills == 1);
     app::Engine E2;
     init_engine(E2);
     Session S2(E2);
     auto cold = mkjob(P, 4);
     S2.run(*cold);
     CHECK(cold->result().gen == again->result().gen);   // resumed prefill == cold prefill
+    CHECK(cold->result().prefilled == int64_t(P.size()) && cold->result().usage.cached == 0);
+
+    // admin cancel of a path-a prefill (extension of the cache): reuse + forwarded tokens reported,
+    // the partial extension kept, the telemetry event names the reason; the retry continues from it
+    std::vector<std::string> prefix_lines;
+    E.log.set_sink([&](diag::Level, const char* ev, const std::string& l) {
+        if (std::strcmp(ev, "prefix") == 0) prefix_lines.push_back(l);
+    }, diag::Level::Info);
+    const size_t held = E.cached.size();   // P + 3 generated (the last sampled one is not forwarded)
+    const std::vector<int32_t> Q = cat(E.cached, ids_range(22, 90));
+    at = int64_t(held) + 32;
+    reason = Job::kAdmin;
+    cur = mkjob(Q, 4);
+    S.run(*cur);
+    const JobResult ra = cur->result();
+    CHECK(ra.cancelled && ra.cancel_reason == Job::kAdmin && std::string(ra.cancel_phase) == "prefill");
+    CHECK(ra.path == 'a' && ra.usage.cached == int64_t(held) && ra.usage.prompt == int64_t(Q.size()));
+    CHECK(ra.prefilled >= 32 && ra.prefilled == E.m->pos(0) - int64_t(held) && ra.prefill_ms > 0);
+    CHECK_EQ(int64_t(E.cached.size()), E.m->pos(0));
+    CHECK(std::equal(E.cached.begin(), E.cached.end(), Q.begin()));
+    CHECK(E.st.cancelled_prefills == 2 && E.st.cancelled_prefilled == int64_t(kept) + ra.prefilled);
+    CHECK(!prefix_lines.empty());
+    const std::string pl = prefix_lines.empty() ? "" : prefix_lines.back();
+    CHECK(pl.find("\"action\":\"cancelled_prefill\"") != std::string::npos && pl.find("\"reason\":\"admin\"") != std::string::npos);
+    CHECK(pl.find("\"path\":\"a\"") != std::string::npos && pl.find("\"spec\":\"off\"") != std::string::npos);
+    CHECK(pl.find("\"reused\":" + std::to_string(held) + ",") != std::string::npos);
+    CHECK(pl.find("\"common\":" + std::to_string(held) + ",") != std::string::npos);
+    CHECK(pl.find("\"tokens\":" + std::to_string(ra.prefilled) + ",") != std::string::npos);
+    CHECK(pl.find("\"cached\":" + std::to_string(E.cached.size()) + ",") != std::string::npos);
+    CHECK(pl.find("\"prompt_tokens\":" + std::to_string(Q.size()) + ",") != std::string::npos);
+    const std::string ss = app::summary_json(E).text();
+    CHECK(ss.find("\"cancelled_prefills\":2") != std::string::npos);
+    CHECK(ss.find("\"cancelled_prefilled_tokens\":" + std::to_string(kept + size_t(ra.prefilled))) != std::string::npos);
+    const size_t kept2 = E.cached.size();
+    cur.reset();
+    auto again2 = mkjob(Q, 4);
+    S.run(*again2);
+    CHECK(again2->result().ok && again2->result().path == 'a' && again2->result().usage.cached == int64_t(kept2));
+    app::Engine E3;
+    init_engine(E3);
+    Session S3(E3);
+    auto cold2 = mkjob(Q, 4);
+    S3.run(*cold2);
+    CHECK(cold2->result().gen == again2->result().gen);   // twice-resumed prefill == cold prefill
+    // a different prompt after the cancel: reset (path c), common reported, output == cold
+    auto other = mkjob(cat({1}, ids_range(23, 40)), 4);
+    S.run(*other);
+    CHECK(other->result().ok && other->result().path == 'c');
+    E.log.set_sink(nullptr, diag::Level::Info);
+}
+
+// perf-cancel-metrics: cancel during an spec=auto prefill (AutoSession, MTP rows) keeps the
+// partial slot state with KV / GDP / MTP rows aligned, reports the work done, and the next auto
+// request (same prompt or another) runs correctly from a reset slot (greedy == cold engine).
+static void test_prefill_cancel_auto() {
+    auto init_auto = [](app::Engine& E) {
+        E.o.spec = "auto";
+        init_engine(E);
+    };
+    app::Engine E;
+    std::shared_ptr<Job> cur;
+    int64_t at = 48;                  // the tracer copies the hook at load: one hook, these knobs
+    int reason = Job::kClient;
+    E.on_forward_end = [&](int, int64_t pos) {
+        if (cur && pos >= at && cur->phase.load() == Job::kPrefill) cur->request_cancel(reason);
+    };
+    init_auto(E);
+    CHECK(E.spec == "auto" && !E.prefix_rollback && E.m->has_mtp());
+    std::vector<std::string> prefix_lines;
+    E.log.set_sink([&](diag::Level, const char* ev, const std::string& l) {
+        if (std::strcmp(ev, "prefix") == 0) prefix_lines.push_back(l);
+    }, diag::Level::Info);
+    Session S(E);
+    const std::vector<int32_t> P = cat({1}, ids_range(24, 130));
+    cur = mkjob(P, 6);
+    S.run(*cur);
+    const JobResult r = cur->result();
+    CHECK(r.cancelled && r.cancel_reason == Job::kClient && std::string(r.cancel_phase) == "prefill");
+    CHECK(r.path == 's' && r.usage.prompt == int64_t(P.size()) && r.usage.cached == 0);
+    const int64_t p = E.m->pos(0);
+    CHECK(p >= 48 && p < int64_t(P.size()));
+    CHECK(r.prefilled == p && r.prefill_ms > 0);
+    // kept (was: reset_cache under auto): ids == what the KV holds, MTP rows aligned with the KV
+    CHECK_EQ(int64_t(E.cached.size()), p);
+    CHECK(std::equal(E.cached.begin(), E.cached.end(), P.begin()));
+    CHECK_EQ(E.m->mtp_len(0), p);
+    CHECK(!E.snap.valid);
+    CHECK(E.st.cancelled_prefills == 1 && E.st.cancelled_prefilled == p);
+    const std::string pl = prefix_lines.empty() ? "" : prefix_lines.back();
+    CHECK(pl.find("\"action\":\"cancelled_prefill\"") != std::string::npos && pl.find("\"spec\":\"auto\"") != std::string::npos);
+    CHECK(pl.find("\"cached\":" + std::to_string(p) + ",") != std::string::npos);
+    CHECK(pl.find("\"mtp_rows\":" + std::to_string(p)) != std::string::npos && pl.find("\"reason\":\"client\"") != std::string::npos);
+    CHECK(pl.find("\"path\":\"s\"") != std::string::npos);
+    cur.reset();
+    // retry: auto resets the slot (no auto prefix reuse on this base); the dropped prefix is logged
+    // with its common length; output == a cold auto engine
+    const size_t nprefix = prefix_lines.size();
+    auto again = mkjob(P, 6);
+    S.run(*again);
+    CHECK(again->result().ok && again->result().path == 's' && again->result().usage.cached == 0);
+    CHECK(again->result().prefilled == int64_t(P.size()));
+    CHECK(E.cached.empty());   // auto never leaves ids that outlive the KV they describe
+    CHECK(prefix_lines.size() == nprefix + 1);
+    const std::string rl = prefix_lines.empty() ? "" : prefix_lines.back();
+    CHECK(rl.find("\"action\":\"reset\"") != std::string::npos && rl.find("\"common\":" + std::to_string(p) + ",") != std::string::npos);
+    app::Engine E2;
+    init_auto(E2);
+    Session S2(E2);
+    auto cold = mkjob(P, 6);
+    S2.run(*cold);
+    CHECK(cold->result().ok && cold->result().gen == again->result().gen);
+    // cancel again, then an unrelated prompt: clean reset, == cold
+    at = 32;
+    reason = Job::kAdmin;
+    cur = mkjob(P, 6);
+    S.run(*cur);
+    CHECK(cur->result().cancelled && cur->result().cancel_reason == Job::kAdmin && cur->result().path == 's');
+    CHECK_EQ(E.m->mtp_len(0), E.m->pos(0));
+    cur.reset();
+    const std::vector<int32_t> O = cat({1}, ids_range(25, 60));
+    auto other = mkjob(O, 6);
+    S.run(*other);
+    auto cold_o = mkjob(O, 6);
+    S2.run(*cold_o);
+    CHECK(other->result().ok && other->result().gen == cold_o->result().gen);
+    CHECK(E.st.cancelled_prefills == 2);
+    E.log.set_sink(nullptr, diag::Level::Info);
 }
 
 // Embedding overrides (vision merge) through Generator::start's reuse paths: the forwarded
@@ -3321,6 +3460,78 @@ static void test_core_idle() {
     }
 }
 
+// perf-cancel-metrics: cancels during prefill through the Core (admin cancel, client
+// disconnect): the request event carries prompt / cached / prefilled tokens, prefill_ms, path and
+// the cancel reason; status totals and the summary count the cancelled prefill; the retry reuses
+// the kept prefix (spec off).
+static void test_core_cancel() {
+    setenv("NEMO_TEST_PREFILL_DELAY_MS", "15", 1);   // read by the Core constructor
+    {
+        CoreRig R(0, true, g_dir + "/core_cancel/.realrun.lockdir", false);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        const std::vector<int32_t> P = cat({1}, ids_range(51, 150));
+        int64_t kept = 0;
+        for (int pass = 0; pass < 2; ++pass) {   // 0: POST /admin/cancel, 1: client gone
+            auto j = mkjob(P, 4);
+            j->spec.request_id = pass == 0 ? "req_admin" : "req_client";
+            int ahead = 0;
+            bool autoload = false;
+            CHECK(R.core->submit(j, &ahead, &autoload) == Core::kAdmitted);
+            const int64_t want = kept + 32;
+            CHECK(wait_for([&] { return j->done() || (j->phase.load() == Job::kPrefill && j->prefill_pos.load() >= want); }, 30));
+            if (pass == 0)
+                CHECK_STR(R.core->cancel_active(), "req_admin");
+            else
+                j->request_cancel(Job::kClient);
+            CHECK(wait_for([&] { return j->done(); }, 30));
+            const JobResult& r = j->result();
+            CHECK(r.cancelled && std::string(r.cancel_phase) == "prefill");
+            CHECK(r.cancel_reason == (pass == 0 ? Job::kAdmin : Job::kClient));
+            CHECK(r.error.message == "generation cancelled");
+            CHECK(r.usage.prompt == int64_t(P.size()) && r.usage.cached == kept && r.prefilled > 0 && r.prefill_ms > 0);
+            CHECK(r.path == (pass == 0 ? 'c' : 'a'));
+            const std::string id = pass == 0 ? "\"id\":\"req_admin\"" : "\"id\":\"req_client\"";
+            CHECK(wait_for([&] { return !R.cap.find("request", {id.c_str()}).empty(); }, 10));
+            const std::string ev = R.cap.find("request", {id.c_str()});
+            CHECK(ev.find("\"finish\":\"cancelled\"") != std::string::npos);
+            CHECK(ev.find(pass == 0 ? "\"cancel_reason\":\"admin\"" : "\"cancel_reason\":\"client\"") != std::string::npos);
+            CHECK(ev.find("\"cancel_phase\":\"prefill\"") != std::string::npos);
+            CHECK(ev.find("\"prompt_tokens\":" + std::to_string(P.size()) + ",") != std::string::npos);
+            CHECK(ev.find("\"cached_tokens\":" + std::to_string(kept) + ",") != std::string::npos);
+            CHECK(ev.find("\"prefilled_tokens\":" + std::to_string(r.prefilled)) != std::string::npos);
+            CHECK(ev.find(pass == 0 ? "\"path\":\"c\"" : "\"path\":\"a\"") != std::string::npos);
+            CHECK(ev.find("\"prefill_ms\":0,") == std::string::npos);
+            CHECK(ev.find("\"error\":\"generation cancelled\"") != std::string::npos);
+            CHECK(!R.cap.find("prefix", {"\"action\":\"cancelled_prefill\"", id.c_str(),
+                                         pass == 0 ? "\"reason\":\"admin\"" : "\"reason\":\"client\""}).empty());
+            kept += r.prefilled;
+            CHECK(wait_for([&] { return R.core->state() == State::Ready; }, 10));
+        }
+        // the retry continues from the kept prefix
+        auto j = mkjob(P, 4);
+        j->spec.request_id = "req_retry";
+        int ahead = 0;
+        bool autoload = false;
+        CHECK(R.core->submit(j, &ahead, &autoload) == Core::kAdmitted);
+        CHECK(wait_for([&] { return j->done(); }, 60));
+        CHECK(j->result().ok && j->result().path == 'a' && j->result().usage.cached == kept);
+        CHECK(j->result().prefilled == int64_t(P.size()) - kept);
+        CHECK(wait_for([&] { return !R.cap.find("request", {"\"id\":\"req_retry\""}).empty(); }, 10));
+        const std::string ok = R.cap.find("request", {"\"id\":\"req_retry\""});
+        CHECK(ok.find("cancel_reason") == std::string::npos && ok.find("\"finish\":\"length\"") != std::string::npos);
+        const Value st = R.core->status_json();
+        const Value* t = st.find("totals");
+        CHECK(t && t->find("requests")->as_int() == 3 && t->find("cancelled")->as_int() == 2 && t->find("errors")->as_int() == 0);
+        CHECK(t && t->find("cancelled_prefill_ms")->as_number() > 0);
+        R.core->stop();
+        const std::string ss = app::summary_json(R.E).text();
+        CHECK(ss.find("\"cancelled_prefills\":2,") != std::string::npos);
+        CHECK(ss.find("\"cancelled_prefilled_tokens\":" + std::to_string(kept) + ",") != std::string::npos);
+    }
+    unsetenv("NEMO_TEST_PREFILL_DELAY_MS");
+}
+
 static void test_slots() {
     const std::vector<int32_t> A1 = cat({1}, ids_range(41, 24));
     const std::vector<int32_t> B1 = cat({1}, ids_range(42, 20));
@@ -3562,6 +3773,7 @@ int main(int argc, char** argv) {
         {"splice", test_splice},   {"openai", test_openai}, {"config", test_config},
         {"http", test_http},       {"reuse_b_bitwise", test_reuse_b_bitwise},
         {"session", test_session}, {"prefill_cancel", test_prefill_cancel},
+        {"prefill_cancel_auto", test_prefill_cancel_auto}, {"core_cancel", test_core_cancel},
         {"generator_overrides", test_generator_overrides},
         // P2: tools + Anthropic
         {"pyjson", test_pyjson},   {"tool_goldens", test_tool_goldens}, {"anthropic", test_anthropic},
