@@ -198,6 +198,11 @@ private:
         uint64_t warm_restored = 0;
         uint64_t dense = 0, arena_capacity = 0, arena_used = 0, kv_used = 0, kv_reserved = 0;
         bool arena_clamped = false;
+        // perf-arena-automax: the load-time budget + GPU memory picture
+        std::string arena_reason;
+        uint64_t arena_requested = 0, avail_at_load = 0, headroom_at_load = 0, staging_planned = 0;
+        uint64_t gpu_dense = 0, gpu_bound = 0, recommended_working_set = 0, max_buffer = 0;
+        int64_t wired_limit_mb = -1;
         int64_t slot0_tokens = 0;
         std::vector<SlotInfo> slots;
         std::string error;

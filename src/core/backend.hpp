@@ -180,6 +180,23 @@ public:
     // region is made resident at most once; later calls skip it.
     struct Residency { size_t bytes = 0; double us = 0; };
     virtual std::vector<Residency> make_resident(const void* only = nullptr) { (void)only; return {}; }
+    // Device memory limits (perf-arena-automax). Metal: MTLDevice.maxBufferLength (largest
+    // single no-copy buffer: 38.88 GiB on the M5 Max) and recommendedMaxWorkingSetSize (51.84 GiB
+    // at iogpu.wired_limit_mb = 0 on the 64 GB M5 Max). 0 = no such limit (CPU).
+    struct MemLimits { uint64_t max_buffer = 0, recommended_working_set = 0; };
+    virtual MemLimits mem_limits() const { return {}; }
+    // True when [p, p + len) lies inside one registered region, i.e. ops bind it in place.
+    // Metal: register_region() refuses ranges above maxBufferLength or that newBufferWithBytesNoCopy
+    // rejects (those would be staged per call: a silent, extreme slowdown for the expert arena);
+    // NemoModel checks the arena with this and fails the load instead. CPU: always true.
+    virtual bool bound_in_place(const void* /*p*/, size_t /*len*/) const { return true; }
+    // Regions register_region() could not bind (count, largest bytes). CPU: none.
+    struct UnboundRegions { uint64_t count = 0, largest = 0; };
+    virtual UnboundRegions unbound_regions() const { return {}; }
+    // Per-call staging scratch held now / at most (Metal stage buffer + retired copies; the
+    // prefill DSA indexer scores are the large user). CPU: 0.
+    struct StagingInfo { uint64_t bytes = 0, peak = 0; };
+    virtual StagingInfo staging_info() const { return {}; }
 
     // ---- batching (see "Execution" above). CPU: synchronous, all no-ops. -------------
     virtual void set_deferred(bool /*on*/) {}

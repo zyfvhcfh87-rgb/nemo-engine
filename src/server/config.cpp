@@ -17,6 +17,7 @@ namespace server {
 using json::Value;
 
 const char* const kCanonicalModel = "nemochonk-nano";
+const char* const kArenaAutoMax = "auto-max";
 
 const char* const kServeUsage =
     "usage: nemo serve --weights-dir DIR [options]\n"
@@ -62,6 +63,11 @@ const char* const kServeUsage =
     "                             server.lock; env NEMO_LOCK_FILE). Held by a live server -> exit 4\n"
     "engine options: the common options of `nemo help` with the same meaning; serve defaults differ:\n"
     "  --backend metal  --ctx 1048576  --arena-mb auto (min(24 GiB, 60% RAM - dense - planned KV), floor 8 GiB)\n"
+    "  --arena-mb auto-max        opt-in: up to 38 GiB, clamped at load to avail - planned caches - prefill\n"
+    "                             staging - --memory-reserve-gb (default 6); fails the load below 2 GiB.\n"
+    "                             Manual --arena-mb: 8192..38912 MiB in config.json (38 GiB = the largest\n"
+    "                             single no-copy MTLBuffer; maxBufferLength 38.88 GiB). --memory-target-gb N:\n"
+    "                             auto-max arena + planned caches target (0 = off)\n"
     "  --temp 1.0 --top-p 1.0 --min-p 0.005 --seed (random per request unless set)\n"
     "admin: env NEMO_ADMIN_TOKEN enables /admin/* (header x-nemo-admin: TOKEN; Host must be 127.0.0.1/localhost).\n";
 
@@ -273,16 +279,38 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross
         d.field(mo, "model", "arena_mb", [c](const Value& v, std::string* m) {
             if (v.is_string() && v.as_string() == "auto") {
                 c->arena_auto = true;
+                c->eng.arena_policy.clear();
                 return true;
             }
-            if (!v.is_integral() || v.as_int() < 8192 || v.as_int() > 24576) {
-                *m = "must be \"auto\" or an integer in 8192..24576";
+            if (v.is_string() && v.as_string() == kArenaAutoMax) {
+                c->arena_auto = false;
+                c->eng.arena_policy = kArenaAutoMax;
+                c->eng.arena_mb = kArenaMaxMB;
+                return true;
+            }
+            if (v.is_integral() && v.as_int() > kArenaMaxMB) {
+                *m = "must be at most 38912 (38 GiB): the expert arena is one no-copy MTLBuffer and Metal's "
+                     "maxBufferLength is 38.88 GiB (39 GiB is refused)";
+                return false;
+            }
+            if (!v.is_integral() || v.as_int() < 8192 || v.as_int() > kArenaMaxMB) {
+                *m = "must be \"auto\", \"auto-max\" or an integer in 8192..38912";
                 return false;
             }
             c->arena_auto = false;
+            c->eng.arena_policy.clear();
             c->eng.arena_mb = v.as_int();
             return true;
         });
+        d.field(mo, "model", "memory_target_gb", [c](const Value& v, std::string* m) {
+            if (!v.is_number() || !(v.as_number() == 0 || (v.as_number() >= 8 && v.as_number() <= 1024))) {
+                *m = "must be 0 (off) or a number in 8..1024 (GiB: auto-max arena + planned caches)";
+                return false;
+            }
+            c->eng.memory_target_gb = v.as_number();
+            return true;
+        });
+        d.field(mo, "model", "memory_reserve_gb", number_in(4, 16, [c](double x) { c->eng.memory_reserve_gb = x; }));
         d.field(mo, "model", "dense", one_of({"int8", "bf16"}, [c](const std::string& s) { c->eng.dense = s; }));
         d.field(mo, "model", "lm_head", one_of({"int8", "bf16"}, [c](const std::string& s) { c->eng.lm_head = s; }));
         d.field(mo, "model", "spec", one_of({"off", "auto", "mtp", "lookup"}, [c](const std::string& s) { c->eng.spec = s; }));
@@ -435,7 +463,11 @@ json::Value config_json(const ServeConfig& c) {
     mo.set("weights_dir", c.eng.weights_dir);
     mo.set("backend", c.eng.backend);
     mo.set("ctx", c.eng.ctx);
-    mo.set("arena_mb", c.arena_auto ? Value("auto") : Value(c.eng.arena_mb));
+    mo.set("arena_mb", c.arena_auto                              ? Value("auto")
+                       : c.eng.arena_policy == kArenaAutoMax ? Value(kArenaAutoMax)
+                                                             : Value(c.eng.arena_mb));
+    mo.set("memory_target_gb", c.eng.memory_target_gb);
+    mo.set("memory_reserve_gb", c.eng.memory_reserve_gb);
     mo.set("dense", c.eng.dense);
     mo.set("lm_head", c.eng.lm_head);
     mo.set("spec", c.eng.spec.empty() ? std::string("off") : c.eng.spec);
@@ -651,8 +683,14 @@ void parse_serve_args(int argc, char** argv, ServeConfig* c) {
                 const std::string v = val();
                 if (v == "auto") {
                     c->arena_auto = true;
+                    c->eng.arena_policy.clear();
+                } else if (v == kArenaAutoMax) {
+                    c->arena_auto = false;
+                    c->eng.arena_policy = kArenaAutoMax;
+                    c->eng.arena_mb = kArenaMaxMB;
                 } else {
                     c->eng.arena_mb = app::to_i64(a, v);
+                    c->eng.arena_policy.clear();
                     c->arena_auto = false;
                 }
             } else {

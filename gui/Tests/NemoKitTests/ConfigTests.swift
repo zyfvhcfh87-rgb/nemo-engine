@@ -65,6 +65,20 @@ final class ConfigTests: XCTestCase {
         XCTAssertTrue(text.contains("\"arena_mb\": 16384"))
         XCTAssertTrue(text.contains("\"seed\": 42"))
         XCTAssertTrue(NemoConfig().toJSON().serialized().contains("\"arena_mb\": \"auto\""))
+        // perf-arena-automax: "auto-max" + the memory target / reserve keys round trip
+        var am = NemoConfig()
+        am.model.arenaMB = .autoMax
+        am.model.memoryTargetGB = 48
+        am.model.memoryReserveGB = 8
+        let amText = am.toJSON().serialized()
+        XCTAssertTrue(amText.contains("\"arena_mb\": \"auto-max\""), amText)
+        let amBack = try ConfigDocument(parsing: Data(amText.utf8))
+        XCTAssertEqual(amBack.issues, [])
+        XCTAssertEqual(amBack.config.model.arenaMB, .autoMax)
+        XCTAssertEqual(amBack.config.model.memoryTargetGB, 48)
+        XCTAssertEqual(amBack.config.model.memoryReserveGB, 8)
+        XCTAssertEqual(NemoConfig().model.memoryTargetGB, 0)
+        XCTAssertEqual(NemoConfig().model.memoryReserveGB, 6)
         XCTAssertTrue(NemoConfig().toJSON().serialized().contains("\"seed\": null"))
     }
 

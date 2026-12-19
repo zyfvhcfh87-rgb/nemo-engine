@@ -69,10 +69,29 @@ public struct AdminStatus: Sendable, Equatable, Decodable {
         public var kvUsed: Int64?
         public var kvReserved: Int64?
         public var hwMemsize: Int64?
+        // perf-arena-automax (absent on older servers): the arena policy, the load-time budget and the
+        // GPU memory picture (Metal limits, iogpu.wired_limit_mb).
+        public var arenaPolicy: String?
+        public var arenaRequested: Int64?
+        public var arenaClampReason: String?
+        public var availAtLoad: Int64?
+        public var headroomAtLoad: Int64?
+        public var stagingPlanned: Int64?
+        public var gpuDense: Int64?
+        public var gpuBound: Int64?
+        public var recommendedWorkingSet: Int64?
+        public var maxBufferLength: Int64?
+        public var wiredLimitMb: Int64?
 
         public init(footprint: Int64? = nil, rss: Int64? = nil, dense: Int64? = nil, arenaCapacity: Int64? = nil,
                     arenaUsed: Int64? = nil, arenaClamped: Bool? = nil, kvUsed: Int64? = nil, kvReserved: Int64? = nil,
-                    hwMemsize: Int64? = nil) {
+                    hwMemsize: Int64? = nil, arenaPolicy: String? = nil, gpuDense: Int64? = nil, gpuBound: Int64? = nil,
+                    recommendedWorkingSet: Int64? = nil, wiredLimitMb: Int64? = nil) {
+            self.arenaPolicy = arenaPolicy
+            self.gpuDense = gpuDense
+            self.gpuBound = gpuBound
+            self.recommendedWorkingSet = recommendedWorkingSet
+            self.wiredLimitMb = wiredLimitMb
             self.footprint = footprint
             self.rss = rss
             self.dense = dense

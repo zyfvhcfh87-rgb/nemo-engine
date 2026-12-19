@@ -3019,6 +3019,58 @@ static void test_vision_timing() {
                 30 * layer_ms(4096, 1, att_ms[1]) / 1e3, 30 * layer_ms(4096, 0, att_ms[1]) / 1e3);
 }
 
+// perf-arena-automax: the device limits the guards use, the in-place binding check the model
+// uses to refuse an arena Metal cannot wrap, and the extended budget path on the Metal model
+// (prefill staging counted, no MTP caches when off). Small allocations only (a few pages).
+static void test_arena_limits() {
+    auto mtl = make_backend(BackendKind::Metal, metal_opts());
+    const Backend::MemLimits lim = mtl->mem_limits();
+    std::printf("    maxBufferLength %.2f GiB, recommendedMaxWorkingSetSize %.2f GiB\n", double(lim.max_buffer) / double(1ull << 30),
+                double(lim.recommended_working_set) / double(1ull << 30));
+    CHECK(lim.max_buffer > 0 && lim.recommended_working_set > 0);
+    CHECK(make_cpu_backend()->mem_limits().max_buffer == 0);
+    const size_t pg = 16384, n = 4 * pg;
+    void* p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(p != MAP_FAILED);
+    if (p == MAP_FAILED) return;
+    CHECK(!mtl->bound_in_place(p, n));                         // not registered yet
+    mtl->register_region(p, n);
+    CHECK(mtl->bound_in_place(p, n));
+    CHECK(mtl->bound_in_place(static_cast<uint8_t*>(p) + pg, pg));   // inside the region
+    CHECK(mtl->unbound_regions().count == 0);
+    mtl->register_region(static_cast<uint8_t*>(p) + 64, 128);  // not page aligned: staged, not "unbound"
+    CHECK(mtl->unbound_regions().count == 0);
+    mtl->unregister_region(p, n);
+    CHECK(!mtl->bound_in_place(p, n));
+    CHECK(make_cpu_backend()->bound_in_place(p, n));            // CPU binds nothing: always "in place"
+    munmap(p, n);
+    // the model on Metal: arena bound in place; extended path counts the prefill staging
+    const std::string dir = dir_of("model");
+    WeightStore ws(dir);
+    const ModelParams pp = ModelParams::load(dir + "/params.json");
+    EngineConfig mc = cfg_of(BackendKind::Metal, 8);
+    NemoModel legacy(ws, dir, pp, mc);
+    CHECK(legacy.backend().bound_in_place(legacy.arena().base(), size_t(legacy.arena().capacity_bytes())));
+    CHECK(!legacy.arena_budget_info().extended && legacy.arena_budget_info().staging_bytes == 0);
+    const uint64_t planned = legacy.arena_budget_info().planned_bytes;
+    EngineConfig ec = mc;
+    ec.arena_auto_max = true;
+    ec.memory_reserve_bytes = 0;
+    ec.mtp_caches = false;
+    ec.memory_target_gb = double(planned + (2ull << 30) + (1ull << 29)) / double(1ull << 30);   // -> 2 GiB request
+    NemoModel ext(ws, dir, pp, ec);
+    const ArenaBudgetInfo& bi = ext.arena_budget_info();
+    CHECK(bi.extended && bi.policy == "auto-max" && bi.requested_bytes == (2ull << 30));
+    CHECK(bi.staging_bytes == prefill_staging_bytes(ext.schedule().n_indexer, 8, 256));
+    CHECK(bi.mtp_bytes == 0 && !ext.has_mtp_caches());
+    CHECK(ext.backend().bound_in_place(ext.arena().base(), size_t(ext.arena().capacity_bytes())));
+    CHECK(ext.gpu_dense_bytes() > 0);
+    const std::vector<float>& lg = ext.prefill(make_prompt(3, 20, pp.vocab_size), 0);
+    CHECK(lg.size() == size_t(pp.vocab_size));
+    const Backend::StagingInfo st = ext.backend().staging_info();
+    CHECK(st.peak >= st.bytes);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_metal_equiv <scratch dir>\n"); return 2; }
     g_dir = argv[1];
@@ -3067,6 +3119,7 @@ int main(int argc, char** argv) {
         {"dense model: int8 projections across backends, chunking, check", test_dense_model},
         {"prefill mma: tensor-unit int8/fp8 projections, tails, split K, model", test_dense_mma},
         {"GDP decay lower bound on both backends", test_lower_bound},
+        {"arena limits: maxBufferLength, bound_in_place, extended budget (perf-arena-automax)", test_arena_limits},
         {"timing: cpu vs metal per-op vs metal batched, by op class", test_timing},
         {"vision ops: rope (bitwise), flash attention, silu_mul, gelu", test_vision_ops},
         {"vision regions: unregister, covered, nested, outer lookup", test_vision_regions},

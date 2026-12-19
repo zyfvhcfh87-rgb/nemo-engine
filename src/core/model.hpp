@@ -89,6 +89,45 @@ std::string default_arena_warmstart_path();
 uint64_t clamp_arena_budget(uint64_t requested_bytes, uint64_t avail_bytes, uint64_t planned_bytes,
                             bool sampled, bool* clamped = nullptr);
 
+// ---- extended arena policy (perf-arena-automax; docs/serve-api.md "Arena memory policy") ----
+// The legacy path above (requests <= 24 GiB, `arena_mb: "auto"` and every manual value up to
+// 24 GiB) is unchanged. Requests above 24 GiB and `arena_mb: "auto-max"` use the extended clamp:
+//   headroom = avail - planned - staging - reserve       (no 8 GiB floor)
+//   arena    = min(requested, floor_GiB(headroom))
+// fail (load error) when arena < 2 GiB, loud warn below 8 GiB. The arena is one no-copy
+// MTLBuffer: Metal returns nil above maxBufferLength (38.88 GiB on the M5 Max; 38 GiB works,
+// 39 GiB fails), so 38 GiB (38912 MiB) is the hard cap.
+constexpr uint64_t kArenaLegacyMaxBytes = 24ull << 30;   // 24576 MiB: legacy clamp up to here
+constexpr uint64_t kArenaMaxBytes = 38ull << 30;         // 38912 MiB: single MTLBuffer cap
+constexpr int64_t kArenaMaxMB = 38912;
+constexpr uint64_t kArenaExtMinBytes = 2ull << 30;       // extended path: below this the load fails
+constexpr uint64_t kArenaExtWarnBytes = 8ull << 30;      // extended path: loud warning below this
+constexpr uint64_t kArenaDefaultReserveBytes = 6ull << 30;
+constexpr int64_t kMaxCtxTokens = 1048576;               // params max_position_embeddings (no YaRN)
+
+// Worst-case prefill DSA indexer-scores staging (backend_metal.mm dsa_indexer_topk: one
+// scratch of chunk x ld(ctx) x 4 B per indexer layer, all alive until the chunk's command
+// buffer completes; the staging buffer keeps its grown capacity). Conservative until the
+// reusable scores buffer lands: n_indexer_layers x chunk x ctx x 4 B (8 x 64 x 1M x 4 = 2 GiB).
+uint64_t prefill_staging_bytes(int n_indexer_layers, int chunk, int64_t ctx);
+
+// auto-max request: target_gb > 0 -> min(38 GiB, floor_GiB(target - planned)) (0 when the
+// target does not cover the planned caches); else 38 GiB.
+uint64_t auto_max_request_bytes(double target_gb, uint64_t planned_bytes);
+
+struct ArenaExtClamp {
+    uint64_t effective = 0;     // bytes (whole GiB when clamped)
+    uint64_t headroom = 0;      // avail - planned - staging - reserve (0 if negative)
+    bool clamped = false;       // effective < requested
+    bool fail = false;          // effective < 2 GiB: refuse to load
+    bool low = false;           // 2 GiB <= effective < 8 GiB: loud warning
+    std::string reason;         // "" | "headroom" | "headroom_below_min" | "target_below_planned"
+};
+// Pure arithmetic (no sampling; tests drive it with synthetic numbers). sampled == false:
+// the request stands (no avail number to clamp against) except the 2 GiB floor check.
+ArenaExtClamp clamp_arena_budget_ext(uint64_t requested_bytes, uint64_t avail_bytes, uint64_t planned_bytes,
+                                     uint64_t staging_bytes, uint64_t reserve_bytes, bool sampled);
+
 // params.json fields the engine consumes (key names as the fork reads them:
 // vllm/transformers_utils/configs/mistral.py _remap_general_mistral_args :224-250 and the
 // ML5 remap :505-640). NOT part of manifest.json: the converter does not copy params.json,
@@ -205,6 +244,15 @@ struct EngineConfig {
     int64_t capacity = 4096;             // tokens per slot (KV / indexer reservation)
     int prefill_chunk = 64;
     uint64_t arena_budget = 64ull << 20;
+    // Extended arena policy (see clamp_arena_budget_ext). arena_auto_max: request
+    // auto_max_request_bytes(memory_target_gb, planned) instead of arena_budget. Either flag or
+    // arena_budget > 24 GiB selects the extended clamp; otherwise the legacy clamp, unchanged.
+    bool arena_auto_max = false;
+    double memory_target_gb = 0;         // auto-max: arena + planned caches target (0 = off)
+    uint64_t memory_reserve_bytes = 6ull << 30;   // extended clamp reserve (legacy: fixed 6 GiB)
+    // Allocate the MTP head's KV + indexer caches (660 B/token/slot). Library default true;
+    // nemo's engine host passes false when speculative decoding is off (no MTP step can run).
+    bool mtp_caches = true;
     int io_threads = 0;                  // 0: synchronous PreadReader; >0: ThreadedPreadReader
     bool prefetch = true;
     int prefetch_depth = 1;              // MoE layers of router lookahead (1: N+1; 2: also N+2)
@@ -288,6 +336,14 @@ struct ArenaBudgetInfo {
     uint64_t reserve_bytes = 0;
     bool sampled = false;         // host_statistics64 succeeded
     bool clamped = false;         // effective < requested
+    // extended policy (perf-arena-automax); legacy loads: policy "manual"/extended false
+    bool extended = false;        // clamp_arena_budget_ext was used
+    std::string policy = "manual";   // "manual" | "auto-max" (serve "auto" arrives as a manual MiB value)
+    uint64_t target_bytes = 0;    // memory_target_gb in bytes (0 = off)
+    uint64_t staging_bytes = 0;   // prefill_staging_bytes counted by the extended clamp (Metal)
+    uint64_t mtp_bytes = 0;       // MTP caches reserved (included in planned_bytes on the extended path)
+    uint64_t headroom_bytes = 0;  // avail - planned - staging - reserve
+    std::string reason;           // why effective != requested ("" = not clamped)
 };
 
 // Warm-start arena telemetry (NemoModel::warm_start_info()).
@@ -502,6 +558,11 @@ public:
     std::vector<std::string> unconsumed_tensors() const;
     // Warm-start arena: persist/restore + budget clamp telemetry.
     const ArenaBudgetInfo& arena_budget_info() const { return budget_info_; }
+    // GPU-bound dense set (perf-arena-automax guards): the dense.bin bytes registered for in-place
+    // GPU reads (dense_quant_info().gpu_bytes) + the load-time weight copies in registered memory
+    // (FP8 codes, int8 lm head, int8 dense codes + scales). int8 dense + int8 head on the real
+    // model: ~3.5 GiB, vs the 12.72 GiB dense.bin file the legacy 60 % guard counted.
+    uint64_t gpu_dense_bytes() const;
     const ArenaWarmInfo& warm_start_info() const { return warm_info_; }
     uint64_t manifest_hash() const { return manifest_hash_; }
     // Load-phase timestamps (relative to NemoModel ctor entry) for startup timing reports.
@@ -512,6 +573,8 @@ public:
 
     // ---- MTP head (single-stream DSA + FFN block, own KV) ------------------------------
     bool has_mtp() const { return mtp_ != nullptr; }
+    // MTP KV + indexer caches allocated (has_mtp() and EngineConfig::mtp_caches).
+    bool has_mtp_caches() const { return mtp_kv_ != nullptr; }
     // One MTP step at MTP row `row` (= target position - 1): input (h, token) -> logits [V]
     // and h_out [dim] (post mtp_norm); h_pre (optional) gets the pre-norm hidden.
     // Appends one row to the MTP KV/indexer cache of `slot`.
@@ -529,8 +592,8 @@ public:
                      float* h_pre = nullptr);
     int64_t mtp_len(int slot) const;
     void mtp_truncate(int slot, int64_t len);
-    const KVCache& mtp_kv() const { return *mtp_kv_; }            // has_mtp() only
-    const IndexerCache& mtp_indexer() const { return *mtp_idx_; }  // has_mtp() only
+    const KVCache& mtp_kv() const { return *mtp_kv_; }            // has_mtp_caches() only
+    const IndexerCache& mtp_indexer() const { return *mtp_idx_; }  // has_mtp_caches() only
     // A/B diagnostics ONLY (bench --mtp-probe); 0 (default) is the fork contract. Bits:
     //   kMtpDbgShortcutPostAttn  pre-fix shortcut input (residual AFTER the attention add)
     //   kMtpDbgSwapConcat        [h ; e] instead of [e ; h] into mtp_linear

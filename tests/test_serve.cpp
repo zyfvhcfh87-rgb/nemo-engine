@@ -3753,6 +3753,213 @@ static void test_fuzz() {
 #undef FZ
 }
 
+// =====================================================================================
+// perf-arena-automax: arena_mb "auto-max", 38 GiB cap, extended clamp arithmetic, MTP caches
+// (pure arithmetic + the synthetic model; nothing here reserves more than 2 GiB of address space)
+// =====================================================================================
+static bool throws_usage(std::vector<std::string> a, const char* needle) {
+    ServeConfig c;
+    try {
+        parse_args(std::move(a), &c);
+    } catch (const app::UsageError& e) {
+        return std::string(e.what()).find(needle) != std::string::npos;
+    }
+    return false;
+}
+
+static void test_arena_automax() {
+    constexpr uint64_t G = 1ull << 30;
+    // ---- legacy clamp: byte-identical rule (6 GiB reserve, 8 GiB floor, exact bytes) ----
+    bool cl = true;
+    CHECK_EQ(clamp_arena_budget(24 * G, 44381208576ull, 2831548416ull, true, &cl), 24 * G);   // live 512K: not clamped
+    CHECK(!cl);
+    CHECK_EQ(clamp_arena_budget(24 * G, 20 * G, 2 * G, true, &cl), 12 * G);
+    CHECK(cl);
+    CHECK_EQ(clamp_arena_budget(24 * G, 10 * G, 2 * G, true, &cl), 8 * G);    // floor 8 GiB (can over-commit)
+    CHECK_EQ(clamp_arena_budget(24 * G, 0, 0, false, &cl), 24 * G);
+    CHECK(!cl);
+    // ---- staging + auto-max request ----
+    CHECK_EQ(prefill_staging_bytes(8, 64, 1048576), 2 * G);
+    CHECK_EQ(prefill_staging_bytes(8, 64, 524288), 1 * G);
+    CHECK_EQ(prefill_staging_bytes(8, 256, 1048576), 8 * G);
+    CHECK_EQ(prefill_staging_bytes(0, 64, 1048576), uint64_t(0));
+    const uint64_t planned512 = 2831548416ull + 2 * 1 * 524288ull * 330ull;   // kv+idx+gdp + MTP rows (660 B/tok)
+    CHECK_EQ(auto_max_request_bytes(0, planned512), 38 * G);
+    CHECK_EQ(auto_max_request_bytes(48, planned512), 38 * G);                // 48 - 2.96 -> 45 -> cap 38
+    CHECK_EQ(auto_max_request_bytes(30, 6292271104ull), 24 * G);             // 30 - 5.86 -> 24
+    CHECK_EQ(auto_max_request_bytes(8, 9 * G), uint64_t(0));                 // target below planned
+    // ---- extended clamp: memory REPORT §5.2 (B = other apps 10 / 15 / 22 GiB) ----
+    const uint64_t staging512 = prefill_staging_bytes(8, 64, 524288), staging1m = prefill_staging_bytes(8, 64, 1048576);
+    const uint64_t planned1m = 6292271104ull;   // kv 4.125 + idx 1.031 + MTP 0.645 + gdp 0.059 GiB
+    ArenaExtClamp e = clamp_arena_budget_ext(38 * G, uint64_t(49.2 * double(G)), planned512, staging512, 6 * G, true);
+    CHECK(e.effective == 38 * G && !e.clamped && !e.fail && !e.low && e.reason.empty());   // quiet box, 512K
+    e = clamp_arena_budget_ext(38 * G, uint64_t(44.2 * double(G)), planned512, staging512, 6 * G, true);
+    CHECK(e.effective == 34 * G && e.clamped && e.reason == "headroom");                     // typical
+    e = clamp_arena_budget_ext(38 * G, uint64_t(37.2 * double(G)), planned512, staging512, 6 * G, true);
+    CHECK(e.effective == 27 * G && e.clamped);                                               // heavy
+    e = clamp_arena_budget_ext(38 * G, uint64_t(37.2 * double(G)), planned1m, staging1m, 6 * G, true);
+    CHECK(e.effective == 23 * G && e.clamped);                                               // heavy, 1M (today's staging)
+    CHECK(e.headroom == uint64_t(37.2 * double(G)) - planned1m - staging1m - 6 * G);
+    e = clamp_arena_budget_ext(38 * G, 13 * G, planned512, staging512, 6 * G, true);         // 5.04 GiB headroom
+    CHECK(e.effective == 3 * G && e.low && !e.fail);
+    e = clamp_arena_budget_ext(38 * G, 9 * G, planned512, staging512, 6 * G, true);          // < 2 GiB: refuse
+    CHECK(e.fail && e.effective < 2 * G && e.reason == "headroom_below_min");
+    e = clamp_arena_budget_ext(30 * G, 0, 0, 0, 6 * G, false);                                // not sampled: request stands
+    CHECK(e.effective == 30 * G && !e.clamped && !e.fail);
+    e = clamp_arena_budget_ext(1 * G, 100 * G, 0, 0, 6 * G, true);
+    CHECK(e.fail && e.reason == "request_below_min");
+    e = clamp_arena_budget_ext(40 * G, 100 * G, 0, 0, 6 * G, true);                           // never above 38 GiB
+    CHECK(e.effective == 38 * G && e.clamped && e.reason == "max_buffer");
+    // ---- config document ----
+    ServeConfig c = serve_defaults();
+    c.eng.weights_dir = "/w";   // config_json round trips need a non-empty weights_dir
+    CHECK(c.arena_auto && c.eng.arena_policy.empty() && c.eng.memory_target_gb == 0 && c.eng.memory_reserve_gb == 6);
+    ConfigReport r = apply_config_doc(P(R"({"model":{"arena_mb":"auto-max","memory_target_gb":48,"memory_reserve_gb":8}})"), &c);
+    CHECK(r.errors.empty());
+    CHECK(!c.arena_auto && c.eng.arena_policy == "auto-max" && c.eng.arena_mb == kArenaMaxMB);
+    CHECK(c.eng.memory_target_gb == 48 && c.eng.memory_reserve_gb == 8);
+    Value cj = config_json(c);
+    CHECK_STR(cj.find("model")->find("arena_mb")->as_string(), "auto-max");
+    CHECK(cj.find("model")->find("memory_target_gb")->as_number() == 48);
+    {   // round trip
+        ServeConfig c2 = serve_defaults();
+        CHECK(apply_config_doc(cj, &c2).errors.empty());
+        CHECK(!c2.arena_auto && c2.eng.arena_policy == "auto-max" && c2.eng.memory_reserve_gb == 8);
+    }
+    r = apply_config_doc(P(R"({"model":{"arena_mb":"auto"}})"), &c);
+    CHECK(r.errors.empty() && c.arena_auto && c.eng.arena_policy.empty());
+    CHECK_STR(config_json(c).find("model")->find("arena_mb")->as_string(), "auto");
+    r = apply_config_doc(P(R"({"model":{"arena_mb":38912}})"), &c);
+    CHECK(r.errors.empty() && !c.arena_auto && c.eng.arena_mb == 38912 && c.eng.arena_policy.empty());
+    r = apply_config_doc(P(R"({"model":{"arena_mb":24576}})"), &c);
+    CHECK(r.errors.empty() && c.eng.arena_mb == 24576);
+    r = apply_config_doc(P(R"({"model":{"arena_mb":38913}})"), &c);
+    CHECK(r.errors.size() == 1 && r.errors[0].first == "model.arena_mb" &&
+          r.errors[0].second.find("38.88 GiB") != std::string::npos);
+    r = apply_config_doc(P(R"({"model":{"arena_mb":8191}})"), &c);
+    CHECK(r.errors.size() == 1 && r.errors[0].second.find("auto-max") != std::string::npos);
+    r = apply_config_doc(P(R"({"model":{"arena_mb":"max","memory_target_gb":5,"memory_reserve_gb":3}})"), &c);
+    CHECK(r.errors.size() == 3);
+    r = apply_config_doc(P(R"({"model":{"memory_target_gb":0,"memory_reserve_gb":16}})"), &c);
+    CHECK(r.errors.empty());
+    // the GUI's §4 document without the new keys still parses to the defaults
+    {
+        ServeConfig d = serve_defaults();
+        CHECK(apply_config_doc(P(R"({"model":{"arena_mb":"auto","ctx":524288}})"), &d).errors.empty());
+        CHECK(d.arena_auto && d.eng.memory_target_gb == 0 && d.eng.memory_reserve_gb == 6);
+    }
+    // ---- argv: serve + common parser ----
+    parse_args({"--weights-dir", "/x", "--arena-mb", "auto-max", "--memory-target-gb", "40"}, &c);
+    CHECK(!c.arena_auto && c.eng.arena_policy == "auto-max" && c.eng.arena_mb == kArenaMaxMB && c.eng.memory_target_gb == 40);
+    parse_args({"--weights-dir", "/x", "--arena-mb", "auto"}, &c);
+    CHECK(c.arena_auto && c.eng.arena_policy.empty());
+    parse_args({"--weights-dir", "/x", "--arena-mb", "38912"}, &c);
+    CHECK(!c.arena_auto && c.eng.arena_mb == 38912);
+    parse_args({"--weights-dir", "/x", "--arena-mb", "1", "--ctx", "64"}, &c);   // tiny synthetic sizes stay legal
+    CHECK(c.eng.arena_mb == 1 && c.eng.ctx == 64);
+    CHECK(throws_usage({"--weights-dir", "/x", "--arena-mb", "38913"}, "38.88 GiB"));
+    CHECK(throws_usage({"--weights-dir", "/x", "--ctx", "2097152"}, "1048576"));
+    CHECK(throws_usage({"--weights-dir", "/x", "--memory-target-gb", "4"}, "--memory-target-gb"));
+    CHECK(throws_usage({"--weights-dir", "/x", "--memory-reserve-gb", "2"}, "--memory-reserve-gb"));
+    {
+        app::Opts o;
+        o.weights_dir = "/x";
+        bool took = app::parse_common_option("--arena-mb", [] { return std::string("auto-max"); }, o);
+        CHECK(took && o.arena_policy == "auto-max" && o.arena_mb == kArenaMaxMB);
+        app::parse_common_option("--arena-mb", [] { return std::string("2048"); }, o);
+        CHECK(o.arena_policy.empty() && o.arena_mb == 2048);
+    }
+    // ---- the synthetic model: extended path end to end (CPU; no staging) ----
+    WeightStore ws(model_dir());
+    const ModelParams p = ModelParams::load(model_dir() + "/params.json");
+    auto base = [] {
+        EngineConfig cfg;
+        cfg.n_slots = 1;
+        cfg.capacity = 256;
+        cfg.prefill_chunk = 16;
+        cfg.warm_threads = 0;
+        return cfg;
+    };
+    {   // auto-max with a target below the planned caches: refused before the arena exists
+        EngineConfig cfg = base();
+        cfg.arena_auto_max = true;
+        cfg.memory_target_gb = 1e-6;
+        std::string what;
+        try {
+            NemoModel m(ws, model_dir(), p, cfg);
+        } catch (const std::runtime_error& ex) {
+            what = ex.what();
+        }
+        CHECK(what.find("target_below_planned") != std::string::npos && what.find("< 2 GiB") != std::string::npos);
+    }
+#ifdef __APPLE__
+    {   // a reserve no machine has: headroom 0 -> refused with the numbers
+        EngineConfig cfg = base();
+        cfg.arena_budget = 25 * G;
+        cfg.memory_reserve_bytes = uint64_t(1) << 50;
+        std::string what;
+        try {
+            NemoModel m(ws, model_dir(), p, cfg);
+        } catch (const std::runtime_error& ex) {
+            what = ex.what();
+        }
+        CHECK(what.find("headroom_below_min") != std::string::npos && what.find("reserve") != std::string::npos);
+    }
+#endif
+    {   // auto-max sized by the target to exactly 2 GiB (reserve 0: any machine has the headroom)
+        EngineConfig cfg = base();
+        cfg.arena_auto_max = true;
+        cfg.memory_reserve_bytes = 0;
+        cfg.mtp_caches = false;
+        NemoModel probe_planned(ws, model_dir(), p, base());   // legacy path: planned (kv+idx+gdp) from the info
+        const uint64_t planned = probe_planned.arena_budget_info().planned_bytes;
+        cfg.memory_target_gb = double(planned + 2 * G + (G >> 1)) / double(G);   // floor(target - planned) = 2 GiB
+        NemoModel m(ws, model_dir(), p, cfg);
+        const ArenaBudgetInfo& bi = m.arena_budget_info();
+        CHECK(bi.extended && bi.policy == "auto-max" && bi.requested_bytes == 2 * G);
+        CHECK(bi.planned_bytes == planned && bi.mtp_bytes == 0 && bi.staging_bytes == 0 && bi.reserve_bytes == 0);
+        CHECK(bi.target_bytes > planned + 2 * G);
+#ifdef __APPLE__
+        CHECK(bi.sampled);
+        CHECK(bi.effective_bytes == 2 * G && !bi.clamped);
+        CHECK(m.arena().capacity_bytes() <= 2 * G && m.arena().capacity_bytes() > 2 * G - m.arena().slot_bytes());
+#endif
+        CHECK(m.has_mtp() == p.has_mtp && !m.has_mtp_caches());
+        CHECK(m.backend().bound_in_place(m.arena().base(), size_t(m.arena().capacity_bytes())));   // CPU: always
+        // spec off decodes without MTP caches; an MTP step says why it cannot run
+        m.prefill(ids_range(9, 20), 0);
+        m.decode_step(0, 1001);
+        m.reset(0);
+        if (m.has_mtp()) {
+            std::vector<float> h(size_t(p.dim), 0.f), lg(size_t(m.vocab()));
+            bool threw = false;
+            try {
+                m.mtp_step(0, h.data(), 1001, lg.data(), nullptr, nullptr);
+            } catch (const std::logic_error& ex) {
+                threw = std::string(ex.what()).find("mtp_caches") != std::string::npos;
+            }
+            CHECK(threw);
+        }
+    }
+    {   // default library config keeps the MTP caches (fixtures unchanged) and the legacy budget info
+        NemoModel m(ws, model_dir(), p, base());
+        CHECK(m.has_mtp_caches() == m.has_mtp());
+        const ArenaBudgetInfo& bi = m.arena_budget_info();
+        CHECK(!bi.extended && bi.policy == "manual" && bi.reserve_bytes == 6 * G && bi.staging_bytes == 0);
+        CHECK(m.gpu_dense_bytes() > 0);
+    }
+    // ---- engine host: spec off -> no MTP caches; summary carries the new budget fields ----
+    {
+        app::Engine E;
+        init_engine(E);
+        CHECK(E.spec == "off" && !E.m->has_mtp_caches());
+        const app::GpuMemory gm = app::gpu_memory(E);
+        CHECK(gm.gpu_bound == gm.gpu_dense + gm.arena + gm.caches && gm.staging == 0 && gm.unbound_regions == 0);
+        const std::string sj = app::summary_json(E).text();
+        CHECK(sj.find("\"gpu_memory\":{") != std::string::npos && sj.find("\"policy\":\"manual\"") != std::string::npos);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: test_serve <scratch dir> [test name ...]\n");
@@ -3785,6 +3992,8 @@ int main(int argc, char** argv) {
         {"slots", test_slots},     {"fuzz", test_fuzz},
         // P5: app.updates.* config keys
         {"config_p5", test_config_p5},
+        // perf-arena-automax
+        {"arena_automax", test_arena_automax},
     };
     int failed_tests = 0;
     int ran = 0;

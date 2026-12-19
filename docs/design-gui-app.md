@@ -146,7 +146,8 @@ Tiers: **live** (next request), **reload** (model reload ~6 s, KV lost; GUI show
 | `model.weights_dir` | dir with `dense.bin experts.bin manifest.json params.json tekken.json` | `~/nemo-engine/weights` | `--weights-dir` (required) | reload |
 | `model.backend` | `metal` \| `cpu` | **metal** | `--backend` (**cpu**) | reload |
 | `model.ctx` | 2 048–1 048 576; presets 8K/32K/128K/256K/512K/1M/custom | **1 048 576 (1M)** | `--ctx` (8192) | reload |
-| `model.arena_mb` | `auto` \| 8 192–24 576 | `auto` (rule below) | `--arena-mb` (24576; never above) | reload |
+| `model.arena_mb` | `auto` \| `auto-max` \| 8 192–38 912 (perf-arena-automax; 38 GiB = one MTLBuffer) | `auto` (rule below) | `--arena-mb` (24576) | reload |
+| `model.memory_target_gb` / `model.memory_reserve_gb` | 0 or 8–1 024 / 4–16 (auto-max request target, extended-clamp reserve) | 0 / 6 | `--memory-target-gb` / `--memory-reserve-gb` | reload |
 | `model.dense` / `model.lm_head` | `int8` \| `bf16` | int8 / int8 | `--dense` / `--lm-head` (int8 / int8) | reload |
 | `model.spec` | `off` \| `auto` \| `mtp` \| `lookup` | off | `--spec` (off) | reload |
 | `model.chunk` | 16–256 | 64 | `--chunk` (64) | reload |
@@ -198,6 +199,19 @@ Measured physical footprint at defaults is lower than the planned set (~29–31 
 originals). Validation: red if planned > 60 % of RAM with a manual arena; amber if `auto` had to go below 16 GiB.
 Caveats shown in the UI: contexts beyond a few thousand tokens have not been run on real weights yet, and int8 `idx_k`
 was only validated below 2 048 tokens (round 2) — Advanced offers `--dense-skip router,idx_k` for long contexts.
+
+**Arena policy auto-max (perf-arena-automax, docs/serve-api.md "Arena memory policy").** The Model tab's arena
+picker offers *Automatic (60 % rule, ≤ 24 GiB)* — the default above, unchanged —, *Use available memory up to 38 GiB
+(auto-max)* and *Manual* (8 192–38 912 MiB). auto-max (and any manual value above 24 576) is clamped by the engine at
+load to `available − planned caches (KV + indexer + GDP + MTP when spec is on) − prefill staging (8 × chunk × ctx × 4 B)
+− reserve` (`model.memory_reserve_gb`, default 6), never above 38 GiB (Metal's single-buffer limit, `maxBufferLength`
+38.88 GiB) and never below 2 GiB (the load fails instead). The estimator mirrors the engine: dense counts what the GPU
+reads for `model.dense` (int8 ≈ 4.8 GB, bf16 = dense.bin) once a quant is given (the table above keeps dense.bin), a
+staging term is added, and the "GPU-bound" line is compared with Metal's working-set ceiling (0.81 × RAM before a load,
+51.84 GiB on the 64 GB M5 Max; `/admin/status.memory.recommended_working_set` afterwards). Only when GPU-bound exceeds
+that ceiling does the GUI show the `sudo sysctl iogpu.wired_limit_mb=49152` hint (a session-only ceiling, resets on
+reboot; leave ≥ 10 GiB for macOS) — on the 64 GB Mac no safe budget needs it. Apps opened after a load can still push a
+large arena out of RAM (decode collapse); the GUI's critical-pressure unload stays the safety net.
 
 **Config file** `~/Library/Application Support/NemoEngine/config.json` (written atomically by the GUI, read by
 `nemo serve --config`; unknown keys preserved; `version` bumps run a migration in `NemoKit`; secrets live in Keychain):

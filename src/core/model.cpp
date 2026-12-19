@@ -52,6 +52,47 @@ uint64_t clamp_arena_budget(uint64_t requested_bytes, uint64_t avail_bytes, uint
     return requested_bytes;
 }
 
+uint64_t prefill_staging_bytes(int n_indexer_layers, int chunk, int64_t ctx) {
+    if (n_indexer_layers <= 0 || chunk <= 0 || ctx <= 0) return 0;
+    return uint64_t(n_indexer_layers) * uint64_t(chunk) * uint64_t(ctx) * 4ull;
+}
+
+uint64_t auto_max_request_bytes(double target_gb, uint64_t planned_bytes) {
+    constexpr double kGiB = double(1ull << 30);
+    if (!(target_gb > 0)) return kArenaMaxBytes;
+    const double room = target_gb * kGiB - double(planned_bytes);
+    if (room <= 0) return 0;
+    const uint64_t a = uint64_t(std::floor(room / kGiB)) << 30;
+    return std::min<uint64_t>(a, kArenaMaxBytes);
+}
+
+ArenaExtClamp clamp_arena_budget_ext(uint64_t requested_bytes, uint64_t avail_bytes, uint64_t planned_bytes,
+                                     uint64_t staging_bytes, uint64_t reserve_bytes, bool sampled) {
+    ArenaExtClamp r;
+    r.effective = std::min<uint64_t>(requested_bytes, kArenaMaxBytes);
+    if (r.effective < requested_bytes) {
+        r.clamped = true;
+        r.reason = "max_buffer";
+    }
+    if (sampled) {
+        const uint64_t need = planned_bytes + staging_bytes + reserve_bytes;
+        r.headroom = avail_bytes > need ? avail_bytes - need : 0;
+        const uint64_t allowed = r.headroom >> 30 << 30;   // whole GiB, never above the headroom
+        if (allowed < r.effective) {
+            r.effective = allowed;
+            r.clamped = true;
+            r.reason = "headroom";
+        }
+    }
+    if (r.effective < kArenaExtMinBytes) {
+        r.fail = true;
+        r.reason = r.clamped ? "headroom_below_min" : "request_below_min";
+    } else if (r.effective < kArenaExtWarnBytes) {
+        r.low = true;
+    }
+    return r;
+}
+
 // =====================================================================================
 // params.json
 // =====================================================================================
@@ -883,7 +924,7 @@ void NemoModel::init_rest(const std::string& weights_dir) {
         gc.shape = GdpShape{p_.gdp.H, p_.gdp.DK, p_.gdp.DV, p_.gdp.NH, p_.gdp.KCONV};
         gdp_ = std::make_unique<GdpStateStore>(gc);
     }
-    if (mtp_) {
+    if (mtp_ && cfg_.mtp_caches) {
         mtp_kv_ = std::make_unique<KVCache>(KVCache::Config{1, n_slots, cfg_.capacity, 1, p_.mtp_dsa.kv_plane_row_bytes()});
         mtp_idx_ = std::make_unique<IndexerCache>(IndexerCache::Config{1, n_slots, cfg_.capacity, 1, p_.mtp_dsa.DI});
     }
@@ -904,21 +945,65 @@ void NemoModel::init_rest(const std::string& weights_dir) {
         t = std::chrono::steady_clock::now();
         uint64_t requested = cfg_.arena_budget;
         ArenaBudgetInfo bi;
-        bi.requested_bytes = requested;
-        bi.reserve_bytes = 6ull << 30;  // 6 GiB reserve
         uint64_t effective = requested;
-        if (sample_avail_bytes(&bi.avail_bytes)) {
-            bi.sampled = true;
+        const bool extended = cfg_.arena_auto_max || requested > kArenaLegacyMaxBytes;
+        if (!extended) {
+            // legacy path (auto / manual <= 24 GiB): unchanged
+            bi.requested_bytes = requested;
+            bi.reserve_bytes = 6ull << 30;  // 6 GiB reserve
+            if (sample_avail_bytes(&bi.avail_bytes)) {
+                bi.sampled = true;
+                uint64_t planned = 0;
+                if (kv_) planned += kv_->reserved_bytes();
+                if (idx_) planned += idx_->reserved_bytes();
+                if (gdp_) planned += gdp_->reserved_bytes();
+                bi.planned_bytes = planned;
+                bool clamped = false;
+                effective = clamp_arena_budget(requested, bi.avail_bytes, planned, true, &clamped);
+                bi.clamped = clamped;
+            }
+            if (effective == 0) effective = requested;  // defensive (never disable the arena)
+        } else {
+            // extended path (auto-max / > 24 GiB): planned incl. MTP caches + prefill staging, no floor
+            bi.extended = true;
+            bi.policy = cfg_.arena_auto_max ? "auto-max" : "manual";
             uint64_t planned = 0;
             if (kv_) planned += kv_->reserved_bytes();
             if (idx_) planned += idx_->reserved_bytes();
             if (gdp_) planned += gdp_->reserved_bytes();
+            if (mtp_kv_) bi.mtp_bytes += mtp_kv_->reserved_bytes();
+            if (mtp_idx_) bi.mtp_bytes += mtp_idx_->reserved_bytes();
+            planned += bi.mtp_bytes;
             bi.planned_bytes = planned;
-            bool clamped = false;
-            effective = clamp_arena_budget(requested, bi.avail_bytes, planned, true, &clamped);
-            bi.clamped = clamped;
+            bi.staging_bytes = cfg_.backend == BackendKind::Metal
+                                   ? prefill_staging_bytes(sched_.n_indexer, cfg_.prefill_chunk, cfg_.capacity)
+                                   : 0;
+            bi.reserve_bytes = cfg_.memory_reserve_bytes;
+            bi.target_bytes = cfg_.memory_target_gb > 0 ? uint64_t(cfg_.memory_target_gb * double(1ull << 30)) : 0;
+            if (cfg_.arena_auto_max) requested = auto_max_request_bytes(cfg_.memory_target_gb, planned);
+            bi.requested_bytes = requested;
+            bi.sampled = sample_avail_bytes(&bi.avail_bytes);
+            const ArenaExtClamp ec = clamp_arena_budget_ext(requested, bi.avail_bytes, planned, bi.staging_bytes,
+                                                            bi.reserve_bytes, bi.sampled);
+            effective = ec.effective;
+            bi.clamped = ec.clamped;
+            bi.headroom_bytes = ec.headroom;
+            bi.reason = cfg_.arena_auto_max && cfg_.memory_target_gb > 0 && requested < kArenaExtMinBytes
+                            ? "target_below_planned" : ec.reason;
+            if (ec.fail) {
+                constexpr double g = double(1ull << 30);
+                char msg[512];
+                std::snprintf(msg, sizeof msg,
+                              "arena budget: %s arena would be %.2f GiB (< 2 GiB minimum; reason %s): requested %.2f GiB, "
+                              "avail %.2f GiB, planned caches %.2f GiB, prefill staging %.2f GiB, reserve %.2f GiB%s -- "
+                              "close other apps, lower model.ctx / model.slots / model.chunk, or set a smaller arena",
+                              bi.policy.c_str(), double(effective) / g, bi.reason.c_str(), double(requested) / g,
+                              double(bi.avail_bytes) / g, double(planned) / g, double(bi.staging_bytes) / g,
+                              double(bi.reserve_bytes) / g,
+                              bi.target_bytes ? (", memory target " + std::to_string(int64_t(cfg_.memory_target_gb)) + " GiB").c_str() : "");
+                throw std::runtime_error(msg);
+            }
         }
-        if (effective == 0) effective = requested;  // defensive (never disable the arena)
         bi.effective_bytes = effective;
         budget_info_ = bi;
         phase("budget_clamp", t);
@@ -1079,6 +1164,13 @@ bool NemoModel::save_arena_snapshot(const std::string& path_in) {
     return ok;
 }
 
+uint64_t NemoModel::gpu_dense_bytes() const {
+    uint64_t b = dq_info_.gpu_bytes;
+    if (wmem_) b += uint64_t(wmem_->mapped_bytes());
+    if (qmem_) b += uint64_t(qmem_->mapped_bytes());
+    return b;
+}
+
 void NemoModel::register_regions() {
     // Everything an op reads or writes in place: dense weights (incl. load-time FP8 codes
     // are model-owned heap -> staged), KV / indexer planes, GDP state, expert arena.
@@ -1152,7 +1244,23 @@ void NemoModel::register_regions() {
     ix_regions(idx_.get());
     ix_regions(mtp_idx_.get());
     if (gdp_) be_->register_region(gdp_->base(), size_t(gdp_->reserved_bytes()));
-    if (arena_) be_->register_region(arena_->base(), size_t(arena_->capacity_bytes()));
+    if (arena_) {
+        be_->register_region(arena_->base(), size_t(arena_->capacity_bytes()));
+        // An arena the backend cannot bind in place (Metal: above maxBufferLength, or a no-copy
+        // buffer the driver refuses) would stage every expert span per call with a synchronous
+        // flush per op -- an extreme, silent slowdown. Fail the load with the reason instead.
+        if (arena_->capacity_bytes() > 0 && !be_->bound_in_place(arena_->base(), size_t(arena_->capacity_bytes()))) {
+            arena_->wait_restore();   // no restore read may still target the arena we are about to free
+            const Backend::MemLimits lim = be_->mem_limits();
+            constexpr double g = double(1ull << 30);
+            char msg[400];
+            std::snprintf(msg, sizeof msg,
+                          "arena %.2f GiB could not be bound as one GPU buffer (maxBufferLength %.2f GiB): the arena "
+                          "is a single no-copy MTLBuffer; use at most %lld MiB (38 GiB) or lower --arena-mb",
+                          double(arena_->capacity_bytes()) / g, double(lim.max_buffer) / g, (long long)kArenaMaxMB);
+            throw std::runtime_error(msg);
+        }
+    }
     // Activation workspace + load-time FP8 weights: page-aligned chunks, bound in place.
     Backend* be = be_.get();
     wmem_->on_chunk([be](void* b, size_t n) { be->register_region(b, n); });
@@ -2022,7 +2130,7 @@ const std::vector<float>& NemoModel::last_hidden(int slot) const { return last_h
 int64_t NemoModel::mtp_len(int slot) const { return mtp_kv_ ? mtp_kv_->length(0, slot) : 0; }
 
 void NemoModel::mtp_truncate(int slot, int64_t len) {
-    if (!mtp_) return;
+    if (!mtp_kv_) return;   // no MTP head, or its caches were not allocated (EngineConfig::mtp_caches)
     mtp_kv_->truncate(slot, len);
     mtp_idx_->truncate(slot, len);
 }
@@ -2034,6 +2142,7 @@ void NemoModel::mtp_step(int slot, const float* h, int32_t token, float* logits,
 void NemoModel::mtp_forward(int slot, const float* h, const int32_t* tokens, int n, float* logits, float* h_out,
                             float* h_pre) {
     if (!mtp_) throw std::logic_error("model: no MTP head");
+    if (!mtp_kv_) throw std::logic_error("model: MTP caches not allocated (EngineConfig::mtp_caches = false)");
     if (n <= 0) throw std::invalid_argument("model: empty MTP forward");
     if (mtp_kv_->length(0, slot) + n > cfg_.capacity) throw std::length_error("model: MTP capacity exceeded");
     ProfScope ps(cfg_.profile ? &prof_ : nullptr, OpProfile::MtpHead, n, cfg_.observer, -1, -1, LayerKind::Mtp);
@@ -2124,6 +2233,7 @@ void NemoModel::mtp_forward(int slot, const float* h, const int32_t* tokens, int
 // its output is dropped: that is cheap next to the MoE + readout it replaces.
 void NemoModel::mtp_append(int slot, const float* h, const int32_t* tokens, int n) {
     if (!mtp_) throw std::logic_error("model: no MTP head");
+    if (!mtp_kv_) throw std::logic_error("model: MTP caches not allocated (EngineConfig::mtp_caches = false)");
     if (n <= 0) return;
     const int64_t p0 = mtp_kv_->length(0, slot);
     if (p0 + n > cfg_.capacity) throw std::length_error("model: MTP slot capacity exceeded");

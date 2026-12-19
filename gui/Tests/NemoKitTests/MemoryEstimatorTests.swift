@@ -74,6 +74,56 @@ final class MemoryEstimatorTests: XCTestCase {
         XCTAssertGreaterThan(over.plannedFraction, 0.60)
     }
 
+    /// perf-arena-automax: dense by quant, staging, auto-max request, 38 GiB cap, ceiling hint, legacy table unchanged.
+    func testAutoMaxAndGPUBoundAccounting() {
+        let e = MemoryEstimator.reference
+        XCTAssertEqual(MemoryConstants.arenaMaxMB, 38912)
+        XCTAssertEqual(MemoryConstants.arenaLegacyMaxMB, 24576)
+        // the §4 table (dense nil) keeps dense.bin; int8 / bf16 select the GPU-read dense set
+        XCTAssertEqual(e.estimate(ctx: 8192, arena: .auto).denseBytes, MemoryConstants.denseBytes)
+        XCTAssertEqual(e.estimate(ctx: 8192, arena: .auto, dense: .int8).denseBytes, 4_800_000_000)
+        XCTAssertEqual(e.estimate(ctx: 8192, arena: .auto, dense: .bf16).denseBytes, MemoryConstants.denseBytes)
+        // the auto arena itself never changes with the quant (the server's auto_arena_mb uses dense.bin)
+        XCTAssertEqual(e.estimate(ctx: 1_048_576, arena: .auto, dense: .int8).arenaMB, 19 * 1024)
+        // staging: 8 × chunk × ctx × 4 B
+        XCTAssertEqual(e.stagingBytes(ctx: 1_048_576, chunk: 64), 2 << 30)
+        XCTAssertEqual(e.stagingBytes(ctx: 524_288, chunk: 64), 1 << 30)
+        XCTAssertEqual(e.stagingBytes(ctx: 1_048_576, chunk: 256), 8 << 30)
+        // auto-max request: 38 GiB, or min(38, floor(target − planned caches))
+        XCTAssertEqual(e.autoMaxRequestMB(ctx: 524_288), 38912)
+        XCTAssertEqual(e.autoMaxRequestMB(ctx: 524_288, targetGB: 48), 38912)          // 48 − 2.96 → 45 → 38
+        XCTAssertEqual(e.autoMaxRequestMB(ctx: 1_048_576, targetGB: 30), 24 * 1024)     // 30 − 5.86 → 24
+        XCTAssertEqual(e.autoMaxRequestMB(ctx: 1_048_576, targetGB: 4), 0)
+        let am = e.estimate(ctx: 524_288, arena: .autoMax, dense: .int8)
+        XCTAssertTrue(am.arenaIsAutoMax && !am.arenaIsAuto)
+        XCTAssertEqual(am.arenaMB, 38912)
+        XCTAssertEqual(am.level, .ok, "auto-max is clamped by the engine at load: never the red 60 % line")
+        // 38 GiB + 512K + int8 dense + staging = 4.47 + 38 + 2.96 + 0.06 + 1 = 46.5 GiB < 51.84 GiB → no hint
+        XCTAssertEqual(am.gpuBoundBytes, am.plannedSetBytes + (1 << 30))
+        XCTAssertEqual(MemoryEstimate.gib(am.recommendedWorkingSetBytes), 51.84, accuracy: 0.01)
+        XCTAssertFalse(am.exceedsWorkingSet)
+        XCTAssertNil(am.ceilingHint)
+        // bf16 dense + 38 GiB @ 1M chunk 256: 12.7 + 38 + 5.9 + 8 = 64.6 GiB > 51.84 → hint with the sysctl value
+        let big = e.estimate(ctx: 1_048_576, arena: .mb(38912), dense: .bf16, chunk: 256)
+        XCTAssertTrue(big.exceedsWorkingSet)
+        XCTAssertTrue(big.ceilingHint?.contains("sudo sysctl iogpu.wired_limit_mb=49152") == true)
+        XCTAssertTrue(big.ceilingHint?.contains("resets on reboot") == true)
+        XCTAssertEqual(big.level, .red)
+        // manual 32 GiB @ 512K int8: 4.47 + 32 + 2.96 + 0.06 = 39.5 GiB = 61.7 % → red warning (collapse risk under load)
+        XCTAssertEqual(e.estimate(ctx: 524_288, arena: .mb(32768), dense: .int8).level, .red)
+        XCTAssertEqual(e.estimate(ctx: 524_288, arena: .mb(28672), dense: .int8).level, .ok)
+    }
+
+    func testServerAcceptsAutoMax() throws {
+        let src = try Repo.text("src/server/config.cpp")
+        XCTAssertTrue(src.contains(#"const char* const kArenaAutoMax = "auto-max";"#))
+        XCTAssertTrue(src.contains(#"d.field(mo, "model", "memory_target_gb""#))
+        XCTAssertTrue(src.contains(#"d.field(mo, "model", "memory_reserve_gb", number_in(4, 16"#))
+        let core = try Repo.text("src/core/model.hpp")
+        XCTAssertTrue(core.contains("constexpr int64_t kArenaMaxMB = 38912;"), "GUI arenaMaxMB mirrors the engine cap")
+        XCTAssertTrue(core.contains("n_indexer_layers x chunk x ctx x 4 B"), "GUI staging mirrors prefill_staging_bytes")
+    }
+
     func testFormatting() {
         XCTAssertEqual(Format.duration(25.8), "~26 s")
         XCTAssertEqual(Format.duration(103), "~1.7 min")
@@ -95,5 +145,10 @@ final class MemoryEstimatorTests: XCTestCase {
         // footprint below the parts: other clamps at 0
         let low = MemoryBar(status: .init(footprint: 1, dense: 10, arenaUsed: 10, kvUsed: 1))
         XCTAssertEqual(low.segments.last?.bytes, 0)
+        // a perf-arena-automax server reports the GPU-read dense set: the bar uses it
+        let i8 = MemoryBar(status: .init(footprint: 31_200_000_000, dense: 13_660_000_000, arenaUsed: 25_000_000_000, kvUsed: 100,
+                                          gpuDense: 3_800_000_000))
+        XCTAssertEqual(i8.segments[0].bytes, 3_800_000_000)
+        XCTAssertEqual(i8.segments[3].bytes, 31_200_000_000 - 3_800_000_000 - 25_000_000_000 - 100)
     }
 }
