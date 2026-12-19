@@ -143,6 +143,8 @@ public:
     void set_sw_dense_min(int n) override { in_->set_sw_dense_min(n); }
     int mma_dense_min() const override { return in_->mma_dense_min(); }
     MqaSplitInfo mqa_split_info() const override { return in_->mqa_split_info(); }
+    DsaIndexerInfo dsa_indexer_info() const override { return in_->dsa_indexer_info(); }
+    ScratchStats scratch_stats() const override { return in_->scratch_stats(); }
 
 private:
     struct Meta {

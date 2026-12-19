@@ -26,6 +26,7 @@ The round-by-round speed story is in [`../decode-speed-round*.md`](..); the desi
 | [REPORT-gdp.md](REPORT-gdp.md) | GDP linear-attention layer |
 | [REPORT-crosscheck.md](REPORT-crosscheck.md) | GDP and router open questions checked against the public reference |
 | [REPORT-mqa.md](REPORT-mqa.md) | Split-K sparse MQA, the long-context decode lever |
+| [REPORT-perf-dsa-indexer.md](REPORT-perf-dsa-indexer.md) | DSA indexer at long context: private scores scratch, simdgroup-matrix scores, multi-threadgroup top-k (all bitwise) |
 | [REPORT-longctx.md](REPORT-longctx.md) | Long-context validation and benchmarks (issue #2) |
 
 ## MoE routing, expert streaming and startup

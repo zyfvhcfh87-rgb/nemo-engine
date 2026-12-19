@@ -18,8 +18,12 @@
 //   dsa_indexer_k_append     grid T, 32 thr: one simdgroup per token (LayerNorm + bf16 + fp8).
 //   dsa_indexer_scores_q{1,8} grid (ceil(nkeys/256), ceil(C/QB)), 256 thr: thread = one key,
 //                            QB queries' fp8 q (quantized in-kernel) in threadgroup memory.
+//   dsa_indexer_scores_mma   grid (ceil(nkeys/kpt), ceil(C/16)), 128 thr: the same scores, bit for
+//                            bit, with q8 . k8 on simdgroup matrices (16 queries x 32-key tiles).
 //   dsa_topk                 grid C, 1024 thr: one threadgroup per query row; 4-pass 8-bit
 //                            radix select for the k-th key, then ordered emission.
+//   dsa_topk_mt_*            grid (nseg, C), 256 thr: the same selection with one threadgroup per
+//                            row segment (radix 11/11/10 bits over device histograms, 6 dispatches).
 //   dsa_sparse_mqa           grid (nsplit, T), 512 thr: simdgroup = query head (16), lane =
 //                            8 of 256 dims; online softmax over the split's selected keys,
 //                            K/V decoded from fp8 on the fly. dense=1: implicit idx j = j.
@@ -200,6 +204,134 @@ template [[host_name("dsa_indexer_scores_q8")]] kernel void dsa_indexer_scores<8
     device const float*, device const float*, device const uchar*, device const float*,
     device float*, constant ScoreParams&, uint2, uint, uint, uint);
 
+// Same contract and the same bits as dsa_indexer_scores_q{1,8}, with q8 . k8 on simdgroup
+// matrices (perf-dsa-indexer round, REPORT-perf-dsa-indexer.md). Grid (ceil(nkeys / kpt),
+// ceil(C / SM_Q)), 128 threads = 4 simdgroups; kpt (keys per threadgroup, a multiple of SM_KT)
+// is the host's choice -- it amortizes the q prologue and never changes a result.
+//   prologue  the scalar kernel's q quantization, verbatim (same pow2 scale, same fp8 values,
+//             same folded head weight w'), for SM_Q queries; q8 values stored as fp16 (every
+//             e4m3 value, subnormals included, is an fp16 normal: exact).
+//   per tile of SM_KT keys: all threads decode the keys' e4m3 codes into a [key][dim] fp16 tile
+//             as value * 2^-8 (the attention kernels' exact shift decode; e4m3 subnormals become
+//             fp16 subnormals); simdgroup s owns rows 16s..16s+15 of the [query*4 + head] x 128
+//             Q matrix (fragments in registers) and computes acc[row][key] = Q . K^T with
+//             simdgroup_multiply_accumulate over the 16 dim blocks IN ORDER, fp32 accumulate.
+//             Every product (e4m3 x e4m3 x 2^-8) is exact in fp32 and every nonzero partial sum is
+//             a multiple of 2^-26 (no fp32 subnormals), so acc * 256 is exactly the unshifted sum;
+//             and it equals the scalar kernel's fma chain over d = 0..127 exactly when the
+//             hardware's 8x8x8 step accumulates each element as a sequential fma chain over its
+//             8 terms. That is what Apple's simdgroup matrices do on the device tested (M5 Max) --
+//             and the backend never assumes it: it routes here only after an init probe found this
+//             kernel bitwise equal to dsa_indexer_scores_q8 on adversarial inputs
+//             (BackendOptions::dsa_scores_mma; tests/test_dsa.py and test_longctx re-check).
+//   epilogue  the scalar kernel's relu . kscale . w' sum over heads 0..3 and the causal -inf,
+//             verbatim (on acc * 256), one thread per (query, key).
+// 4 e4m3 codes (little-endian in q) -> 4 fp16 holding value * 2^-8, exactly (fp8_to_half_div256
+// on two codes per 32-bit op).
+inline half4 fp8x4_to_half4_div256(uint q) {
+    const uint h0 = ((q & 0x80u) << 8) | ((q & 0x7Fu) << 7) | ((q & 0x8000u) << 16) | ((q & 0x7F00u) << 15);
+    const uint r = q >> 16;
+    const uint h1 = ((r & 0x80u) << 8) | ((r & 0x7Fu) << 7) | ((r & 0x8000u) << 16) | ((r & 0x7F00u) << 15);
+    return half4(as_type<half2>(h0), as_type<half2>(h1));
+}
+
+struct ScoreMmaParams { uint C; uint pos0; uint nkeys; uint ld; float weights_scale; float q_amax_floor; uint kpt; uint pad; };
+constant constexpr uint SM_Q = 16;               // queries per threadgroup (64 Q rows)
+constant constexpr uint SM_KT = 32;              // keys per tile
+constant constexpr uint SM_KS = DI + 8;          // padded K tile row stride (halfs)
+constant constexpr uint SM_ROWS = SM_Q * HI;     // 64
+
+kernel void dsa_indexer_scores_mma(device const float* q [[buffer(0)]],
+                                   device const float* w [[buffer(1)]],
+                                   device const uchar* kc [[buffer(2)]],
+                                   device const float* ks [[buffer(3)]],
+                                   device float* scores [[buffer(4)]],
+                                   constant ScoreMmaParams& p [[buffer(5)]],
+                                   uint2 tg [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    // qs (prologue only) aliases the K tile + acc tile of the main loop.
+    constexpr uint KT_H = SM_KT * SM_KS, ST_F = SM_ROWS * SM_KT;
+    constexpr uint SMEM_H = SM_ROWS * DI > KT_H + 2 * ST_F ? SM_ROWS * DI : KT_H + 2 * ST_F;
+    threadgroup half smem[SMEM_H];
+    threadgroup half* qs = smem;                                      // [64][128]
+    threadgroup half* kt = smem;                                      // [SM_KT][SM_KS]
+    threadgroup float* st = (threadgroup float*)(smem + KT_H);        // [64][SM_KT]
+    threadgroup float wq[SM_Q][HI];
+    threadgroup float ksc[SM_KT];
+    const uint c0 = tg.y * SM_Q, k0 = tg.x * p.kpt;
+    if (k0 >= p.nkeys) return;                                        // uniform per threadgroup
+
+    // ---- prologue: == dsa_indexer_scores' q quantization (4 simdgroups instead of 8)
+    for (uint r = sg; r < SM_ROWS; r += 4) {
+        const uint qi = r / HI, h = r % HI, c = c0 + qi;
+        float4 x = c < p.C ? *(device const float4*)(q + (c * HI + h) * DI + lane * 4) : float4(0);
+        const float s = pow2_scale(simd_max(max4abs(x)), p.q_amax_floor);
+        x = clamp(x * pow2_inv(s), -448.0f, 448.0f);
+        for (uint j = 0; j < 4; ++j) qs[r * DI + lane * 4 + j] = half(fp8_decode(fp8_encode(x[j])));
+        if (lane == 0) wq[qi][h] = c < p.C ? (w[c * HI + h] * s) * p.weights_scale : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_half8x8 Qf[2][DI / 8];
+    for (uint rb = 0; rb < 2; ++rb)
+        for (uint kk = 0; kk < DI / 8; ++kk) simdgroup_load(Qf[rb][kk], qs + (16 * sg + 8 * rb) * DI + 8 * kk, DI);
+    threadgroup_barrier(mem_flags::mem_threadgroup);                  // qs is overwritten below
+
+    const uint kend = min(k0 + p.kpt, p.nkeys);
+    for (uint kb0 = k0; kb0 < kend; kb0 += SM_KT) {
+        // ---- decode the tile: thread = (key tid / 4, 32-dim quarter tid % 4); 0 past nkeys
+        {
+            const uint j = tid >> 2, part = tid & 3u, key = kb0 + j;
+            uint4 r0 = uint4(0u), r1 = uint4(0u);
+            if (key < p.nkeys) {
+                device const uint4* row = (device const uint4*)(kc + ulong(key) * DI) + 2 * part;
+                r0 = row[0];
+                r1 = row[1];
+            }
+            threadgroup half4* kd = (threadgroup half4*)(kt + j * SM_KS + 32 * part);   // 16-B aligned
+            for (uint wd = 0; wd < 4; ++wd) {
+                kd[wd] = fp8x4_to_half4_div256(r0[wd]);
+                kd[4 + wd] = fp8x4_to_half4_div256(r1[wd]);
+            }
+            if (tid < SM_KT) ksc[tid] = kb0 + tid < p.nkeys ? ks[kb0 + tid] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // ---- acc[row][key] = sum_d Q[row][d] K[key][d], d blocks in order
+        simdgroup_float8x8 acc[2][SM_KT / 8];
+        for (uint rb = 0; rb < 2; ++rb)
+            for (uint kb = 0; kb < SM_KT / 8; ++kb) acc[rb][kb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint kk = 0; kk < DI / 8; ++kk)
+            for (uint kb = 0; kb < SM_KT / 8; ++kb) {
+                simdgroup_half8x8 b;
+                simdgroup_load(b, kt + (8 * kb) * SM_KS + 8 * kk, SM_KS, ulong2(0, 0), true);
+                for (uint rb = 0; rb < 2; ++rb) simdgroup_multiply_accumulate(acc[rb][kb], Qf[rb][kk], b, acc[rb][kb]);
+            }
+        for (uint rb = 0; rb < 2; ++rb)
+            for (uint kb = 0; kb < SM_KT / 8; ++kb)
+                simdgroup_store(acc[rb][kb], st + (16 * sg + 8 * rb) * SM_KT + 8 * kb, SM_KT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // ---- epilogue: == dsa_indexer_scores' per-query loop; thread = (key lane, queries 4sg..4sg+3)
+        {
+            const uint key = kb0 + lane;
+            if (key < kend) {
+                const float kscv = ksc[lane];
+                for (uint qq = 0; qq < SM_Q / 4; ++qq) {
+                    const uint qi = 4 * sg + qq, c = c0 + qi;
+                    if (c >= p.C) break;
+                    float l = -INFINITY;
+                    if (key <= p.pos0 + c) {
+                        l = 0.0f;
+                        for (uint h = 0; h < HI; ++h) l += max((st[(qi * HI + h) * SM_KT + lane] * 256.0f) * kscv, 0.0f) * wq[qi][h];
+                    }
+                    scores[ulong(c) * p.ld + key] = l;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // ------------------------------------------------------------------ (a) top-k selection
 // Row c has n = pos0 + c + 1 visible scores. n <= K: select 0..n-1. Else exact top-K by
 // score with ties at the K-th value resolved to the LOWER positions; output ascending.
@@ -293,6 +425,219 @@ kernel void dsa_topk(device const float* scores [[buffer(0)]],
         const uint i = i0 + lane;
         const uint key = i < end ? score_key(row[i]) : 0u;
         const bool valid = i < end;
+        const bool is_eq = valid && key == Ks;
+        const uint eq_rank = eq_seen + simd_prefix_exclusive_sum(uint(is_eq));
+        const bool sel = valid && (key > Ks || (is_eq && eq_rank < take));
+        const uint pos = off + simd_prefix_exclusive_sum(uint(sel));
+        if (sel) out[pos] = int(i);
+        off += simd_sum(uint(sel));
+        eq_seen += simd_sum(uint(is_eq));
+    }
+}
+
+// ------------------------------------------------------------------ (a) multi-threadgroup top-k
+// The dsa_topk contract (same keys, same K-th key Ks, same r, same ascending output, ties at
+// Ks to the lower positions; perf-dsa-indexer round), with each row cut into segments of
+// seg_len positions, one 256-thread threadgroup per (segment, row), in 6 dispatches:
+//   dsa_topk_mt_clear        zero the row's 3 device histograms
+//   dsa_topk_mt_hist{0,1,2}  radix passes over the key bits 31..21, 20..10, 9..0: every
+//                            threadgroup first derives the previous passes' prefix / remaining
+//                            rank (one descending scan of the previous histogram; the derived
+//                            state of older passes was stored by segment 0's threadgroup of the
+//                            previous dispatch), then adds its segment's keys that match the
+//                            prefix to the pass's histogram (threadgroup histogram, then one
+//                            device atomic per non-empty bin)
+//   dsa_topk_mt_count        derives Ks and r; per (segment, slab) the counts of > Ks and == Ks
+//                            (slab = one simdgroup's contiguous eighth of the segment)
+//   dsa_topk_mt_emit         per slab: offset = (> Ks before it) + min(r, == Ks before it) over all
+//                            earlier slabs in position order; then dsa_topk's ordered emission
+// Ks and r are the unique K-th largest key and K - #(> Ks): independent of the digit split, so
+// the selection is the single-threadgroup kernel's exactly. Rows with n <= K: segment 0 of
+// emit writes 0..n-1, -1 padding (the other kernels skip the row).
+// state, per row (row_stride uints): H0 [2048] | H1 [2048] | H2 [1024] | DER [8] (prefix /
+// krem after pass 0, after pass 1, Ks, r) | SLAB [nseg][8][2] (gt, eq).
+struct TopkMtParams { uint C; uint pos0; uint ld; uint K; uint nseg; uint seg_len; uint row_stride; uint pad; };
+constant constexpr uint TMT_H0 = 0, TMT_H1 = 2048, TMT_H2 = 4096, TMT_DER = 5120, TMT_SLAB = 5128;
+constant constexpr uint TMT_NT = 256;
+
+kernel void dsa_topk_mt_clear(device uint* state [[buffer(0)]],
+                              constant TopkMtParams& p [[buffer(1)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    const uint i = tg.x * TMT_NT + tid, c = tg.y;
+    if (c < p.C && i < TMT_DER) state[ulong(c) * p.row_stride + i] = 0u;
+}
+
+// Descending scan of an NB-bin device histogram: the bin b with sum(bins > b) < krem <=
+// sum(bins >= b), and sum(bins > b). krem <= the histogram total (the caller's invariant).
+template <uint NB>
+inline uint2 topk_mt_scan(device const uint* hist, uint krem, uint tid, uint sg, uint lane,
+                          threadgroup uint* sg_tot, threadgroup uint* sh) {
+    constexpr uint PER = NB / TMT_NT;
+    uint cnt[PER], lsum = 0;
+    for (uint j = 0; j < PER; ++j) {
+        cnt[j] = hist[NB - 1 - (tid * PER + j)];
+        lsum += cnt[j];
+    }
+    const uint in_sg = simd_prefix_exclusive_sum(lsum), tot = simd_sum(lsum);
+    if (lane == 0) sg_tot[sg] = tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint excl = in_sg;
+    for (uint s = 0; s < sg; ++s) excl += sg_tot[s];
+    if (excl < krem && krem <= excl + lsum) {
+        uint acc = excl;
+        for (uint j = 0; j < PER; ++j) {
+            if (acc + cnt[j] >= krem) { sh[0] = NB - 1 - (tid * PER + j); sh[1] = acc; break; }
+            acc += cnt[j];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint2 r = uint2(sh[0], sh[1]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
+
+template <uint PASS>
+kernel void dsa_topk_mt_hist(device const float* scores [[buffer(0)]],
+                             device uint* state [[buffer(1)]],
+                             constant TopkMtParams& p [[buffer(2)]],
+                             uint2 tg [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint NB = PASS == 2 ? 1024 : 2048, SHIFT = PASS == 0 ? 21 : PASS == 1 ? 10 : 0;
+    constexpr uint HOFF = PASS == 0 ? TMT_H0 : PASS == 1 ? TMT_H1 : TMT_H2;
+    threadgroup atomic_uint lh[NB];
+    threadgroup uint sg_tot[TMT_NT / 32], sh[2];
+    const uint g = tg.x, c = tg.y;
+    if (c >= p.C) return;
+    const uint n = p.pos0 + c + 1, beg = g * p.seg_len;
+    if (n <= p.K || beg >= n) return;                                 // uniform per threadgroup
+    const uint end = min(beg + p.seg_len, n);
+    device uint* srow = state + ulong(c) * p.row_stride;
+    uint prefix = 0u;
+    if (PASS == 1) {
+        const uint2 b = topk_mt_scan<2048>(srow + TMT_H0, p.K, tid, sg, lane, sg_tot, sh);
+        prefix = b.x;
+        if (g == 0 && tid == 0) { srow[TMT_DER + 0] = b.x; srow[TMT_DER + 1] = p.K - b.y; }
+    } else if (PASS == 2) {
+        const uint p0 = srow[TMT_DER + 0], k0 = srow[TMT_DER + 1];
+        const uint2 b = topk_mt_scan<2048>(srow + TMT_H1, k0, tid, sg, lane, sg_tot, sh);
+        prefix = (p0 << 11) | b.x;
+        if (g == 0 && tid == 0) { srow[TMT_DER + 2] = prefix; srow[TMT_DER + 3] = k0 - b.y; }
+    }
+    for (uint i = tid; i < NB; i += TMT_NT) atomic_store_explicit(&lh[i], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const float* row = scores + ulong(c) * p.ld;
+    for (uint i = beg + tid; i < end; i += TMT_NT) {
+        const uint key = score_key(row[i]);
+        if (PASS == 0 || (key >> (PASS == 1 ? 21 : 10)) == prefix)
+            atomic_fetch_add_explicit(&lh[(key >> SHIFT) & (NB - 1)], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device atomic_uint* gh = (device atomic_uint*)(srow + HOFF);
+    for (uint i = tid; i < NB; i += TMT_NT) {
+        const uint v = atomic_load_explicit(&lh[i], memory_order_relaxed);
+        if (v) atomic_fetch_add_explicit(&gh[i], v, memory_order_relaxed);
+    }
+}
+
+template [[host_name("dsa_topk_mt_hist0")]] kernel void dsa_topk_mt_hist<0>(
+    device const float*, device uint*, constant TopkMtParams&, uint2, uint, uint, uint);
+template [[host_name("dsa_topk_mt_hist1")]] kernel void dsa_topk_mt_hist<1>(
+    device const float*, device uint*, constant TopkMtParams&, uint2, uint, uint, uint);
+template [[host_name("dsa_topk_mt_hist2")]] kernel void dsa_topk_mt_hist<2>(
+    device const float*, device uint*, constant TopkMtParams&, uint2, uint, uint, uint);
+
+kernel void dsa_topk_mt_count(device const float* scores [[buffer(0)]],
+                              device uint* state [[buffer(1)]],
+                              constant TopkMtParams& p [[buffer(2)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint sg_tot[TMT_NT / 32], sh[2];
+    const uint g = tg.x, c = tg.y;
+    if (c >= p.C) return;
+    const uint n = p.pos0 + c + 1, beg = g * p.seg_len;
+    if (n <= p.K || beg >= n) return;
+    const uint end = min(beg + p.seg_len, n);
+    device uint* srow = state + ulong(c) * p.row_stride;
+    const uint p1 = srow[TMT_DER + 2], k1 = srow[TMT_DER + 3];
+    const uint2 b = topk_mt_scan<1024>(srow + TMT_H2, k1, tid, sg, lane, sg_tot, sh);
+    const uint Ks = (p1 << 10) | b.x;
+    if (g == 0 && tid == 0) { srow[TMT_DER + 4] = Ks; srow[TMT_DER + 5] = k1 - b.y; }
+    const uint B = p.seg_len / (TMT_NT / 32);                         // slab: multiple of 32
+    const uint sb = min(beg + sg * B, end), se = min(sb + B, end);
+    device const float* row = scores + ulong(c) * p.ld;
+    uint gt = 0, eq = 0;
+    for (uint i = sb + lane; i < se; i += 32) {
+        const uint key = score_key(row[i]);
+        gt += key > Ks;
+        eq += key == Ks;
+    }
+    gt = simd_sum(gt);
+    eq = simd_sum(eq);
+    if (lane == 0) {
+        srow[TMT_SLAB + (g * (TMT_NT / 32) + sg) * 2 + 0] = gt;
+        srow[TMT_SLAB + (g * (TMT_NT / 32) + sg) * 2 + 1] = eq;
+    }
+}
+
+kernel void dsa_topk_mt_emit(device const float* scores [[buffer(0)]],
+                             device int* idx [[buffer(1)]],
+                             device const uint* state [[buffer(2)]],
+                             constant TopkMtParams& p [[buffer(3)]],
+                             uint2 tg [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint NSG = TMT_NT / 32;
+    threadgroup uint red_gt[NSG], red_eq[NSG], slab_gt[NSG], slab_eq[NSG];
+    const uint g = tg.x, c = tg.y;
+    if (c >= p.C) return;
+    const uint n = p.pos0 + c + 1, K = p.K;
+    device int* out = idx + ulong(c) * K;
+    if (n <= K) {
+        if (g == 0)
+            for (uint j = tid; j < K; j += TMT_NT) out[j] = j < n ? int(j) : -1;
+        return;
+    }
+    const uint beg = g * p.seg_len;
+    if (beg >= n) return;
+    const uint end = min(beg + p.seg_len, n);
+    device const uint* srow = state + ulong(c) * p.row_stride;
+    const uint Ks = srow[TMT_DER + 4], r = srow[TMT_DER + 5];
+    // (> Ks) and (== Ks) counts of every slab of the earlier segments
+    uint gsum = 0, esum = 0;
+    for (uint e = tid; e < g * NSG; e += TMT_NT) {
+        gsum += srow[TMT_SLAB + 2 * e];
+        esum += srow[TMT_SLAB + 2 * e + 1];
+    }
+    gsum = simd_sum(gsum);
+    esum = simd_sum(esum);
+    if (lane == 0) { red_gt[sg] = gsum; red_eq[sg] = esum; }
+    if (sg == 0) {                                                    // this segment's slabs, in order
+        const uint sgt = lane < NSG ? srow[TMT_SLAB + 2 * (g * NSG + lane)] : 0u;
+        const uint seq = lane < NSG ? srow[TMT_SLAB + 2 * (g * NSG + lane) + 1] : 0u;
+        const uint bgt = simd_prefix_exclusive_sum(sgt), beq = simd_prefix_exclusive_sum(seq);
+        if (lane < NSG) { slab_gt[lane] = bgt; slab_eq[lane] = beq; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint gt0 = 0, eq0 = 0;
+    for (uint s = 0; s < NSG; ++s) { gt0 += red_gt[s]; eq0 += red_eq[s]; }
+    const uint eq_before = eq0 + slab_eq[sg], gt_before = gt0 + slab_gt[sg];
+    const uint take_before = min(r, eq_before);
+    const uint my_eq = srow[TMT_SLAB + 2 * (g * NSG + sg) + 1];
+    const uint take = min(my_eq, r - take_before);
+    uint off = gt_before + take_before, eq_seen = 0;
+    const uint B = p.seg_len / NSG;
+    const uint sb = min(beg + sg * B, end), se = min(sb + B, end);
+    device const float* row = scores + ulong(c) * p.ld;
+    for (uint i0 = sb; i0 < se; i0 += 32) {                           // == dsa_topk's emission
+        const uint i = i0 + lane;
+        const bool valid = i < se;
+        const uint key = valid ? score_key(row[i]) : 0u;
         const bool is_eq = valid && key == Ks;
         const uint eq_rank = eq_seen + simd_prefix_exclusive_sum(uint(is_eq));
         const bool sel = valid && (key > Ks || (is_eq && eq_rank < take));

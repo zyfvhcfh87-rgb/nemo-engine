@@ -738,8 +738,13 @@ void load(Engine& E) {
     const Backend::MqaSplitInfo msi = E.m->backend().mqa_split_info();
     Json mq;   // split-K sparse MQA in effect (mqa round; NEMO_MQA_SPLIT_KEYS / _MIN override it)
     mq.i64("split_keys", msi.keys).i64("split_min", msi.min).i64("nsplit_at_topk_2048", msi.nsplit_at_topk_2048);
+    // DSA indexer routes in effect (perf-dsa-indexer round; NEMO_DSA_SCORES_MMA / NEMO_DSA_TOPK_MT_MIN
+    // override them); both keep the pre-round selections bit for bit
+    const Backend::DsaIndexerInfo dii = E.m->backend().dsa_indexer_info();
+    Json di;
+    di.b("scores_mma", dii.scores_mma).b("scores_probe", dii.probe).i64("topk_mt_min", dii.topk_mt_min);
     Json j;
-    j.str("cmd", o.cmd).str("backend", E.m->backend().name()).str("weights_dir", o.weights_dir).obj("mmap", mm).obj("mqa", mq)
+    j.str("cmd", o.cmd).str("backend", E.m->backend().name()).str("weights_dir", o.weights_dir).obj("mmap", mm).obj("mqa", mq).obj("dsa_indexer", di)
         .obj("arena", ar).obj("kv", kv).u64("gdp_bytes", E.gdp_bytes()).obj("schedule", sj).obj("mtp", mt)
         .obj("params", pj).obj("sampler", smp).i64("prefill_chunk", o.chunk)
         .str("lm_head", o.lm_head).str("lm_head_dtype", E.m->lm_head_weight().dt).str("dense", o.dense)
