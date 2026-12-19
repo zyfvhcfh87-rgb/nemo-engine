@@ -108,6 +108,8 @@ struct AdvancedView: View {
                 Toggle("Log prompts (debug aid; not implemented by this server build)", isOn: $model.config.app.logPrompts)
             }
 
+            UpdateSettingsSection()
+
             Section("Notifications") {
                 Toggle("Unexpected exit / crash", isOn: $model.config.app.notifications.crash)
                 Toggle("Load failure", isOn: $model.config.app.notifications.loadFailed)

@@ -2609,6 +2609,7 @@ static const char* const kGuiDefaultDoc = R"({"version":1,
   "idle":{"minutes":15,"autoload":true,"load_on_start":"eager","on_memory_pressure":true},
   "app":{"launch_at_login":false,"start_server_on_launch":true,"log_level":"info","log_retention_days":7,"log_prompts":false,
          "notifications":{"crash":true,"load_failed":true,"port_busy":true,"clamped":true,"idle_unload":false},
+         "updates":{"check":"launch","channel":"main","auto_download":false,"skipped_version":null},
          "engine_path":""}})";
 
 static void test_config_p4() {
@@ -2819,6 +2820,107 @@ static void test_config_p4() {
     }
     // 7. arena auto plans one context window per slot
     CHECK(auto_arena_mb("/nonexistent", 262144, 2) <= auto_arena_mb("/nonexistent", 262144, 1));
+}
+
+// P5 (design §11): app.updates.* are GUI keys the server validates, keeps (restart tier) and writes back.
+static void test_config_p5() {
+    auto has_err = [](const ConfigReport& r, const char* k) {
+        for (const auto& e : r.errors)
+            if (e.first == k) return true;
+        return false;
+    };
+    auto contains = [](const std::vector<std::string>& v, const char* k) { return std::find(v.begin(), v.end(), k) != v.end(); };
+    // 1. the GUI default document: defaults, and config_json writes them back in the same shape
+    {
+        ServeConfig c = serve_defaults();
+        CHECK(c.updates.check == "launch" && c.updates.channel == "main" && !c.updates.auto_download && !c.updates.skipped_set);
+        const ConfigReport r = apply_config_doc(P4J(kGuiDefaultDoc), &c);
+        CHECK(r.errors.empty());
+        const Value j = config_json(c);
+        const Value* u = j.find("app") ? j.find("app")->find("updates") : nullptr;
+        CHECK(u != nullptr && u->is_object());
+        if (u) {
+            CHECK_STR(json::dump(*u), R"({"check":"launch","channel":"main","auto_download":false,"skipped_version":null})");
+        }
+        // a document without app.updates (the design §4 example of P1-P4) gets the defaults written back
+        ServeConfig d = serve_defaults();
+        CHECK(apply_config_doc(P4J(R"({"app":{"log_level":"warn"}})"), &d).errors.empty());
+        const Value dj = config_json(d);
+        const Value* du = dj.find("app")->find("updates");
+        CHECK(du && du->find("check")->as_string() == "launch" && du->find("skipped_version")->is_null());
+    }
+    // 2. every value round-trips (config_json -> a fresh config -> the same document)
+    {
+        ServeConfig c = serve_defaults();
+        c.eng.weights_dir = "/w";   // config_json writes it; "" is not a valid model.weights_dir
+        const ConfigReport r = apply_config_doc(P4J(R"({"app":{"updates":{"check":"daily","channel":"releases",
+            "auto_download":true,"skipped_version":"0123456789abcdef0123456789abcdef01234567","future_key":1}}})"), &c);
+        CHECK(r.errors.empty());
+        CHECK(c.updates.check == "daily" && c.updates.channel == "releases" && c.updates.auto_download);
+        CHECK(c.updates.skipped_set && c.updates.skipped_version == "0123456789abcdef0123456789abcdef01234567");
+        const Value j = config_json(c);
+        CHECK(j.find("app")->find("updates")->find("future_key") != nullptr);   // unknown keys kept
+        ServeConfig c2 = serve_defaults();
+        CHECK(apply_config_doc(j, &c2).errors.empty());
+        CHECK(c2.updates.check == "daily" && c2.updates.channel == "releases" && c2.updates.auto_download);
+        CHECK(c2.updates.skipped_set && c2.updates.skipped_version == c.updates.skipped_version);
+        CHECK(same_json(config_json(c2), j));
+        // clearing the skip (null) round-trips too
+        CHECK(apply_config_doc(P4J(R"({"app":{"updates":{"skipped_version":null}}})"), &c2).errors.empty());
+        CHECK(!c2.updates.skipped_set && config_json(c2).find("app")->find("updates")->find("skipped_version")->is_null());
+        // a release tag is a valid skipped_version
+        CHECK(apply_config_doc(P4J(R"({"app":{"updates":{"skipped_version":"v0.2.0"}}})"), &c2).errors.empty());
+        CHECK(c2.updates.skipped_version == "v0.2.0");
+    }
+    // 3. validation: every key named, nothing applied on error
+    {
+        ServeConfig c = serve_defaults();
+        ConfigReport r = apply_config_doc(P4J(R"({"app":{"updates":{"check":"hourly","channel":"beta","auto_download":"yes",
+            "skipped_version":""}}})"), &c);
+        for (const char* k : {"app.updates.check", "app.updates.channel", "app.updates.auto_download", "app.updates.skipped_version"}) {
+            if (!has_err(r, k)) std::fprintf(stderr, "      missing error for %s\n", k);
+            CHECK(has_err(r, k));
+        }
+        CHECK(has_err(apply_config_doc(P4J(R"({"app":{"updates":{"skipped_version":"has space"}}})"), &c), "app.updates.skipped_version"));
+        CHECK(has_err(apply_config_doc(P4J(R"({"app":{"updates":{"skipped_version":7}}})"), &c), "app.updates.skipped_version"));
+        CHECK(has_err(apply_config_doc(P4J(("{\"app\":{\"updates\":{\"skipped_version\":\"" + std::string(129, 'a') + "\"}}}").c_str()), &c),
+                      "app.updates.skipped_version"));
+        CHECK(apply_config_doc(P4J(("{\"app\":{\"updates\":{\"skipped_version\":\"" + std::string(128, 'a') + "\"}}}").c_str()), &c).errors.empty());
+        CHECK(has_err(apply_config_doc(P4J(R"({"app":{"updates":[1]}})"), &c), "app.updates"));
+        CHECK(apply_config_doc(P4J(R"({"app":{"updates":null}})"), &c).errors.empty());
+    }
+    // 4. PUT: app.updates.* are restart tier (the GUI does not show a restart banner for app.* keys);
+    //    nothing changes live, and the validated values wait in `next`
+    {
+        ServeConfig cur = serve_defaults(), next;
+        ConfigReport r = put_config(P4J(R"({"app":{"updates":{"check":"off","skipped_version":"abc1234"}},"gen":{"temperature":0.5}})"),
+                                    &cur, &next);
+        CHECK(r.errors.empty());
+        CHECK(contains(r.needs_restart, "app.updates.check") && contains(r.needs_restart, "app.updates.skipped_version"));
+        CHECK(!contains(r.applied, "app.updates.check") && !contains(r.needs_reload, "app.updates.check"));
+        CHECK(contains(r.applied, "gen.temperature"));
+        CHECK(cur.updates.check == "launch" && next.updates.check == "off" && next.updates.skipped_version == "abc1234");
+        // a bad update key rejects the whole PUT
+        r = put_config(P4J(R"({"app":{"updates":{"channel":"nightly"}},"gen":{"temperature":0.25}})"), &cur, &next);
+        CHECK(has_err(r, "app.updates.channel") && cur.gen.temperature == 0.5);
+    }
+    // 5. --config file: a bad update key is a usage error naming it
+    {
+        const std::string cfgp = g_dir + "/p5_config.json";
+        spit(cfgp, R"({"app":{"updates":{"check":"weekly"}}})");
+        ServeConfig c = serve_defaults();
+        bool named = false;
+        try {
+            parse_args({"--weights-dir", "/w", "--config", cfgp}, &c);
+        } catch (const app::UsageError& e) {
+            named = std::string(e.what()).find("app.updates.check") != std::string::npos;
+        }
+        CHECK(named);
+        spit(cfgp, R"({"app":{"updates":{"check":"daily","channel":"main","auto_download":false,"skipped_version":null}}})");
+        c = serve_defaults();
+        parse_args({"--weights-dir", "/w", "--config", cfgp}, &c);
+        CHECK(c.updates.check == "daily");
+    }
 }
 
 static void test_locks() {
@@ -3469,6 +3571,8 @@ int main(int argc, char** argv) {
         // P4: auto-idle, locks, config advanced, slots, fuzz
         {"config_p4", test_config_p4}, {"locks", test_locks}, {"core_idle", test_core_idle},
         {"slots", test_slots},     {"fuzz", test_fuzz},
+        // P5: app.updates.* config keys
+        {"config_p5", test_config_p5},
     };
     int failed_tests = 0;
     int ran = 0;

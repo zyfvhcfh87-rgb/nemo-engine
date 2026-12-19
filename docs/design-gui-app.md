@@ -164,6 +164,7 @@ Tiers: **live** (next request), **reload** (model reload ~6 s, KV lost; GUI show
 | `reasoning.history` | `splice` (re-insert the server's stored `[THINK]` tokens for the last assistant turn → prefix-cache hit) \| `verbatim` | splice | — (§10.3) | live |
 | `idle.minutes` / `autoload` / `load_on_start` / `on_memory_pressure` | 0–720 / bool / eager\|lazy / bool | 15 / true / eager / true | new `--idle-min`, `--autoload` | live |
 | `app.*` | launch_at_login, start_server_on_launch, notifications, log_level (`warn\|info\|debug`), log_retention_days, log_prompts | false, true, …, info, 7, false | `--log-level`, `--log-file` | live / restart |
+| `app.updates.*` (§11, P5) | check `off\|launch\|daily`, channel `releases\|main`, auto_download, skipped_version (sha / tag \| null) | launch, **main** (v1), false, null | — (GUI-side; the server validates + keeps them) | restart |
 
 **Advanced (collapsed, all reload):** `--io-threads` (4) · `--no-prefetch` · `--prefetch-depth` (1) · `--prefetch-width`
 (0) · `--dense-skip` (`router`) · `--dense-warm-threads` (8) · `--resident-at-load` (on) · `--sw-dense` (multi) ·
@@ -214,7 +215,8 @@ was only validated below 2 048 tokens (round 2) — Advanced offers `--dense-ski
   "tools": { "enabled": true },
   "idle": { "minutes": 15, "autoload": true, "load_on_start": "eager", "on_memory_pressure": true },
   "app": { "launch_at_login": false, "start_server_on_launch": true, "log_level": "info", "log_retention_days": 7,
-           "log_prompts": false, "notifications": { "crash": true, "load_failed": true, "port_busy": true, "clamped": true, "idle_unload": false } } }
+           "log_prompts": false, "notifications": { "crash": true, "load_failed": true, "port_busy": true, "clamped": true, "idle_unload": false },
+           "updates": { "check": "launch", "channel": "main", "auto_download": false, "skipped_version": null } } }
 ```
 
 ## 5. HTTP API
@@ -619,4 +621,6 @@ Requirement (voice note): since the project now lives on GitHub (public `zyfvhcf
 - **Security.** Only `https://api.github.com` / `https://github.com/zyfvhcfh87-rgb/nemo-engine` / `https://objects.githubusercontent.com` release assets; no arbitrary URLs, no auto-run of scripts from network content. Config toggle `app.updates.channel`: `releases` (default: only tagged releases) | `main` (commits; shows a "dev build" badge). Update check failures never block startup.
 - **Settings (`app.updates`):** `check` (`off|launch|daily`, default `launch`), `channel` (`releases|main`), `auto_download` (false), `skipped_version` (null).
 - **Acceptance.** Fake repo / local HTTP fixture: newer commit → badge + sheet; "Update & Restart" on a clean source checkout pulls, rebuilds, relaunches, server answers `/health` after; dirty tree refused with a clear message; checksum mismatch aborts; offline → silent.
+- **Status (P5, branch `p5`):** v1 implemented as decided below — check (both channels), skip, schedule, source-checkout
+  Update & Restart / Rebuild & Restart; release-bundle install and `auto_download` stay designed only. See REPORT-p5.md.
 - **Decision (Razvan, 2026-12-18):** v1 is **source-checkout mode only** (build from source; "Update & Restart" = `git pull --ff-only` + `scripts/build_gui.sh` + relaunch). Prebuilt `NemoEngine` GitHub Releases are deferred to a later phase; the release-bundle install path stays designed but is not implemented in v1. `app.updates.channel` defaults to `main` for v1 (source mode tracks `main` commits, with a dev-build badge); `releases` becomes the default once releases exist.

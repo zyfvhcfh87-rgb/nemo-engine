@@ -22,6 +22,8 @@
 	<string>__BUILD__</string>
 	<key>NemoBuildCommit</key>
 	<string>__COMMIT__</string>
+	<key>NemoSourceRoot</key>
+	<string></string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
 	<key>LSMinimumSystemVersion</key>

@@ -79,6 +79,9 @@ final class AppModel {
     @ObservationIgnored private var memoryPressure: DispatchSourceMemoryPressure?
     private(set) var launchedAtLogin = false
 
+    // MARK: in-app updates (§11, P5)
+    let updates = UpdateController()
+
     init() {
         var doc = ConfigDocument()
         do {
@@ -92,31 +95,49 @@ final class AppModel {
         if !doc.issues.isEmpty { configLoadError = "config.json: " + doc.issues.joined(separator: "; ") }
         revalidate()
         startMemoryPressureWatch()
+        updates.app = self
     }
 
     /// Called once the app finished launching: look for a server left running by an earlier app
     /// (server.lock), then start ours if the setting says so. A login launch always starts it lazy (§1:
     /// 30 GB are not claimed at login). A live orphan holds the start back and shows Adopt / Stop it.
+    ///
+    /// After an Update & Restart (§11) the relaunch marker decides instead: the model loads again if it was
+    /// loaded, the server starts lazy if it was idle-unloaded, and stays stopped if it was stopped.
     func didFinishLaunching(launchedAtLogin login: Bool) {
         launchedAtLogin = login
+        let marker = updates.consumeRelaunchMarker()
+        if let m = marker {
+            appendLog("relaunched after an update (was \(m.fromCommit), now \(updates.build.commit)); server: \(m.start.rawValue)", level: .info)
+        }
         Task {
             let v = await scanForOrphan(userInitiated: false)
             if Self.blocksStart(v) {
-                if config.app.startServerOnLaunch { launchStartDeferred = login }
+                if config.app.startServerOnLaunch || (marker.map { $0.start != .none } ?? false) { launchStartDeferred = login }
+                return
+            }
+            if let m = marker {
+                restoreServer(m.start)
                 return
             }
             guard config.app.startServerOnLaunch else { return }
             start(lazy: login)   // otherwise idle.load_on_start (config.json) decides
         }
+        updates.startSchedule()   // the automatic check runs in the background after startup
+    }
+
+    /// The §11 Restart rule: `.eager` starts the server and loads the model, `.lazy` starts it unloaded.
+    func restoreServer(_ intent: RelaunchMarker.ServerStart) {
+        switch intent {
+        case .none: break
+        case .lazy: start(lazy: true)
+        case .eager: start(eager: true)
+        }
     }
 
     // MARK: - derived
 
-    var bundleVersion: String {
-        let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
-        let c = Bundle.main.object(forInfoDictionaryKey: "NemoBuildCommit") as? String ?? "source"
-        return "\(v) (\(c))"
-    }
+    var bundleVersion: String { updates.build.displayVersion }
 
     var port: Int { machine.listen?.port ?? config.network.port }
     var snippetContext: SnippetContext {
@@ -238,8 +259,13 @@ final class AppModel {
 
     /// Start our own server — unless one is already running behind server.lock (then the banner offers
     /// Adopt / Stop it: never a second server on the same port, never a second model in memory).
-    func start(lazy: Bool = false) {
+    /// `eager`: load the model at once whatever idle.load_on_start says (the relaunch after an update).
+    func start(lazy: Bool = false, eager: Bool = false) {
         guard !serverAlive, process == nil, !startInFlight else { return }
+        guard !updates.holdsServer else {
+            toast = "An update is running — the server starts again when it finishes."
+            return
+        }
         startInFlight = true
         Task {
             defer { startInFlight = false }
@@ -249,11 +275,11 @@ final class AppModel {
                 return
             }
             guard !serverAlive, process == nil else { return }
-            spawn(lazy: lazy)
+            spawn(lazy: lazy, eager: eager)
         }
     }
 
-    private func spawn(lazy: Bool) {
+    private func spawn(lazy: Bool, eager: Bool = false) {
         machine.apply(.dismissError)
         // inline validation before start, with the trial bind
         let pre = Validator.validate(config, context: ValidationContext(
@@ -295,7 +321,7 @@ final class AppModel {
         LogFiles.prune(retentionDays: config.app.logRetentionDays)
         logFileURL = try? LogFiles.newLogURL()
         var extra: [String] = []
-        if lazy { extra += ["--load-on-start", "lazy"] }
+        if lazy { extra += ["--load-on-start", "lazy"] } else if eager { extra += ["--load-on-start", "eager"] }
         let argv: [String]
         do {
             argv = try EngineArgs.build(config, configPath: store.url.path, kernelsDir: eng.kernelsDir,
@@ -794,7 +820,13 @@ final class AppModel {
         }
     }
 
-    enum NoteKind { case crash, loadFailed, portBusy, clamped, idleUnload }
+    enum NoteKind { case crash, loadFailed, portBusy, clamped, idleUnload, update }
+
+    /// §11: "update available" (automatic checks only, once per update; UpdatePresentation decides).
+    func notifyUpdate(_ i: UpdateInfo) {
+        notify(.update, "NemoEngine update available", i.summary + (i.headline.map { ": \($0)" } ?? "")
+               + " — open NemoEngine → Check for Updates…")
+    }
 
     private func notify(_ kind: NoteKind, _ title: String, _ body: String) {
         let n = config.app.notifications
@@ -805,6 +837,7 @@ final class AppModel {
         case .portBusy: on = n.portBusy
         case .clamped: on = n.clamped
         case .idleUnload: on = n.idleUnload
+        case .update: on = config.app.updates.check != .off
         }
         guard on, Bundle.main.bundleIdentifier != nil, Bundle.main.bundleURL.pathExtension == "app" else { return }
         Task {

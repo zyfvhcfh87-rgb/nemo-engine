@@ -11,6 +11,9 @@ import Foundation
 // gen.*, reasoning.{default,policy,expose,history}, idle.*, app.log_level. A P4 server (contract) also
 // reads the other model.advanced.* knobs, model.respect_dev_lock and model.slots 1–2. Everything else
 // here is GUI-side (app.*, tools.*, idle.on_memory_pressure: the app watches memory pressure).
+// app.updates.{check,channel,auto_download,skipped_version} (P5, design §11) are GUI-only too; a P5
+// server validates and round-trips them as restart-tier keys so a PUT of the whole document never
+// rejects or drops them.
 
 public enum Backend: String, CaseIterable, Sendable, Codable { case metal, cpu }
 public enum Quant: String, CaseIterable, Sendable, Codable { case int8, bf16 }
@@ -22,6 +25,10 @@ public enum History: String, CaseIterable, Sendable, Codable { case splice, verb
 public enum LoadOnStart: String, CaseIterable, Sendable, Codable { case eager, lazy }
 public enum LogLevel: String, CaseIterable, Sendable, Codable { case warn, info, debug }
 public enum SwDense: String, CaseIterable, Sendable, Codable { case off, multi, all }
+/// `app.updates.check` (design §11): no automatic check, once after launch, or at most once a day.
+public enum UpdateCheckMode: String, CaseIterable, Sendable, Codable { case off, launch, daily }
+/// `app.updates.channel`: tagged GitHub releases, or commits on `main` (source builds; v1 default).
+public enum UpdateChannel: String, CaseIterable, Sendable, Codable { case releases, main }
 
 /// `model.arena_mb`: `"auto"` or MiB (8 192–24 576).
 public enum ArenaSetting: Sendable, Equatable, Hashable {
@@ -149,6 +156,19 @@ public struct NemoConfig: Sendable, Equatable {
         public var notifications = Notifications()
         /// Advanced → engine path ("" = bundle Contents/Helpers/nemo, else env NEMO_ENGINE_BIN).
         public var enginePath = ""
+        /// §11 in-app updates (GUI-side; a P5 server validates and round-trips them, restart tier).
+        public var updates = Updates()
+        public init() {}
+    }
+
+    /// `app.updates` (design §11). v1 is source-checkout mode only, so the channel defaults to `main`.
+    public struct Updates: Sendable, Equatable {
+        public var check: UpdateCheckMode = .launch
+        public var channel: UpdateChannel = .main
+        /// Ignored in v1: a source checkout has nothing to pre-download (the UI says so).
+        public var autoDownload = false
+        /// The update the user skipped: a full commit sha (channel main) or a release tag. nil = none.
+        public var skippedVersion: String? = nil
         public init() {}
     }
 
@@ -212,6 +232,12 @@ extension NemoConfig {
             ("minutes", .int(Int64(idle.minutes))), ("autoload", .bool(idle.autoload)),
             ("load_on_start", .string(idle.loadOnStart.rawValue)), ("on_memory_pressure", .bool(idle.onMemoryPressure)),
         ]
+        let u = app.updates
+        let updJ: [(String, JSONValue)] = [
+            ("check", .string(u.check.rawValue)), ("channel", .string(u.channel.rawValue)),
+            ("auto_download", .bool(u.autoDownload)),
+            ("skipped_version", u.skippedVersion.map { JSONValue.string($0) } ?? .null),
+        ]
         let notJ: [(String, JSONValue)] = [
             ("crash", .bool(n.crash)), ("load_failed", .bool(n.loadFailed)), ("port_busy", .bool(n.portBusy)),
             ("clamped", .bool(n.clamped)), ("idle_unload", .bool(n.idleUnload)),
@@ -221,6 +247,7 @@ extension NemoConfig {
             ("log_level", .string(app.logLevel.rawValue)), ("log_retention_days", .int(Int64(app.logRetentionDays))),
             ("log_prompts", .bool(app.logPrompts)),
             ("notifications", .object(JSONObject(notJ))),
+            ("updates", .object(JSONObject(updJ))),
             ("engine_path", .string(app.enginePath)),
         ]
         let root: [(String, JSONValue)] = [
@@ -253,6 +280,7 @@ extension NemoConfig {
         let id = r.section(root, "idle")
         let ap = r.section(root, "app")
         let no = r.section(ap, "notifications", prefix: "app.")
+        let up = r.section(ap, "updates", prefix: "app.")
 
         r.read(net, "network.host", &network.host)
         r.read(net, "network.port", &network.port)
@@ -339,6 +367,18 @@ extension NemoConfig {
         r.read(no, "app.notifications.port_busy", &app.notifications.portBusy)
         r.read(no, "app.notifications.clamped", &app.notifications.clamped)
         r.read(no, "app.notifications.idle_unload", &app.notifications.idleUnload)
+        r.readEnum(up, "app.updates.check", &app.updates.check)
+        r.readEnum(up, "app.updates.channel", &app.updates.channel)
+        r.read(up, "app.updates.auto_download", &app.updates.autoDownload)
+        if let v = up?["skipped_version"] {
+            if v.isNull {
+                app.updates.skippedVersion = nil
+            } else if let s = v.stringValue {
+                app.updates.skippedVersion = s
+            } else {
+                r.issue("app.updates.skipped_version", "must be null or a string")
+            }
+        }
         issues.append(contentsOf: r.issues)
     }
 

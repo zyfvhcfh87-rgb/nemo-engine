@@ -197,7 +197,29 @@ public enum Validator {
         if !c.app.enginePath.isEmpty && !x.isExecutable(expandTilde(c.app.enginePath, home: x.home)) {
             err("app.engine_path", "Engine binary not found or not executable: \(c.app.enginePath)", fix: "Clear (use the bundled engine)")
         }
+
+        // ---- app.updates (design §11)
+        let u = c.app.updates
+        if let s = u.skippedVersion, !UpdateSettingsRules.isValidSkippedVersion(s) {
+            err("app.updates.skipped_version",
+                "Skipped version must be a commit sha or a version tag (no spaces, at most 128 characters)", fix: "Clear")
+        }
+        if u.autoDownload {
+            warn("app.updates.auto_download",
+                 "Automatic download is not used in this version: a source checkout has nothing to pre-download (Update & Restart pulls and builds)")
+        }
         return out
+    }
+}
+
+/// The rules `app.updates.*` share with the server (src/server/config.cpp).
+public enum UpdateSettingsRules {
+    public static let maxSkippedVersionLength = 128
+
+    /// A commit sha or a release tag: non-empty, ≤ 128 characters, printable ASCII without whitespace.
+    public static func isValidSkippedVersion(_ s: String) -> Bool {
+        guard !s.isEmpty, s.utf8.count <= maxSkippedVersionLength else { return false }
+        return s.utf8.allSatisfy { $0 > 0x20 && $0 < 0x7F }
     }
 }
 

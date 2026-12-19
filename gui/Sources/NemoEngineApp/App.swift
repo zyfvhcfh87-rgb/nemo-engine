@@ -11,6 +11,10 @@ struct NemoEngineApp: App {
     @State private var model: AppModel
 
     init() {
+        // tests/gui_smoke.sh: one update check without any UI, JSON on stdout, exit
+        if UpdateDiagnostic.requested(CommandLine.arguments) { DiagnosticMode.runAndExit() }
+        // §11 relaunch after Update & Restart: wait for the old instance to quit first
+        if let old = RelaunchArgs.parentPid(CommandLine.arguments) { RelaunchArgs.waitForExit(pid: old) }
         SingleInstance.enforce()
         let m = AppModel()
         _model = State(initialValue: m)
@@ -37,6 +41,10 @@ struct NemoEngineApp: App {
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { model.updates.check(.manual) }
+                    .keyboardShortcut("u", modifiers: [.command])
+            }
             CommandMenu("Server") {
                 Button("Start") { model.start() }.disabled(model.serverAlive)
                 Button("Stop") { Task { await model.stop() } }.disabled(!model.serverAlive)
@@ -96,9 +104,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let m = Self.model, m.serverAlive, !quitting else { return .terminateNow }
+        guard let m = Self.model, m.serverAlive || m.updates.running, !quitting else { return .terminateNow }
         quitting = true
         Task { @MainActor in
+            await m.updates.cancelForQuit()   // a running build is killed (its process group)
             await m.shutdownForQuit()   // SIGTERM → snapshot save → exit 0 (SIGKILL after 10 s)
             NSApp.reply(toApplicationShouldTerminate: true)
         }
@@ -106,6 +115,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+}
+
+/// `NemoEngine --update-check-json …` (UpdateDiagnostic): the check runs before any UI exists; the result
+/// is one JSON line on stdout. Used by tests/gui_smoke.sh against a local HTTP fixture.
+enum DiagnosticMode {
+    private final class Box: @unchecked Sendable { var out = ("", Int32(0)) }
+
+    static func runAndExit() -> Never {
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        let args = CommandLine.arguments
+        Task.detached {
+            box.out = await UpdateDiagnostic.run(arguments: args, build: .main)
+            done.signal()
+        }
+        done.wait()
+        print(box.out.0)
+        fflush(stdout)
+        exit(box.out.1)
+    }
 }
 
 /// One app instance (design §6): a second launch activates the first and exits before it could

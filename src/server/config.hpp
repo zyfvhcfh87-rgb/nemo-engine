@@ -12,6 +12,10 @@
 // model.respect_dev_lock); restart = network.{host, port, api_key_enabled}, app.*,
 // model.advanced.tekken (the tokenizer is loaded once at startup).
 //
+// app.updates.{check, channel, auto_download, skipped_version} (design §11, P5) belong to the GUI's
+// update checker: the server validates them, keeps them (restart tier like every app.* key) and
+// writes them back in config_json, but never acts on them.
+//
 // model.advanced.{kernels_dir, tekken, arena_warm_file}: "" = the startup value (the flag given
 // on the command line, else the engine default), so the GUI's "" never clobbers the bundle's
 // --kernels-dir on a reload.
@@ -33,6 +37,15 @@ namespace nemo {
 namespace server {
 
 extern const char* const kCanonicalModel;   // "nemochonk-nano"
+
+// app.updates.* (GUI-side; validated + round-tripped only).
+struct AppUpdates {
+    std::string check = "launch";        // off | launch | daily
+    std::string channel = "main";        // releases | main (v1: source checkout -> main)
+    bool auto_download = false;          // ignored in v1
+    bool skipped_set = false;            // skipped_version: null when false
+    std::string skipped_version;         // a commit sha or release tag (1..128 printable, no spaces)
+};
 
 struct ServeConfig {
     app::Opts eng;                       // engine options (cmd "serve")
@@ -57,6 +70,8 @@ struct ServeConfig {
                                          // fractions >= 0.016 (~1 s, a test aid)
     bool autoload = true;                // a generation request while unloaded loads the model
     std::string load_on_start = "eager"; // eager | lazy
+    // app (restart tier)
+    AppUpdates updates;                  // app.updates.* (GUI-side)
     // model (reload tier)
     int slots = 1;                       // KV slots (1..2; 2 needs ctx <= 262144)
     bool respect_dev_lock = true;        // hold the dev real-run lockdir while loaded (§10.5)
