@@ -100,6 +100,19 @@ struct BackendOptions {
     // (MetalPerformancePrimitives); without it the backend silently keeps the kernels above.
     int mma_dense_min = 16;
     bool mma_dense_xs = false;
+    // Metal: routed experts (experts()) of forwards of >= mma_experts_min tokens (ExpertShape::tokens;
+    // prefill chunks) run on the GPU tensor units (kernels/mxfp4/mxfp4_mma_kernels.metal,
+    // perf-expert-mma round, REPORT-perf-expert-mma.md): tiles of <= 16 calls of one expert x 128
+    // rows, MXFP4 dequantized exactly to bf16, X rounded to fp16 (~3e-4 rel-L2 per expert output vs
+    // exact math) or, with mma_experts_xs, carried as fp16 hi + lo (~1e-6, f32-class; ~10% slower),
+    // f32 accumulation, ffn_act fused into the w1 store. ~3x less expert GPU time on a 64-token
+    // chunk (synthetic probe). Not bitwise the SIMD kernels; a call's result does not depend on the
+    // other calls of its op (chunk-size invariant within the route). 0 = off (default): every
+    // forward keeps the grouped / batched SIMD kernels, bit for bit (so do unaligned x, clamp <= 0
+    // or > 128). Needs Metal 4 (MetalPerformancePrimitives); without it the route stays off and
+    // Backend::mma_experts_min() (init event "mma_experts_active") reports 0.
+    int mma_experts_min = 0;
+    bool mma_experts_xs = false;
     // Metal: GDP conv q/k/v + gates in one dispatch (gdp_prep; dense-wide round) -- bitwise the
     // four separate dispatches (test_metal_equiv); false = the four.
     bool gdp_fused_prep = true;
@@ -133,6 +146,8 @@ struct ExpertShape {
     uint64_t w1 = 0, w1s = 0, w2 = 0, w2s = 0;   // offsets within the span
     int hidden = 0, latent = 0;                  // w1 [hidden, latent], w2 [latent, hidden]
     float clamp = 0.f;                           // squared_relu_tanh_clamp_scale
+    int tokens = 0;                              // tokens of the forward (0 = unknown): selects the
+                                                 // tensor-unit route (BackendOptions::mma_experts_min)
 };
 struct ExpertCall {
     const uint8_t* span = nullptr;   // pinned arena slot
@@ -325,6 +340,9 @@ public:
     // Metal tensor-unit prefill projections (BackendOptions::mma_dense_min): the threshold in
     // effect, 0 when the route is off or unavailable (no Metal 4 / MetalPerformancePrimitives).
     virtual int mma_dense_min() const { return 0; }
+    // Metal tensor-unit routed experts (BackendOptions::mma_experts_min): the threshold in effect,
+    // 0 when the route is off or unavailable.
+    virtual int mma_experts_min() const { return 0; }
 };
 
 std::unique_ptr<Backend> make_cpu_backend();

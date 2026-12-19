@@ -1656,7 +1656,7 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
         if (next) lookahead(next, b.pl);
         if (next2) lookahead(next2, b.pl2);
     };
-    const ExpertShape es{elay_.w1, elay_.w1s, elay_.w2, elay_.w2s, p_.expert_hidden, L, p_.clamp_scale};
+    const ExpertShape es{elay_.w1, elay_.w1s, elay_.w2, elay_.w2s, p_.expert_hidden, L, p_.clamp_scale, n};
     const bool deferred = be_->deferred();
     std::vector<ExpertCall> calls;
     std::vector<int32_t> tok;   // per call: token

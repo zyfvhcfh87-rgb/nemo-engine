@@ -3,7 +3,7 @@
 // metal-shaped mini model's dense.bin (17.4 MB, mmapped; 7 variants under build/metal/).
 // NEMO_DIAG=1: also prints an op-by-op CPU-vs-Metal drift trace (each backend free-running).
 //
-// usage: test_metal_equiv <scratch dir>        (tests/run_metal.sh passes build/metal)
+// usage: test_metal_equiv <scratch dir> [test name substring]   (tests/run_metal.sh passes build/metal)
 //
 // The Metal kernels are compiled for the REAL head dims (DSA 16 x 256 query heads, 4 x 128
 // indexer, GDP DK 128, conv 4), so the mini model here keeps those per-head dims and
@@ -3145,6 +3145,266 @@ static void test_experts_wide() {
     std::printf("    wide grouped tiles (tile 2/4/8 + mixed {1,3,8,17,2}) vs batched: %d/%zu BITWISE\n", gok, groups.size());
 }
 
+// perf-expert-mma round (REPORT-perf-expert-mma.md): routed experts on the tensor units
+// (BackendOptions::mma_experts_min, kernels/mxfp4/mxfp4_mma_kernels.metal). Real shape H 4096 x
+// L 768, synthetic MXFP4 spans, groups crossing the 16-call tile, repeated tokens across experts.
+//   numerics: vs exact double math on the same MXFP4 weights and vs the SIMD kernels (fp16 x and
+//             hi + lo x), per scale-byte bucket: every block of w2 row r has scale kS[r % NS]
+//             (2 .. 240 = fold path, 241 = s > 240 slow path; 0 = realistic random 112..124), so each
+//             bucket's error is measured at its own magnitude (2^-125 .. 2^114 weights). w1 carries
+//             realistic scales plus small edge blocks. Not here: scale bytes >= 243 (the outputs
+//             overflow f32 on every path), and large w1 scales: a pre-activation beyond ~44 * clamp
+//             makes Metal tanh() NaN and ffn_act's max(NaN, 0) = 0 where double / CPU math gives
+//             clamp^2 -- pre-existing in the SIMD path (backend_kernels.metal ffn_act), shared by the
+//             fused act here, never reached by real routed-expert activations.
+//   routing:  the route takes 2 dispatches; tokens < threshold, tokens unknown (0), unaligned x,
+//             decode-shaped ops, clamp 0 / > 128 and the default backend (off) are bitwise the SIMD kernels
+//   independence: repeat, each call alone, and reversed call order within experts are bitwise
+//   model:    synthetic mini model (row tails: N 32 / 64 < 128): chunk 16 == 32 == 96 bitwise, vs the
+//             SIMD kernels teacher-forced within the flip envelope
+static void test_experts_mma() {
+    BackendOptions on = metal_opts(), xo = metal_opts();
+    on.mma_experts_min = 16;
+    xo.mma_experts_min = 16;
+    xo.mma_experts_xs = true;
+    auto mon = make_backend(BackendKind::Metal, on), mxs = make_backend(BackendKind::Metal, xo),
+         moff = make_backend(BackendKind::Metal, metal_opts());
+    CHECK(moff->mma_experts_min() == 0);   // the default: off
+    if (mon->mma_experts_min() == 0) {
+        std::printf("    SKIP: tensor-unit route unavailable on this device / OS (kernels never routed to)\n");
+        return;
+    }
+    CHECK(mon->mma_experts_min() == 16 && mxs->mma_experts_min() == 16);
+    const int H = 4096, L = 768;
+    ExpertShape es;
+    es.hidden = H; es.latent = L; es.clamp = 16.f; es.tokens = 64;
+    es.w1 = 0; es.w1s = uint64_t(H) * L / 2; es.w2 = es.w1s + uint64_t(H) * L / 32;
+    es.w2s = es.w2 + uint64_t(L) * H / 2;
+    const size_t span = size_t(es.w2s) + size_t(L) * H / 32;
+    const std::vector<int> groups = {1, 3, 16, 17, 40, 2};   // calls per expert (tiles of 16: 1,1,1,2,3,1)
+    const int NE = int(groups.size()), NT = 64;
+    // w2 row r: every block at scale byte kS[r % NS] (0 = realistic random 112..124): per-scale buckets
+    static const uint8_t kS[] = {0, 2, 30, 60, 90, 100, 113, 116, 120, 124, 127, 140, 150, 200, 230, 240, 241};
+    const int NS = int(sizeof kS);
+    Pages arena(span * size_t(NE));
+    Rng r(4711);
+    for (size_t i = 0; i < arena.n; ++i) arena.p[i] = uint8_t(r.next());
+    for (int e = 0; e < NE; ++e) {
+        uint8_t* sp = arena.p + size_t(e) * span;
+        for (int i = 0; i < H * L / 32; ++i) {
+            uint8_t v = uint8_t(116 + r.next() % 9);   // w1: realistic 116..124 + small edge scales
+            if (i % 29 == 3) v = 2;
+            else if (i % 31 == 5) v = 60;
+            else if (i % 37 == 7) v = 100;
+            else if (i % 41 == 9) v = 113;
+            sp[es.w1s + size_t(i)] = v;
+            const int row = i / (H / 32);   // w2: per-row scale buckets
+            sp[es.w2s + size_t(i)] = kS[row % NS] ? kS[row % NS] : uint8_t(112 + r.next() % 13);
+        }
+    }
+    // calls: expert-major, ascending tokens of a 64-token chunk (tokens repeat across experts)
+    struct C { int e, tok; };
+    std::vector<C> cs;
+    for (int e = 0; e < NE; ++e) {
+        std::vector<int> toks;
+        for (int k = 0; k < groups[size_t(e)]; ++k) toks.push_back((e * 11 + k * 7) % NT);
+        std::sort(toks.begin(), toks.end());
+        toks.erase(std::unique(toks.begin(), toks.end()), toks.end());
+        for (int t = 0; toks.size() < size_t(groups[size_t(e)]); ++t)
+            if (!std::binary_search(toks.begin(), toks.end(), t)) { toks.push_back(t); std::sort(toks.begin(), toks.end()); }
+        for (int t : toks) cs.push_back({e, t});
+    }
+    const int NC = int(cs.size());
+    Pages xp(size_t(NT + 1) * L * 4), yp(size_t(NC) * L * 4 * 8);
+    const std::vector<float> xv = Gauss(4712).vec(size_t(NT) * L);
+    std::memcpy(xp.p, xv.data(), xv.size() * 4);
+    for (Backend* b : {mon.get(), mxs.get(), moff.get()})
+        for (Pages* pg : {&arena, &xp, &yp}) b->register_region(pg->p, pg->n);
+    float* X = reinterpret_cast<float*>(xp.p);
+    auto ys = [&](int set) { return reinterpret_cast<float*>(yp.p) + size_t(set) * size_t(NC) * L; };
+    auto calls_of = [&](int set, const float* xbase) {
+        std::vector<ExpertCall> v;
+        for (int i = 0; i < NC; ++i)
+            v.push_back({arena.p + size_t(cs[size_t(i)].e) * span, xbase + size_t(cs[size_t(i)].tok) * L, ys(set) + size_t(i) * L});
+        return v;
+    };
+    auto run = [&](Backend& b, int set, const ExpertShape& s, const float* xbase = nullptr) {
+        const std::vector<ExpertCall> v = calls_of(set, xbase ? xbase : X);
+        const auto d0 = b.batch_stats();
+        b.experts(s, v.data(), NC);
+        b.flush();
+        return b.batch_stats().dispatches - d0.dispatches;
+    };
+    const uint64_t d_on = run(*mon, 0, es), d_xs = run(*mxs, 1, es), d_off = run(*moff, 2, es);
+    CHECK(d_on == 2 && d_xs == 2 && d_off == 3);
+    // per scale bucket (w2 rows r % NS == si) of one call's output: Err vs a reference row set
+    auto bucket = [&](const float* a, const float* ref, int si) {
+        std::vector<float> av, rv;
+        for (int row = si; row < L; row += NS) {
+            av.push_back(a[row]);
+            rv.push_back(ref[row]);
+        }
+        return cmp(av, rv);
+    };
+    // exact double reference for a subset of calls (tile boundaries included)
+    double p2[256];
+    for (int i = 0; i < 256; ++i) p2[i] = std::ldexp(1.0, i - 127);
+    auto wv = [&](const uint8_t* sp, uint64_t wo, uint64_t so, int K, int row, int k) {
+        static const double e2m1[16] = {0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6};
+        const uint8_t b = sp[wo + uint64_t(row) * uint64_t(K / 2) + uint64_t(k / 2)];
+        return e2m1[(k & 1) ? (b >> 4) : (b & 15)] * p2[sp[so + uint64_t(row) * uint64_t(K / 32) + uint64_t(k / 32)]];
+    };
+    const size_t NSz = static_cast<size_t>(NS);
+    std::vector<Err> e_on(NSz), e_xs(NSz), e_off(NSz), b_on(NSz), b_xs(NSz);
+    for (int i : {0, 1, 3, 4, 19, 20, 21, 36, 37, 52, 53, 76, NC - 1}) {
+        if (i >= NC) continue;
+        const uint8_t* sp = arena.p + size_t(cs[size_t(i)].e) * span;
+        const float* x = X + size_t(cs[size_t(i)].tok) * L;
+        std::vector<double> h(static_cast<size_t>(H));
+        for (int row = 0; row < H; ++row) {
+            double a = 0;
+            for (int k = 0; k < L; ++k) a += wv(sp, es.w1, es.w1s, L, row, k) * double(x[k]);
+            const double y = 16.0 * std::tanh(a / 16.0), rr = std::max(y, 0.0);
+            h[size_t(row)] = rr * rr;
+        }
+        std::vector<float> ref(static_cast<size_t>(L));
+        for (int row = 0; row < L; ++row) {
+            double a = 0;
+            for (int k = 0; k < H; ++k) a += wv(sp, es.w2, es.w2s, H, row, k) * h[size_t(k)];
+            ref[size_t(row)] = float(a);
+        }
+        for (int si = 0; si < NS; ++si) {
+            e_on[size_t(si)].merge(bucket(ys(0) + size_t(i) * L, ref.data(), si));
+            e_xs[size_t(si)].merge(bucket(ys(1) + size_t(i) * L, ref.data(), si));
+            e_off[size_t(si)].merge(bucket(ys(2) + size_t(i) * L, ref.data(), si));
+        }
+    }
+    for (int i = 0; i < NC; ++i)
+        for (int si = 0; si < NS; ++si) {
+            b_on[size_t(si)].merge(bucket(ys(0) + size_t(i) * L, ys(2) + size_t(i) * L, si));
+            b_xs[size_t(si)].merge(bucket(ys(1) + size_t(i) * L, ys(2) + size_t(i) * L, si));
+        }
+    Err w_on, w_xs, w_off, w_bon, w_bxs;   // worst bucket (the SIMD kernels: scale bytes >= 16)
+    bool num_ok = true;
+    for (int si = 0; si < NS; ++si) {
+        const size_t q = size_t(si);
+        // scale byte 2: the SIMD kernels' intermediates (~2^-136) are f32 subnormals and flush
+        // (~2e-4 off exact); the tensor-unit products stay normal. Real scales are 112..124.
+        const bool tiny = kS[si] != 0 && kS[si] < 16;
+        const double simd_tol = tiny ? 1e-3 : 1e-5;
+        num_ok = num_ok && e_off[q].l2 < simd_tol && e_on[q].l2 < 2e-3 && e_on[q].max_abs < 5e-3 * e_on[q].ref_max &&
+                 b_on[q].l2 < 2e-3 && e_xs[q].l2 < 1e-5 && e_xs[q].max_abs < 2e-5 * e_xs[q].ref_max && b_xs[q].l2 < simd_tol;
+        if (!tiny) w_off.merge(e_off[q]), w_bxs.merge(b_xs[q]);
+        w_on.merge(e_on[q]);
+        w_xs.merge(e_xs[q]);
+        w_bon.merge(b_on[q]);
+    }
+    CHECK(num_ok);
+    std::printf("    experts H%d L%d, %d calls in groups {1,3,16,17,40,2}: dispatches mma %llu / xs %llu / simd %llu\n"
+                "      vs exact, %d w2 scale buckets 2..241 + realistic (13 calls; worst rel-L2): mma %.2e, xs %.2e, simd %.2e "
+                "(scale 2: %.2e, subnormal flush)\n      vs simd (all calls, worst bucket rel-L2): mma %.2e, xs %.2e (scale >= 16); "
+                "rel-L2 by scale byte (mma / xs vs exact):",
+                H, L, NC, (unsigned long long)d_on, (unsigned long long)d_xs, (unsigned long long)d_off, NS, w_on.l2, w_xs.l2, w_off.l2,
+                e_off[1].l2, w_bon.l2, w_bxs.l2);
+    for (int si = 0; si < NS; ++si)
+        std::printf("%s%s%d %.1e/%.1e", si % 6 == 0 ? "\n       " : "", " ", int(kS[si]), e_on[size_t(si)].l2, e_xs[size_t(si)].l2);
+    std::printf("   (0 = realistic 112..124)\n");
+    // independence: repeat; every call alone in its own op; reversed call order within each expert
+    run(*mon, 3, es);
+    const bool rep = same_bits(ys(3), ys(0), size_t(NC) * L * 4);
+    bool alone = true;
+    {
+        const std::vector<ExpertCall> v = calls_of(4, X);
+        for (int i = 0; i < NC; ++i) mon->experts(es, &v[size_t(i)], 1);
+        mon->flush();
+        alone = same_bits(ys(4), ys(0), size_t(NC) * L * 4);
+    }
+    bool rev = true;
+    {
+        std::vector<ExpertCall> v = calls_of(5, X);
+        std::vector<ExpertCall> rv;
+        for (int e = 0, c0 = 0; e < NE; c0 += groups[size_t(e)], ++e)
+            for (int k = groups[size_t(e)] - 1; k >= 0; --k) rv.push_back(v[size_t(c0 + k)]);
+        mon->experts(es, rv.data(), NC);
+        mon->flush();
+        rev = same_bits(ys(5), ys(0), size_t(NC) * L * 4);
+    }
+    CHECK(rep && alone && rev);
+    // routing: below the threshold / unknown tokens / unaligned x / decode-shaped -> bitwise the SIMD kernels
+    ExpertShape e15 = es, e0 = es;
+    e15.tokens = 15;
+    e0.tokens = 0;
+    run(*mon, 3, e15);
+    run(*mon, 4, e0);
+    const bool below = same_bits(ys(3), ys(2), size_t(NC) * L * 4) && same_bits(ys(4), ys(2), size_t(NC) * L * 4);
+    float* Xu = X + 1;   // 4-byte aligned, not 16: the route needs 16-byte x rows
+    const uint64_t du = run(*mon, 5, es, Xu);
+    run(*moff, 6, es, Xu);
+    const bool unal = du == 3 && same_bits(ys(5), ys(6), size_t(NC) * L * 4);
+    bool dec = true;
+    {
+        std::vector<ExpertCall> v;
+        for (int e = 0; e < NE; ++e) v.push_back({arena.p + size_t(e) * span, X + size_t(e) * L, ys(7) + size_t(e) * L});
+        std::vector<ExpertCall> w = v;
+        for (int e = 0; e < NE; ++e) w[size_t(e)].y = ys(6) + size_t(e) * L;
+        ExpertShape e1 = es;
+        e1.tokens = 1;
+        mon->experts(e1, v.data(), NE);
+        moff->experts(e1, w.data(), NE);
+        mon->flush();
+        moff->flush();
+        dec = same_bits(ys(7), ys(6), size_t(NE) * L * 4);
+    }
+    // unclamped (0) / wide (200) activations: relu^2 could leave fp16 on the w2 input -> SIMD kernels
+    bool clamp_ok = true;
+    for (const float cl : {0.f, 200.f}) {
+        ExpertShape ec = es;
+        ec.clamp = cl;
+        const uint64_t dc = run(*mon, 3, ec);
+        run(*moff, 6, ec);
+        clamp_ok = clamp_ok && dc == 3 && same_bits(ys(3), ys(6), size_t(NC) * L * 4);
+    }
+    CHECK(below && unal && dec && clamp_ok);
+    std::printf("    mma: repeat %s, each call alone %s, reversed call order %s (bitwise); tokens 15 / 0, unaligned x, decode-shaped, "
+                "clamp 0 / 200 -> simd kernels bitwise %s\n",
+                rep ? "yes" : "NO", alone ? "yes" : "NO", rev ? "yes" : "NO", below && unal && dec && clamp_ok ? "yes" : "NO");
+    // model: chunk invariance + envelope vs the SIMD kernels (decode steps are n = 1: the SIMD kernels)
+    {
+        const std::string dir = dir_of("model");
+        WeightStore ws(dir);
+        const ModelParams p = ModelParams::load(dir + "/params.json");
+        const int V = p.vocab_size, STEPS = 8;
+        const std::vector<int32_t> prompt = make_prompt(96, 616, V);
+        auto q = [](EngineConfig c, int mn, bool xs = false) {
+            c.backend_opts.mma_experts_min = mn;
+            c.backend_opts.mma_experts_xs = xs;
+            return c;
+        };
+        NemoModel m16(ws, dir, p, q(cfg_of(BackendKind::Metal, 16), 16)), m32(ws, dir, p, q(cfg_of(BackendKind::Metal, 32), 16));
+        NemoModel m96(ws, dir, p, q(cfg_of(BackendKind::Metal, 96), 16)), moffm(ws, dir, p, q(cfg_of(BackendKind::Metal, 64), 0));
+        NemoModel mx(ws, dir, p, q(cfg_of(BackendKind::Metal, 64), 16, true));
+        const Trace t_off = run_trace(moffm, 0, prompt, STEPS);
+        const Trace t16 = run_trace(m16, 0, prompt, STEPS, &t_off.tokens), t32 = run_trace(m32, 0, prompt, STEPS, &t_off.tokens),
+                    t96 = run_trace(m96, 0, prompt, STEPS, &t_off.tokens), tx = run_trace(mx, 0, prompt, STEPS, &t_off.tokens);
+        const bool chunk_inv = t16.logits == t32.logits && t16.logits == t96.logits;
+        const bool taken = t96.logits[0] != t_off.logits[0];
+        Err e, ex;
+        int agree = 0, agree_x = 0;
+        for (size_t i = 0; i < t_off.logits.size(); ++i) {
+            e.merge(cmp(t96.logits[i], t_off.logits[i]));
+            ex.merge(cmp(tx.logits[i], t_off.logits[i]));
+            agree += argmax(t96.logits[i].data(), V) == argmax(t_off.logits[i].data(), V);
+            agree_x += argmax(tx.logits[i].data(), V) == argmax(t_off.logits[i].data(), V);
+        }
+        CHECK(chunk_inv && taken && e.max_rel < kFlipElem && e.l2 < kFlipL2 && ex.max_rel < kFlipElem && ex.l2 < kFlipL2);
+        std::printf("    model (96-tok prompt + %d decode): mma experts chunk 16 == 32 == 96 logits bitwise %s (route taken %s); vs "
+                    "simd kernels (teacher-forced): max rel %.2e rel-L2 %.2e (envelope %.2f / %.0e), argmax %d/%zu;\n      with "
+                    "--mma-experts-xs: max rel %.2e rel-L2 %.2e, argmax %d/%zu\n",
+                    STEPS, chunk_inv ? "yes" : "NO", taken ? "yes" : "NO", e.max_rel, e.l2, kFlipElem, kFlipL2, agree,
+                    t_off.logits.size(), ex.max_rel, ex.l2, agree_x, t_off.logits.size());
+    }
+}
+
 
 
 // =====================================================================================
@@ -3579,7 +3839,7 @@ static void test_prefix_persist_metal() {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: test_metal_equiv <scratch dir>\n"); return 2; }
+    if (argc < 2) { std::fprintf(stderr, "usage: test_metal_equiv <scratch dir> [test name substring]\n"); return 2; }
     g_dir = argv[1];
     mkdir(g_dir.c_str(), 0755);
     struct Variant { const char* name; std::function<void(synth::MiniDims&)> edit; };
@@ -3612,6 +3872,7 @@ int main(int argc, char** argv) {
         {"deferred execution: tickets, staging, register_const, batched experts", test_deferred},
         {"prefill batching: tiled dense, grouped experts, arena waves, residency", test_prefill_batching},
         {"experts wide: batched/grouped t2/t4/t8 bitwise per-call, real shape", test_experts_wide},
+        {"experts mma: tensor-unit routed experts, numerics, routing, model", test_experts_mma},
         {"spec decode: shuffle-wide small-n dense kernels, GPU copy", test_sw_dense},
         {"lockstep (raw top-8 model): every forward op, both backends", [] { test_lockstep("model_sel"); }},
         {"lockstep (FP8 DSA projections, GDP lower bound)", [] { test_lockstep("model_f8"); test_lockstep("model_lb"); }},
@@ -3638,8 +3899,11 @@ int main(int argc, char** argv) {
         {"vision timing: real-dims attention + projections (synthetic)", test_vision_timing},
         {"prefix persist: export -> file -> import on Metal, bitwise path a / b", test_prefix_persist_metal},
     };
-    int passed = 0;
+    int passed = 0, ran = 0;
+    const char* only = argc > 2 ? argv[2] : nullptr;   // optional: run only tests whose name contains this
     for (const auto& [name, fn] : tests) {
+        if (only && !std::strstr(name, only)) continue;
+        ++ran;
         const int before = g_failed;
         const auto t0 = std::chrono::steady_clock::now();
         try {
@@ -3653,6 +3917,6 @@ int main(int argc, char** argv) {
         passed += ok;
         std::printf("[%s] %-64s %9.1f ms\n", ok ? "PASS" : "FAIL", name, ms);
     }
-    std::printf("%d/%zu tests passed, %d checks, %d failed\n", passed, tests.size(), g_checks, g_failed);
+    std::printf("%d/%d tests passed, %d checks, %d failed\n", passed, ran, g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

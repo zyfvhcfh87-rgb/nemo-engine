@@ -14,6 +14,9 @@
 //   kernels/backend/mma_kernels.metal   dense_mma_{i8,fp8}{,_xs}, dense_mma_bf16_xs, dense_mma_reduce{,4} (prefill projections
 //                                       on the tensor units; Metal 4 language, optional: compiled
 //                                       only when the device supports it, else never routed to)
+//   kernels/mxfp4/mxfp4_mma_kernels.metal  mxfp4_mma_t16{,_xs} (routed experts of prefill-sized forwards on the
+//                                       tensor units, perf-expert-mma round; Metal 4, optional, compiled
+//                                       only with BackendOptions::mma_experts_min > 0)
 //   kernels/vision/vision_kernels.metal vision_rope_pairs, vision_silu_mul, vision_gelu_tanh,
 //                                       vision_attn_hd{8,16,32,64,128} (image encoder, vision round)
 //
@@ -106,6 +109,8 @@ struct MmaParams { uint32_t rows, cols, n, s_rows, s_cols, klen; };   // == mma_
 struct MmaReduceParams { uint32_t count, splits; };
 constexpr uint32_t kMmaTM = 64, kMmaTN = 64, kMmaK = 32;   // == MMA_TM / MMA_TN / MMA_KC
 constexpr uint32_t kMmaMaxSplit = 8;
+struct ExpMmaParams { uint32_t N, K, n_tiles, act; float clamp; };   // == mxfp4_mma_kernels.metal
+constexpr uint32_t kExpMmaTile = 16, kExpMmaRows = 128, kExpMmaK = 32;   // == mxfp4_mma_t16: TM, TN, KC
 constexpr uint32_t kMaxS = 16;   // == glue_kernels.metal MAXS
 struct ReadNormParams { uint32_t S, D; float eps; float coef[kMaxS]; };
 struct WriteParams { uint32_t S, D, n; float w[kMaxS]; float r[kMaxS]; };
@@ -188,7 +193,13 @@ public:
             load(root + "/kernels/vision/vision_kernels.metal",
                  {"vision_rope_pairs", "vision_silu_mul", "vision_gelu_tanh", "vision_attn_hd8", "vision_attn_hd16",
                   "vision_attn_hd32", "vision_attn_hd64", "vision_attn_hd128"});
-            if (opt_.mma_dense_min > 0) mma_ok_ = load_mma(root + "/kernels/backend/mma_kernels.metal");
+            if (opt_.mma_dense_min > 0)
+                mma_ok_ = load_metal4(root + "/kernels/backend/mma_kernels.metal",
+                                      {"dense_mma_i8", "dense_mma_fp8", "dense_mma_i8_xs", "dense_mma_fp8_xs", "dense_mma_bf16_xs",
+                                       "dense_mma_reduce4", "dense_mma_reduce"},
+                                      256);
+            if (opt_.mma_experts_min > 0)
+                mma_exp_ok_ = load_metal4(root + "/kernels/mxfp4/mxfp4_mma_kernels.metal", {"mxfp4_mma_t16", "mxfp4_mma_t16_xs"}, 128);
             if ([dev_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
                 for (id<MTLCounterSet> cs in dev_.counterSets)
                     if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) ts_set_ = cs;
@@ -836,6 +847,53 @@ public:
         const MatvecParams p1{u32(int64_t(H)), u32(int64_t(L))}, p2{u32(int64_t(L)), u32(int64_t(H))};
         const ActParams pa{u32(int64_t(H * (one ? NC : 1))), s.clamp};
         constexpr size_t NSG = 4;
+        // Tensor-unit route (perf-expert-mma round, BackendOptions::mma_experts_min): a forward of
+        // >= mma_experts_min tokens puts EVERY call on mxfp4_mma_t16{,_xs} -- tiles of <= 16
+        // consecutive calls of one expert x 128 rows, ffn_act fused into the w1 store, 2 dispatches.
+        // Every call takes the same kernel whatever its expert's call count, so a call's result
+        // depends only on its own x and expert (chunk-size invariant). Needs 16-byte aligned x rows
+        // and 8-byte aligned packed weight rows (K % 32 is checked above), and a clamped activation
+        // (0 < clamp <= 128: the w2 input relu^2(clamp * tanh) <= clamp^2 stays far inside fp16);
+        // otherwise -- and for decode / verify sized forwards -- the SIMD kernels below, bit for
+        // bit as before.
+        if (one && mma_exp_ok_ && opt_.mma_experts_min > 0 && s.tokens >= opt_.mma_experts_min && L % kExpMmaK == 0 &&
+            H % kExpMmaK == 0 && s.clamp > 0.f && s.clamp <= 128.f) {
+            bool fits = true;
+            for (size_t i = 0; i < NC && fits; ++i) {
+                const Bound& b = bs[i];
+                fits = b.x.off % 16 == 0 && b.w1.off % 8 == 0 && b.w2.off % 8 == 0;
+            }
+            if (fits) {
+                const Arg h = c.scratch(NC * H * 4);
+                std::vector<GroupTile> g1, g2;
+                std::vector<CallXY> xy1(NC), xy2(NC);
+                for (size_t i = 0; i < NC; ++i) {
+                    xy1[i] = CallXY{bs[i].x.off / 4, h.off / 4 + i * H};
+                    xy2[i] = CallXY{h.off / 4 + i * H, bs[i].y.off / 4};
+                }
+                for (size_t i = 0; i < NC;) {
+                    size_t j = i + 1;
+                    while (j < NC && j - i < kExpMmaTile && calls[j].span == calls[i].span) ++j;
+                    const Bound& b = bs[i];
+                    g1.push_back(GroupTile{b.w1.off, b.w1s.off, uint32_t(i), uint32_t(j - i)});
+                    g2.push_back(GroupTile{b.w2.off, b.w2s.off, uint32_t(i), uint32_t(j - i)});
+                    i = j;
+                }
+                const size_t NT = g1.size();
+                const Arg t1 = c.in(g1.data(), NT * sizeof(GroupTile)), t2 = c.in(g2.data(), NT * sizeof(GroupTile));
+                const Arg c1 = c.in(xy1.data(), NC * sizeof(CallXY)), c2 = c.in(xy2.data(), NC * sizeof(CallXY));
+                const Arg W{bs[0].w1.buf, 0}, X{bs[0].x.buf, 0}, Y{bs[0].y.buf, 0}, Hb{h.buf, 0};
+                const ExpMmaParams q1{p1.N, p1.K, u32(int64_t(NT)), 1u, s.clamp}, q2{p2.N, p2.K, u32(int64_t(NT)), 0u, s.clamp};
+                const char* k = opt_.mma_experts_xs ? "mxfp4_mma_t16_xs" : "mxfp4_mma_t16";
+                c.run([&](id<MTLComputeCommandEncoder> e) {
+                    dispatch(e, k, {W, X, Hb, t1, c1}, &q1, sizeof q1, MTLSizeMake((H + kExpMmaRows - 1) / kExpMmaRows, NT, 1),
+                             MTLSizeMake(128, 1, 1));
+                    dispatch(e, k, {W, Hb, Y, t2, c2}, &q2, sizeof q2, MTLSizeMake((L + kExpMmaRows - 1) / kExpMmaRows, NT, 1),
+                             MTLSizeMake(128, 1, 1));
+                });
+                return;
+            }
+        }
         // Calls of one expert are consecutive (NemoModel issues them expert-major): if any
         // expert serves more than one call (prefill chunks), run the grouped kernel, which
         // reads each expert's weights once per tile of <= kGroupTile calls. Decode (one call
@@ -1133,6 +1191,7 @@ public:
     int sw_dense_min() const override { return opt_.sw_dense_min; }
     void set_sw_dense_min(int n) override { opt_.sw_dense_min = std::max(0, n); }
     int mma_dense_min() const override { return mma_ok_ ? opt_.mma_dense_min : 0; }
+    int mma_experts_min() const override { return mma_exp_ok_ ? opt_.mma_experts_min : 0; }
     MqaSplitInfo mqa_split_info() const override {
         const MqaSplit s = mqa_split(2048);
         return {s.nsplit > 1 ? int(s.keys) : 0, s.nsplit > 1 ? int(s.min) : 0, int(s.nsplit)};
@@ -1255,9 +1314,13 @@ private:
         });
     }
 
-    // Compiles the optional tensor-unit kernels (Metal 4 language). Any failure -- no Metal 4
-    // device, an SDK / OS without MetalPerformancePrimitives -- leaves the route off.
-    bool load_mma(const std::string& path) {
+    // Compiles optional tensor-unit kernels (Metal 4 language): mma_kernels.metal (dense, prefill-mma
+    // round) and mxfp4_mma_kernels.metal (routed experts, perf-expert-mma round). Any failure -- no
+    // Metal 4 device, an SDK / OS without MetalPerformancePrimitives, a pipeline over the device's
+    // limits -- returns false and leaves that route off (no pipeline of the file is registered).
+    // min_threads: the pipelines' maxTotalThreadsPerThreadgroup must reach it (dense: 256, as before
+    // this round; experts: 128 = the dispatch).
+    bool load_metal4(const std::string& path, std::initializer_list<const char*> kernels, NSUInteger min_threads) {
         if (@available(macOS 26.0, *)) {
             if (![dev_ supportsFamily:MTLGPUFamilyMetal4]) return false;
             NSError* err = nil;
@@ -1269,12 +1332,11 @@ private:
             id<MTLLibrary> lib = [dev_ newLibraryWithSource:src options:opts error:&err];
             if (!lib) return false;
             std::unordered_map<std::string, id<MTLComputePipelineState>> ps;
-            for (const char* k : {"dense_mma_i8", "dense_mma_fp8", "dense_mma_i8_xs", "dense_mma_fp8_xs", "dense_mma_bf16_xs",
-                                  "dense_mma_reduce4", "dense_mma_reduce"}) {
+            for (const char* k : kernels) {
                 id<MTLFunction> fn = [lib newFunctionWithName:@(k)];
                 if (!fn) return false;
                 id<MTLComputePipelineState> s = [dev_ newComputePipelineStateWithFunction:fn error:&err];
-                if (!s || s.threadExecutionWidth != 32 || s.maxTotalThreadsPerThreadgroup < 256) return false;
+                if (!s || s.threadExecutionWidth != 32 || s.maxTotalThreadsPerThreadgroup < min_threads) return false;
                 ps[k] = s;
             }
             for (auto& kv : ps) pso_[kv.first] = kv.second;
@@ -1457,6 +1519,7 @@ private:
 
     BackendOptions opt_;
     bool mma_ok_ = false;   // mma_kernels.metal compiled (Metal 4 device + MetalPerformancePrimitives)
+    bool mma_exp_ok_ = false;   // mxfp4_mma_kernels.metal compiled (BackendOptions::mma_experts_min > 0)
     id<MTLBuffer> mma_part_ = nil;   // split-K partial planes (mma_matmul)
     id<MTLBuffer> mqa_part_ = nil;   // split-K sparse MQA partials (dsa_sparse_mqa): o_part, lse_part
     static constexpr size_t kMqaPartBytes = size_t(32) << 20;   // one pass's partials at most

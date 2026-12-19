@@ -120,6 +120,9 @@ struct Opts {
     int mma_dense = 16;                   // metal: tensor-unit int8/fp8 projections for forwards of >= N tokens (0 = off)
     bool mma_xs = false;                  // metal: tensor-unit int8/fp8 projections carry x as fp16 hi + lo
     bool wide_small_tb = false;           // metal: 2- / 4-token wide dense passes for n = 2 / 3..4 (verify; bitwise TB 8)
+    int mma_experts = 0;                  // metal: tensor-unit routed experts for forwards of >= N tokens (0 = off;
+                                          // perf-expert-mma round, REPORT-perf-expert-mma.md)
+    bool mma_experts_xs = false;          // metal: tensor-unit routed experts carry x as fp16 hi + lo
     int warm_threads = 8;                 // dense.bin prefault threads at load (0 = off)
     bool resident_at_load = true;         // metal: make the registered regions resident at load
     std::string lm_head = "int8";         // int8 (quantized at load; default since the lm-head round, REPORT-lmhead.md:

@@ -1038,6 +1038,7 @@ public:
     int sw_dense_min() const override { return in->sw_dense_min(); }
     void set_sw_dense_min(int n) override { in->set_sw_dense_min(n); }
     int mma_dense_min() const override { return in->mma_dense_min(); }
+    int mma_experts_min() const override { return in->mma_experts_min(); }
 };
 
 static void test_model_metal() {
