@@ -308,8 +308,9 @@ curl -s  -H "$A" $P/admin/status                      # state, model, memory, qu
 curl -sN -H "$A" $P/admin/events                      # SSE: state, load_phase, request_*, warn, log
 curl -s  -H "$A" $P/admin/config                      # effective configuration
 curl -s  -H "$A" -X PUT $P/admin/config -d '{"gen":{"temperature":0.7},"model":{"ctx":131072}}'
-curl -s  -H "$A" -X POST $P/admin/unload              # 409 while a request is active or queued
-curl -s  -H "$A" -X POST $P/admin/unload -d '{"force":true}'   # cancels it first
+curl -s  -H "$A" -X POST $P/admin/unload              # busy: 202 "draining", unloads after the work in flight
+curl -s  -H "$A" -X POST "$P/admin/unload?force=1"    # cancels the work in flight and unloads now
+curl -s  -H "$A" -X POST $P/admin/reload              # unload + load with the pending model.* config (drains too)
 curl -s  -H "$A" -X POST $P/admin/load
 curl -s  -H "$A" -X POST $P/admin/cancel              # abort the active generation
 curl -s  -H "$A" -X POST $P/admin/reset-cache         # drop the KV / prefix cache
@@ -317,8 +318,9 @@ curl -s  -H "$A" "$P/admin/logs?tail=50"
 curl -s  -H "$A" -X POST $P/admin/shutdown            # graceful stop, exit 0
 ```
 
-`PUT /admin/config` answers which keys applied live, which need a model reload (`/admin/unload` then
-`/admin/load`) and which need a server restart.
+`PUT /admin/config` answers which keys applied live, which need a model reload (`POST /admin/reload`, or
+`/admin/unload` then `/admin/load`) and which need a server restart. Reload and unload never cancel a running
+request unless asked to (`?force=1` / `{"force":true}`): see `docs/serve-api.md` §9 "Graceful drain".
 
 ## 4. Context, timeouts and streaming
 

@@ -919,9 +919,11 @@ def t_lifecycle():
         b.start()
         CHECK(wait_for(lambda: b": queued 1" in b.buf, timeout=20), f"queued stream: headers + ': queued 1' keep-alive ({b.buf[:200]!r})")
         CHECK(b.buf.startswith(b"HTTP/1.1 200"), "queued stream: 200 headers before it runs")
-        # unload without force while busy -> 409
+        # unload without force while busy -> 202 draining (perf2-reload-drain; was 409): nothing is
+        # cancelled, the unload waits for the active and the queued request
         code, _, r = admin(S.port, "POST", "/admin/unload")
-        CHECK(code == 409, f"unload while busy -> 409 ({code} {r})")
+        CHECK(code == 202 and r["status"] == "draining" and r["action"] == "unload" and r["draining"]
+              and r["waiting"]["ahead"] == 2, f"unload while busy -> 202 draining ({code} {r})")
         code, _, r = admin(S.port, "POST", "/admin/cancel")
         CHECK(code == 200 and r["cancelled"], f"admin cancel names the request ({r})")
         CHECK(a.done.wait(60), "cancelled stream ends")
@@ -930,6 +932,11 @@ def t_lifecycle():
         CHECK(errs and json.loads(errs[-1])["error"]["code"] == "cancelled", "cancelled stream: terminal error frame")
         CHECK(b.done.wait(60), "the queued request runs after the cancel")
         CHECK(b"data: [DONE]" in b.buf, "queued request completes")
+        # the drained unload runs after it; load again for the steps below
+        S.wait_state("unloaded")
+        CHECK(status(S)["drain"] is None and status(S)["reason"] == "manual", "drained unload done")
+        admin(S.port, "POST", "/admin/load")
+        S.wait_state("ready")
         # 2. client disconnect cancels the generation
         c = Streamer(S.port, long_body())
         c.start()
@@ -1788,6 +1795,223 @@ def t_slots():
     CHECK(p.returncode == 2 and "262144" in p.stderr + p.stdout, f"--slots 2 with ctx > 262144 -> exit 2 ({p.returncode})")
 
 
+def ring(S, ev):
+    """Events of the /admin/logs ring (immediate; the --log-file is flushed at engine boundaries)."""
+    return [l for l in admin(S.port, "GET", "/admin/logs?tail=2000")[2]["lines"] if l.get("ev") == ev]
+
+
+def ring_all(S):
+    return admin(S.port, "GET", "/admin/logs?tail=2000")[2]["lines"]
+
+
+def sse_tail(st):
+    return sse_frames(st.buf.split(b"\r\n\r\n", 1)[1].replace(b"\r\n", b"\n")) if b"\r\n\r\n" in st.buf else []
+
+
+def t_drain():
+    """perf2-reload-drain: POST /admin/reload and /admin/unload drain a busy engine (no cancel), the
+    force path keeps the immediate cancel, idle = immediate, admissions while draining wait (pending
+    reload / unload with autoload) or get 503 (unload, autoload off), shutdown drops the drain.
+    NEMO_TEST_PREFILL_DELAY_MS / NEMO_TEST_DECODE_DELAY_MS stretch the synthetic forwards."""
+    text = " ".join(f"item{i} lorem ipsum dolor sit amet" for i in range(20))   # ~420 synthetic tokens
+    body = {"messages": [{"role": "user", "content": text}], "temperature": 0, "max_tokens": 4}
+    env = {"NEMO_TEST_PREFILL_DELAY_MS": "20", "NEMO_TEST_DECODE_DELAY_MS": "5"}
+
+    def in_prefill(S, pos=48):
+        def f():
+            r = status(S)["request"]
+            return r and r["phase"] == "prefill" and r["prefill_pos"] >= pos
+        return wait_for(f, timeout=30)
+
+    def generating(S, n=2):
+        def f():
+            r = status(S)["request"]
+            return r and r["phase"] == "generating" and r["generated"] >= n
+        return wait_for(f, timeout=30)
+
+    S = Server("drain", ctx=4096, env=env, extra=["--idle-min", "10"])
+    try:
+        evbuf = {"b": b""}
+        es = socket.create_connection(("127.0.0.1", S.port), timeout=60)
+        es.sendall(f"GET /admin/events HTTP/1.1\r\nHost: 127.0.0.1\r\nx-nemo-admin: {TOKEN}\r\n\r\n".encode())
+
+        def ev_reader():
+            try:
+                while True:
+                    c = es.recv(65536)
+                    if not c:
+                        break
+                    evbuf["b"] += c
+            except OSError:
+                pass
+        et = threading.Thread(target=ev_reader, daemon=True)
+        et.start()
+        # ---- 1. reload during an active prefill: the request completes, then the reload applies model.ctx
+        code, _, rep = admin(S.port, "PUT", "/admin/config", {"model": {"ctx": 2048}})
+        CHECK(code == 200 and rep["needs_reload"] == ["model.ctx"], f"reload-tier change pending ({rep})")
+        a = Streamer(S.port, dict(body, stream=True))
+        a.start()
+        CHECK(in_prefill(S), "[reload] request in prefill")
+        rid = status(S)["request"]["id"]
+        code, _, r = admin(S.port, "POST", "/admin/reload")
+        CHECK(code == 202 and r["status"] == "draining" and r["action"] == "reload" and r["draining"] and not r["forced"]
+              and r["waiting"]["active"] == rid and r["waiting"]["ahead"] == 1 and r["replaced"] is None,
+              f"[reload] busy -> 202 draining ({code} {r})")
+        st = status(S)
+        CHECK(st["drain"] and st["drain"]["action"] == "reload" and st["drain"]["waiting_for"] == rid
+              and st["drain"]["ahead"] == 1 and isinstance(st["drain"]["since"], int), f"[reload] status.drain ({st['drain']})")
+        CHECK(st["idle"]["unload_at"] is None and st["state"] == "busy", f"[reload] no idle deadline while draining ({st['idle']})")
+        # a request admitted while the reload is pending waits behind it and runs on the reloaded model
+        side = {}
+
+        def side_req():
+            side["r"] = jreq(S.port, "POST", "/v1/chat/completions", chat_body("side request", max_tokens=3))
+        bt = threading.Thread(target=side_req, daemon=True)
+        bt.start()
+        CHECK(wait_for(lambda: status(S)["queue"]["depth"] == 1, timeout=10), "[reload] side request queued behind the drain")
+        CHECK(status(S)["drain"]["queued_behind"] == 1, "[reload] status.drain.queued_behind")
+        CHECK(a.done.wait(60), "[reload] the active stream ends")
+        frames = sse_tail(a)
+        CHECK(frames and frames[-1] == "[DONE]" and not any(f.startswith("{\"error\"") for f in frames),
+              "[reload] the active stream completes normally (no error frame)")
+        e = request_event(S, rid) or {}
+        CHECK(e.get("finish") in ("length", "stop") and "cancel_reason" not in e and e.get("prompt_tokens", 0) > 200
+              and e.get("generated", 0) > 0 and e.get("prefill_ms", 0) > 0, f"[reload] full usage, not cancelled ({e})")
+        bt.join(60)
+        code, _, j = side.get("r", (0, None, None))
+        CHECK(code == 200 and j["usage"]["completion_tokens"] > 0, f"[reload] side request served after the reload ({code})")
+        S.wait_state("ready")
+        st = status(S)
+        CHECK(st["model"]["ctx"] == 2048 and st["drain"] is None and st["config_pending"]["needs_reload"] == []
+              and st["totals"]["cancelled"] == 0 and st["totals"]["drains"] == 1, f"[reload] reloaded with model.ctx ({st['model']} {st['totals']})")
+        CHECK(isinstance(st["idle"]["unload_at"], int), "[reload] idle timer runs again")
+        lines = ring_all(S)
+        idx = lambda pred: next((i for i, l in enumerate(lines) if pred(l)), -1)  # noqa: E731
+        i_pend = idx(lambda l: l["ev"] == "admin_drain" and l.get("phase") == "pending" and l.get("action") == "reload")
+        i_req = idx(lambda l: l["ev"] == "request" and l.get("id") == rid)
+        i_done = idx(lambda l: l["ev"] == "admin_drain" and l.get("phase") == "complete" and l.get("action") == "reload")
+        i_load = idx(lambda l: l["ev"] == "model_load" and i_done >= 0 and lines.index(l) > i_done)
+        CHECK(0 <= i_pend < i_req < i_done < i_load, f"[reload] log order pending/request/complete/load ({i_pend} {i_req} {i_done} {i_load})")
+        dn = lines[i_done] if i_done >= 0 else {}
+        CHECK(dn.get("waited_for") == rid and dn.get("waited_ms", 0) > 0 and dn.get("ran") == 1, f"[reload] drain complete event ({dn})")
+        # ---- 2. unload during generation; a request admitted meanwhile (autoload) loads it again
+        g = Streamer(S.port, long_body(60))
+        g.start()
+        CHECK(generating(S), "[unload] request generating")
+        gid = status(S)["request"]["id"]
+        code, _, r = admin(S.port, "POST", "/admin/unload")
+        CHECK(code == 202 and r["status"] == "draining" and r["action"] == "unload" and r["waiting"]["active"] == gid,
+              f"[unload] busy -> 202 draining ({code} {r})")
+        n_load = len(ring(S, "model_load"))
+        bt = threading.Thread(target=side_req, daemon=True)
+        side.clear()
+        bt.start()
+        CHECK(g.done.wait(60) and b"data: [DONE]" in g.buf, "[unload] the generation completes")
+        e = request_event(S, gid) or {}
+        CHECK(e.get("finish") == "length" and e.get("generated") == 60 and "cancel_reason" not in e, f"[unload] full generation ({e})")
+        bt.join(60)
+        code, _, j = side.get("r", (0, None, None))
+        CHECK(code == 200, f"[unload] request admitted during the drain served after unload + autoload ({code})")
+        loads = ring(S, "model_load")
+        CHECK(len(loads) == n_load + 1 and loads[-1]["trigger"] == "request", f"[unload] autoload after the drained unload ({loads[-1:]})")
+        CHECK(any(l.get("phase") == "complete" and l.get("action") == "unload" for l in ring(S, "admin_drain")), "[unload] drain complete")
+        # plain drained unload, then autoload on the next request
+        g = Streamer(S.port, long_body(30))
+        g.start()
+        CHECK(generating(S), "[unload2] generating")
+        code, _, r = admin(S.port, "POST", "/admin/unload", {})
+        CHECK(code == 202 and r["status"] == "draining", f"[unload2] draining ({code} {r})")
+        CHECK(g.done.wait(60) and b"data: [DONE]" in g.buf, "[unload2] completes")
+        S.wait_state("unloaded")
+        st = status(S)
+        CHECK(st["reason"] == "manual" and not st["model"]["loaded"] and st["drain"] is None, f"[unload2] unloaded ({st['reason']})")
+        code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body())
+        CHECK(code == 200, "[unload2] autoload works on the next request")
+        # ---- 3. force: today's immediate cancel (query and body forms)
+        a = Streamer(S.port, dict(body, stream=True))
+        a.start()
+        CHECK(in_prefill(S), "[force] request in prefill")
+        fid = status(S)["request"]["id"]
+        code, _, r = admin(S.port, "POST", "/admin/reload?force=1")
+        CHECK(code == 202 and r["status"] == "reloading" and r["forced"] and r["cancelled"] == fid and not r["draining"],
+              f"[force] reload?force=1 -> 202 reloading, cancelled ({code} {r})")
+        CHECK(a.done.wait(60), "[force] stream ends")
+        errs = [f for f in sse_tail(a) if f.startswith("{\"error\"")]
+        CHECK(errs and json.loads(errs[-1])["error"]["code"] == "cancelled"
+              and json.loads(errs[-1])["error"]["message"] == "model reloading: generation cancelled", f"[force] terminal error frame ({errs[-1:]})")
+        CHECK(wait_for(lambda: (request_event(S, fid) or {}).get("cancel_reason") == "reload", timeout=10), "[force] cancel_reason reload")
+        e = request_event(S, fid) or {}
+        CHECK(e.get("cancel_phase") == "prefill" and e.get("prefill_ms", 0) > 0 and e.get("prompt_tokens", 0) > 200,
+              f"[force] cancel metrics unchanged ({e})")
+        S.wait_state("ready")
+        a = Streamer(S.port, dict(body, stream=True))
+        a.start()
+        CHECK(in_prefill(S), "[force] request in prefill (2)")
+        code, _, r = admin(S.port, "POST", "/admin/unload")
+        CHECK(code == 202 and r["status"] == "draining", "[force] drain pending")
+        code, _, r = admin(S.port, "POST", "/admin/unload", {"force": True})
+        CHECK(code == 202 and r["status"] == "unloading" and r["forced"], f"[force] force over a pending drain ({code} {r})")
+        CHECK(a.done.wait(60), "[force] stream ends (2)")
+        S.wait_state("unloaded")
+        CHECK(status(S)["drain"] is None and any(l.get("phase") == "forced" for l in ring(S, "admin_drain")), "[force] drain dropped")
+        code, _, r = admin(S.port, "POST", "/admin/reload?force=maybe")
+        CHECK(code == 400 and r["error"]["code"] == "invalid_parameter", f"[force] bad force -> 400 ({code})")
+        # ---- 4. idle: immediate (reload while unloaded = load; reload / unload while ready act at once)
+        code, _, r = admin(S.port, "POST", "/admin/reload")
+        CHECK(code == 202 and r["status"] == "loading", f"[idle] reload while unloaded -> loading ({code} {r})")
+        S.wait_state("ready")
+        n_load = len(ring(S, "model_load"))
+        code, _, r = admin(S.port, "POST", "/admin/reload")
+        CHECK(code == 202 and r["status"] == "reloading" and not r["draining"], f"[idle] reload -> 202 reloading ({code} {r})")
+        CHECK(wait_for(lambda: len(ring(S, "model_load")) == n_load + 1 and state_of(S) == "ready", timeout=30), "[idle] reloaded")
+        code, _, r = admin(S.port, "GET", "/admin/reload")
+        CHECK(code == 405, "GET /admin/reload -> 405")
+        # ---- 5. shutdown with a drain pending: exits promptly, the drain is dropped
+        a = Streamer(S.port, dict(body, stream=True))
+        a.start()
+        CHECK(in_prefill(S), "[shutdown] request in prefill")
+        code, _, r = admin(S.port, "POST", "/admin/reload")
+        CHECK(code == 202 and r["status"] == "draining", "[shutdown] drain pending")
+        t0 = time.time()
+        code, _, r = admin(S.port, "POST", "/admin/shutdown")
+        CHECK(code == 202, "[shutdown] 202")
+        CHECK(a.done.wait(30), "[shutdown] stream ends")
+        rc = S.p.wait(timeout=30)
+        CHECK(rc == 0 and time.time() - t0 < 20, f"[shutdown] exit 0 without waiting for the drain ({rc}, {time.time() - t0:.1f} s)")
+        es.close()
+        et.join(5)
+        evs = evbuf["b"].decode("utf-8", "replace")
+        CHECK("event: drain\n" in evs and "\"phase\":\"pending\"" in evs and "\"phase\":\"complete\"" in evs,
+              "/admin/events carried drain pending / complete")
+    finally:
+        rc = S.stop()
+    CHECK(rc == 0, f"drain server exit 0 ({rc})")
+    dropped = [e for e in S.log_events() if e.get("ev") == "admin_drain" and e.get("phase") == "dropped"]
+    CHECK(dropped and dropped[-1].get("reason") == "shutdown", f"admin_drain dropped at shutdown ({dropped})")
+    # ---- 6. autoload off: an unload pending answers new requests 503 (the drain is not disturbed)
+    S = Server("drain_off", ctx=4096, env=env, extra=["--autoload", "off"])
+    try:
+        a = Streamer(S.port, dict(body, stream=True))
+        a.start()
+        CHECK(in_prefill(S), "[off] request in prefill")
+        code, _, r = admin(S.port, "POST", "/admin/unload")
+        CHECK(code == 202 and r["status"] == "draining", "[off] draining")
+        code, h, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body())
+        CHECK(code == 503 and j["error"]["code"] == "model_not_loaded" and "unload pending" in j["error"]["message"]
+              and h.get("retry-after") == "5", f"[off] 503 while the unload drains ({code} {j})")
+        code, h, j = jreq(S.port, "POST", "/v1/messages", msg_body())
+        CHECK(anth_error(j, h, "api_error", 503, code) and h.get("x-should-retry") == "true", f"[off] 503 on /v1/messages ({code})")
+        CHECK(status(S)["drain"]["action"] == "unload", "[off] drain unchanged")
+        CHECK(a.done.wait(60) and b"data: [DONE]" in a.buf, "[off] active request completes")
+        S.wait_state("unloaded")
+        code, _, r = admin(S.port, "POST", "/admin/load")
+        CHECK(code == 202, "[off] load")
+        S.wait_state("ready")
+    finally:
+        rc = S.stop()
+    CHECK(rc == 0, f"drain_off exit 0 ({rc})")
+
+
 def t_prefix_ckpt():
     """perf-prefix-ckpt: --prefix-checkpoints 3 vs off over HTTP, through tools/prefix_ckpt_ab.py (the
     parent's real-weight replay): paths c k k k vs c c c c, identical greedy replies, log events.
@@ -1861,7 +2085,9 @@ def main():
              # perf-prefix-ckpt
              t_prefix_ckpt,
              # perf2-pressure-guard
-             t_pressure]
+             t_pressure,
+             # perf2-reload-drain
+             t_drain]
     if ARGS.only:
         keep = set(ARGS.only.split(","))
         shared = [t for t in shared if t.__name__ in keep]

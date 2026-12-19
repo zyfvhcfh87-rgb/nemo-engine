@@ -805,21 +805,27 @@ void handle_admin(Ctx& c) {
     }
     if (m != "POST") return bad_method();
     if (p == "/admin/load") {
-        std::string msg;
-        const int st = c.S.core.request_load(&msg);
-        return (void)send_json(c, st, msg_json(st == 409 ? "error" : st == 202 ? "loading" : "ok", msg));
+        const Core::AdminAnswer a = c.S.core.admin_load();
+        return (void)send_json(c, a.status, a.body);
     }
-    if (p == "/admin/unload") {
+    if (p == "/admin/unload" || p == "/admin/reload") {
+        // perf2-reload-drain: graceful by default (a busy engine drains first); force=1 in the
+        // query or {"force":true} in the body cancels the work in flight and acts at once
         bool force = false;
+        const std::string q = c.rq.query_param("force");
+        if (!q.empty()) {
+            if (q == "1" || q == "true") force = true;
+            else if (q != "0" && q != "false")
+                return (void)send_error(c, api_error(400, "force must be 1, true, 0 or false", "invalid_parameter", "force"));
+        }
         if (!c.rq.body.empty()) {
             Value b;
             if (!json::parse(c.rq.body, &b) || !b.is_object())
                 return (void)send_error(c, api_error(400, "body must be a JSON object", "invalid_json"));
-            if (const Value* f = b.find("force")) force = f->is_bool() && f->as_bool();
+            if (const Value* f = b.find("force")) force = force || (f->is_bool() && f->as_bool());
         }
-        std::string msg;
-        const int st = c.S.core.request_unload(force, &msg);
-        return (void)send_json(c, st, msg_json(st == 409 ? "error" : st == 202 ? "unloading" : "ok", msg));
+        const Core::AdminAnswer a = p == "/admin/unload" ? c.S.core.admin_unload(force) : c.S.core.admin_reload(force);
+        return (void)send_json(c, a.status, a.body);
     }
     if (p == "/admin/shutdown") {
         send_json(c, 202, msg_json("stopping", "shutting down"));
