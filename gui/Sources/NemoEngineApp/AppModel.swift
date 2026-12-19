@@ -649,7 +649,7 @@ final class AppModel {
         }
         if case .unloaded(let r) = phase, wasLoaded {
             let next = autoload ? "It reloads on the next request." : "Load it from the NemoEngine menu."
-            if unloadCause == .memoryPressure {
+            if unloadCause == .memoryPressure || r == "pressure" {   // ours, or the server's own (perf2-pressure-guard)
                 notify(.idleUnload, "Model unloaded: memory pressure", next)
             } else if r == "idle" {
                 notify(.idleUnload, "Model unloaded after idle", next)

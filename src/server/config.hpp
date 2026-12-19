@@ -72,6 +72,9 @@ struct ServeConfig {
                                          // fractions >= 0.016 (~1 s, a test aid)
     bool autoload = true;                // a generation request while unloaded loads the model
     std::string load_on_start = "eager"; // eager | lazy
+    bool on_memory_pressure = true;      // perf2-pressure-guard: sustained critical host memory
+                                         // pressure unloads the idle model (core.hpp); the GUI's
+                                         // own critical-pressure unload reads the same key
     // app (restart tier)
     AppUpdates updates;                  // app.updates.* (GUI-side)
     // model (reload tier)

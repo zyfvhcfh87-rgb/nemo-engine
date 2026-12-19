@@ -8,6 +8,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
 
 #include "server/sse.hpp"
 
@@ -32,6 +38,55 @@ const char* state_name(State s) {
         case State::Error: return "error";
     }
     return "?";
+}
+
+// ---- host memory pressure (perf2-pressure-guard) ------------------------------------------
+const char* mem_pressure_name(MemPressure p) {
+    switch (p) {
+        case MemPressure::Normal: return "normal";
+        case MemPressure::Warning: return "warning";
+        case MemPressure::Critical: return "critical";
+        case MemPressure::Unknown: break;
+    }
+    return "unknown";
+}
+
+MemPressure parse_mem_pressure(const std::string& s) {
+    if (s == "normal" || s == "1") return MemPressure::Normal;
+    if (s == "warning" || s == "warn" || s == "2") return MemPressure::Warning;
+    if (s == "critical" || s == "4") return MemPressure::Critical;
+    return MemPressure::Unknown;
+}
+
+MemSample sample_host_memory(const std::string& override_spec) {
+    MemSample s;
+#ifdef __APPLE__
+    // dispatch levels (DISPATCH_MEMORYPRESSURE_*): 1 normal, 2 warning, 4 critical
+    uint32_t lv = 0;
+    size_t n = sizeof(lv);
+    if (override_spec.empty() && sysctlbyname("kern.memorystatus_vm_pressure_level", &lv, &n, nullptr, 0) == 0 && n == sizeof(lv))
+        s.level = parse_mem_pressure(std::to_string(lv));
+    // available = (free + inactive + speculative) pages, the measure the arena budget uses (model.cpp)
+    static const mach_port_t host = mach_host_self();   // one send right for the process
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) == KERN_SUCCESS) {
+        vm_size_t ps = 0;
+        if (host_page_size(host, &ps) != KERN_SUCCESS || ps == 0) ps = 4096;
+        s.avail_bytes = (uint64_t(vm.free_count) + uint64_t(vm.inactive_count) + uint64_t(vm.speculative_count)) * uint64_t(ps);
+        s.avail_ok = true;
+    }
+#endif
+    if (!override_spec.empty()) {
+        if (override_spec.find('/') != std::string::npos) {
+            std::ifstream f(override_spec);
+            std::string w;
+            s.level = (f && (f >> w)) ? parse_mem_pressure(w) : MemPressure::Unknown;
+        } else {
+            s.level = parse_mem_pressure(override_spec);
+        }
+    }
+    return s;
 }
 
 // ---- EventBus ------------------------------------------------------------------------
@@ -115,6 +170,24 @@ Core::Core(ServeConfig cfg, app::Engine& E) : E_(E), session_(E), cfg_(cfg), nex
     // test aid (tests/test_serve.py t_cancel_prefill): sleep after every prefill forward so a
     // cancel can land mid-prefill on the fast synthetic model; never set in production
     if (const char* d = std::getenv("NEMO_TEST_PREFILL_DELAY_MS")) test_prefill_delay_ms_ = std::max(0, std::min(1000, std::atoi(d)));
+    // memory-pressure guard: the host sampler; test aids (tests/test_serve.py t_pressure; never set in
+    // production): NEMO_TEST_MEM_PRESSURE replaces the sysctl level (a level name or a file holding
+    // one), NEMO_TEST_MEM_PRESSURE_MS the sampling period (10..60000 ms)
+    const char* ov = std::getenv("NEMO_TEST_MEM_PRESSURE");
+    const std::string spec = ov ? ov : "";
+    mw_.source = spec.empty() ? "sysctl" : "env";
+    mw_.probe = [spec] { return sample_host_memory(spec); };
+    if (const char* d = std::getenv("NEMO_TEST_MEM_PRESSURE_MS")) {
+        const int ms = std::atoi(d);
+        if (ms >= 10 && ms <= 60000) mw_.interval_ms = ms;
+    }
+}
+
+void Core::set_memory_probe(MemProbe probe, int interval_ms) {
+    std::lock_guard<std::mutex> g(mu_);
+    mw_.probe = std::move(probe);
+    mw_.source = "test";
+    if (interval_ms > 0) mw_.interval_ms = interval_ms;
 }
 
 Core::~Core() {
@@ -194,6 +267,114 @@ bool Core::idle_deadline_locked(Clock::time_point* dl) const {
         return false;
     *dl = idle_since_ + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(s));
     return true;
+}
+
+// ---- memory-pressure guard (perf2-pressure-guard) ----------------------------------------
+namespace {
+double unix_now() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+}  // namespace
+
+// The idle timer's safety rule: loaded and ready, nothing active / queued, no load / unload /
+// reset-cache pending, not stopping.
+bool Core::pressure_watch_locked() const {
+    return cfg_.on_memory_pressure && state_ == State::Ready && queue_.empty() && !active_ && !want_load_ &&
+           !want_unload_ && !want_reset_ && !stopping_.load();
+}
+
+bool Core::pressure_deadline_locked(Clock::time_point* t) {
+    if (!pressure_watch_locked()) {
+        mw_.scheduled = false;
+        mw_.streak = 0;
+        return false;
+    }
+    if (!mw_.scheduled) {   // an idle period starts: sample at once
+        mw_.scheduled = true;
+        mw_.next = Clock::now();
+    }
+    *t = mw_.next;
+    return true;
+}
+
+void Core::pressure_log(const MemSample& s, const char* action, int streak, const Job* j) {
+    diag::Json ev;
+    ev.str("level", mem_pressure_name(s.level)).str("previous", mem_pressure_name(mw_logged_)).str("action", action)
+        .i64("critical_samples", streak).i64("unload_after", kPressureCriticalSamples);
+    if (s.avail_ok) ev.u64("avail_bytes", s.avail_bytes);
+    if (j) ev.str("id", j->spec.request_id);
+    E_.log.emit(s.level == MemPressure::Critical ? Level::Warn : Level::Info, "memory_pressure", ev);
+    mw_logged_ = s.level;
+}
+
+void Core::pressure_sample() {
+    const MemSample s = mw_.probe ? mw_.probe() : MemSample{};   // outside the lock (a syscall or two)
+    const Clock::time_point now = Clock::now();
+    bool unload = false;
+    int streak;
+    double crit_s;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        mw_.have = true;
+        mw_.s = s;
+        mw_.at_unix = unix_now();
+        ++mw_.samples;
+        if (s.level == MemPressure::Critical) {
+            if (mw_.streak == 0) mw_.streak_since = now;
+            ++mw_.streak;
+        } else {
+            mw_.streak = 0;
+        }
+        mw_.next = now + std::chrono::milliseconds(mw_.interval_ms);
+        streak = mw_.streak;
+        crit_s = streak > 0 ? std::chrono::duration<double>(now - mw_.streak_since).count() : 0.0;
+        // decided under the admission lock (like the idle timer): a request admitted since the
+        // sample was scheduled makes the watch ineligible, and from here on a request sees
+        // "unloading" (autoload: it queues and reloads after the unload; else 503)
+        if (streak >= kPressureCriticalSamples && pressure_watch_locked()) {
+            unload = true;
+            idle_armed_ = false;
+            mw_.scheduled = false;
+            mw_.streak = 0;
+            set_state_locked(State::Unloading, nullptr);
+        }
+    }
+    if (s.level != mw_logged_ || unload) pressure_log(s, unload ? "unload" : "watch", streak, nullptr);
+    if (!unload) return;
+    mw_unload_.s = s;
+    mw_unload_.samples = streak;
+    mw_unload_.critical_s = crit_s;
+    announce_state(State::Unloading, nullptr);
+    do_unload("pressure");
+}
+
+void Core::pressure_at_job(const Job& j) {
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (!cfg_.on_memory_pressure) return;
+    }
+    const MemSample s = mw_.probe ? mw_.probe() : MemSample{};
+    const Clock::time_point now = Clock::now();
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        mw_.have = true;
+        mw_.s = s;
+        mw_.at_unix = unix_now();
+        ++mw_.samples;
+        mw_.streak = 0;   // the model is in use: the idle streak restarts after this request
+        mw_.scheduled = false;
+        if (s.level == MemPressure::Critical) ++mw_.deferred;
+    }
+    if (s.level == MemPressure::Critical) {
+        // never cancelled: the request runs; the idle watch decides again once it ends
+        if (!mw_defer_any_ || std::chrono::duration<double>(now - mw_defer_logged_).count() >= kPressureDeferLogS) {
+            mw_defer_any_ = true;
+            mw_defer_logged_ = now;
+            pressure_log(s, "deferred", 0, &j);
+        } else {
+            mw_logged_ = s.level;
+        }
+    } else if (s.level != mw_logged_) {
+        pressure_log(s, "watch", 0, &j);
+    }
 }
 
 void Core::start(bool load_now) {
@@ -635,10 +816,25 @@ void Core::do_unload(const char* reason) {
     release_dev_lock();
     session_.reset_slots(1);
     publish_model_facts();
+    const char* snapshot = !want_save ? "off" : !write ? "current" : saved ? "saved" : "failed";
     if (std::strcmp(reason, "idle") == 0)
         E_.log.emit(Level::Info, "idle_unload", diag::Json().num("idle_s", idle_s).num("minutes", minutes).num("unload_ms", ms_since(t0))
-                                                    .str("snapshot", !want_save ? "off" : !write ? "current" : saved ? "saved" : "failed")
-                                                    .str("prefix", prefix));
+                                                    .str("snapshot", snapshot).str("prefix", prefix));
+    if (std::strcmp(reason, "pressure") == 0) {
+        int interval_ms;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            ++mw_.unloads;
+            mw_.last_unload_unix = unix_now();
+            interval_ms = mw_.interval_ms;
+        }
+        diag::Json ev;
+        ev.str("level", mem_pressure_name(mw_unload_.s.level)).i64("samples", mw_unload_.samples)
+            .num("critical_s", mw_unload_.critical_s).i64("interval_ms", interval_ms).num("idle_s", idle_s);
+        if (mw_unload_.s.avail_ok) ev.u64("avail_bytes", mw_unload_.s.avail_bytes);
+        ev.num("unload_ms", ms_since(t0)).str("snapshot", snapshot).str("prefix", prefix);
+        E_.log.emit(Level::Warn, "pressure_unload", ev);
+    }
     E_.log.flush();
     {
         // requests admitted meanwhile (idle.autoload) load the model again
@@ -712,7 +908,7 @@ void Core::on_job_end(Job& j) {
 void Core::engine_main() {
     for (;;) {
         std::shared_ptr<Job> job;
-        enum { kNone, kLoad, kUnload, kIdle, kReset, kJob, kExit } what = kNone;
+        enum { kNone, kLoad, kUnload, kIdle, kPressure, kReset, kJob, kExit } what = kNone;
         {
             std::unique_lock<std::mutex> lk(mu_);
             for (;;) {
@@ -727,23 +923,35 @@ void Core::engine_main() {
                     what = kJob;
                     break;
                 }
-                Clock::time_point dl;
-                if (idle_deadline_locked(&dl)) {
-                    if (Clock::now() >= dl) {
-                        // decided under the admission lock: from here on a request sees "unloading"
-                        // (autoload: it queues and reloads after the unload; else 503)
-                        what = kIdle;
-                        idle_armed_ = false;
-                        set_state_locked(State::Unloading, nullptr);
-                        break;
-                    }
-                    cv_.wait_until(lk, dl);
-                } else {
-                    cv_.wait(lk);
+                Clock::time_point dl, pt;
+                const bool timer = idle_deadline_locked(&dl);
+                if (timer && Clock::now() >= dl) {
+                    // decided under the admission lock: from here on a request sees "unloading"
+                    // (autoload: it queues and reloads after the unload; else 503)
+                    what = kIdle;
+                    idle_armed_ = false;
+                    set_state_locked(State::Unloading, nullptr);
+                    break;
                 }
+                // memory-pressure guard: never true with idle.on_memory_pressure off
+                const bool watch = pressure_deadline_locked(&pt);
+                if (watch && Clock::now() >= pt) { what = kPressure; break; }
+                if (timer && watch) cv_.wait_until(lk, std::min(dl, pt));
+                else if (timer) cv_.wait_until(lk, dl);
+                else if (watch) cv_.wait_until(lk, pt);
+                else cv_.wait(lk);
+            }
+            // anything but a sample ends the idle period of the pressure watch (restarts its streak)
+            if (what != kPressure) {
+                mw_.scheduled = false;
+                mw_.streak = 0;
             }
         }
         if (what == kExit) break;
+        if (what == kPressure) {
+            pressure_sample();
+            continue;
+        }
         if (what == kIdle) {
             announce_state(State::Unloading, nullptr);
             do_unload("idle");
@@ -825,6 +1033,7 @@ void Core::engine_main() {
             d.set("prompt_tokens", int64_t(job->spec.prompt.size()));
             bus_.publish("request_start", d);
         }
+        pressure_at_job(*job);   // critical now: logged ("deferred"), never cancelled
         g_active_job.store(job.get());
         session_.run(*job);
         g_active_job.store(nullptr);
@@ -978,6 +1187,22 @@ Value Core::status_json() const {
         idle.set("unload_at", Value());
     }
     idle.set("timer", isec > 0 ? "active" : "off");
+    // perf2-pressure-guard (additive): the engine-side memory-pressure watch
+    Value mp = Value::object();
+    mp.set("enabled", cfg_.on_memory_pressure);
+    mp.set("watching", pressure_watch_locked());   // sampling now (ready, idle, nothing pending)
+    mp.set("source", mw_.source);
+    mp.set("level", mw_.have ? Value(mem_pressure_name(mw_.s.level)) : Value());
+    mp.set("available_bytes", mw_.have && mw_.s.avail_ok ? Value(uint64_t(mw_.s.avail_bytes)) : Value());
+    mp.set("checked_at", mw_.have ? Value(int64_t(std::floor(mw_.at_unix))) : Value());
+    mp.set("critical_samples", int64_t(mw_.streak));
+    mp.set("unload_after", int64_t(kPressureCriticalSamples));
+    mp.set("interval_s", double(mw_.interval_ms) / 1000.0);
+    mp.set("samples", mw_.samples);
+    mp.set("deferred", mw_.deferred);
+    mp.set("unloads", mw_.unloads);
+    mp.set("last_unload_at", mw_.unloads > 0 ? Value(int64_t(std::floor(mw_.last_unload_unix))) : Value());
+    idle.set("memory_pressure", mp);
     s.set("idle", idle);
     Value dv = Value::object();
     dv.set("respect", (facts_.loaded ? cfg_ : next_).respect_dev_lock);
