@@ -115,13 +115,13 @@ struct Opts {
     bool arena_warm_interval_set = false;
     bool arena_warm_prefetched = true;
     // serve: persist each KV slot's prefix cache (ids + KV / indexer / GDP / MTP rows + rollback
-    // snapshot) at unload and restore it after the next load (perf-prefix-persist; default OFF:
+    // snapshot) at unload and restore it after the next load (perf-prefix-persist; serve default ON:
     // model.advanced.prefix_persist / prefix_persist_file). Plain decoding (spec off) only.
     bool prefix_persist = false;
     std::string prefix_persist_file;      // empty = ~/.cache/nemo-engine/prefix-state.bin; slot k: <file>.slot<k>
     // serve: spill a slot's prefix cache to disk before a request drops >= prefix_spill_min_tokens
     // of its cached ids (path c reset / path k rollback) and restore it when a later prompt
-    // matches it (perf2-prefix-spill; default OFF: model.advanced.prefix_spill / _file /
+    // matches it (perf2-prefix-spill; serve default ON: model.advanced.prefix_spill / _file /
     // _min_tokens). Same file format and checks as prefix_persist. Plain decoding (spec off) only.
     bool prefix_spill = false;
     std::string prefix_spill_file;        // empty = ~/.cache/nemo-engine/prefix-spill.bin; bank entry k: <file>.<k>

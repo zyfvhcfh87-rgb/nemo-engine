@@ -62,13 +62,18 @@ const char* const kServeUsage =
     "  --lock-file PATH           single-instance lock (default ~/Library/Application Support/NemoEngine/\n"
     "                             server.lock; env NEMO_LOCK_FILE). Held by a live server -> exit 4\n"
     "engine options: the common options of `nemo help` with the same meaning; serve defaults differ:\n"
-    "  --backend metal  --ctx 1048576  --arena-mb auto (min(24 GiB, 60% RAM - GPU dense - planned caches -\n"
-    "                             prefill staging), floor 8 GiB; resolved by the engine at load)\n"
-    "  --arena-mb auto-max        opt-in: up to 38 GiB, clamped at load to avail - planned caches - prefill\n"
-    "                             staging - --memory-reserve-gb (default 6); fails the load below 2 GiB.\n"
+    "  --backend metal  --ctx 1048576  --arena-mb auto-max (default: up to 38 GiB, clamped at load to\n"
+    "                             avail - planned caches - prefill staging - --memory-reserve-gb (default 6);\n"
+    "                             fails below 2 GiB). --arena-mb auto: min(24 GiB, 60% RAM - GPU dense -\n"
+    "                             planned caches - prefill staging), floor 8 GiB; resolved at load\n"
     "                             Manual --arena-mb: 8192..38912 MiB in config.json (38 GiB = the largest\n"
     "                             single no-copy MTLBuffer; maxBufferLength 38.88 GiB). --memory-target-gb N:\n"
     "                             auto-max arena + planned caches target (0 = off)\n"
+    "  --prefix-checkpoints N     serve, --spec off|auto: GDP prefix checkpoints per KV slot, 0..64 (default 4)\n"
+    "  --prefix-persist on|off    serve, --spec off: keep each slot's prefix cache across idle / pressure\n"
+    "                             unload / reload (default on)\n"
+    "  --prefix-spill on|off      serve, --spec off: spill a long prefix cache to disk before a request\n"
+    "                             drops it and restore it when its prompt returns (default on)\n"
     "  --temp 1.0 --top-p 1.0 --min-p 0.005 --seed (random per request unless set)\n"
     "admin: env NEMO_ADMIN_TOKEN enables /admin/* (header x-nemo-admin: TOKEN; Host must be 127.0.0.1/localhost).\n";
 
@@ -90,6 +95,13 @@ ServeConfig serve_defaults() {
     // BF16 costs ~10 us/step and removes the only long-context quant unknown; the chat CLI
     // default stays "router" (engine default). Config doc / --dense-skip override both.
     c.eng.dense_skip = "router,idx_k";
+    // perf2 real-weight A/B defaults: auto-max (headroom clamp) + prefix checkpoints/spill/persist.
+    c.arena_auto = false;
+    c.eng.arena_size_policy = kArenaAutoMax;
+    c.eng.arena_mb = kArenaMaxMB;
+    c.eng.prefix_persist = true;
+    c.eng.prefix_checkpoints = 4;
+    c.eng.prefix_spill = true;
     c.gen = GenDefaults{};
     return c;
 }

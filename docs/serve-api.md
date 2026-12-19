@@ -449,7 +449,7 @@ model and weight mappings. The process keeps listening, and the tokenizer stays 
   - Tests only: env `NEMO_TEST_MEM_PRESSURE` replaces the sysctl level (`normal`|`warning`|`critical`, or a file
     path whose first word is one, re-read on every sample) and `NEMO_TEST_MEM_PRESSURE_MS` the period (10–60000 ms).
 
-**Prefix persistence (opt-in, `model.advanced.prefix_persist`, default off).** Normally an unload drops every KV
+**Prefix persistence (default on for serve, `model.advanced.prefix_persist`).** Normally an unload drops every KV
 slot's prefix cache, so the first request after a reload re-prefills its whole prompt. With the key on:
 - **Save.** Every unload (idle and `/admin/unload`) and a clean shutdown writes each slot's cache to
   `<prefix_persist_file>.slot<k>`: the cached ids, their KV / indexer / GDP / MTP rows, the path-B rollback
@@ -466,7 +466,7 @@ slot's prefix cache, so the first request after a reload re-prefills its whole p
   the splice record (messages + reasoning text), mode `0600` in a `0700` directory. `POST /admin/reset-cache`
   while unloaded deletes them (`200`, "persisted prefix cache removed").
 
-**Prefix spill (opt-in, `model.advanced.prefix_spill`, default off; perf2-prefix-spill).** With one KV slot
+**Prefix spill (default on for serve, `model.advanced.prefix_spill`; perf2-prefix-spill).** With one KV slot
 (`model.slots: 1`, the default) every request that does not continue the cached prompt resets the slot: a short
 side request (a client's title / summary call) wipes a long conversation's cache, and the conversation's next turn
 re-prefills everything (live: a 347-token title request cost the next turn a 93 564-token re-prefill, 526.6 s).
@@ -638,7 +638,7 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.weights_dir` | directory with `dense.bin`, `experts.bin`, `manifest.json`, `params.json`, `tekken.json`; `~` expands | required | `--weights-dir` | reload |
 | `model.backend` | `metal` \| `cpu` | `metal` | `--backend` | reload |
 | `model.ctx` | 2048–1048576 | `1048576` | `--ctx` | reload |
-| `model.arena_mb` | `"auto"` \| `"auto-max"` \| 8192–38912 (38 GiB: one MTLBuffer, see [Arena memory policy](#arena-memory-policy)) | `"auto"` = min(24 GiB, 60 % RAM − dense − slots × planned KV), floor 8 GiB | `--arena-mb` (`auto`, `auto-max` or MiB) | reload |
+| `model.arena_mb` | `"auto"` \| `"auto-max"` \| 8192–38912 (38 GiB: one MTLBuffer, see [Arena memory policy](#arena-memory-policy)) | `"auto-max"` (headroom-clamped by `memory_reserve_gb`); `"auto"` = min(24 GiB, 60 % RAM − dense − slots × planned KV), floor 8 GiB | `--arena-mb` (`auto`, `auto-max` or MiB) | reload |
 | `model.memory_target_gb` | 0 (off) \| 8–1024 GiB: `auto-max` asks for min(38 GiB, target − planned caches) | `0` | `--memory-target-gb` | reload |
 | `model.memory_reserve_gb` | 4–16 GiB kept free by the extended clamp (`auto-max`, manual > 24576) | `6` | `--memory-reserve-gb` | reload |
 | `model.dense`, `model.lm_head` | `int8` \| `bf16` | `int8` | `--dense`, `--lm-head` | reload |
@@ -667,10 +667,10 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.kernels_dir` | path; `""` = the startup value (P4) | `""` | `--kernels-dir` | reload |
 | `model.advanced.tekken` | path; `""` = the startup value (P4) | `""` | `--tekken` | restart |
 | `model.advanced.stall_factor` | 1–1000 (P4) | `3` | `--stall-factor` | reload |
-| `model.advanced.prefix_persist` | bool: keep each slot's prefix cache across unload / reload (below; `spec: off` only) | `false` | — | reload |
+| `model.advanced.prefix_persist` | bool: keep each slot's prefix cache across unload / reload (below; `spec: off` only) | `true` | — | reload |
 | `model.advanced.prefix_persist_file` | path; `""` = `~/.cache/nemo-engine/prefix-state.bin`; slot k uses `<path>.slot<k>` | `""` | — | reload |
-| `model.advanced.prefix_checkpoints` | 0–64, 0 = off. GDP prefix checkpoints per slot (below); `model.spec: off` or `auto` (ignored with a warning otherwise). Each costs one GDP state copy: 31.65 MB on the real model (32 GDP layers × 0.99 MB), so N = 4 adds 127 MB per slot, reserved at load | `0` | `--prefix-checkpoints` | reload |
-| `model.advanced.prefix_spill` | bool: spill a long prefix cache to disk before a request drops it, restore it when its prompt returns (§9 "Prefix spill"; `spec: off` only) | `false` | `--prefix-spill on\|off` | reload |
+| `model.advanced.prefix_checkpoints` | 0–64, 0 = off. GDP prefix checkpoints per slot (below); `model.spec: off` or `auto` (ignored with a warning otherwise). Each costs one GDP state copy: 31.65 MB on the real model (32 GDP layers × 0.99 MB), so N = 4 adds 127 MB per slot, reserved at load | `4` | `--prefix-checkpoints` | reload |
+| `model.advanced.prefix_spill` | bool: spill a long prefix cache to disk before a request drops it, restore it when its prompt returns (§9 "Prefix spill"; `spec: off` only) | `true` | `--prefix-spill on\|off` | reload |
 | `model.advanced.prefix_spill_file` | path; `""` = `~/.cache/nemo-engine/prefix-spill.bin`; bank entry k uses `<path>.<k>` (k = 0, 1) | `""` | `--prefix-spill-file` | reload |
 | `model.advanced.prefix_spill_min_tokens` | 1–1048576: only a drop of at least this many cached tokens is spilled | `1024` | `--prefix-spill-min-tokens` | reload |
 | `model.advanced.prefetch_vote` | 0–512; prefill lookahead keeps experts predicted by ≥ N chunk tokens (0/1 = every predicted expert). IO only, logits bitwise equal (REPORT-perf-prefetch-mtp.md) | `0` | `--prefetch-vote` | reload |
@@ -799,7 +799,7 @@ conversation plus the previous visible answer plus new messages, the server rebu
 record of that turn (reasoning included), so the cache hits and only the new tail is prefilled. Reasoning the
 client does send is always honoured, and any mismatch falls back to the plain encoding. `verbatim` turns this off.
 
-**`model.advanced.prefix_checkpoints` (perf-prefix-ckpt; default 0 = off).** The KV cache can be cut at any
+**`model.advanced.prefix_checkpoints` (perf-prefix-ckpt; serve default 4; 0 = off).** The KV cache can be cut at any
 position, but the model's recurrent (GDP) state cannot, so a prompt that shares only part of the cached one
 (an agent re-rendering its last message, a new conversation behind the same system prompt and tools) used to be
 prefilled from token 0 unless it extended the previous prompt (`prefix_path` `b`). With N > 0 the server keeps up

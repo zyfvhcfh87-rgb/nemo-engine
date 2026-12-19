@@ -681,7 +681,9 @@ static void test_config() {
     ServeConfig c = serve_defaults();
     CHECK(c.eng.backend == "metal" && c.eng.ctx == 1048576 && c.port == 6366 && c.host == "127.0.0.1" && c.queue == 4);
     CHECK(c.gen.temperature == 1.0 && c.gen.top_p == 1.0 && c.gen.min_p == 0.005 && !c.gen.seed_set && c.gen.max_tokens == 4096);
-    CHECK(c.gen.effort == "high" && c.history == "splice" && c.accept_any_model && c.arena_auto);
+    CHECK(c.gen.effort == "high" && c.history == "splice" && c.accept_any_model);
+    CHECK(!c.arena_auto && c.eng.arena_size_policy == "auto-max" && c.eng.arena_mb == kArenaMaxMB);
+    CHECK(c.eng.prefix_persist && c.eng.prefix_checkpoints == 4 && c.eng.prefix_spill);
     CHECK(c.known_model("gpt-4o"));   // accept_any_model_name (default on)
     {
         ServeConfig strict = c;
@@ -3013,13 +3015,16 @@ static void rm_lockdir(const std::string& d) {
 // The document gui/Sources/NemoKit/Config.swift writes for NemoConfig() (key names + order).
 static const char* const kGuiDefaultDoc = R"({"version":1,
   "network":{"host":"127.0.0.1","port":6366,"api_key_enabled":false,"cors_origins":[],"max_body_mb":64,"queue_depth":4},
-  "model":{"weights_dir":"~/nemo-engine/weights","backend":"metal","ctx":1048576,"arena_mb":"auto","dense":"int8",
+  "model":{"weights_dir":"~/nemo-engine/weights","backend":"metal","ctx":1048576,"arena_mb":"auto-max",
+           "memory_target_gb":0,"memory_reserve_gb":6,"dense":"int8",
            "lm_head":"int8","spec":"off","chunk":64,"warm_start":true,"slots":1,"aliases":["mistral-5-nano","nemo"],
            "accept_any_model_name":true,
            "advanced":{"io_threads":4,"prefetch":true,"prefetch_depth":1,"prefetch_width":0,"dense_skip":"router,idx_k",
                        "dense_warm_threads":8,"resident_at_load":true,"sw_dense":"multi","mma_dense":16,"mma_xs":false,
                        "spec_depth":0,"lookup_ngram":3,"lookup_min_ngram":2,"mtp2_thresh":0.6,"mtp2_q2_thresh":0.35,
-                       "arena_warm_file":"","arena_warm_interval":60.0,"kernels_dir":"","tekken":"","stall_factor":3.0},
+                       "arena_warm_file":"","arena_warm_interval":60.0,"kernels_dir":"","tekken":"","stall_factor":3.0,
+                       "prefix_persist":true,"prefix_persist_file":"","prefix_checkpoints":4,
+                       "prefix_spill":true,"prefix_spill_file":"","prefix_spill_min_tokens":1024},
            "respect_dev_lock":true},
   "gen":{"temperature":1.0,"top_p":1.0,"min_p":0.005,"seed":null,"max_tokens_default":4096,"stop":[],"sampling_policy":"client"},
   "reasoning":{"default":"high","policy":"client","expose":"separate","history":"splice"},
@@ -3560,6 +3565,12 @@ struct CoreRig {
         c.eng.arena_warm = false;
         c.eng.warm_threads = 0;
         c.arena_auto = false;
+        c.eng.arena_size_policy.clear();
+        c.eng.prefix_persist = false;
+        c.eng.prefix_persist_file.clear();
+        c.eng.prefix_checkpoints = 0;
+        c.eng.prefix_spill = false;
+        c.eng.prefix_spill_file.clear();
         c.idle_min = idle_min;
         c.autoload = autoload;
         c.respect_dev_lock = respect;
@@ -4195,7 +4206,7 @@ static void test_arena_automax() {
     // ---- config document ----
     ServeConfig c = serve_defaults();
     c.eng.weights_dir = "/w";   // config_json round trips need a non-empty weights_dir
-    CHECK(c.arena_auto && c.eng.arena_size_policy.empty() && c.eng.memory_target_gb == 0 && c.eng.memory_reserve_gb == 6);
+    CHECK(!c.arena_auto && c.eng.arena_size_policy == "auto-max" && c.eng.arena_mb == kArenaMaxMB && c.eng.memory_target_gb == 0 && c.eng.memory_reserve_gb == 6);
     ConfigReport r = apply_config_doc(P(R"({"model":{"arena_mb":"auto-max","memory_target_gb":48,"memory_reserve_gb":8}})"), &c);
     CHECK(r.errors.empty());
     CHECK(!c.arena_auto && c.eng.arena_size_policy == "auto-max" && c.eng.arena_mb == kArenaMaxMB);
@@ -5076,16 +5087,18 @@ static void test_prefix_core() {
     // config keys: off by default, round-trip, type errors
     {
         ServeConfig c = serve_defaults();
-        CHECK(!c.eng.prefix_persist && c.eng.prefix_persist_file.empty());
-        CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_persist":true,"prefix_persist_file":"~/pp/x.bin"}}})"), &c).errors.empty());
+        CHECK(c.eng.prefix_persist && c.eng.prefix_persist_file.empty());
+        CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_persist":false,"prefix_persist_file":"~/pp/x.bin"}}})"), &c).errors.empty());
         const char* home = std::getenv("HOME");
-        CHECK(c.eng.prefix_persist && c.eng.prefix_persist_file == std::string(home ? home : "") + "/pp/x.bin");
+        const std::string pp_home = home ? home : "";
+        CHECK(!c.eng.prefix_persist && c.eng.prefix_persist_file == pp_home + "/pp/x.bin");
         const Value j = config_json(c);
-        CHECK(j.find("model")->find("advanced")->find("prefix_persist")->as_bool());
+        CHECK(!j.find("model")->find("advanced")->find("prefix_persist")->as_bool());
         CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_persist_file":""}}})"), &c).errors.empty() && c.eng.prefix_persist_file.empty());
         const ConfigReport r = apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_persist":1,"prefix_persist_file":3}}})"), &c);
         CHECK(has_err(r, "model.advanced.prefix_persist") && has_err(r, "model.advanced.prefix_persist_file"));
         ServeConfig cur = serve_defaults(), next;
+        cur.eng.prefix_persist = false;
         const ConfigReport t = put_config(P4J(R"({"model":{"advanced":{"prefix_persist":true}}})"), &cur, &next);
         CHECK(contains(t.needs_reload, "model.advanced.prefix_persist"));
     }
@@ -5337,27 +5350,27 @@ static void test_prefetch_config() {
 // The key, the flag, their validation; off by default everywhere.
 static void test_prefix_ckpt_config() {
     ServeConfig c = serve_defaults();
-    CHECK(c.eng.prefix_checkpoints == 0);
-    CHECK(config_json(c).find("model")->find("advanced")->find("prefix_checkpoints")->as_int() == 0);
-    CHECK(apply_config_doc(P4J(kGuiDefaultDoc), &c).errors.empty() && c.eng.prefix_checkpoints == 0);   // GUI doc: key absent
-    CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_checkpoints":4}}})"), &c).errors.empty());
     CHECK(c.eng.prefix_checkpoints == 4);
+    CHECK(config_json(c).find("model")->find("advanced")->find("prefix_checkpoints")->as_int() == 4);
+    CHECK(apply_config_doc(P4J(kGuiDefaultDoc), &c).errors.empty() && c.eng.prefix_checkpoints == 4);
+    CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_checkpoints":6}}})"), &c).errors.empty());
+    CHECK(c.eng.prefix_checkpoints == 6);
     {
         const Value j = config_json(c);
-        CHECK(j.find("model")->find("advanced")->find("prefix_checkpoints")->as_int() == 4);
+        CHECK(j.find("model")->find("advanced")->find("prefix_checkpoints")->as_int() == 6);
         ServeConfig c2 = serve_defaults();
-        CHECK(apply_config_doc(j, &c2).errors.empty() && c2.eng.prefix_checkpoints == 4);
+        CHECK(apply_config_doc(j, &c2).errors.empty() && c2.eng.prefix_checkpoints == 6);
     }
     for (const char* bad : {"65", "-1", "\"4\"", "1.5", "true"}) {
         ServeConfig x = serve_defaults();
         const ConfigReport r = apply_config_doc(P4J(std::string(R"({"model":{"advanced":{"prefix_checkpoints":)") + bad + "}}}"), &x);
-        CHECK(has_err(r, "model.advanced.prefix_checkpoints") && x.eng.prefix_checkpoints == 0);
+        CHECK(has_err(r, "model.advanced.prefix_checkpoints") && x.eng.prefix_checkpoints == 4);
     }
     {   // a model.* key: reload tier
         ServeConfig cur = serve_defaults(), next;
         const ConfigReport r = put_config(P4J(R"({"model":{"advanced":{"prefix_checkpoints":8}}})"), &cur, &next);
         CHECK(r.errors.empty() && contains(r.needs_reload, "model.advanced.prefix_checkpoints") && next.eng.prefix_checkpoints == 8);
-        CHECK(cur.eng.prefix_checkpoints == 0);
+        CHECK(cur.eng.prefix_checkpoints == 4);
     }
     // the flag
     c = serve_defaults();
@@ -6658,19 +6671,19 @@ static void test_prefix_spill_core() {
     // config keys: off by default, round trip, ~ expansion, type / range errors, reload tier
     {
         ServeConfig c = serve_defaults();
-        CHECK(!c.eng.prefix_spill && c.eng.prefix_spill_file.empty() && c.eng.prefix_spill_min_tokens == 1024);
-        CHECK(apply_config_doc(P4J(kGuiDefaultDoc), &c).errors.empty() && !c.eng.prefix_spill);   // GUI doc: keys absent
-        CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_spill":true,"prefix_spill_file":"~/sp/x.bin",
+        CHECK(c.eng.prefix_spill && c.eng.prefix_spill_file.empty() && c.eng.prefix_spill_min_tokens == 1024);
+        CHECK(apply_config_doc(P4J(kGuiDefaultDoc), &c).errors.empty() && c.eng.prefix_spill);
+        CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_spill":false,"prefix_spill_file":"~/sp/x.bin",
                                        "prefix_spill_min_tokens":2048}}})"), &c).errors.empty());
         const char* home = std::getenv("HOME");
-        CHECK(c.eng.prefix_spill && c.eng.prefix_spill_file == std::string(home ? home : "") + "/sp/x.bin" &&
+        CHECK(!c.eng.prefix_spill && c.eng.prefix_spill_file == std::string(home ? home : "") + "/sp/x.bin" &&
               c.eng.prefix_spill_min_tokens == 2048);
         const Value j = config_json(c);
         const Value* adv = j.find("model")->find("advanced");
-        CHECK(adv->find("prefix_spill")->as_bool() && adv->find("prefix_spill_min_tokens")->as_int() == 2048 &&
+        CHECK(!adv->find("prefix_spill")->as_bool() && adv->find("prefix_spill_min_tokens")->as_int() == 2048 &&
               adv->find("prefix_spill_file")->as_string() == c.eng.prefix_spill_file);
         ServeConfig c2 = serve_defaults();
-        CHECK(apply_config_doc(j, &c2).errors.empty() && c2.eng.prefix_spill && c2.eng.prefix_spill_min_tokens == 2048);
+        CHECK(apply_config_doc(j, &c2).errors.empty() && !c2.eng.prefix_spill && c2.eng.prefix_spill_min_tokens == 2048);
         CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_spill_file":""}}})"), &c).errors.empty() && c.eng.prefix_spill_file.empty());
         const ConfigReport r = apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_spill":1,"prefix_spill_file":3}}})"), &c);
         CHECK(has_err(r, "model.advanced.prefix_spill") && has_err(r, "model.advanced.prefix_spill_file"));
@@ -6680,6 +6693,7 @@ static void test_prefix_spill_core() {
             CHECK(has_err(e, "model.advanced.prefix_spill_min_tokens") && x.eng.prefix_spill_min_tokens == 1024);
         }
         ServeConfig cur = serve_defaults(), next;
+        cur.eng.prefix_spill = false;
         const ConfigReport t = put_config(P4J(R"({"model":{"advanced":{"prefix_spill":true,"prefix_spill_file":"/x",
                                               "prefix_spill_min_tokens":64}}})"), &cur, &next);
         CHECK(contains(t.needs_reload, "model.advanced.prefix_spill") && contains(t.needs_reload, "model.advanced.prefix_spill_file") &&

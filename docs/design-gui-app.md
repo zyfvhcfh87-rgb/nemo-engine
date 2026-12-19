@@ -154,7 +154,7 @@ Tiers: **live** (next request), **reload** (model reload ~6 s, KV lost; GUI show
 | `model.weights_dir` | dir with `dense.bin experts.bin manifest.json params.json tekken.json` | `~/nemo-engine/weights` | `--weights-dir` (required) | reload |
 | `model.backend` | `metal` \| `cpu` | **metal** | `--backend` (**cpu**) | reload |
 | `model.ctx` | 2 048–1 048 576; presets 8K/32K/128K/256K/512K/1M/custom | **1 048 576 (1M)** | `--ctx` (8192) | reload |
-| `model.arena_mb` | `auto` \| `auto-max` \| 8 192–38 912 (perf-arena-automax; 38 GiB = one MTLBuffer) | `auto` (rule below) | `--arena-mb` (24576) | reload |
+| `model.arena_mb` | `auto` \| `auto-max` \| 8 192–38 912 (perf-arena-automax; 38 GiB = one MTLBuffer) | `auto-max` (headroom clamp; `auto` = ≤24 GiB rule below) | `--arena-mb` (24576) | reload |
 | `model.memory_target_gb` / `model.memory_reserve_gb` | 0 or 8–1 024 / 4–16 (auto-max request target, extended-clamp reserve) | 0 / 6 | `--memory-target-gb` / `--memory-reserve-gb` | reload |
 | `model.dense` / `model.lm_head` | `int8` \| `bf16` | int8 / int8 | `--dense` / `--lm-head` (int8 / int8) | reload |
 | `model.spec` | `off` \| `auto` \| `mtp` \| `lookup` | off | `--spec` (off) | reload |
@@ -181,10 +181,11 @@ Tiers: **live** (next request), **reload** (model reload ~6 s, KV lost; GUI show
 `--lookup-min-ngram` (2) · `--mtp2-thresh` (0.6) / `--mtp2-q2-thresh` (0.35) · `--arena-warm-file`
 (`~/.cache/nemo-engine/arena-warmstart.bin`, shared with the CLI; the manifest hash makes that safe) ·
 `--arena-warm-interval` (60) · `--kernels-dir` · `--tekken` · `--stall-factor` (3) · `--arena-policy` (lru; slru =
-segmented LRU, REPORT-perf-arena-slru.md) · `--arena-slru-protected` (0.67) · `--prefix-persist` (off) ·
-`--prefix-persist-file` · `--prefix-checkpoints` (0; message-boundary GDP checkpoints, `spec` off or auto,
+segmented LRU, REPORT-perf-arena-slru.md) · `--arena-slru-protected` (0.67) · `--prefix-persist` (on; keep the
+prefix cache across idle / pressure unloads, spec off) ·
+`--prefix-persist-file` · `--prefix-checkpoints` (4; message-boundary GDP checkpoints, `spec` off or auto,
 REPORT-perf-prefix-ckpt.md / REPORT-perf2-ckpt-auto.md) ·
-`--prefix-spill` (off; long prefix caches spilled to disk across slot reuse, REPORT-perf2-prefix-spill.md) ·
+`--prefix-spill` (on; long prefix caches spilled to disk across slot reuse, spec off, REPORT-perf2-prefix-spill.md) ·
 `--prefix-spill-file` · `--prefix-spill-min-tokens` (1024) ·
 `--prefetch-vote` (0 = every predicted expert) · `--prefetch-vote-min-n` (16) · `--prefetch-top-b` (0 = no cap) ·
 `--prefetch-budget` (0 = off; most-voted-first, ≤ B reads per MoE layer per prefill forward,
@@ -244,10 +245,13 @@ large arena out of RAM (decode collapse); the GUI's critical-pressure unload sta
 ```json
 { "version": 1,
   "network": { "host": "127.0.0.1", "port": 6366, "api_key_enabled": false, "cors_origins": [], "max_body_mb": 64, "queue_depth": 4 },
-  "model": { "weights_dir": "~/nemo-engine/weights", "backend": "metal", "ctx": 1048576, "arena_mb": "auto",
+  "model": { "weights_dir": "~/nemo-engine/weights", "backend": "metal", "ctx": 1048576, "arena_mb": "auto-max",
+             "memory_target_gb": 0, "memory_reserve_gb": 6,
              "dense": "int8", "lm_head": "int8", "spec": "off", "chunk": 64, "warm_start": true, "slots": 1,
              "aliases": ["mistral-5-nano", "nemo"], "accept_any_model_name": true,
-             "advanced": { "io_threads": 4, "prefetch": true, "prefetch_depth": 1, "prefetch_width": 0, "dense_skip": "router,idx_k" } },
+             "advanced": { "io_threads": 4, "prefetch": true, "prefetch_depth": 1, "prefetch_width": 0, "dense_skip": "router,idx_k",
+                           "prefix_persist": true, "prefix_persist_file": "", "prefix_checkpoints": 4,
+                           "prefix_spill": true, "prefix_spill_file": "", "prefix_spill_min_tokens": 1024 } },
   "gen": { "temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "seed": null, "max_tokens_default": 4096, "stop": [],
            "sampling_policy": "client" },
   "reasoning": { "default": "high", "policy": "client", "expose": "separate" },

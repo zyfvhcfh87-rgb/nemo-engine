@@ -12,7 +12,7 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(issues, [])
         XCTAssertEqual(c, NemoConfig())
         XCTAssertEqual(c.model.ctx, 1_048_576)
-        XCTAssertEqual(c.model.arenaMB, .auto)
+        XCTAssertEqual(c.model.arenaMB, .autoMax)
         XCTAssertEqual(c.network.port, 6366)
         XCTAssertEqual(c.reasoning.history, .splice)
         XCTAssertEqual(c.model.backend, .metal)
@@ -64,7 +64,7 @@ final class ConfigTests: XCTestCase {
         XCTAssertTrue(text.contains("\"ctx\": 131072"))
         XCTAssertTrue(text.contains("\"arena_mb\": 16384"))
         XCTAssertTrue(text.contains("\"seed\": 42"))
-        XCTAssertTrue(NemoConfig().toJSON().serialized().contains("\"arena_mb\": \"auto\""))
+        XCTAssertTrue(NemoConfig().toJSON().serialized().contains("\"arena_mb\": \"auto-max\""))
         // perf-arena-automax: "auto-max" + the memory target / reserve keys round trip
         var am = NemoConfig()
         am.model.arenaMB = .autoMax
@@ -214,7 +214,7 @@ final class ConfigTests: XCTestCase {
         let doc = try ConfigDocument(parsing: Data(text.utf8))
         XCTAssertEqual(doc.config.network.port, 6366)
         XCTAssertEqual(doc.config.model.ctx, 1_048_576)
-        XCTAssertEqual(doc.config.model.arenaMB, .auto)
+        XCTAssertEqual(doc.config.model.arenaMB, .autoMax)
         XCTAssertEqual(doc.config.model.spec, .off)
         XCTAssertEqual(Set(doc.issues.map { String($0.split(separator: ":")[0]) }),
                        ["network.port", "network.host", "model.ctx", "model.arena_mb", "model.spec", "gen.seed", "idle"])

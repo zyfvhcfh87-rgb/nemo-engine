@@ -78,7 +78,7 @@ public struct NemoConfig: Sendable, Equatable {
         public var weightsDir = "~/nemo-engine/weights"
         public var backend: Backend = .metal
         public var ctx = 1_048_576
-        public var arenaMB: ArenaSetting = .auto
+        public var arenaMB: ArenaSetting = .autoMax
         /// `auto-max` only: arena + planned caches target in GiB (0 = off: request 38 GiB).
         public var memoryTargetGB = 0.0
         /// Extended clamp reserve in GiB (auto-max / manual > 24 GiB): kept free for macOS and other apps.
@@ -125,9 +125,9 @@ public struct NemoConfig: Sendable, Equatable {
         public var stallFactor = 3.0
         public var arenaPolicy: ArenaPolicy = .lru
         public var arenaSlruProtected = 0.67  // slru: protected segment share of the slots (0.05–0.95)
-        public var prefixPersist = false      // keep each slot's prefix cache across unload / reload (spec off)
+        public var prefixPersist = true      // keep each slot's prefix cache across unload / reload (spec off)
         public var prefixPersistFile = ""     // "" = ~/.cache/nemo-engine/prefix-state.bin; slot k: <file>.slot<k>
-        public var prefixCheckpoints = 0      // 0 = off; GDP prefix checkpoints per slot (spec off / auto, 0–64)
+        public var prefixCheckpoints = 4      // 0 = off; GDP prefix checkpoints per slot (spec off / auto, 0–64)
         // Prefill prefetch selection (REPORT-perf-prefetch-mtp.md, REPORT-perf2-prefetch-budget.md); IO only.
         public var prefetchVote = 0           // 0–512; 0/1 = every predicted expert
         public var prefetchVoteMinN = 16      // the vote / top-B / budget filter applies to forwards of ≥ N tokens
@@ -136,7 +136,7 @@ public struct NemoConfig: Sendable, Equatable {
         public var prefetchFirstMoe = false
         public var demoteUnusedPrefetch = true
         public var mtpAppendKvOnly = false    // cache-only MTP rows (bitwise the same)
-        public var prefixSpill = false        // spill a long prefix cache to disk before a request replaces it (spec off)
+        public var prefixSpill = true         // spill a long prefix cache to disk before a request replaces it (spec off)
         public var prefixSpillFile = ""       // "" = ~/.cache/nemo-engine/prefix-spill.bin; bank entry k: <file>.<k>
         public var prefixSpillMinTokens = 1024  // only caches at least this long are spilled (1–1048576)
         public init() {}

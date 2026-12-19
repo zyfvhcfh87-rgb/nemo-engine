@@ -55,6 +55,11 @@ def env_base(extra=None):
     LOCK_SEQ[0] += 1
     e["NEMO_LOCK_FILE"] = out(f"server{LOCK_SEQ[0]}.lock")
     e["NEMO_DEV_LOCK_DIR"] = out(f"devlock{LOCK_SEQ[0]}.lockdir")
+    # Keep default cache paths (~/.cache/nemo-engine) inside the scratch tree so a test run
+    # never touches the user's live prefix/persist/arena-warm files.
+    home = out("home")
+    os.makedirs(home, exist_ok=True)
+    e["HOME"] = home
     # perf2-pressure-guard: idle.on_memory_pressure is on by default; pin the sampled level so a
     # real critical level on the test machine never unloads a server under an unrelated test
     # (t_pressure drives it through a file)
@@ -71,8 +76,12 @@ class Server:
     def __init__(self, name, extra=(), env=None, admin=True, ctx=None, wait_ready=True):
         self.log = out(name + ".jsonl")
         args = ["--ctx", str(ctx), "--arena-mb", "1", "--chunk", "16"] if ctx else SMALL
-        self.cmd = [ARGS.nemo, "serve", "--weights-dir", ARGS.model, "--backend", "cpu", *args, "--port", "0",
-                    "--arena-warm", "off", "--log-file", self.log, *extra]
+        # Synthetic fixtures predate the perf2 serve defaults (arena auto-max, prefix checkpoints 4,
+        # prefix spill + persist on). Pin the synthetic server to the old, small, isolated setup;
+        # feature tests pass their own flags in `extra` (later flags win).
+        isolate = ["--prefix-checkpoints", "0", "--prefix-persist", "off", "--prefix-spill", "off"]
+        self.cmd = [ARGS.nemo, "serve", "--weights-dir", ARGS.model, "--backend", "cpu", *args,
+                    "--port", "0", "--arena-warm", "off", *isolate, "--log-file", self.log, *extra]
         e = env_base(env)
         if admin:
             e["NEMO_ADMIN_TOKEN"] = TOKEN
@@ -2068,7 +2077,8 @@ def t_prefix_spill():
     """perf2-prefix-spill: --slots 1 with --prefix-spill on: a side request no longer costs the main
     conversation its cache (spilled before the reset, restored on its return: path a, same greedy
     reply as without the side request); the bank files are 0600 in a 0700 directory and go with
-    /admin/reset-cache and a clean exit. Off (default): no files, no events."""
+    /admin/reset-cache and a clean exit. Off (pinned off by the synthetic Server fixture here): no
+    files, no events."""
     def conv(S, side=True):
         code, _, j1 = jreq(S.port, "POST", "/v1/chat/completions", chat_body("tell me about foxes", max_tokens=8))
         a1 = j1["choices"][0]["message"]["content"]
