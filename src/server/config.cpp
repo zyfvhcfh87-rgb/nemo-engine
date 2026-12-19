@@ -279,12 +279,12 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross
         d.field(mo, "model", "arena_mb", [c](const Value& v, std::string* m) {
             if (v.is_string() && v.as_string() == "auto") {
                 c->arena_auto = true;
-                c->eng.arena_policy.clear();
+                c->eng.arena_size_policy.clear();
                 return true;
             }
             if (v.is_string() && v.as_string() == kArenaAutoMax) {
                 c->arena_auto = false;
-                c->eng.arena_policy = kArenaAutoMax;
+                c->eng.arena_size_policy = kArenaAutoMax;
                 c->eng.arena_mb = kArenaMaxMB;
                 return true;
             }
@@ -298,7 +298,7 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross
                 return false;
             }
             c->arena_auto = false;
-            c->eng.arena_policy.clear();
+            c->eng.arena_size_policy.clear();
             c->eng.arena_mb = v.as_int();
             return true;
         });
@@ -479,8 +479,8 @@ json::Value config_json(const ServeConfig& c) {
     mo.set("backend", c.eng.backend);
     mo.set("ctx", c.eng.ctx);
     mo.set("arena_mb", c.arena_auto                              ? Value("auto")
-                       : c.eng.arena_policy == kArenaAutoMax ? Value(kArenaAutoMax)
-                                                             : Value(c.eng.arena_mb));
+                       : c.eng.arena_size_policy == kArenaAutoMax ? Value(kArenaAutoMax)
+                                                                  : Value(c.eng.arena_mb));
     mo.set("memory_target_gb", c.eng.memory_target_gb);
     mo.set("memory_reserve_gb", c.eng.memory_reserve_gb);
     mo.set("dense", c.eng.dense);
@@ -703,14 +703,14 @@ void parse_serve_args(int argc, char** argv, ServeConfig* c) {
                 const std::string v = val();
                 if (v == "auto") {
                     c->arena_auto = true;
-                    c->eng.arena_policy.clear();
+                    c->eng.arena_size_policy.clear();
                 } else if (v == kArenaAutoMax) {
                     c->arena_auto = false;
-                    c->eng.arena_policy = kArenaAutoMax;
+                    c->eng.arena_size_policy = kArenaAutoMax;
                     c->eng.arena_mb = kArenaMaxMB;
                 } else {
                     c->eng.arena_mb = app::to_i64(a, v);
-                    c->eng.arena_policy.clear();
+                    c->eng.arena_size_policy.clear();
                     c->arena_auto = false;
                 }
             } else {

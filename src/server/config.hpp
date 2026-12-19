@@ -51,7 +51,7 @@ struct AppUpdates {
 
 struct ServeConfig {
     app::Opts eng;                       // engine options (cmd "serve")
-    bool arena_auto = true;              // --arena-mb auto (auto-max: eng.arena_policy == "auto-max")
+    bool arena_auto = true;              // --arena-mb auto (auto-max: eng.arena_size_policy == "auto-max")
     // network
     std::string host = "127.0.0.1";
     int port = 6366;

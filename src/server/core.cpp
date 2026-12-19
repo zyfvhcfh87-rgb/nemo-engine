@@ -933,7 +933,7 @@ Value Core::status_json() const {
     mem.set("arena_clamped", facts_.arena_clamped);
     // perf-arena-automax: the configured policy and, once loaded, the load-time budget numbers
     mem.set("arena_policy", cfg_.arena_auto ? std::string("auto")
-                            : cfg_.eng.arena_policy == kArenaAutoMax ? std::string(kArenaAutoMax) : std::string("manual"));
+                            : cfg_.eng.arena_size_policy == kArenaAutoMax ? std::string(kArenaAutoMax) : std::string("manual"));
     mem.set("arena_requested", uint64_t(facts_.arena_requested));
     mem.set("arena_clamp_reason", facts_.arena_reason);
     mem.set("avail_at_load", uint64_t(facts_.avail_at_load));

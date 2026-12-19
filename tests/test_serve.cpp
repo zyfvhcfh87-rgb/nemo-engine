@@ -4101,10 +4101,10 @@ static void test_arena_automax() {
     // ---- config document ----
     ServeConfig c = serve_defaults();
     c.eng.weights_dir = "/w";   // config_json round trips need a non-empty weights_dir
-    CHECK(c.arena_auto && c.eng.arena_policy.empty() && c.eng.memory_target_gb == 0 && c.eng.memory_reserve_gb == 6);
+    CHECK(c.arena_auto && c.eng.arena_size_policy.empty() && c.eng.memory_target_gb == 0 && c.eng.memory_reserve_gb == 6);
     ConfigReport r = apply_config_doc(P(R"({"model":{"arena_mb":"auto-max","memory_target_gb":48,"memory_reserve_gb":8}})"), &c);
     CHECK(r.errors.empty());
-    CHECK(!c.arena_auto && c.eng.arena_policy == "auto-max" && c.eng.arena_mb == kArenaMaxMB);
+    CHECK(!c.arena_auto && c.eng.arena_size_policy == "auto-max" && c.eng.arena_mb == kArenaMaxMB);
     CHECK(c.eng.memory_target_gb == 48 && c.eng.memory_reserve_gb == 8);
     Value cj = config_json(c);
     CHECK_STR(cj.find("model")->find("arena_mb")->as_string(), "auto-max");
@@ -4112,13 +4112,13 @@ static void test_arena_automax() {
     {   // round trip
         ServeConfig c2 = serve_defaults();
         CHECK(apply_config_doc(cj, &c2).errors.empty());
-        CHECK(!c2.arena_auto && c2.eng.arena_policy == "auto-max" && c2.eng.memory_reserve_gb == 8);
+        CHECK(!c2.arena_auto && c2.eng.arena_size_policy == "auto-max" && c2.eng.memory_reserve_gb == 8);
     }
     r = apply_config_doc(P(R"({"model":{"arena_mb":"auto"}})"), &c);
-    CHECK(r.errors.empty() && c.arena_auto && c.eng.arena_policy.empty());
+    CHECK(r.errors.empty() && c.arena_auto && c.eng.arena_size_policy.empty());
     CHECK_STR(config_json(c).find("model")->find("arena_mb")->as_string(), "auto");
     r = apply_config_doc(P(R"({"model":{"arena_mb":38912}})"), &c);
-    CHECK(r.errors.empty() && !c.arena_auto && c.eng.arena_mb == 38912 && c.eng.arena_policy.empty());
+    CHECK(r.errors.empty() && !c.arena_auto && c.eng.arena_mb == 38912 && c.eng.arena_size_policy.empty());
     r = apply_config_doc(P(R"({"model":{"arena_mb":24576}})"), &c);
     CHECK(r.errors.empty() && c.eng.arena_mb == 24576);
     r = apply_config_doc(P(R"({"model":{"arena_mb":38913}})"), &c);
@@ -4138,9 +4138,9 @@ static void test_arena_automax() {
     }
     // ---- argv: serve + common parser ----
     parse_args({"--weights-dir", "/x", "--arena-mb", "auto-max", "--memory-target-gb", "40"}, &c);
-    CHECK(!c.arena_auto && c.eng.arena_policy == "auto-max" && c.eng.arena_mb == kArenaMaxMB && c.eng.memory_target_gb == 40);
+    CHECK(!c.arena_auto && c.eng.arena_size_policy == "auto-max" && c.eng.arena_mb == kArenaMaxMB && c.eng.memory_target_gb == 40);
     parse_args({"--weights-dir", "/x", "--arena-mb", "auto"}, &c);
-    CHECK(c.arena_auto && c.eng.arena_policy.empty());
+    CHECK(c.arena_auto && c.eng.arena_size_policy.empty());
     parse_args({"--weights-dir", "/x", "--arena-mb", "38912"}, &c);
     CHECK(!c.arena_auto && c.eng.arena_mb == 38912);
     parse_args({"--weights-dir", "/x", "--arena-mb", "1", "--ctx", "64"}, &c);   // tiny synthetic sizes stay legal
@@ -4153,9 +4153,9 @@ static void test_arena_automax() {
         app::Opts o;
         o.weights_dir = "/x";
         bool took = app::parse_common_option("--arena-mb", [] { return std::string("auto-max"); }, o);
-        CHECK(took && o.arena_policy == "auto-max" && o.arena_mb == kArenaMaxMB);
+        CHECK(took && o.arena_size_policy == "auto-max" && o.arena_mb == kArenaMaxMB);
         app::parse_common_option("--arena-mb", [] { return std::string("2048"); }, o);
-        CHECK(o.arena_policy.empty() && o.arena_mb == 2048);
+        CHECK(o.arena_size_policy.empty() && o.arena_mb == 2048);
     }
     // ---- the synthetic model: extended path end to end (CPU; no staging) ----
     WeightStore ws(model_dir());

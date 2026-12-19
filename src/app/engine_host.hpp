@@ -77,7 +77,7 @@ struct Opts {
     // 38 GiB (or memory_target_gb - planned caches) and clamp it to the measured headroom at load:
     // avail - planned (KV + indexer + GDP + MTP caches) - prefill staging - memory_reserve_gb.
     // Manual --arena-mb above 24576 uses the same clamp; <= 24576 keeps the legacy clamp.
-    std::string arena_policy;             // "" = --arena-mb MiB | "auto-max"
+    std::string arena_size_policy;        // "" = --arena-mb MiB | "auto-max"
     double memory_target_gb = 0;          // auto-max: arena + planned caches target, GiB (0 = off)
     double memory_reserve_gb = 6;         // extended clamp reserve, GiB (4..16)
     int io_threads = 4;

@@ -60,11 +60,11 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
     else if (a == "--arena-mb") {
         const std::string v = val();
         if (v == "auto-max") {
-            o.arena_policy = "auto-max";
+            o.arena_size_policy = "auto-max";
             o.arena_mb = kArenaMaxMB;   // the request ceiling; the load-time clamp decides
         } else {
             o.arena_mb = to_i64(a, v);
-            o.arena_policy.clear();
+            o.arena_size_policy.clear();
         }
     }
     else if (a == "--memory-target-gb") o.memory_target_gb = to_f64(a, val());
@@ -721,7 +721,7 @@ void load(Engine& E) {
     cfg.capacity = o.ctx;
     cfg.prefill_chunk = o.chunk;
     cfg.arena_budget = uint64_t(o.arena_mb) << 20;
-    cfg.arena_auto_max = o.arena_policy == "auto-max";
+    cfg.arena_auto_max = o.arena_size_policy == "auto-max";
     cfg.memory_target_gb = o.memory_target_gb;
     cfg.memory_reserve_bytes = uint64_t(o.memory_reserve_gb * double(1ull << 30));
     // MTP caches (660 B/token/slot) only when a speculative mode (or the MTP probe) can use them:
