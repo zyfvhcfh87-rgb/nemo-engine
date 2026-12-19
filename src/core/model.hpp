@@ -55,6 +55,11 @@
 //   pos(slot) = number of forwarded tokens = KV/indexer length. decode_step(slot, tok)
 //   forwards one token at pos(slot). verify forwards [tok, d_1..d_n]; rollback is
 //   truncate(slot, len) on KV + indexer and a GDP snapshot/restore + re-forward.
+//   Prefix checkpoints (EngineConfig::prefix_checkpoints) are GDP copies at earlier positions
+//   of a slot, valid while the slot is not truncated below them (prefix_checkpoint_* below).
+//
+//   GDP store slots: [0, n) live, [n, 2n) verify scratch (snapshot_gdp), then n * N
+//   prefix-checkpoint slots (slot s, record i at 2n + s*N + i).
 #pragma once
 #include <atomic>
 #include <chrono>
@@ -275,7 +280,32 @@ struct EngineConfig {
     // matmul, also run the BF16 weight on the same input; per-class output rel-L2 on the real
     // activations + weight-space rel-L2 (NemoModel::dense_check()). Synchronizes every call.
     bool dense_check = false;
+    // Prefix checkpoints (perf-prefix-ckpt round, REPORT-perf-prefix-ckpt.md): N GDP-state
+    // checkpoint slots PER sequence slot in the GDP store, beside the live and verify-scratch
+    // slots (N x GdpStateStore::slot_stride() bytes per sequence slot; 31.65 MB each on the real
+    // model). 0 = off: the store, every forward and every snapshot are exactly as before.
+    int prefix_checkpoints = 0;
 };
+
+// Where to put prefix checkpoints in a chunked prefill of positions [r0, end) (perf-prefix-ckpt).
+//   * hint h in [r0, end): a forward boundary (split) + checkpoint at h. A split that would
+//     leave a forward shorter than min_piece (Metal: n < mma_dense_min runs a different kernel
+//     route than a full chunk) snaps down to the previous forward boundary instead; h == r0
+//     is a save before the first forward (no split). Hints outside [r0, end) and 0 are ignored.
+//     The last piece too: it must fall in the same class as the unsplit prefill's last chunk
+//     (>= min_piece, or exactly the same short remainder), else the last split is dropped and
+//     its saves move down onto the merged segment's chunk grid (repeated). So with min_piece
+//     = the backend's mma_dense_min, every token keeps the kernel route it has in prefill().
+//   * tail_min > 0: one more save, at the last forward boundary of the last segment (including
+//     its start) that is <= end - tail_min -- no split, so it costs one GDP copy and no forward.
+//     It makes a prompt whose successor diverges in its last few tokens (template tail) cheap.
+// splits: sorted, unique, in (r0, end). saves: sorted, unique, in [max(r0, 1), end), each a
+// forward boundary of the plan (r0, the splits, or a chunk end of a segment).
+struct CkptPrefillPlan {
+    std::vector<int64_t> splits, saves;
+};
+CkptPrefillPlan plan_checkpoint_prefill(int64_t r0, int64_t end, int chunk, int min_piece, std::vector<int64_t> hints,
+                                        int64_t tail_min);
 
 // Result of the arena memory-budget clamp (docs/research/residency-set-spike.md §6): computed
 // after dense load/warm from host_statistics64 avail = free+inactive+speculative, minus
@@ -466,7 +496,7 @@ public:
     int64_t pos(int slot) const;
     void reset(int slot);
     // Rollback primitives for speculative decoding.
-    void truncate(int slot, int64_t len);         // KV + indexer + pos (GDP untouched)
+    void truncate(int slot, int64_t len);         // KV + indexer + pos (GDP untouched; prefix checkpoints > len dropped)
     void snapshot_gdp(int slot);                  // -> scratch slot
     void restore_gdp(int slot);                   // <- scratch slot
     const std::vector<float>& last_hidden(int slot) const;  // post-norm h of the last forwarded token
@@ -481,6 +511,46 @@ public:
     void forward_verify(const int32_t* tokens, int n, int slot, std::vector<float>* logits_all,
                         std::vector<float>* hidden_all);
     void rollback_verify(int slot, int n_keep);
+
+    // ---- prefix checkpoints (EngineConfig::prefix_checkpoints; serve plain decoding) ---------
+    // A checkpoint is a slot's state at a position P: a copy of its GDP state (the only state
+    // that cannot be truncated) + last_hidden + its MTP row count. KV / indexer / MTP rows are not
+    // copied: rows [0, P) stay in the caches, so a checkpoint is valid exactly as long as the slot
+    // was never truncated below P after the save. truncate(slot, len) (and with it reset,
+    // rollback_verify, path-b rollbacks, restores) invalidates the slot's checkpoints with P > len;
+    // mtp_truncate(slot, len) lowers their MTP row count to <= len (rows below the cut are intact).
+    // restore = truncate(slot, P) + the GDP copy back + last_hidden + MTP rows cut to the saved
+    // count: the slot's state is then bitwise the state right after the forward that ended at P
+    // (last_logits() is NOT restored: forward >= 1 token before sampling). Bounded: N records per
+    // slot in their own GDP store slots; a save that finds no free record evicts the least
+    // recently used one (save / restore / touch). A save at a position that already has a valid
+    // record only refreshes it (same tokens [0, P) -> same state; no copy). The verify scratch
+    // (snapshot_gdp / restore_gdp) and the checkpoint slots never touch each other.
+    int prefix_checkpoint_capacity() const { return cfg_.prefix_checkpoints; }   // N per slot (0 = off)
+    uint64_t prefix_checkpoint_bytes() const;                     // GDP bytes reserved for them (all slots)
+    int prefix_checkpoint_save(int slot);                         // at pos(slot) (> 0) -> record index
+    int prefix_checkpoint_find(int slot, int64_t max_pos) const;  // deepest valid P <= max_pos, else -1
+    int64_t prefix_checkpoint_pos(int slot, int i) const;         // its P, -1 if invalid
+    void prefix_checkpoint_restore(int slot, int i);
+    void prefix_checkpoint_touch(int slot, int i);                // LRU use without a restore
+    std::vector<int64_t> prefix_checkpoint_positions(int slot) const;   // valid P, ascending
+    struct PrefixCkptStats {
+        uint64_t saves = 0, refreshes = 0, restores = 0, evictions = 0, invalidated = 0;
+        double save_us = 0, restore_us = 0;   // wall, incl. the backend copy + sync
+    };
+    const PrefixCkptStats& prefix_checkpoint_stats() const { return ckpt_stats_; }
+    // prefill(tokens, slot[, emb]) with extra forward boundaries at the absolute positions
+    // `splits` (sorted, in (pos, pos + n)): each segment between them is chunked by
+    // prefill_chunk from its own start. prefix_checkpoint_save right after the forward that ends
+    // at each position of `saves` (sorted, in [pos, pos + n], forward boundaries only; pos itself
+    // = before the first forward). On chunk-invariant routes (CPU; Metal pieces >= split_min_piece)
+    // the logits and caches are bitwise those of prefill(). Throws std::invalid_argument on a bad
+    // plan before any forward.
+    const std::vector<float>& prefill_split(const std::vector<int32_t>& tokens, int slot, const std::vector<int64_t>& splits,
+                                            const std::vector<int64_t>& saves, const std::vector<const float*>& emb = {});
+    // The shortest forward a split may create without moving tokens to another kernel route than
+    // a full chunk takes: the backend's mma_dense_min (Metal tensor-unit projections), else 1.
+    int split_min_piece() const;
 
     // Introspection
     const KVCache& kv() const { return *kv_; }
@@ -616,6 +686,22 @@ private:
     };
     GdpCapture cap_;
     bool gdp_capture_ = false;
+    // Prefix checkpoints: record i of slot s is ckpt_[s * N + i], its GDP copy lives in GDP store
+    // slot 2 * n_slots + s * N + i (ckpt_gdp_slot).
+    struct PrefixCkpt {
+        bool valid = false;
+        int64_t pos = 0;
+        int64_t mtp_len = 0;
+        uint64_t used = 0;               // LRU stamp (ckpt_seq_)
+        std::vector<float> last_h;
+    };
+    std::vector<PrefixCkpt> ckpt_;
+    uint64_t ckpt_seq_ = 0;
+    PrefixCkptStats ckpt_stats_;
+    PrefixCkpt& ckpt_at(int slot, int i);
+    const PrefixCkpt& ckpt_at(int slot, int i) const;
+    int ckpt_gdp_slot(int slot, int i) const { return 2 * cfg_.n_slots + slot * cfg_.prefix_checkpoints + i; }
+    void ckpt_invalidate_above(int slot, int64_t len);
     std::map<int, std::vector<int>> look_pred_;   // diag: lookahead ids predicted per layer this forward
     std::shared_ptr<ExpertReader> reader_;
     std::shared_ptr<ThreadedPreadReader> warm_reader_;   // private F_NOCACHE restore reader

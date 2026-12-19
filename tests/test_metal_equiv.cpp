@@ -2387,6 +2387,157 @@ static void test_dense_mma() {
 }
 
 // =====================================================================================
+// 4e. prefix checkpoints (REPORT-perf-prefix-ckpt.md): GPU copies of a slot's GDP state into its
+//     checkpoint slots; restore + tail == fresh prefill on the chunk-invariant routes
+// =====================================================================================
+// KV + indexer rows [0, len), the GDP slot and last hidden of (a, sa) vs (b, sb), bitwise.
+static bool state_equal(const NemoModel& a, int sa, const NemoModel& b, int sb, int64_t len) {
+    if (a.pos(sa) != len || b.pos(sb) != len) return false;
+    for (int l = 0; l < a.kv().n_layers(); ++l) {
+        const KVView x = a.kv().view(l, sa, {0, len}), y = b.kv().view(l, sb, {0, len});
+        if (!same_bits(x.k, y.k, size_t(len) * x.row_bytes) || !same_bits(x.v, y.v, size_t(len) * x.row_bytes)) return false;
+    }
+    for (int l = 0; l < a.indexer().n_layers(); ++l) {
+        const IndexerView x = a.indexer().view(l, sa, {0, len}), y = b.indexer().view(l, sb, {0, len});
+        if (!same_bits(x.key, y.key, size_t(len) * x.key_row_bytes) || !same_bits(x.scale, y.scale, size_t(len) * 4)) return false;
+    }
+    for (int l = 0; l < a.gdp_state().n_layers(); ++l)
+        if (!same_bits(a.gdp_state().block(sa, l), b.gdp_state().block(sb, l), a.gdp_state().shape().layer_bytes())) return false;
+    const std::vector<float>&ha = a.last_hidden(sa), &hb = b.last_hidden(sb);
+    return ha.size() == hb.size() && same_bits(ha.data(), hb.data(), ha.size() * 4);
+}
+
+static void test_prefix_ckpt() {
+    const std::string dir = dir_of("model");
+    WeightStore ws(dir);
+    const ModelParams p = ModelParams::load(dir + "/params.json");
+    const int V = p.vocab_size;
+    const size_t LB = size_t(V) * sizeof(float);
+    auto cat = [](const std::vector<int32_t>& a, size_t n, const std::vector<int32_t>& b) {
+        std::vector<int32_t> v(a.begin(), a.begin() + long(n));
+        v.insert(v.end(), b.begin(), b.end());
+        return v;
+    };
+    // (A) the serve config: int8 + wide dense -> tensor-unit projections for pieces >= 16 tokens
+    //     (when the device has them), chunk 32
+    auto real = [](int ckpt) {
+        EngineConfig c = cfg_of(BackendKind::Metal, 32);
+        c.dense_quant = DenseQuant::Int8;
+        c.dense_wide = true;
+        c.prefix_checkpoints = ckpt;
+        return c;
+    };
+    NemoModel m(ws, dir, p, real(3)), ref(ws, dir, p, real(0));
+    const int mp = m.split_min_piece();
+    CHECK(mp == std::max(1, m.backend().mma_dense_min()));
+    CHECK(m.gdp_state().n_slots() == 2 * 2 + 2 * 3 && m.prefix_checkpoint_bytes() == uint64_t(6) * m.gdp_state().slot_stride());
+    const std::vector<int32_t> P = make_prompt(96, 601, V);
+    // hints 50 / 75 leave pieces of 18 / 25 tokens: legal splits for min piece 16; tail save = 75
+    const CkptPrefillPlan pl = plan_checkpoint_prefill(0, 96, 32, mp, {50, 75}, 8);
+    CHECK(pl.splits == (std::vector<int64_t>{50, 75}) && pl.saves == (std::vector<int64_t>{50, 75}));
+    const std::vector<float> ls = m.prefill_split(P, 0, pl.splits, pl.saves);
+    const std::vector<float> lr = ref.prefill(P, 0);
+    const bool split_eq = same_bits(ls.data(), lr.data(), LB) && state_equal(m, 0, ref, 0, 96);
+    CHECK(split_eq);
+    // a hint 6 tokens before the end (a short last message): the planner drops splits whose last
+    // piece would leave the route (min piece 16: none kept, saves on the grid); bitwise either way
+    bool near_end_eq = false, naive_eq = false;
+    {
+        const CkptPrefillPlan pe = plan_checkpoint_prefill(0, 96, 32, mp, {50, 90}, 8);
+        CHECK(mp == 1 || (pe.splits.empty() && pe.saves == (std::vector<int64_t>{32, 64})));
+        const std::vector<float> le = m.prefill_split(P, 1, pe.splits, pe.saves);
+        near_end_eq = same_bits(le.data(), lr.data(), LB) && state_equal(m, 1, ref, 0, 96);
+        m.reset(1);
+        const std::vector<float> ln = m.prefill_split(P, 1, {50, 82}, {});   // last piece of 14 tokens
+        naive_eq = same_bits(ln.data(), lr.data(), LB);
+        m.reset(1);
+    }
+    CHECK(near_end_eq);
+    int32_t t = argmax(ls.data(), V);
+    for (int i = 0; i < 4; ++i) t = argmax(m.decode_step(0, t).data(), V);   // the reply: pos 100
+    const int i75 = m.prefix_checkpoint_find(0, 80);
+    CHECK(i75 >= 0 && m.prefix_checkpoint_pos(0, i75) == 75);
+    m.prefix_checkpoint_restore(0, i75);
+    CHECK(m.pos(0) == 75 && m.prefix_checkpoint_positions(0) == (std::vector<int64_t>{50, 75}));
+    // a 53-token tail: 75 + 53 = 128 = 4 full chunks for the fresh prefill; the tail's pieces
+    // (32 + 21) take the same route -> bitwise, decode included
+    const std::vector<int32_t> Q = make_prompt(53, 602, V);
+    const std::vector<float> lk = m.prefill(Q, 0);
+    ref.reset(1);
+    const std::vector<float> lf = ref.prefill(cat(P, 75, Q), 1);
+    bool tail_eq = same_bits(lk.data(), lf.data(), LB) && state_equal(m, 0, ref, 1, 128);
+    int32_t a = argmax(lk.data(), V), b = argmax(lf.data(), V);
+    for (int i = 0; i < 4; ++i) {
+        const std::vector<float> x = m.decode_step(0, a), y = ref.decode_step(1, b);
+        tail_eq &= same_bits(x.data(), y.data(), LB);
+        a = argmax(x.data(), V);
+        b = argmax(y.data(), V);
+    }
+    CHECK(tail_eq);
+    // why the planner snaps: an unsnapped 5-token piece moves those tokens to the TB kernels
+    // (informational; bitwise only when the device has no tensor-unit route)
+    m.reset(0);
+    const std::vector<float> lu = m.prefill_split(P, 0, {37}, {});
+    const bool unsnapped_eq = same_bits(lu.data(), lr.data(), LB);
+    std::printf("    serve config (int8 + wide, chunk 32, min piece %d = %s): split prefill at 50/75 == prefill bitwise %s; "
+                "restore 75 after 4 decoded + 53-token tail + 4 decode == fresh prefill of 128 bitwise %s;\n"
+                "      hints 50/90 planned == prefill bitwise %s; unplanned splits: at 37 (5-token piece) bitwise %s, "
+                "at 50/82 (14-token last piece) bitwise %s\n",
+                mp, mp > 1 ? "tensor units" : "TB kernels only", split_eq ? "yes" : "NO", tail_eq ? "yes" : "NO",
+                near_end_eq ? "yes" : "NO", unsnapped_eq ? "yes" : "no (expected with tensor units)",
+                naive_eq ? "yes" : "no (expected with tensor units)");
+
+    // (B) TB route (exact dense, chunk 8): every piece length is bitwise. The template-tail case
+    //     (common = |A| - 2) through the tail checkpoint, then spec-verify isolation on the GPU copies.
+    EngineConfig ct = cfg_of(BackendKind::Metal, 8);
+    ct.prefix_checkpoints = 2;
+    NemoModel mt(ws, dir, p, ct), rt(ws, dir, p, cfg_of(BackendKind::Metal, 8));
+    const std::vector<int32_t> A = make_prompt(70, 603, V);
+    const CkptPrefillPlan pa = plan_checkpoint_prefill(0, 70, 8, mt.split_min_piece(), {}, 8);
+    CHECK(pa.splits.empty() && pa.saves == (std::vector<int64_t>{56}));
+    const std::vector<float> la = mt.prefill_split(A, 0, pa.splits, pa.saves);
+    t = argmax(la.data(), V);
+    for (int i = 0; i < 3; ++i) t = argmax(mt.decode_step(0, t).data(), V);
+    const std::vector<int32_t> B = cat(A, 68, make_prompt(5, 604, V));
+    const int i56 = mt.prefix_checkpoint_find(0, 68);
+    CHECK(i56 >= 0 && mt.prefix_checkpoint_pos(0, i56) == 56);
+    mt.prefix_checkpoint_restore(0, i56);
+    const std::vector<float> lb = mt.prefill(std::vector<int32_t>(B.begin() + 56, B.end()), 0);
+    const std::vector<float> lbf = rt.prefill(B, 0);
+    const bool two_tok = same_bits(lb.data(), lbf.data(), LB) && state_equal(mt, 0, rt, 0, 73);
+    CHECK(two_tok);
+    // spec verify between a save and its restore: the checkpoint survives; checkpoint traffic
+    // between snapshot_gdp and restore_gdp: the scratch survives
+    const int ic = mt.prefix_checkpoint_save(0);   // at 73
+    mt.snapshot_gdp(0);
+    const std::vector<int32_t> d = make_prompt(3, 605, V);
+    std::vector<float> vl, vh;
+    mt.forward_verify(d.data(), 3, 0, &vl, &vh);
+    mt.rollback_verify(0, 1);
+    for (int i = 0; i < 3; ++i) mt.decode_step(0, d[2]);
+    mt.prefix_checkpoint_restore(0, ic);
+    bool iso = state_equal(mt, 0, rt, 0, 73);
+    mt.prefill(make_prompt(4, 606, V), 0);   // 77
+    mt.snapshot_gdp(0);
+    const GdpStateStore& g = mt.gdp_state();
+    const std::vector<uint8_t> y(g.block(0, 0), g.block(0, 0) + g.slot_stride());
+    mt.prefix_checkpoint_save(0);
+    mt.prefill(make_prompt(9, 607, V), 0);
+    mt.prefix_checkpoint_save(0);   // evicts (N = 2)
+    mt.prefix_checkpoint_restore(0, mt.prefix_checkpoint_find(0, 80));
+    mt.restore_gdp(0);
+    iso &= same_bits(g.block(0, 0), y.data(), y.size());
+    CHECK(iso);
+    const NemoModel::PrefixCkptStats& st = mt.prefix_checkpoint_stats();
+    std::printf("    TB route (chunk 8): common = |A| - 2 = 68 -> tail checkpoint 56 + 17-token re-prefill == fresh prefill bitwise %s;\n"
+                "      verify scratch / checkpoint isolation %s; %llu saves, %llu restores, %llu evictions, GPU copy of %.0f KB: "
+                "save %.3f ms, restore %.3f ms (mean)\n",
+                two_tok ? "yes" : "NO", iso ? "yes" : "NO", (unsigned long long)st.saves, (unsigned long long)st.restores,
+                (unsigned long long)st.evictions, double(g.slot_stride()) / 1024.0, st.save_us / 1000.0 / double(std::max<uint64_t>(1, st.saves)),
+                st.restore_us / 1000.0 / double(std::max<uint64_t>(1, st.restores)));
+}
+
+// =====================================================================================
 // 5. GDP decay lower bound
 // =====================================================================================
 static void test_lower_bound() {
@@ -3066,6 +3217,7 @@ int main(int argc, char** argv) {
         {"dense group: matmul_group bitwise per-weight matmul, all routes", test_dense_group},
         {"dense model: int8 projections across backends, chunking, check", test_dense_model},
         {"prefill mma: tensor-unit int8/fp8 projections, tails, split K, model", test_dense_mma},
+        {"prefix checkpoints: GPU GDP copies, split prefill, restore + tail bitwise", test_prefix_ckpt},
         {"GDP decay lower bound on both backends", test_lower_bound},
         {"timing: cpu vs metal per-op vs metal batched, by op class", test_timing},
         {"vision ops: rope (bitwise), flash attention, silu_mul, gelu", test_vision_ops},

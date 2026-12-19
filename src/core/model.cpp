@@ -755,6 +755,8 @@ NemoModel::NemoModel(const WeightStore& ws, const std::string& weights_dir, Mode
     : ws_(ws), p_(std::move(p)), cfg_(cfg) {
     load_t0_ = std::chrono::steady_clock::now();
     if (cfg_.n_slots <= 0 || cfg_.capacity <= 0 || cfg_.prefill_chunk <= 0) throw std::invalid_argument("EngineConfig: bad sizes");
+    if (cfg_.prefix_checkpoints < 0 || cfg_.prefix_checkpoints > 64)
+        throw std::invalid_argument("EngineConfig: prefix_checkpoints must be 0..64");
     start_dense_warm();   // overlaps everything below (binding, load-time FP8, caches, backend)
     load_mark("dense_warm_started");
     try {
@@ -879,10 +881,12 @@ void NemoModel::init_rest(const std::string& weights_dir) {
     if (sched_.n_gdp > 0) {
         GdpStateStore::Config gc;
         gc.n_layers = sched_.n_gdp;
-        gc.n_slots = 2 * n_slots;  // [0, n): live, [n, 2n): rollback snapshots
+        // [0, n): live, [n, 2n): rollback snapshots, then n * prefix_checkpoints checkpoint slots
+        gc.n_slots = 2 * n_slots + n_slots * cfg_.prefix_checkpoints;
         gc.shape = GdpShape{p_.gdp.H, p_.gdp.DK, p_.gdp.DV, p_.gdp.NH, p_.gdp.KCONV};
         gdp_ = std::make_unique<GdpStateStore>(gc);
     }
+    ckpt_.assign(size_t(n_slots) * size_t(cfg_.prefix_checkpoints), PrefixCkpt{});
     if (mtp_) {
         mtp_kv_ = std::make_unique<KVCache>(KVCache::Config{1, n_slots, cfg_.capacity, 1, p_.mtp_dsa.kv_plane_row_bytes()});
         mtp_idx_ = std::make_unique<IndexerCache>(IndexerCache::Config{1, n_slots, cfg_.capacity, 1, p_.mtp_dsa.DI});
@@ -1959,10 +1963,11 @@ void NemoModel::truncate(int slot, int64_t len) {
     if (kv_) kv_->truncate(slot, len);
     if (idx_) idx_->truncate(slot, len);
     pos_[size_t(slot)] = len;
+    ckpt_invalidate_above(slot, len);   // rows >= len will be overwritten: those checkpoints are gone
 }
 
 // Whole-slot GDP copies, queued on the backend in op order (Metal: one 16 B-vector copy kernel,
-// ~0.2 ms for the real 63 MB slot instead of a host memcpy behind a full sync), then synced so
+// ~0.2 ms for the real 31.65 MB slot instead of a host memcpy behind a full sync), then synced so
 // the state is host-visible on return, as before.
 void NemoModel::snapshot_gdp(int slot) {
     Attrib at(cfg_.observer, -1, LayerKind::Gdp);   // the copy kernel's events: GDP state
@@ -2017,6 +2022,239 @@ void NemoModel::rollback_verify(int slot, int n_keep) {
 const std::vector<float>& NemoModel::last_hidden(int slot) const { return last_h_.at(static_cast<size_t>(slot)); }
 
 // =====================================================================================
+// prefix checkpoints (perf-prefix-ckpt round)
+// =====================================================================================
+NemoModel::PrefixCkpt& NemoModel::ckpt_at(int slot, int i) {
+    if (slot < 0 || slot >= cfg_.n_slots || i < 0 || i >= cfg_.prefix_checkpoints)
+        throw std::out_of_range("model: prefix checkpoint slot/index out of range");
+    return ckpt_[size_t(slot) * size_t(cfg_.prefix_checkpoints) + size_t(i)];
+}
+const NemoModel::PrefixCkpt& NemoModel::ckpt_at(int slot, int i) const {
+    if (slot < 0 || slot >= cfg_.n_slots || i < 0 || i >= cfg_.prefix_checkpoints)
+        throw std::out_of_range("model: prefix checkpoint slot/index out of range");
+    return ckpt_[size_t(slot) * size_t(cfg_.prefix_checkpoints) + size_t(i)];
+}
+
+void NemoModel::ckpt_invalidate_above(int slot, int64_t len) {
+    for (int i = 0; i < cfg_.prefix_checkpoints; ++i) {
+        PrefixCkpt& c = ckpt_at(slot, i);
+        if (c.valid && c.pos > len) {
+            c.valid = false;
+            ++ckpt_stats_.invalidated;
+        }
+    }
+}
+
+uint64_t NemoModel::prefix_checkpoint_bytes() const {
+    return gdp_ ? uint64_t(cfg_.n_slots) * uint64_t(cfg_.prefix_checkpoints) * uint64_t(gdp_->slot_stride()) : 0;
+}
+
+int NemoModel::prefix_checkpoint_save(int slot) {
+    if (cfg_.prefix_checkpoints <= 0) throw std::logic_error("model: prefix checkpoints are off (EngineConfig::prefix_checkpoints = 0)");
+    if (slot < 0 || slot >= cfg_.n_slots) throw std::out_of_range("model: bad slot");
+    const int64_t P = pos_[size_t(slot)];
+    if (P <= 0) throw std::invalid_argument("model: a prefix checkpoint needs at least one forwarded token");
+    const int N = cfg_.prefix_checkpoints;
+    // Same position, still valid: rows [0, P) were never truncated since, so the tokens and hence
+    // the state are the ones saved -- refresh, no copy.
+    for (int i = 0; i < N; ++i) {
+        PrefixCkpt& c = ckpt_at(slot, i);
+        if (c.valid && c.pos == P) {
+            c.used = ++ckpt_seq_;
+            ++ckpt_stats_.refreshes;
+            return i;
+        }
+    }
+    int pick = -1;
+    for (int i = 0; i < N && pick < 0; ++i)
+        if (!ckpt_at(slot, i).valid) pick = i;
+    if (pick < 0) {   // full: evict the least recently used
+        pick = 0;
+        for (int i = 1; i < N; ++i)
+            if (ckpt_at(slot, i).used < ckpt_at(slot, pick).used) pick = i;
+        ++ckpt_stats_.evictions;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    PrefixCkpt& c = ckpt_at(slot, pick);
+    c.valid = false;   // until the copy has landed
+    if (gdp_) {
+        Attrib at(cfg_.observer, -1, LayerKind::Gdp);   // the copy kernel's events: GDP state
+        try {
+            be_->copy(gdp_->base() + gdp_->offset(ckpt_gdp_slot(slot, pick), 0), gdp_->base() + gdp_->offset(slot, 0),
+                      gdp_->slot_stride());
+            sync_all();
+        } catch (...) {
+            abort_pending();
+            throw;
+        }
+    }
+    c.pos = P;
+    c.mtp_len = mtp_len(slot);
+    c.last_h = last_h_[size_t(slot)];
+    c.used = ++ckpt_seq_;
+    c.valid = true;
+    ++ckpt_stats_.saves;
+    ckpt_stats_.save_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    return pick;
+}
+
+int NemoModel::prefix_checkpoint_find(int slot, int64_t max_pos) const {
+    int best = -1;
+    for (int i = 0; i < cfg_.prefix_checkpoints; ++i) {
+        const PrefixCkpt& c = ckpt_at(slot, i);
+        if (c.valid && c.pos <= max_pos && (best < 0 || c.pos > ckpt_at(slot, best).pos)) best = i;
+    }
+    return best;
+}
+
+int64_t NemoModel::prefix_checkpoint_pos(int slot, int i) const {
+    const PrefixCkpt& c = ckpt_at(slot, i);
+    return c.valid ? c.pos : -1;
+}
+
+void NemoModel::prefix_checkpoint_touch(int slot, int i) {
+    PrefixCkpt& c = ckpt_at(slot, i);
+    if (c.valid) c.used = ++ckpt_seq_;
+}
+
+std::vector<int64_t> NemoModel::prefix_checkpoint_positions(int slot) const {
+    std::vector<int64_t> v;
+    for (int i = 0; i < cfg_.prefix_checkpoints; ++i)
+        if (ckpt_at(slot, i).valid) v.push_back(ckpt_at(slot, i).pos);
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+void NemoModel::prefix_checkpoint_restore(int slot, int i) {
+    PrefixCkpt& c = ckpt_at(slot, i);
+    if (!c.valid) throw std::logic_error("model: restore of an invalid prefix checkpoint");
+    if (c.pos > pos_[size_t(slot)]) throw std::logic_error("model: prefix checkpoint beyond the slot position");
+    const auto t0 = std::chrono::steady_clock::now();
+    sync_all();
+    truncate(slot, c.pos);   // drops the checkpoints above c.pos (their rows get rewritten), keeps c
+    if (gdp_) {
+        Attrib at(cfg_.observer, -1, LayerKind::Gdp);
+        try {
+            be_->copy(gdp_->base() + gdp_->offset(slot, 0), gdp_->base() + gdp_->offset(ckpt_gdp_slot(slot, i), 0),
+                      gdp_->slot_stride());
+            sync_all();
+        } catch (...) {
+            abort_pending();
+            throw;
+        }
+    }
+    last_h_[size_t(slot)] = c.last_h;
+    if (mtp_) mtp_truncate(slot, std::min(mtp_len(slot), c.mtp_len));
+    if (cap_.slot == slot) cap_.valid = false;   // a verify capture of this slot no longer matches
+    c.used = ++ckpt_seq_;
+    ++ckpt_stats_.restores;
+    ckpt_stats_.restore_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+}
+
+int NemoModel::split_min_piece() const {
+    const int mm = be_ ? be_->mma_dense_min() : 0;
+    return mm > 1 ? mm : 1;
+}
+
+const std::vector<float>& NemoModel::prefill_split(const std::vector<int32_t>& tokens, int slot,
+                                                   const std::vector<int64_t>& splits, const std::vector<int64_t>& saves,
+                                                   const std::vector<const float*>& emb) {
+    if (tokens.empty()) throw std::invalid_argument("model: empty prompt");
+    if (!emb.empty() && emb.size() != tokens.size()) throw std::invalid_argument("model: one embedding override slot per token");
+    if (slot < 0 || slot >= cfg_.n_slots) throw std::out_of_range("model: bad slot");
+    const int64_t p0 = pos_[size_t(slot)], end = p0 + int64_t(tokens.size());
+    // segments [cut_k, cut_{k+1}), each chunked from its own start; the plan is checked whole
+    // before the first forward
+    std::vector<int64_t> cuts{p0};
+    for (int64_t s : splits) {
+        if (s <= cuts.back() || s >= end) throw std::invalid_argument("model: prefill split outside (pos, pos+n) or unsorted");
+        cuts.push_back(s);
+    }
+    cuts.push_back(end);
+    std::vector<TokenRange> fw;
+    for (size_t k = 0; k + 1 < cuts.size(); ++k)
+        for (const TokenRange& r : chunk_ranges(cuts[k], cuts[k + 1] - cuts[k], cfg_.prefill_chunk)) fw.push_back(r);
+    {
+        size_t f = 0;
+        int64_t prev = -1;
+        for (int64_t s : saves) {
+            if (s <= prev || s < p0 || s > end) throw std::invalid_argument("model: prefix checkpoint save outside [pos, pos+n] or unsorted");
+            if (s <= 0) throw std::invalid_argument("model: prefix checkpoint save at position 0");
+            if (cfg_.prefix_checkpoints <= 0) throw std::logic_error("model: prefix checkpoints are off");
+            while (f < fw.size() && fw[f].end < s) ++f;
+            if (s != p0 && (f == fw.size() || fw[f].end != s))
+                throw std::invalid_argument("model: prefix checkpoint save not on a forward boundary");
+            prev = s;
+        }
+    }
+    size_t si = 0;
+    if (si < saves.size() && saves[si] == p0) {
+        prefix_checkpoint_save(slot);
+        ++si;
+    }
+    for (const TokenRange& r : fw) {
+        const size_t o = size_t(r.begin - p0);
+        forward(tokens.data() + o, int(r.n()), slot, nullptr, nullptr, emb.empty() ? nullptr : emb.data() + o);
+        if (si < saves.size() && saves[si] == r.end) {
+            prefix_checkpoint_save(slot);
+            ++si;
+        }
+    }
+    return logits_;
+}
+
+CkptPrefillPlan plan_checkpoint_prefill(int64_t r0, int64_t end, int chunk, int min_piece, std::vector<int64_t> hints,
+                                        int64_t tail_min) {
+    if (chunk <= 0 || r0 < 0 || end < r0) throw std::invalid_argument("plan_checkpoint_prefill: bad range");
+    const int64_t C = chunk, mp = std::max(1, min_piece);
+    CkptPrefillPlan plan;
+    std::vector<int64_t> saves;
+    std::sort(hints.begin(), hints.end());
+    hints.erase(std::unique(hints.begin(), hints.end()), hints.end());
+    int64_t prev = r0;   // start of the current segment
+    for (int64_t h : hints) {
+        if (h < r0 || h >= end || h <= 0) continue;
+        if (h > prev) {
+            const int64_t off = (h - prev) % C;   // length of the piece the split would leave
+            if (off != 0 && off < mp) h -= off;   // too short for the chunk route: previous boundary
+        }
+        if (h > prev) {
+            plan.splits.push_back(h);
+            prev = h;
+        }
+        if (h > 0) saves.push_back(h);   // h == prev: a split already there, or r0 (before any forward)
+    }
+    // The last piece: the unsplit prefill's last chunk has rem tokens; with min piece mp, a token
+    // keeps its kernel route only if the split plan's last piece is in the same class (>= mp, or
+    // the same short remainder). Otherwise drop the last split and move the saves of the merged
+    // segment down onto its chunk grid; repeat.
+    if (mp > 1) {
+        const int64_t rem = (end - r0) % C;
+        auto last_ok = [&](int64_t start) {
+            const int64_t r2 = (end - start) % C;
+            return (rem == 0 || rem >= mp) ? (r2 == 0 || r2 >= mp) : r2 == rem;
+        };
+        while (!plan.splits.empty() && !last_ok(plan.splits.back())) {
+            const int64_t s = plan.splits.back();
+            plan.splits.pop_back();
+            prev = plan.splits.empty() ? r0 : plan.splits.back();
+            for (int64_t& v : saves)
+                if (v >= s) v = prev + (v - prev) / C * C;
+        }
+    }
+    if (tail_min > 0 && end - tail_min >= prev) {
+        // last forward boundary of the last segment [prev, end) that is <= end - tail_min
+        const int64_t q = prev + (end - tail_min - prev) / C * C;
+        if (q > 0) saves.push_back(q);
+    }
+    saves.erase(std::remove_if(saves.begin(), saves.end(), [](int64_t v) { return v <= 0; }), saves.end());
+    std::sort(saves.begin(), saves.end());
+    saves.erase(std::unique(saves.begin(), saves.end()), saves.end());
+    plan.saves = std::move(saves);
+    return plan;
+}
+
+// =====================================================================================
 // MTP head
 // =====================================================================================
 int64_t NemoModel::mtp_len(int slot) const { return mtp_kv_ ? mtp_kv_->length(0, slot) : 0; }
@@ -2025,6 +2263,11 @@ void NemoModel::mtp_truncate(int slot, int64_t len) {
     if (!mtp_) return;
     mtp_kv_->truncate(slot, len);
     mtp_idx_->truncate(slot, len);
+    // prefix checkpoints keep claiming only MTP rows that are still intact
+    for (int i = 0; i < cfg_.prefix_checkpoints; ++i) {
+        PrefixCkpt& c = ckpt_at(slot, i);
+        c.mtp_len = std::min(c.mtp_len, std::max<int64_t>(0, len));
+    }
 }
 
 void NemoModel::mtp_step(int slot, const float* h, int32_t token, float* logits, float* h_out, float* h_pre) {

@@ -53,10 +53,42 @@ SpecialIds special_ids(const NemoTokenizer& tok) {
     return s;
 }
 
+std::vector<int64_t> checkpoint_hints(const NemoTokenizer& tok, const std::vector<int32_t>& ids) {
+    auto sid = [&tok](const char* name) {
+        uint32_t v = 0;
+        return tok.special_id(name, &v) ? int32_t(v) : int32_t(-1);
+    };
+    const int32_t inst = sid("[INST]"), opens[] = {sid("[SYSTEM_PROMPT]"), sid("[AVAILABLE_TOOLS]"), sid("[MODEL_SETTINGS]"),
+                                                   inst, sid("[TOOL_RESULTS]")};
+    const int32_t closes[] = {sid("[/INST]"), sid("[/TOOL_RESULTS]"), int32_t(tok.eos_id())};
+    const int64_t n = int64_t(ids.size());
+    int64_t head = -1, last = -1, prev = -1;   // the first [INST]; the last two message starts
+    auto start_at = [&](int64_t p) {
+        if (p <= 0 || p >= n || p == last) return;
+        prev = last;
+        last = p;
+    };
+    for (int64_t p = 0; p < n; ++p) {
+        const int32_t t = ids[size_t(p)];
+        if (t < 0) continue;
+        if (t == inst && head < 0 && p > 0) head = p;
+        for (int32_t o : opens)
+            if (t == o) start_at(p);
+        for (int32_t c : closes)
+            if (t == c) start_at(p + 1);
+    }
+    std::vector<int64_t> h;
+    for (int64_t p : {head, prev, last})
+        if (p > 0) h.push_back(p);
+    std::sort(h.begin(), h.end());
+    h.erase(std::unique(h.begin(), h.end()), h.end());
+    return h;
+}
+
 namespace {
-PromptBuild build_prompt_any(const chat::ChatTemplate& tmpl, const NemoTokenizer& tok, const std::vector<chat::Message>& msgs,
-                             const std::string& effort, const std::string& json_schema, bool splice,
-                             const std::vector<const TurnRecord*>& recs, const std::string& tools_json) {
+PromptBuild build_ids(const chat::ChatTemplate& tmpl, const NemoTokenizer& tok, const std::vector<chat::Message>& msgs,
+                      const std::string& effort, const std::string& json_schema, bool splice,
+                      const std::vector<const TurnRecord*>& recs, const std::string& tools_json) {
     PromptBuild pb;
     auto encode = [&](std::vector<chat::Message> m) {
         chat::Request r;
@@ -88,6 +120,14 @@ PromptBuild build_prompt_any(const chat::ChatTemplate& tmpl, const NemoTokenizer
         pb.ids.swap(out);
         return pb;
     }
+    return pb;
+}
+
+PromptBuild build_prompt_any(const chat::ChatTemplate& tmpl, const NemoTokenizer& tok, const std::vector<chat::Message>& msgs,
+                             const std::string& effort, const std::string& json_schema, bool splice,
+                             const std::vector<const TurnRecord*>& recs, const std::string& tools_json) {
+    PromptBuild pb = build_ids(tmpl, tok, msgs, effort, json_schema, splice, recs, tools_json);
+    pb.ckpt_hints = checkpoint_hints(tok, pb.ids);   // from the final (possibly spliced) ids
     return pb;
 }
 }  // namespace
@@ -306,6 +346,7 @@ void Session::run(Job& job) {
     job.prefill_pos.store(0);
     app::Generator g(E);
     g.set_sampling(s.sp, s.seed);
+    g.set_checkpoint_hints(s.ckpt_hints);   // read only with --prefix-checkpoints N (plain decoding)
     int32_t first = 0;
     try {
         first = g.start(s.prompt);

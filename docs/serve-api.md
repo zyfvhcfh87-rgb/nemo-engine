@@ -136,7 +136,7 @@ the history (a `tool` message must follow a tool call, else 400 `invalid_tool_me
 | `usage.prompt_tokens_details.cached_tokens` | prefix reused from the KV cache |
 | `usage.completion_tokens` | sampled tokens including reasoning; the end-of-sequence token is not counted |
 | `usage.completion_tokens_details.reasoning_tokens` | the reasoning span, markers included |
-| `x_nemo.prefix_path` | `a` = prompt extended the cache, only the tail was prefilled; `b` = rolled back to the previous prompt, then prefilled the rest; `c` = cold, full prefill |
+| `x_nemo.prefix_path` | `a` = prompt extended the cache, only the tail was prefilled; `b` = rolled back to the previous prompt, then prefilled the rest; `k` = rolled back to a prefix checkpoint inside the common prefix (`model.advanced.prefix_checkpoints` > 0), then prefilled the rest; `c` = cold, full prefill |
 
 ### Streaming (SSE)
 
@@ -512,6 +512,7 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.kernels_dir` | path; `""` = the startup value (P4) | `""` | `--kernels-dir` | reload |
 | `model.advanced.tekken` | path; `""` = the startup value (P4) | `""` | `--tekken` | restart |
 | `model.advanced.stall_factor` | 1–1000 (P4) | `3` | `--stall-factor` | reload |
+| `model.advanced.prefix_checkpoints` | 0–64, 0 = off. GDP prefix checkpoints per slot (below); `model.spec: off` only (ignored with a warning otherwise). Each costs one GDP state copy: 31.65 MB on the real model (32 GDP layers × 0.99 MB), so N = 4 adds 127 MB per slot, reserved at load | `0` | `--prefix-checkpoints` | reload |
 | `gen.temperature` | 0–2 | `1.0` | `--temp` | live |
 | `gen.top_p` | (0, 1] | `1.0` | `--top-p` | live |
 | `gen.min_p` | [0, 1) | `0.005` | `--min-p` | live |
@@ -543,3 +544,19 @@ the whole conversation would be prefilled again. With `splice`, when a request i
 conversation plus the previous visible answer plus new messages, the server rebuilds the prompt from its own
 record of that turn (reasoning included), so the cache hits and only the new tail is prefilled. Reasoning the
 client does send is always honoured, and any mismatch falls back to the plain encoding. `verbatim` turns this off.
+
+**`model.advanced.prefix_checkpoints` (perf-prefix-ckpt; default 0 = off).** The KV cache can be cut at any
+position, but the model's recurrent (GDP) state cannot, so a prompt that shares only part of the cached one
+(an agent re-rendering its last message, a new conversation behind the same system prompt and tools) used to be
+prefilled from token 0 unless it extended the previous prompt (`prefix_path` `b`). With N > 0 the server keeps up
+to N copies of the slot's GDP state at earlier positions and rolls back to the deepest one inside the common
+prefix (`prefix_path` `k`, `cached_tokens` = that position). They are taken during prefill, exactly at forward
+boundaries: at the end of the system/tools head (the first `[INST]`), at the starts of the last two messages,
+and near the end of the prompt (the last chunk boundary ≥ 8 tokens before it). Least recently used ones are
+evicted; the head is refreshed by every request that reuses it. The result is bitwise what a full prefill
+computes on the CPU backend; on Metal with the tensor-unit projections a split shorter than `mma_dense`
+tokens moves to the chunk grid so every piece keeps the kernel route a full chunk takes (the same chunking
+caveat as paths `a`/`b`). Memory: one GDP state copy per checkpoint (31.65 MB on the real model), N × slots
+copies reserved at load; the load-time arena clamp counts them, the `arena_mb: "auto"` estimate does not. Log events: `prefix` with
+`action: "rollback_checkpoint"`, and `prefix_ckpt` per prefill (`from`, `to`, `at`, `copies`, `evicted`,
+`valid`); the `summary` gains a `prefix_checkpoints` object.

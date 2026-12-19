@@ -325,6 +325,8 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross
                 d.field(adv, "model.advanced", "kernels_dir", path_or_start(c->start_kernels_dir, [&e](const std::string& s) { e.kernels_dir = s; }));
                 d.field(adv, "model.advanced", "tekken", path_or_start(c->start_tekken, [&e](const std::string& s) { e.tekken = s; }));
                 d.field(adv, "model.advanced", "stall_factor", number_in(1, 1000, [&e](double x) { e.stall_factor = x; }));
+                // perf-prefix-ckpt: GDP prefix checkpoints per slot (0 = off; N x 31.65 MB per slot)
+                d.field(adv, "model.advanced", "prefix_checkpoints", int_in(0, 64, [&e](int64_t x) { e.prefix_checkpoints = int(x); }));
             }
         }
     }
@@ -469,6 +471,7 @@ json::Value config_json(const ServeConfig& c) {
     adv->set("kernels_dir", e.kernels_dir == c.start_kernels_dir ? std::string() : e.kernels_dir);
     adv->set("tekken", e.tekken == c.start_tekken ? std::string() : e.tekken);
     adv->set("stall_factor", e.stall_factor);
+    adv->set("prefix_checkpoints", int64_t(e.prefix_checkpoints));
     Value& g = sec("gen");
     g.set("temperature", c.gen.temperature);
     g.set("top_p", c.gen.top_p);

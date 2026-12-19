@@ -1566,6 +1566,268 @@ static void test_vision_prefill() {
                 wt, ht, n_img, double(mv.vision_info().resident_bytes) / 1e3, double(mv.vision_info().owned_bytes) / 1e3);
 }
 
+// =====================================================================================
+// prefix checkpoints (perf-prefix-ckpt round): GDP checkpoints at earlier positions of a slot
+// =====================================================================================
+// KV + indexer rows [0, len) and the whole GDP slot (+ MTP rows [0, mlen)) of (a, sa) vs (b, sb).
+static bool state_equal(const NemoModel& a, int sa, const NemoModel& b, int sb, int64_t len) {
+    if (a.pos(sa) != len || b.pos(sb) != len) return false;
+    for (int l = 0; l < a.kv().n_layers(); ++l) {
+        const KVView x = a.kv().view(l, sa, {0, len}), y = b.kv().view(l, sb, {0, len});
+        if (std::memcmp(x.k, y.k, size_t(len) * x.row_bytes) || std::memcmp(x.v, y.v, size_t(len) * x.row_bytes)) return false;
+    }
+    for (int l = 0; l < a.indexer().n_layers(); ++l) {
+        const IndexerView x = a.indexer().view(l, sa, {0, len}), y = b.indexer().view(l, sb, {0, len});
+        if (std::memcmp(x.key, y.key, size_t(len) * x.key_row_bytes) || std::memcmp(x.scale, y.scale, size_t(len) * 4)) return false;
+    }
+    const GdpStateStore& g = a.gdp_state();
+    const GdpStateStore& h = b.gdp_state();
+    for (int l = 0; l < g.n_layers(); ++l)
+        if (std::memcmp(g.block(sa, l), h.block(sb, l), g.shape().layer_bytes())) return false;
+    const std::vector<float>& ha = a.last_hidden(sa);
+    const std::vector<float>& hb = b.last_hidden(sb);
+    return ha.size() == hb.size() && same_bits(ha.data(), hb.data(), ha.size());
+}
+static std::vector<uint8_t> gdp_copy(const NemoModel& m, int slot) {
+    const GdpStateStore& g = m.gdp_state();
+    return std::vector<uint8_t>(g.block(slot, 0), g.block(slot, 0) + g.slot_stride());
+}
+static std::vector<int32_t> cat_ids(std::vector<int32_t> a, const std::vector<int32_t>& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+static std::vector<int32_t> head_ids(const std::vector<int32_t>& v, size_t n) { return std::vector<int32_t>(v.begin(), v.begin() + long(n)); }
+
+static void test_prefix_checkpoints() {
+    WeightStore ws(model_dir());
+    const ModelParams p = ModelParams::load(model_dir() + "/params.json");
+    const int V = p.vocab_size;
+    EngineConfig cfg = small_cfg();   // 2 slots, chunk 8
+    cfg.prefix_checkpoints = 3;
+    NemoModel m(ws, model_dir(), p, cfg);
+    NemoModel ref(ws, model_dir(), p, small_cfg());   // checkpoints off: the plain engine
+    // (0) store layout: 2 live + 2 scratch + 2 x 3 checkpoint GDP slots; off = the old 2n
+    CHECK(m.gdp_state().n_slots() == 2 * 2 + 2 * 3 && ref.gdp_state().n_slots() == 4);
+    CHECK(m.prefix_checkpoint_bytes() == uint64_t(6) * m.gdp_state().slot_stride() && ref.prefix_checkpoint_bytes() == 0);
+    CHECK(m.prefix_checkpoint_capacity() == 3 && ref.prefix_checkpoint_capacity() == 0);
+    CHECK(m.split_min_piece() == 1);   // CPU: every n takes the same route
+    CHECK_THROWS(ref.prefix_checkpoint_save(0));
+    CHECK_THROWS(m.prefix_checkpoint_save(0));   // pos 0: nothing forwarded
+    auto greedy_tail = [&](NemoModel& x, int slot, int32_t tok, int n) {
+        std::vector<float> all;
+        for (int i = 0; i < n; ++i) {
+            const std::vector<float>& l = x.decode_step(slot, tok);
+            all.insert(all.end(), l.begin(), l.end());
+            tok = argmax(l.data(), V);
+        }
+        return all;
+    };
+
+    // (1) prefill_split == prefill, bitwise (logits, KV, indexer, GDP, last hidden), with extra
+    //     forward boundaries mid-chunk and 4 saves into 3 records (LRU evicts the oldest)
+    const std::vector<int32_t> P = make_prompt(61, 501, V);
+    const std::vector<float> lp = m.prefill_split(P, 0, {13, 29, 30, 45}, {13, 29, 30, 45});
+    const std::vector<float> lr = ref.prefill(P, 0);
+    CHECK(same_bits(lp.data(), lr.data(), size_t(V)));
+    CHECK(state_equal(m, 0, ref, 0, 61));
+    CHECK(m.prefix_checkpoint_positions(0) == (std::vector<int64_t>{29, 30, 45}));
+    CHECK(m.prefix_checkpoint_stats().saves == 4 && m.prefix_checkpoint_stats().evictions == 1);
+    CHECK(m.prefix_checkpoint_positions(1).empty());   // per-slot records
+    // a bad plan throws before any forward
+    {
+        const int64_t before = m.pos(1);
+        CHECK_THROWS(m.prefill_split(P, 1, {13}, {12}));      // 12: not a forward boundary
+        CHECK_THROWS(m.prefill_split(P, 1, {30, 13}, {}));    // unsorted
+        CHECK_THROWS(m.prefill_split(P, 1, {61}, {}));        // split at the end
+        CHECK(m.pos(1) == before);
+    }
+
+    // (2) restore + tail == a fresh prefill of the same ids, bitwise; decode continues bitwise
+    const int32_t t0 = argmax(lp.data(), V);
+    greedy_tail(m, 0, t0, 5);   // the reply decoded into the slot (pos 66)
+    CHECK(m.pos(0) == 66 && m.prefix_checkpoint_positions(0).size() == 3);
+    {
+        const int i = m.prefix_checkpoint_find(0, 40);   // deepest <= 40: the checkpoint at 30
+        CHECK(i >= 0 && m.prefix_checkpoint_pos(0, i) == 30);
+        m.prefix_checkpoint_restore(0, i);
+        CHECK(m.pos(0) == 30);
+        CHECK(m.prefix_checkpoint_positions(0) == (std::vector<int64_t>{29, 30}));   // 45 > 30: invalidated
+        ref.reset(1);
+        ref.prefill(head_ids(P, 30), 1);
+        CHECK(state_equal(m, 0, ref, 1, 30));   // the restored state IS the prefill state at 30
+        const std::vector<int32_t> Q = make_prompt(20, 502, V);
+        const std::vector<float> lk = m.prefill(Q, 0);
+        ref.reset(1);
+        const std::vector<float> lf = ref.prefill(cat_ids(head_ids(P, 30), Q), 1);
+        CHECK(same_bits(lk.data(), lf.data(), size_t(V)));
+        CHECK(state_equal(m, 0, ref, 1, 50));
+        const std::vector<float> dk = greedy_tail(m, 0, argmax(lk.data(), V), 4), df = greedy_tail(ref, 1, argmax(lf.data(), V), 4);
+        CHECK(dk.size() == df.size() && same_bits(dk.data(), df.data(), dk.size()));
+        // without the GDP restore (truncate only) the logits differ: the test sees a broken restore
+        NemoModel bad(ws, model_dir(), p, small_cfg());
+        bad.prefill(P, 0);
+        greedy_tail(bad, 0, t0, 5);
+        bad.truncate(0, 30);
+        const std::vector<float> lbad = bad.prefill(Q, 0);
+        CHECK(!same_bits(lbad.data(), lf.data(), size_t(V)));
+    }
+
+    // (3) the live log's template-tail case: the next prompt shares all but the last 2 tokens.
+    //     The tail plan saves at the last forward boundary <= end - 8 (no split).
+    {
+        m.reset(0);
+        CHECK(m.prefix_checkpoint_positions(0).empty());
+        const std::vector<int32_t> A = make_prompt(70, 503, V);
+        const CkptPrefillPlan pl = plan_checkpoint_prefill(0, 70, cfg.prefill_chunk, 1, {}, 8);
+        CHECK(pl.splits.empty() && pl.saves == (std::vector<int64_t>{56}));
+        const std::vector<float> la = m.prefill_split(A, 0, pl.splits, pl.saves);
+        greedy_tail(m, 0, argmax(la.data(), V), 3);
+        const std::vector<int32_t> B = cat_ids(head_ids(A, 68), make_prompt(5, 504, V));   // common = 68 = |A| - 2
+        const int i = m.prefix_checkpoint_find(0, 68);
+        CHECK(i >= 0 && m.prefix_checkpoint_pos(0, i) == 56);
+        m.prefix_checkpoint_restore(0, i);
+        const std::vector<float> lb = m.prefill(std::vector<int32_t>(B.begin() + 56, B.end()), 0);
+        ref.reset(1);
+        const std::vector<float> lbf = ref.prefill(B, 1);
+        CHECK(same_bits(lb.data(), lbf.data(), size_t(V)));
+        CHECK(state_equal(m, 0, ref, 1, int64_t(B.size())));
+        std::printf("    common = |A| - 2 = 68: restored the tail checkpoint at 56, re-prefilled 17 of %zu tokens; logits + caches "
+                    "bitwise == fresh prefill\n", B.size());
+    }
+
+    // (4) LRU + refresh + invalidation, per slot
+    {
+        m.reset(0);
+        m.reset(1);
+        const std::vector<int32_t> R = make_prompt(48, 505, V);
+        m.prefill_split(R, 1, {10, 20, 30}, {10, 20, 30});
+        CHECK(m.prefix_checkpoint_positions(1) == (std::vector<int64_t>{10, 20, 30}));
+        m.prefix_checkpoint_touch(1, m.prefix_checkpoint_find(1, 10));   // 10 is now the most recently used
+        m.truncate(1, 40);   // >= every checkpoint: nothing invalidated
+        const NemoModel::PrefixCkptStats s0 = m.prefix_checkpoint_stats();
+        m.prefill(make_prompt(4, 506, V), 1);   // pos 44
+        CHECK(m.prefix_checkpoint_save(1) >= 0);
+        CHECK(m.prefix_checkpoint_positions(1) == (std::vector<int64_t>{10, 30, 44}));   // 20 = LRU evicted
+        CHECK(m.prefix_checkpoint_stats().evictions == s0.evictions + 1);
+        // same position again: refresh, no copy
+        const uint64_t saves = m.prefix_checkpoint_stats().saves;
+        m.prefix_checkpoint_save(1);
+        CHECK(m.prefix_checkpoint_stats().saves == saves && m.prefix_checkpoint_stats().refreshes == s0.refreshes + 1);
+        // restore to 30, re-forward the same tokens: a save at 44 again is a fresh copy (44 was dropped)
+        m.prefix_checkpoint_restore(1, m.prefix_checkpoint_find(1, 30));
+        CHECK(m.prefix_checkpoint_positions(1) == (std::vector<int64_t>{10, 30}));
+        m.truncate(1, 15);   // below 30: dropped; 10 stays
+        CHECK(m.prefix_checkpoint_positions(1) == (std::vector<int64_t>{10}));
+        CHECK(m.prefix_checkpoint_positions(0).empty());   // slot 0 untouched by slot 1's truncations
+        m.reset(1);
+        CHECK(m.prefix_checkpoint_positions(1).empty());
+        CHECK(m.prefix_checkpoint_find(1, 1000) == -1);
+        CHECK_THROWS(m.prefix_checkpoint_restore(1, 0));   // an invalid record
+    }
+
+    // (5) MTP rows: the record keeps its row count; mtp_truncate below it lowers the count, and a
+    //     restore cuts the rows to min(current, recorded)
+    if (m.has_mtp()) {
+        m.reset(0);
+        const std::vector<int32_t> M = make_prompt(24, 507, V);
+        m.prefill(M, 0);
+        const std::vector<float> h(size_t(p.dim) * 23, 0.25f);
+        m.mtp_append(0, h.data(), M.data() + 1, 23);   // rows 0..22 (row r: hidden r, token r+1)
+        CHECK(m.mtp_len(0) == 23);
+        const int i = m.prefix_checkpoint_save(0);
+        m.prefill(make_prompt(6, 508, V), 0);
+        m.mtp_append(0, h.data(), M.data() + 1, 4);
+        CHECK(m.mtp_len(0) == 27);
+        m.prefix_checkpoint_restore(0, i);
+        CHECK(m.pos(0) == 24 && m.mtp_len(0) == 23);
+        m.mtp_truncate(0, 10);   // a rollback below the recorded count: the record follows
+        m.prefill(make_prompt(3, 509, V), 0);
+        m.prefix_checkpoint_restore(0, i);
+        CHECK(m.pos(0) == 24 && m.mtp_len(0) == 10);
+    }
+
+    // (6) verify-scratch isolation: snapshot_gdp / forward_verify / rollback_verify never touch a
+    //     checkpoint, and checkpoint save / restore never touch the verify scratch
+    {
+        m.reset(0);
+        ref.reset(1);
+        const std::vector<int32_t> S = make_prompt(24, 510, V);
+        m.prefill(S, 0);
+        const int i = m.prefix_checkpoint_save(0);   // state at 24
+        m.snapshot_gdp(0);                            // scratch = state at 24 too
+        const std::vector<int32_t> d = make_prompt(3, 511, V);
+        std::vector<float> la, ha;
+        m.forward_verify(d.data(), 3, 0, &la, &ha);
+        m.rollback_verify(0, 1);                      // restore_gdp + replay 1: pos 25
+        CHECK(m.pos(0) == 25 && m.prefix_checkpoint_pos(0, i) == 24);
+        greedy_tail(m, 0, d[1], 3);
+        m.prefix_checkpoint_restore(0, i);
+        ref.prefill(S, 1);
+        CHECK(state_equal(m, 0, ref, 1, 24));         // the checkpoint survived the spec verify
+        // the other way round: scratch taken at Y, checkpoint traffic, restore_gdp == Y
+        m.prefill(make_prompt(5, 512, V), 0);         // pos 29
+        m.snapshot_gdp(0);
+        const std::vector<uint8_t> y = gdp_copy(m, 0);
+        m.prefix_checkpoint_save(0);                  // 29
+        m.prefill(make_prompt(7, 513, V), 0);
+        m.prefix_checkpoint_save(0);                  // 36 (may evict)
+        m.prefix_checkpoint_restore(0, m.prefix_checkpoint_find(0, 24));
+        m.restore_gdp(0);
+        CHECK(gdp_copy(m, 0) == y);
+    }
+
+    // (7) the planner
+    {
+        const CkptPrefillPlan a = plan_checkpoint_prefill(0, 100, 64, 1, {70, 30, 30, 0, 100, 120}, 0);
+        CHECK(a.splits == (std::vector<int64_t>{30, 70}) && a.saves == (std::vector<int64_t>{30, 70}));
+        // Metal-like min piece 16: a split that would leave < 16 tokens snaps to the chunk grid
+        const CkptPrefillPlan b = plan_checkpoint_prefill(0, 200, 64, 16, {70, 75, 140}, 8);
+        CHECK(b.splits == (std::vector<int64_t>{64, 128}) && b.saves == (std::vector<int64_t>{64, 128, 192}));
+        // hints below the reuse point are dropped; == r0 is a save before the first forward
+        const CkptPrefillPlan c = plan_checkpoint_prefill(50, 120, 64, 1, {10, 50, 80}, 8);
+        CHECK(c.splits == (std::vector<int64_t>{80}) && c.saves == (std::vector<int64_t>{50, 80}));
+        // the tail save sits on the last segment's grid, never splits
+        const CkptPrefillPlan d = plan_checkpoint_prefill(0, 150, 64, 1, {20}, 8);
+        CHECK(d.splits == (std::vector<int64_t>{20}) && d.saves == (std::vector<int64_t>{20, 84}));
+        const CkptPrefillPlan e = plan_checkpoint_prefill(0, 5, 64, 1, {}, 8);   // too short for a tail save
+        CHECK(e.splits.empty() && e.saves.empty());
+        const CkptPrefillPlan f = plan_checkpoint_prefill(40, 45, 64, 1, {}, 2);  // tail = r0 (before the forward)
+        CHECK(f.splits.empty() && f.saves == (std::vector<int64_t>{40}));
+        // min piece 16, the last piece: a split at 600 of a 610-token prompt would leave a 10-token
+        // forward (another route than the unsplit 34-token last chunk): dropped, save on the grid
+        const CkptPrefillPlan h1 = plan_checkpoint_prefill(0, 610, 64, 16, {600}, 8);
+        CHECK(h1.splits.empty() && h1.saves == (std::vector<int64_t>{576}));
+        // 96 tokens, chunk 32 (last chunk full): 50 then 90 -> 82 leaves 14 at the end -> drop 82;
+        // then 50 leaves 32 + 14 -> drop 50; saves fall onto the grid {32, 64}
+        const CkptPrefillPlan h2 = plan_checkpoint_prefill(0, 96, 32, 16, {50, 90}, 8);
+        CHECK(h2.splits.empty() && h2.saves == (std::vector<int64_t>{32, 64}));
+        // a short unsplit remainder (200 % 64 = 8) must stay exactly that: only grid splits
+        const CkptPrefillPlan h3 = plan_checkpoint_prefill(0, 200, 64, 16, {100}, 0);
+        CHECK(h3.splits.empty() && h3.saves == (std::vector<int64_t>{64}));
+        // legal: pieces 18 + 25 + 21 (all >= 16, last chunk of the unsplit prefill is full)
+        const CkptPrefillPlan h4 = plan_checkpoint_prefill(0, 96, 32, 16, {50, 75}, 8);
+        CHECK(h4.splits == (std::vector<int64_t>{50, 75}) && h4.saves == (std::vector<int64_t>{50, 75}));
+        // the fix-up never re-snaps a save to position 0
+        const CkptPrefillPlan h5 = plan_checkpoint_prefill(0, 40, 32, 16, {20}, 0);
+        CHECK(h5.splits.empty() && h5.saves.empty());
+        // every plan is legal for prefill_split: saves on forward boundaries, bitwise == prefill
+        m.reset(0);
+        ref.reset(1);
+        const std::vector<int32_t> T = make_prompt(83, 514, V);
+        const CkptPrefillPlan g = plan_checkpoint_prefill(0, 83, cfg.prefill_chunk, 3, {5, 17, 18, 41, 77}, 8);
+        const std::vector<float> lg = m.prefill_split(T, 0, g.splits, g.saves);
+        const std::vector<float> lt = ref.prefill(T, 1);
+        CHECK(same_bits(lg.data(), lt.data(), size_t(V)) && state_equal(m, 0, ref, 1, 83));
+        std::printf("    plan(0, 83, chunk 8, min piece 3, hints 5/17/18/41/77, tail 8): splits %zu, saves %zu; "
+                    "logits + caches bitwise == prefill\n", g.splits.size(), g.saves.size());
+    }
+    const NemoModel::PrefixCkptStats& st = m.prefix_checkpoint_stats();
+    std::printf("    checkpoint stats: saves %llu, refreshes %llu, restores %llu, evictions %llu, invalidated %llu; "
+                "%.2f KB GDP per checkpoint (synthetic dims)\n",
+                (unsigned long long)st.saves, (unsigned long long)st.refreshes, (unsigned long long)st.restores,
+                (unsigned long long)st.evictions, (unsigned long long)st.invalidated, double(m.gdp_state().slot_stride()) / 1024.0);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_orchestrator <scratch dir>\n"); return 2; }
     g_dir = argv[1];
@@ -1602,6 +1864,7 @@ int main(int argc, char** argv) {
         {"arena warm-start: save/restore, bitwise logits, corrupt/missing fallback", test_arena_warmstart},
         {"arena budget clamp: avail - planned - reserve, floor 8 GiB", test_arena_budget_clamp},
         {"sampler + MTP: determinism, greedy == golden, rollback", test_mtp},
+        {"prefix checkpoints: split prefill, restore + tail bitwise, LRU", test_prefix_checkpoints},
         {"MTP chaining contract: megatron + shortcut head vs reference", test_mtp_contract},
         {"spec decode: prompt lookup drafting + shared verify target", test_lookup},
         {"adaptive spec: auto lookup/mtp/plain gating + greedy identity", test_auto},
