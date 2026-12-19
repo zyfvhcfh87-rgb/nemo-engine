@@ -12,8 +12,10 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/chat_template.hpp"
@@ -1033,6 +1035,296 @@ static void test_lookup() {
     }
 }
 
+// ---- MTP gate (perf-verify-gate round, core/spec_gate.hpp) --------------------------------
+// (a) default config == the pre-round AutoSession gate arithmetic (reference copy below), every
+//     state bit over random outcome / low-confidence / probe sequences;
+// (b) static gate on synthetic outcome sequences: never-accepted d1 closes at the 5th
+//     observation, cooldown 1 window then x2 backoff, re-probe resets the priors;
+// (c) live calibration with synthetic timings: baseline after calib_min_plain plain samples,
+//     d1 cost converges to the measured ratio, the d2 fallback scales d1, stalls are clamped,
+//     acceptance 0.5 stays open on the static costs but closes at a measured 2.5x verify cost,
+//     plain reference cadence; calibrate off ignores timings.
+struct LegacyMtpGate {   // model.cpp AutoSession gate before the round (09ed57e), verbatim math
+    bool active = true;
+    int cd_until = 0, cooldown = 32, obs = 0, fail_streak = 0;
+    double acc = 0.62, gain = 1.15, close = 0.88;
+    uint64_t probes = 0, cooldowns = 0;
+    void disable(int step) {
+        active = false;
+        const int mult = fail_streak > 0 ? 2 : 1;
+        ++fail_streak;
+        cd_until = step + cooldown * mult;
+        ++cooldowns;
+    }
+    void begin(int step) {
+        if (!active && step >= cd_until) {
+            active = true;
+            acc = 0.62;
+            gain = 1.15;
+            obs = 0;
+            ++probes;
+        }
+    }
+    void update(int step, int nd, int na, int nt) {
+        const double k = nd ? (na > 0 ? 1.0 : 0.0) : 0.0;
+        acc = 0.65 * acc + 0.35 * k;
+        const double cost = nd >= 2 ? 2.1 : 1.58;
+        gain = (1.0 - 0.15) * gain + 0.15 * double(nt) / cost;
+        ++obs;
+        if (obs >= 4 && gain < close) disable(step);
+        else if (obs >= 16 && gain >= 1.0) fail_streak = 0;
+    }
+};
+
+static void test_spec_gate() {
+    // (a) bitwise legacy equivalence, generic and flat prompts
+    {
+        int mismatches = 0, steps_total = 0, closes = 0;
+        for (int flat = 0; flat < 2; ++flat)
+            for (uint64_t seed = 1; seed <= 40; ++seed) {
+                Rng rng(seed * 7919 + uint64_t(flat));
+                const double p_acc = 0.15 + 0.8 * rng.uniform();
+                LegacyMtpGate L;
+                MtpGate g(SpecGateConfig{}, true, 64 / 2);
+                if (flat) {
+                    L.active = false;
+                    L.cd_until = L.cooldown;
+                    L.close = 0.97;
+                    g.set_flat_prompt();
+                }
+                for (int step = 1; step <= 600; ++step) {
+                    L.begin(step);
+                    g.begin_step(step);
+                    if (L.active != g.active()) ++mismatches;
+                    if (!L.active) continue;
+                    if (L.obs == 0 && rng.uniform() < 0.1) {   // low-confidence probe skip
+                        L.disable(step);
+                        g.disable(step);
+                        continue;
+                    }
+                    const int nd = (L.acc >= 0.7 && rng.uniform() < 0.5) ? 2 : 1;
+                    int na = 0;
+                    while (na < nd && rng.uniform() < p_acc) ++na;
+                    const int nt = na + 1;
+                    const bool was = L.active;
+                    L.update(step, nd, na, nt);
+                    g.update(step, nd, na, nt);
+                    closes += was && !L.active;
+                    ++steps_total;
+                    if (L.active != g.active() || L.obs != g.obs() || L.gain != g.gain_ema() || L.acc != g.acc_ema() ||
+                        L.probes != g.probes() || L.cooldowns != g.cooldowns())
+                        ++mismatches;
+                }
+            }
+        CHECK(mismatches == 0 && closes > 0 && steps_total > 1000);
+        std::printf("    default MtpGate == pre-round gate: %d MTP updates over 80 random sequences (%d closes), %d state "
+                    "mismatches (gain / acceptance EMAs bitwise)\n", steps_total, closes, mismatches);
+    }
+    // (b) static: never-accepted d1 -> gains 1.0724 1.0065 0.9505 0.9028 0.8623: closes at obs 5
+    {
+        MtpGate g(SpecGateConfig{}, true, 32);
+        int step = 0, closed_at = -1;
+        for (int i = 0; i < 8 && g.active(); ++i) {
+            ++step;
+            g.begin_step(step);
+            g.update(step, 1, 0, 1);
+            if (!g.active()) closed_at = g.obs();
+        }
+        CHECK(closed_at == 5 && g.cooldowns() == 1 && std::fabs(g.gain_ema() - 0.86235) < 1e-4);
+        // cooldown: closed at step 5 -> re-probe at step 5 + 32 = 37, priors reset
+        bool early = false;
+        for (int s2 = step + 1; s2 < step + 32; ++s2) early |= g.begin_step(s2);
+        CHECK(!early && g.begin_step(step + 32) && g.active() && g.gain_ema() == MtpGate::kGainPrior && g.obs() == 0 &&
+              g.acc_ema() == MtpGate::kAccPrior && g.probes() == 1);
+        // a second failure backs off x2: closes at the 5th observation (step 42) -> next probe at 42 + 64
+        step += 32;
+        for (int i = 0; i < 5; ++i) g.update(++step, 1, 0, 1);
+        CHECK(!g.active() && g.cooldowns() == 2 && !g.begin_step(step + 63) && g.begin_step(step + 64));
+        // backoff_max 4: consecutive failures wait 32, 64, 128, 128 steps (default 2: 32, 64, 64)
+        {
+            SpecGateConfig b4;
+            b4.backoff_max = 4;
+            MtpGate gb(b4, true, 32), gd(SpecGateConfig{}, true, 32);
+            std::vector<int> waits_b, waits_d;
+            for (MtpGate* x : {&gb, &gd}) {
+                int st2 = 0;
+                for (int k = 0; k < 4; ++k) {
+                    while (x->active()) x->update(++st2, 1, 0, 1);
+                    const int closed = st2;
+                    while (!x->begin_step(++st2)) {}
+                    (x == &gb ? waits_b : waits_d).push_back(st2 - closed);
+                }
+            }
+            CHECK((waits_b == std::vector<int>{32, 64, 128, 128}) && (waits_d == std::vector<int>{32, 64, 64, 64}));
+        }
+        // a model without an MTP head never opens
+        MtpGate none(SpecGateConfig{}, false, 32);
+        CHECK(!none.active() && !none.begin_step(1000) && !none.want_plain_reference(1000));
+        // acceptance 1 at d1 (2 tokens / 1.58 = 1.27): stays open indefinitely, fail streak cleared
+        MtpGate good(SpecGateConfig{}, true, 32);
+        for (int i = 1; i <= 200; ++i) good.update(i, 1, 1, 2);
+        CHECK(good.active() && good.cooldowns() == 0 && good.gain_ema() > 1.2);
+        std::printf("    static gate: never-accepted d1 closes at observation %d (gain %.4f), re-probe after 32 steps with "
+                    "priors reset, 2nd failure waits 64; always-accepted stays open (gain %.3f)\n",
+                    closed_at, 0.86235, good.gain_ema());
+    }
+    // (c) calibration with synthetic timings (plain step 10 ms)
+    {
+        SpecGateConfig c;
+        c.calibrate = true;
+        MtpGate g(c, true, 32);
+        CHECK(g.cost(1) == 1.58 && g.cost(2) == 2.1 && !g.baseline());
+        g.on_mtp_us(1, 25000.0);   // no baseline yet: ignored
+        CHECK(g.drafted_samples(1) == 0 && g.cost(1) == 1.58);
+        for (int i = 1; i <= 3; ++i) g.on_plain_us(i, 10000.0);
+        CHECK(g.baseline() && g.plain_us() == 10000.0);
+        // a plain stall (10x) moves the baseline by at most alpha x (2x - 1x)
+        g.on_plain_us(4, 100000.0);
+        const double after_stall = g.plain_us();
+        CHECK(std::fabs(after_stall - 11000.0) < 1e-6);
+        g.on_plain_us(5, 10000.0);
+        for (int i = 0; i < 40; ++i) g.on_plain_us(6 + i, 10000.0);
+        // d1 verify steps at 2.5x: cost converges to 2.5 (each sample clamped to <= 2x the EMA)
+        for (int i = 0; i < 80; ++i) g.on_mtp_us(1, 25000.0);
+        const double c1 = g.cost(1);
+        CHECK(std::fabs(c1 - 2.5) < 0.01);
+        // d2 without samples: max(2.1, ratio1 * 2.1 / 1.58) = 3.32
+        CHECK(std::fabs(g.cost(2) - c1 * 2.1 / 1.58) < 1e-9);
+        // one 10x stall moves the d1 cost by at most alpha x (min(4, 2 x 2.5) - 2.5) ~ 0.15
+        const double before = g.cost(1);
+        g.on_mtp_us(1, 250000.0);
+        CHECK(g.cost(1) - before <= c.calib_alpha * (c.cost_max - before) + 1e-9 && g.cost(1) <= c.cost_max);
+        // gate decisions at acceptance 0.5 (tokens 2, 1, 2, 1 ... = 1.5 / step):
+        //   static cost 1.58 -> gain ~0.95 > 0.88 stays open; measured 2.5x -> ~0.60 closes
+        MtpGate st(SpecGateConfig{}, true, 32);
+        int st_close = 0, cal_close = 0;
+        for (int i = 1; i <= 60; ++i) {
+            st.begin_step(i);
+            if (st.active()) {
+                st.update(i, 1, i % 2, 1 + i % 2);
+                st_close += !st.active();
+            }
+        }
+        MtpGate cg(c, true, 32);
+        for (int i = 1; i <= 3; ++i) cg.on_plain_us(i, 10000.0);
+        for (int i = 4; i <= 63; ++i) {
+            cg.begin_step(i);
+            if (!cg.active()) continue;
+            cg.on_mtp_us(1, 25000.0);
+            cg.update(i, 1, i % 2, 1 + i % 2);
+            cal_close += !cg.active();
+        }
+        CHECK(st_close == 0 && st.active() && cal_close > 0);
+        // plain reference cadence: every 16 steps before the baseline, every 64 after; off when not calibrating
+        MtpGate r(c, true, 32);
+        CHECK(!r.want_plain_reference(15) && r.want_plain_reference(16));
+        for (int i = 1; i <= 3; ++i) r.on_plain_us(100 + i, 9000.0);
+        CHECK(!r.want_plain_reference(103 + 63) && r.want_plain_reference(103 + 64));
+        MtpGate off(SpecGateConfig{}, true, 32);
+        for (int i = 1; i <= 10; ++i) off.on_plain_us(i, 10000.0);
+        for (int i = 0; i < 10; ++i) off.on_mtp_us(1, 40000.0);
+        CHECK(off.cost(1) == 1.58 && off.cost(2) == 2.1 && !off.want_plain_reference(10000) && off.plain_samples() == 0);
+        // invalid configs are rejected
+        SpecGateConfig bad;
+        bad.cost_max = 1.0;
+        CHECK(!bad.valid() && SpecGateConfig{}.valid());
+        std::printf("    calibration: plain stall clamped (baseline 10 -> %.1f ms), d1 cost -> %.3f at 2.5x, d2 fallback %.3f, "
+                    "acceptance 0.5: static gate open (closes %d), calibrated closes %d time(s); plain reference 16 / 64 steps\n",
+                    after_stall / 1000.0, c1, c1 * 2.1 / 1.58, st_close, cal_close);
+    }
+}
+
+// ---- RowPool (SpecTarget::verify's row helpers) -------------------------------------------
+//   every index exactly once per run, workers persistent (no growth after the largest n),
+//   lowest failing row rethrown after all rows finished, sampler_probs rows bitwise serial;
+//   plus a timing of pool vs the pre-round per-row std::thread spawn (informational).
+static void test_row_pool() {
+    RowPool pool;
+    bool ok = true;
+    for (int rep = 0; rep < 300; ++rep)
+        for (int n = 1; n <= 9; ++n) {
+            std::vector<int> hits(size_t(n), 0);
+            pool.run(n, [&](int i) { ++hits[size_t(i)]; });
+            for (int h : hits) ok &= h == 1;
+        }
+    CHECK(ok && pool.workers() == 8 && pool.spawned() == 8);
+    // exceptions: rows 2 and 5 throw -> row 2's is rethrown, after every row ran
+    std::vector<int> ran(7, 0);
+    std::string what;
+    try {
+        pool.run(7, [&](int i) {
+            ran[size_t(i)] = 1;
+            if (i == 5) throw std::runtime_error("row5");
+            if (i == 2) throw std::runtime_error("row2");
+        });
+    } catch (const std::runtime_error& e) {
+        what = e.what();
+    }
+    CHECK(what == "row2" && std::count(ran.begin(), ran.end(), 1) == 7);
+    // the pool is usable after an exception
+    int sum = 0;
+    std::mutex mu;
+    pool.run(4, [&](int i) { std::lock_guard<std::mutex> lk(mu); sum += i; });
+    CHECK(sum == 6);
+    // sampler_probs rows through the pool == serial, bitwise
+    const int V = 4096, R = 8;
+    Rng g(77);
+    std::vector<float> lg(size_t(R) * V);
+    for (float& x : lg) x = float(8.0 * g.uniform() - 4.0);
+    const SamplerParams sp{0.8f, 0.95f, 0.01f};
+    std::vector<std::vector<float>> ps(R, std::vector<float>(size_t(V))), pp(R, std::vector<float>(size_t(V)));
+    std::vector<std::vector<double>> scs(R), scp(R);
+    for (int i = 0; i < R; ++i) sampler_probs(lg.data() + size_t(i) * V, V, sp, ps[size_t(i)].data(), &scs[size_t(i)]);
+    pool.run(R, [&](int i) { sampler_probs(lg.data() + size_t(i) * V, V, sp, pp[size_t(i)].data(), &scp[size_t(i)]); });
+    bool same = true;
+    for (int i = 0; i < R; ++i) same &= std::memcmp(ps[size_t(i)].data(), pp[size_t(i)].data(), size_t(V) * 4) == 0;
+    CHECK(same);
+    // timing at the real vocabulary (262144), rows 2 / 3 / 4: spawn per row (pre-round) vs pool vs serial
+    {
+        const int VR = 262144, REPS = 12;
+        std::vector<float> big(size_t(4) * VR);
+        for (float& x : big) x = float(16.0 * g.uniform() - 8.0);
+        std::vector<std::vector<float>> out(4, std::vector<float>(size_t(VR)));
+        std::vector<std::vector<double>> scr(4);
+        const SamplerParams s1;   // temp 1, top_p 1, min_p 0.005 (engine defaults)
+        auto row = [&](int i) { sampler_probs(big.data() + size_t(i) * VR, VR, s1, out[size_t(i)].data(), &scr[size_t(i)]); };
+        auto best_us = [&](const std::function<void()>& f) {
+            double best = 1e30;
+            for (int r = 0; r < REPS; ++r) {
+                const auto t0 = std::chrono::steady_clock::now();
+                f();
+                best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+            }
+            return best;
+        };
+        RowPool tp;
+        std::printf("    verify rows sampler_probs, V 262144 (best of %d), us: ", REPS);
+        for (int n = 2; n <= 4; ++n) {
+            const double spawn = best_us([&] {
+                std::vector<std::thread> ws;
+                for (int i = 1; i < n; ++i) ws.emplace_back([&, i] { row(i); });
+                row(0);
+                for (auto& t : ws) t.join();
+            });
+            const double pooled = best_us([&] { tp.run(n, row); });
+            const double serial = best_us([&] { for (int i = 0; i < n; ++i) row(i); });
+            std::printf("n%d spawn %.0f / pool %.0f / serial %.0f%s", n, spawn, pooled, serial, n < 4 ? "; " : "\n");
+        }
+        // overhead only (empty rows): what the spawn costs per verify, independent of V
+        const auto empty = [](int) {};
+        const double sp_us = best_us([&] {
+            std::vector<std::thread> ws;
+            for (int i = 1; i < 3; ++i) ws.emplace_back([&, i] { empty(i); });
+            for (auto& t : ws) t.join();
+        });
+        const double po_us = best_us([&] { tp.run(3, empty); });
+        std::printf("    fan-out overhead, 3 rows, empty work: spawn+join %.1f us, pool %.1f us\n", sp_us, po_us);
+    }
+    std::printf("    RowPool: n = 1..9 x 300 runs each index once, %d persistent workers (spawned %llu), lowest failing row "
+                "rethrown after all ran, sampler_probs rows bitwise serial\n",
+                pool.workers(), static_cast<unsigned long long>(pool.spawned()));
+}
+
 // ---- adaptive spec (--spec auto): lookup + MTP + plain with rolling gating ----------------
 //   (a) repetitive prompt: AutoSession greedy == golden, caches == fresh prefill, lookup drafts
 //       actually used and promoted to depth > 1;
@@ -1165,6 +1457,57 @@ static void test_auto() {
                     golden ? "==" : "!=", (unsigned long long)as.mtp_drafted_steps, (unsigned long long)as.mtp2_steps,
                     (unsigned long long)as.mtp_cooldowns, (unsigned long long)as.mtp_probes,
                     (unsigned long long)as.plain_steps);
+    }
+    {
+        // Live cost calibration (perf-verify-gate round) on a fake clock: +1000 us per read, so a
+        // plain step measures 1000 us and an MTP step 2000 us (2.0x; the deferred-row flush is
+        // excluded). Greedy stays golden with caches == fresh prefill; the gate's d1 cost moves
+        // from 1.58 toward 2.0; sampled runs are deterministic for a deterministic clock.
+        const SamplerParams greedy{0.f, 1.f, 0.f};
+        const std::vector<int32_t> rp = make_prompt(8, 123, V);
+        const Golden rg = golden_greedy(r, rp, 48);
+        SpecGateConfig gc;
+        gc.calibrate = true;
+        AutoSession sess(m, 0, greedy, 11, 13, 6, 3, 1, 8, 0.01f, 0.0f, 0.7f, gc);
+        double clk = 0.0;
+        sess.set_clock_for_test([&clk] { return clk += 1000.0; });
+        Sampler first(greedy, 3), plain(greedy, 4);
+        std::vector<int32_t> seq = sess.start(rp, first);
+        while (seq.size() < rg.seq.size()) sess.step(seq, plain);
+        const bool golden = seq.size() >= rg.seq.size() && std::equal(rg.seq.begin(), rg.seq.end(), seq.begin());
+        const AutoStats as = sess.auto_stats();
+        CHECK(golden && fresh_equal(seq));
+        CHECK(as.mtp_calibrated && as.calib_plain_samples >= 3 && as.plain_step_us == 1000.0);
+        CHECK(as.calib_d1_samples > 0 && as.mtp_cost_d1 > 1.58 && as.mtp_cost_d1 <= 2.0 + 1e-9);
+        CHECK(sess.mtp_gate().cost(2) >= 2.1);
+        auto run_cal = [&](uint64_t seed) {
+            const SamplerParams sp;
+            AutoSession s2(m, 0, sp, seed + 7, seed, 6, 3, 1, 8, 0.6f, 0.35f, 0.7f, gc);
+            double c2 = 0.0;
+            s2.set_clock_for_test([&c2] { return c2 += 1000.0; });
+            Sampler f2(sp, 3), p2(sp, 4);
+            std::vector<int32_t> q = s2.start(prompt, f2);
+            while (q.size() < prompt.size() + 20) s2.step(q, p2);
+            CHECK(fresh_equal(q));
+            return q;
+        };
+        const bool cal_det = run_cal(42) == run_cal(42);
+        CHECK(cal_det);
+        std::printf("    auto greedy, live cost calibration (fake clock, 2.0x): transcript %s golden; plain samples %llu (refs %llu), "
+                    "d1 samples %llu, cost d1 %.3f d2 %.3f, mtp steps %llu, cooldowns %llu; sampled deterministic %s\n",
+                    golden ? "==" : "!=", (unsigned long long)as.calib_plain_samples, (unsigned long long)as.calib_plain_refs,
+                    (unsigned long long)as.calib_d1_samples, as.mtp_cost_d1, as.mtp_cost_d2,
+                    (unsigned long long)as.mtp_drafted_steps, (unsigned long long)as.mtp_cooldowns, cal_det ? "yes" : "NO");
+    }
+    {
+        // Default gate config: the summary reports the static costs / generic close threshold.
+        const SamplerParams greedy{0.f, 1.f, 0.f};
+        AutoSession sess(m, 0, greedy, 11, 13, 6, 3, 1, 8);
+        CHECK(sess.auto_stats().mtp_cost_d1 == 1.58 && sess.auto_stats().mtp_cost_d2 == 2.1 &&
+              !sess.auto_stats().mtp_calibrated && sess.auto_stats().mtp_gain_close == 0.88);
+        SpecGateConfig bad;
+        bad.calib_alpha = 0.0;
+        CHECK_THROWS(AutoSession(m, 0, greedy, 11, 13, 6, 3, 1, 8, 0.f, 0.f, 0.7f, bad));
     }
     {
         auto run = [&](uint64_t seed) {
@@ -1790,6 +2133,8 @@ int main(int argc, char** argv) {
         {"MTP chaining contract: megatron + shortcut head vs reference", test_mtp_contract},
         {"spec decode: prompt lookup drafting + shared verify target", test_lookup},
         {"adaptive spec: auto lookup/mtp/plain gating + greedy identity", test_auto},
+        {"MTP gate: legacy equivalence, synthetic open/close/cooldown, calibration", test_spec_gate},
+        {"RowPool: persistent verify-row helpers, exceptions, bitwise, timing", test_row_pool},
         {"chat template (Mistral v5 / tekken v15)", test_chat_template},
         {"chat -> tokens -> prefill -> sampled decode", test_chat_to_decode},
         {"params/manifest contract errors", test_contracts},

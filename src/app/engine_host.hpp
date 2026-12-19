@@ -82,6 +82,8 @@ struct Opts {
     int prefetch_width = 0;               // 0 = top_k per token (the true union scale). Width 16 caused
                                           // prefetch churn/mispredict evictions: plain en 55.6 -> 65.9 tok/s
                                           // with --demote-unused-prefetch (REPORT-spec-polish.md; round 6)
+    bool prefetch_width_set = false;      // --prefetch-width given on the command line: also applies under
+                                          // --spec auto (which otherwise uses 0; perf-verify-gate A/B)
     bool demand_request = true;
     bool demote_unused = true;            // demote mispredicted prefetches to LRU (same report)
     // Selective prefill prefetch + cheap MTP rows (perf-prefetch-mtp round,
@@ -105,6 +107,7 @@ struct Opts {
                                           // multi = forwards of 2..8 tokens (speculative verify) | all = also n = 1 decode | off
     int mma_dense = 16;                   // metal: tensor-unit int8/fp8 projections for forwards of >= N tokens (0 = off)
     bool mma_xs = false;                  // metal: tensor-unit int8/fp8 projections carry x as fp16 hi + lo
+    bool wide_small_tb = false;           // metal: 2- / 4-token wide dense passes for n = 2 / 3..4 (verify; bitwise TB 8)
     int warm_threads = 8;                 // dense.bin prefault threads at load (0 = off)
     bool resident_at_load = true;         // metal: make the registered regions resident at load
     std::string lm_head = "int8";         // int8 (quantized at load; default since the lm-head round, REPORT-lmhead.md:
@@ -132,6 +135,12 @@ struct Opts {
     int spec_depth = 0;                   // max drafts per step (0: mtp -> --mtp-depth; lookup -> 3; auto -> 6)
     int lookup_ngram = 3, lookup_min_ngram = 2;   // prompt lookup: longest / shortest suffix n-gram matched
     float mtp2_thresh = 0.6f, mtp2_q2_thresh = 0.35f;  // --spec auto: adaptive MTP depth-2 q_top gates (0 off)
+    // --spec auto MTP gate cost model (perf-verify-gate round, core/spec_gate.hpp). Defaults = the
+    // pre-round gate. CLI only (no config.json key yet: defaults pending the real-weight A/B).
+    double spec_cost_d1 = 1.58, spec_cost_d2 = 2.1;    // MTP step cost in plain-step units (static / calibration prior)
+    double spec_gate_close = 0.88, spec_gate_close_flat = 0.97;   // close the gate below this gain EMA (generic / prose prompt)
+    bool spec_cost_calib = false;         // live-calibrate the costs from step wall times (sampled schedule timing-dependent)
+    int spec_gate_backoff = 2;            // MTP re-probe cooldown cap after consecutive failed probes (x1, x2, x4 .. <= N)
     // chat
     int max_tokens = 512;
     std::string system, reasoning_effort = "high";
@@ -166,6 +175,10 @@ bool on_off(const std::string& flag, const std::string& v);
 bool parse_common_option(const std::string& a, const std::function<std::string()>& val, Opts& o);
 // The post-scan validation of chat / bench (also used by serve with cmd == "serve").
 void validate_opts(Opts& o);
+// --spec auto MTP gate configuration from the --spec-cost-* / --spec-gate-* flags.
+SpecGateConfig spec_gate_config(const Opts& o);
+// The decode prefetch width the engine runs with: --spec auto uses 0 unless --prefetch-width was given.
+int effective_prefetch_width(const Opts& o);
 
 // =====================================================================================
 // signals

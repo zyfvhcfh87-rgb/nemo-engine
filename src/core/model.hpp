@@ -77,8 +77,10 @@
 #include "core/mtp.hpp"
 #include "core/page_arena.hpp"
 #include "core/router.hpp"
+#include "core/row_pool.hpp"
 #include "core/sampler.hpp"
 #include "core/schedule.hpp"
+#include "core/spec_gate.hpp"
 #include "core/vision.hpp"
 #include "core/weights.hpp"
 
@@ -801,6 +803,9 @@ private:
     std::vector<std::vector<float>> p_;
     std::vector<double> scratch_;
     std::vector<std::vector<double>> scratch_rows_;   // per-row scratch for the parallel prob rows
+    // Persistent helpers for rows 1..n of the processed distributions (perf-verify-gate round:
+    // was one std::thread spawn + join per extra row per verify). Lazily created.
+    std::unique_ptr<RowPool> pool_;
 };
 
 // Prompt-lookup speculation over a NemoModel slot (no draft model): propose() copies the
@@ -845,6 +850,15 @@ struct AutoStats {
     bool mtp_deferred_start = false;          // unstructured prompt: MTP probe waits one MTP window
     int lookup_depth = 1;                     // current adaptive lookup draft depth (1..max)
     uint64_t mtp2_steps = 0;                  // MTP steps that drafted a 2nd token (q_top + acceptance gate)
+    // MTP gate cost model (perf-verify-gate round, spec_gate.hpp). Costs in plain-step units as
+    // the gate used them at the end of the run (static unless calibration is on).
+    bool mtp_calibrated = false;              // live cost calibration enabled
+    double mtp_cost_d1 = 0.0, mtp_cost_d2 = 0.0;
+    double mtp_gain_close = 0.0;              // close threshold in effect (flat or generic)
+    double mtp_gain_ema = 0.0;                // gain EMA at the end of the run
+    double plain_step_us = 0.0;               // calibration: plain-step wall EMA (0 = no baseline)
+    uint64_t calib_plain_samples = 0, calib_d1_samples = 0, calib_d2_samples = 0;
+    uint64_t calib_plain_refs = 0;            // plain reference steps forced by the calibration
 };
 
 // Adaptive speculative session (--spec auto): per-step draft-source selection between prompt
@@ -866,7 +880,8 @@ class AutoSession {
 public:
     AutoSession(NemoModel& m, int slot, SamplerParams sp, uint64_t draft_seed, uint64_t verify_seed,
                 int max_lookup_depth = 6, int max_ngram = 3, int min_ngram = 2, int cooldown_steps = 64,
-                float mtp_d2_thresh = 0.f, float mtp_d2_q2_thresh = 0.f, float mtp_d2_min_acc = 0.7f);
+                float mtp_d2_thresh = 0.f, float mtp_d2_q2_thresh = 0.f, float mtp_d2_min_acc = 0.7f,
+                const SpecGateConfig& gate = SpecGateConfig{});
     // Resets the slot, prefills the prompt (chunked) and builds the prompt MTP rows, samples
     // the first new token with `first`. Returns prompt + that token.
     std::vector<int32_t> start(const std::vector<int32_t>& prompt, Sampler& first);
@@ -875,6 +890,9 @@ public:
     int step(std::vector<int32_t>& seq, Sampler& plain_sampler);
     const MtpStats& stats() const { return stats_; }
     const AutoStats& auto_stats() const { return ast_; }
+    const MtpGate& mtp_gate() const { return gate_; }
+    // Tests: replace the steady clock the calibration reads (microseconds, monotonic).
+    void set_clock_for_test(std::function<double()> now_us) { now_us_ = std::move(now_us); }
     uint64_t rollbacks() const { return t_.rollbacks(); }
     double phase_us(int i) const { return i >= 0 && i < 3 ? phase_us_[i] : 0.0; }  // draft | verify | commit
     // The last step's source ('l' lookup, 'm' MTP, 'p' plain) and MTP draft top probabilities
@@ -916,31 +934,19 @@ private:
     std::vector<float> pend_h_;               // deferred MTP rows (h [pend_rows_*D])
     std::vector<int32_t> pend_tok_;           // deferred MTP row tokens
     int pend_rows_ = 0;
-    // MTP gate. Step costs in plain-step units, measured on M5 Max at 60..700 context
-    // (REPORT-spec-chat.md): MTP d1 (draft + 2-row verify) ~1.58, d1+d2 (3-row verify) ~2.1.
-    static constexpr double kMtpCostD1 = 1.58, kMtpCostD2 = 2.1;
-    static constexpr double kMtpGainAlpha = 0.15;   // EMA weight of the per-step gain
-    static constexpr double kMtpGainPrior = 1.15;   // gain EMA at a (re-)probe
-    static constexpr double kMtpGainClose = 0.88;   // close the gate below this (after kMtpMinObs)
-    static constexpr double kMtpGainCloseFlat = 0.97;   // ... after a flat (prose) prompt
-    static constexpr int kMtpMinObs = 4;
-    static constexpr int kMtpBackoffMax = 2;        // cooldown multiplier after a repeated failure
-    bool mtp_active_ = true;
-    int mtp_cd_until_ = 0;
-    int mtp_cooldown_steps_ = 32;             // cooldown_steps / 2
-    double mtp_acc_ema_ = 0.62;               // d1 accepted (depth-2 gate)
-    double mtp_gain_ema_ = kMtpGainPrior;     // tokens / cost (open/close gate)
-    double mtp_gain_close_ = kMtpGainClose;   // close threshold for this prompt
-    int mtp_obs_ = 0;
-    int mtp_fail_streak_ = 0;                 // consecutive probes that closed (backoff)
+    // MTP gate (spec_gate.hpp): cost-normalized gain EMA, cooldown / re-probe, optional live
+    // cost calibration. Defaults = the pre-round constants (cost 1.58 / 2.1, close 0.88 / 0.97).
+    MtpGate gate_;
+    std::function<double()> now_us_;          // null: steady clock
+    double now_us() const;
     StepInfo last_;
     double phase_us_[3] = {};
     void disable_lookup();
-    void disable_mtp();
     void flush_mtp_pending();
     void queue_mtp_rows(const float* h, const int32_t* toks, int n);
     void update_lookup_gate(const VerifyResult& r, int back_match);
-    void update_mtp_gate(const VerifyResult& r);
+    void update_mtp_gate(const VerifyResult& r, double step_us);
+    void sync_gate_stats();
     int plain_step(std::vector<int32_t>& seq, Sampler& plain_sampler);
 };
 

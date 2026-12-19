@@ -100,7 +100,10 @@ kernel void dense_matvec_i8(device const char* W [[buffer(0)]], device const flo
 // 16 B (16 int8) per lane, which is what saturates DRAM on the M5 Max (probe, report §2).
 // One simdgroup = one output row; lanes stride the row in vector units. TB tokens per
 // pass (1 for decode; 8 when n > 1, e.g. MTP verify / logits_all) so W is read once per
-// TB tokens instead of once per token. Same fp32 math as dense_row (bf16 widened exactly;
+// TB tokens instead of once per token. TB = 2 / 4 (perf-verify-gate round, BackendOptions::
+// wide_small_tb): the same template for 2-token / 3-4-token verify forwards -- 2 / 4
+// accumulators instead of 8 predicated ones; per token the identical fma sequence and
+// simd_sum, so bitwise the TB = 1 / 8 passes (test_metal_equiv). Same fp32 math as dense_row (bf16 widened exactly;
 // int8 * block scale), different summation order (4- / 16-wide partial dots).
 //   dense_matvec_bf16_wide_t{1,8}  W bf16 [rows, cols], cols % 4 == 0, 8 B-aligned rows
 //   dense_matvec_i8_wide_t{1,8}    W int8 [rows, cols] + f32 scale [s_rows, s_cols]:
@@ -250,6 +253,8 @@ inline void fp8_wide_row(device const uint4* W, device const float* S, device co
         i8_wide_row<TB>(W, scale, X, Y, p, row, t0, lane);                                                          \
     }
 WIDE_KERNELS(1)
+WIDE_KERNELS(2)
+WIDE_KERNELS(4)
 WIDE_KERNELS(8)
 
 // ---- grouped wide matvecs (dense-wide round, REPORT-densewide.md) ----------------------
@@ -303,6 +308,8 @@ inline device uchar* group_slot(uint i, device uchar* b0, device uchar* b1, devi
             bf16_wide_row<TB>(reinterpret_cast<device const uint2*>(wb), X, Y, E.p, row, t0, lane);                 \
     }
 GROUP_KERNEL(1)
+GROUP_KERNEL(2)
+GROUP_KERNEL(4)
 GROUP_KERNEL(8)
 
 struct ActParams { uint n; float c; };
@@ -580,4 +587,6 @@ inline void ep_store(thread const float* res, device float* Y, constant DensePar
         ep_store<TB>(res, Y, p, ep, A, AO, ST, row, t0, lane);                                                      \
     }
 EP_KERNELS(1)
+EP_KERNELS(2)
+EP_KERNELS(4)
 EP_KERNELS(8)

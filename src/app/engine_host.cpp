@@ -72,7 +72,10 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
     else if (a == "--io-threads") o.io_threads = int(to_i64(a, val()));
     else if (a == "--no-prefetch") o.prefetch = false;
     else if (a == "--prefetch-depth") o.prefetch_depth = int(to_i64(a, val()));
-    else if (a == "--prefetch-width") o.prefetch_width = int(to_i64(a, val()));
+    else if (a == "--prefetch-width") {
+        o.prefetch_width = int(to_i64(a, val()));
+        o.prefetch_width_set = true;
+    }
     else if (a == "--prefetch-vote") o.prefetch_vote = int(to_i64(a, val()));
     else if (a == "--prefetch-vote-min-n") o.prefetch_vote_min_n = int(to_i64(a, val()));
     else if (a == "--prefetch-top-b") o.prefetch_top_b = int(to_i64(a, val()));
@@ -100,6 +103,7 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
         o.mma_dense = v == "off" ? 0 : int(to_i64(a, v));
     }
     else if (a == "--mma-xs") o.mma_xs = on_off(a, val());
+    else if (a == "--wide-small-tb") o.wide_small_tb = on_off(a, val());
     else if (a == "--lm-head") o.lm_head = val();
     else if (a == "--lm-head-check") o.lm_head_check = true;
     else if (a == "--dense") o.dense = val();
@@ -114,6 +118,12 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
     else if (a == "--lookup-min-ngram") o.lookup_min_ngram = int(to_i64(a, val()));
     else if (a == "--mtp2-thresh") o.mtp2_thresh = float(to_f64(a, val()));
     else if (a == "--mtp2-q2-thresh") o.mtp2_q2_thresh = float(to_f64(a, val()));
+    else if (a == "--spec-cost-d1") o.spec_cost_d1 = to_f64(a, val());
+    else if (a == "--spec-cost-d2") o.spec_cost_d2 = to_f64(a, val());
+    else if (a == "--spec-gate-close") o.spec_gate_close = to_f64(a, val());
+    else if (a == "--spec-gate-close-flat") o.spec_gate_close_flat = to_f64(a, val());
+    else if (a == "--spec-cost-calib") o.spec_cost_calib = on_off(a, val());
+    else if (a == "--spec-gate-backoff") o.spec_gate_backoff = int(to_i64(a, val()));
     else if (a == "--temp") o.temp = float(to_f64(a, val()));
     else if (a == "--top-p") o.top_p = float(to_f64(a, val()));
     else if (a == "--min-p") o.min_p = float(to_f64(a, val()));
@@ -153,6 +163,21 @@ static void validate_eval_opts(Opts& o) {
         throw UsageError("eval is teacher-forced: no speculative decoding (--spec / --mtp must be off)");
 }
 
+int effective_prefetch_width(const Opts& o) {
+    return o.spec == "auto" && !o.prefetch_width_set ? 0 : o.prefetch_width;
+}
+
+SpecGateConfig spec_gate_config(const Opts& o) {
+    SpecGateConfig g;
+    g.cost_d1 = o.spec_cost_d1;
+    g.cost_d2 = o.spec_cost_d2;
+    g.close = o.spec_gate_close;
+    g.close_flat = o.spec_gate_close_flat;
+    g.calibrate = o.spec_cost_calib;
+    g.backoff_max = o.spec_gate_backoff;
+    return g;
+}
+
 void validate_opts(Opts& o) {
     if (o.weights_dir.empty()) throw UsageError("--weights-dir is required");
     if (o.backend != "cpu" && o.backend != "metal") throw UsageError("--backend must be cpu or metal");
@@ -166,6 +191,11 @@ void validate_opts(Opts& o) {
     if (o.spec == "mtp" && o.spec_depth > kMtpDepth) throw UsageError("--spec mtp: --spec-depth must be 1..3");
     if (o.lookup_min_ngram < 1 || o.lookup_ngram < o.lookup_min_ngram) throw UsageError("--lookup-ngram must be >= --lookup-min-ngram >= 1");
     if (o.mtp2_thresh < 0.f || o.mtp2_q2_thresh < 0.f) throw UsageError("--mtp2-thresh / --mtp2-q2-thresh must be >= 0");
+    if (!(o.spec_cost_d1 >= 1.0 && o.spec_cost_d1 <= 8.0) || !(o.spec_cost_d2 >= 1.0 && o.spec_cost_d2 <= 8.0))
+        throw UsageError("--spec-cost-d1 / --spec-cost-d2 must be 1..8 (plain-step units)");
+    if (!(o.spec_gate_close > 0.0 && o.spec_gate_close <= 2.0) || !(o.spec_gate_close_flat > 0.0 && o.spec_gate_close_flat <= 2.0))
+        throw UsageError("--spec-gate-close / --spec-gate-close-flat must be in (0, 2]");
+    if (o.spec_gate_backoff < 1 || o.spec_gate_backoff > 64) throw UsageError("--spec-gate-backoff must be 1..64");
     if (o.lm_head != "bf16" && o.lm_head != "int8") throw UsageError("--lm-head must be bf16 or int8");
     if (o.sw_dense != "off" && o.sw_dense != "multi" && o.sw_dense != "all") throw UsageError("--sw-dense must be off, multi or all");
     if (o.mma_dense < 0) throw UsageError("--mma-dense must be off or a token count >= 1");
@@ -471,7 +501,11 @@ std::string mtp_json(const Engine& E) {
             .u64("lookup_weak_skips", a.lookup_weak_skips).u64("mtp_lowconf_skips", a.mtp_lowconf_skips)
             .num("prompt_repeat_frac", a.prompt_repeat_frac)
             .i64("start_lookup_depth", a.start_lookup_depth).b("mtp_deferred_start", a.mtp_deferred_start)
-            .i64("lookup_depth", a.lookup_depth).u64("mtp2_steps", a.mtp2_steps);
+            .i64("lookup_depth", a.lookup_depth).u64("mtp2_steps", a.mtp2_steps)
+            .b("mtp_calibrated", a.mtp_calibrated).num("mtp_cost_d1", a.mtp_cost_d1).num("mtp_cost_d2", a.mtp_cost_d2)
+            .num("mtp_gain_close", a.mtp_gain_close).num("mtp_gain_ema", a.mtp_gain_ema).num("plain_step_us", a.plain_step_us)
+            .u64("calib_plain_samples", a.calib_plain_samples).u64("calib_d1_samples", a.calib_d1_samples)
+            .u64("calib_d2_samples", a.calib_d2_samples).u64("calib_plain_refs", a.calib_plain_refs);
         j.obj("auto", aj);
     }
     return j.text();
@@ -657,7 +691,7 @@ void load(Engine& E) {
     cfg.io_threads = o.io_threads;
     cfg.prefetch = o.prefetch;
     cfg.prefetch_depth = o.prefetch_depth;
-    cfg.prefetch_width = o.prefetch_width;
+    cfg.prefetch_width = effective_prefetch_width(o);
     cfg.demand_request = o.demand_request;
     cfg.demote_unused_prefetch = o.demote_unused;
     cfg.prefetch_vote = o.prefetch_vote;
@@ -668,8 +702,9 @@ void load(Engine& E) {
     if (o.spec == "auto") {
         // --spec auto verify chunks (n = 2..7): predict top_k per token (the actual union scale)
         // and demote mispredicted prefetches to LRU (slots stay hot across verify steps). This is
-        // a pure IO-scheduling policy local to auto; plain decode keeps its defaults.
-        cfg.prefetch_width = 0;
+        // a pure IO-scheduling policy local to auto; plain decode keeps its defaults. An explicit
+        // --prefetch-width still applies (effective_prefetch_width; real-traffic A/B:
+        // tools/prefetch_width_ab.sh).
         cfg.demote_unused_prefetch = true;
     }
     cfg.io_nocache = o.io_nocache;
@@ -687,6 +722,7 @@ void load(Engine& E) {
     cfg.backend_opts.sw_dense_min = o.sw_dense == "off" ? 0 : o.sw_dense == "all" ? 1 : 2;
     cfg.backend_opts.mma_dense_min = o.mma_dense;
     cfg.backend_opts.mma_dense_xs = o.mma_xs;
+    cfg.backend_opts.wide_small_tb = o.wide_small_tb;
     cfg.lm_head = lm_head_of(o.lm_head);
     cfg.lm_head_check = o.lm_head_check;
     cfg.dense_quant = dense_quant_of(o.dense);
@@ -798,7 +834,7 @@ void load(Engine& E) {
             .u64("headroom_bytes", abi.headroom_bytes).str("clamp_reason", abi.reason)
             .u64("capacity_bytes", a.capacity_bytes()).u64("slots", a.slot_count())
             .u64("slot_bytes", a.slot_bytes()).u64("expert_span_bytes", E.m->expert_layout().span)
-            .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).i64("prefetch_depth", o.prefetch_depth).i64("prefetch_width", o.prefetch_width)
+            .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).i64("prefetch_depth", o.prefetch_depth).i64("prefetch_width", effective_prefetch_width(o))
             .i64("prefetch_vote", o.prefetch_vote).i64("prefetch_vote_min_n", o.prefetch_vote_min_n)
             .i64("prefetch_top_b", o.prefetch_top_b).b("prefetch_first_moe", o.prefetch_first_moe)
             .b("demand_request", o.demand_request).b("demote_unused_prefetch", o.demote_unused).b("reader_nocache", o.io_nocache)
@@ -1115,7 +1151,7 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
         E.snap = Engine::Snapshot{};
         asess_ = std::make_unique<AutoSession>(m, E.slot, sp_, seed_ ^ 0x9E3779B97F4A7C15ull, seed_ + 1,
                                                E.spec_depth, E.o.lookup_ngram, E.o.lookup_min_ngram, 64,
-                                               E.o.mtp2_thresh, E.o.mtp2_q2_thresh);
+                                               E.o.mtp2_thresh, E.o.mtp2_q2_thresh, 0.7f, spec_gate_config(E.o));
         seq_ = asess_->start(prompt, sampler_);
         first = seq_.back();
         E.mtp_last = MtpStats{};
