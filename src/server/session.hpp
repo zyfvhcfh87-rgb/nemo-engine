@@ -47,9 +47,18 @@ struct PromptBuild {
     std::vector<int32_t> ids;
     bool spliced = false;       // stored reasoning re-inserted
     bool substituted = false;   // assistant segment replaced by the sampled ids
+    std::vector<int64_t> ckpt_hints;   // checkpoint_hints(tok, ids)
 };
 // Renders ids with special tokens marked ("\xFF<id>\xFF"; valid UTF-8 text cannot contain 0xFF).
 std::string canon_ids(const NemoTokenizer& tok, const std::vector<int32_t>& ids);
+// Prefix-checkpoint hints (perf-prefix-ckpt) for a rendered prompt, read from its structure
+// tokens, so they hold for spliced prompts too: message starts are the positions of
+// [SYSTEM_PROMPT] [AVAILABLE_TOOLS] [MODEL_SETTINGS] [INST] [TOOL_RESULTS] and the positions
+// right after [/INST] [/TOOL_RESULTS] </s> (an assistant turn or the next message begins).
+// Returned, ascending and unique, all in (0, ids.size()): the first [INST] (the end of the
+// system prompt + tools + settings head that new tasks share) and the last two message starts
+// (an edited / re-rendered last message keeps everything before it). Empty when none.
+std::vector<int64_t> checkpoint_hints(const NemoTokenizer& tok, const std::vector<int32_t>& ids);
 // Throws std::invalid_argument (template rule violations). tools_json: the [AVAILABLE_TOOLS]
 // payload (pyjson.hpp; "" = none).
 PromptBuild build_chat_prompt(const chat::ChatTemplate& tmpl, const NemoTokenizer& tok, const std::vector<chat::Message>& msgs,
@@ -79,6 +88,7 @@ struct JobSpec {
     std::string tools_json;     // chat / messages: the request's tools ("" = none)
     bool tools = false;         // parse [TOOL_CALLS] name [ARGS] json into tool calls
     bool spliced = false, substituted = false;
+    std::vector<int64_t> ckpt_hints;   // prefix-checkpoint positions (checkpoint_hints; used iff enabled)
     int64_t created = 0;        // unix seconds
     Clock::time_point t_received = Clock::now();
 };

@@ -463,6 +463,7 @@ void handle_chat(Ctx& c) {
     s.tools = plan.n_tools > 0;
     s.spliced = pb.spliced;
     s.substituted = pb.substituted;
+    s.ckpt_hints = std::move(pb.ckpt_hints);
     s.created = int64_t(std::time(nullptr));
     auto job = std::make_shared<Job>(std::move(s));
     int ahead = 0;
@@ -535,6 +536,7 @@ void handle_completion(Ctx& c) {
     s.model = plan.model.empty() ? kCanonicalModel : plan.model;
     s.stream = plan.stream;
     s.prompt = std::move(ids);
+    s.ckpt_hints = checkpoint_hints(tok, s.prompt);   // raw prompts: whatever structure tokens they carry
     s.sp = plan.s.sp;
     s.seed = plan.s.seed_set ? plan.s.seed : random_u64();
     s.max_tokens = std::min<int64_t>(plan.s.max_tokens, ctx - P - (kMaxDraft + 1));
@@ -662,6 +664,7 @@ void handle_messages(Ctx& c) {
     s.tools = plan.n_tools > 0;
     s.spliced = pb.spliced;
     s.substituted = pb.substituted;
+    s.ckpt_hints = std::move(pb.ckpt_hints);
     s.created = int64_t(std::time(nullptr));
     auto job = std::make_shared<Job>(std::move(s));
     int ahead = 0;

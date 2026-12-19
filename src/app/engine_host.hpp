@@ -147,6 +147,11 @@ struct Opts {
     int spec_depth = 0;                   // max drafts per step (0: mtp -> --mtp-depth; lookup -> 3; auto -> 6)
     int lookup_ngram = 3, lookup_min_ngram = 2;   // prompt lookup: longest / shortest suffix n-gram matched
     float mtp2_thresh = 0.6f, mtp2_q2_thresh = 0.35f;  // --spec auto: adaptive MTP depth-2 q_top gates (0 off)
+    // serve, plain decoding: GDP prefix checkpoints per KV slot (perf-prefix-ckpt round,
+    // REPORT-perf-prefix-ckpt.md). 0 = off (the path a / b / c prefix reuse of before, bit for
+    // bit). N > 0 reserves N x 31.65 MB (real model) per slot and lets a prompt that diverges
+    // from the cached one roll back to the deepest checkpoint <= the common prefix (path k).
+    int prefix_checkpoints = 0;
     // --spec auto MTP gate cost model (perf-verify-gate round, core/spec_gate.hpp). Defaults = the
     // pre-round gate. CLI only (no config.json key yet: defaults pending the real-weight A/B).
     double spec_cost_d1 = 1.58, spec_cost_d2 = 2.1;    // MTP step cost in plain-step units (static / calibration prior)
@@ -224,6 +229,7 @@ struct Stats {
     int64_t prompt_tokens = 0;     // tokens in the (last) prompt
     int64_t prefilled = 0;         // tokens actually forwarded by prefill (prefix reuse skips some)
     int64_t reused = 0;            // prompt tokens served from the cached prefix
+    int64_t ckpt_reused = 0;       // ... of which through a prefix-checkpoint restore (path k)
     int64_t generated = 0;
     int64_t steps = 0;
     int64_t turns = 0;
@@ -431,6 +437,12 @@ std::vector<const float*> image_rows(const Engine& E, const chat::Encoded& enc, 
 // =====================================================================================
 class PhasedSession;
 
+// Prefix checkpoints (perf-prefix-ckpt): besides the message-boundary hints, every plain prefill
+// with checkpoints on saves one more at the last forward boundary <= prompt end - this many
+// tokens (no extra forward). A successor that diverges in the last few tokens of the prompt (the
+// live log's "common = previous prompt - 2" template-tail case) then re-prefills <= chunk + 8.
+inline constexpr int64_t kPrefixCkptTailMin = 8;
+
 class Generator {
 public:
     explicit Generator(Engine& e);
@@ -440,6 +452,11 @@ public:
 
     // Serve: per-request sampling (a fresh Sampler; spec sessions derive their seeds from it).
     void set_sampling(const SamplerParams& sp, uint64_t seed);
+    // Serve (perf-prefix-ckpt): absolute positions of the next prompt worth a prefix checkpoint
+    // (message boundaries: server/session.cpp checkpoint_hints). Read by the next start() only
+    // when the model has prefix checkpoints and E.prefix_rollback (plain decoding); a
+    // checkpoint near the prompt end (kPrefixCkptTailMin) is added on its own.
+    void set_checkpoint_hints(std::vector<int64_t> h) { ckpt_hints_ = std::move(h); }
 
     // Prefill `prompt` (reusing the cached prefix when it is an exact prefix; plain decoding
     // and --spec auto -- mtp / lookup always start cold) and sample the first token. Returns
@@ -452,8 +469,8 @@ public:
     std::vector<int32_t> step();
 
     // The last start(): prompt tokens served from the cache and how
-    // ('a' strict extension, 'b' rollback to the snapshot, 'c' reset / cold -- plain and auto;
-    // 's' mtp / lookup session, always cold).
+    // ('a' strict extension, 'b' rollback to the snapshot, 'k' rollback to a prefix checkpoint,
+    // 'c' reset / cold -- plain and auto; 's' mtp / lookup session, always cold).
     size_t last_reuse() const { return last_reuse_; }
     char last_path() const { return last_path_; }
     double last_prefill_us() const { return last_prefill_us_; }
@@ -485,6 +502,7 @@ private:
     std::unique_ptr<MtpDecoder> dec_;
     double auto_phase_last_[3] = {};
     std::vector<int32_t> seq_;
+    std::vector<int64_t> ckpt_hints_;
     int32_t next_ = 0;
     size_t last_reuse_ = 0;
     char last_path_ = 'c';

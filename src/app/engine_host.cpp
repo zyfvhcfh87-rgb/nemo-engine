@@ -134,6 +134,7 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
     else if (a == "--kernels-dir") o.kernels_dir = val();
     else if (a == "--tekken") o.tekken = val();
     else if (a == "--stall-factor") o.stall_factor = to_f64(a, val());
+    else if (a == "--prefix-checkpoints") o.prefix_checkpoints = int(to_i64(a, val()));
     else return false;
     return true;
 }
@@ -224,6 +225,9 @@ void validate_opts(Opts& o) {
     if (o.prefetch_vote_min_n < 1) throw UsageError("--prefetch-vote-min-n must be >= 1");
     if (o.prefetch_top_b < 0) throw UsageError("--prefetch-top-b must be >= 0 (0 = no cap)");
     if (o.mtp_append != "full" && o.mtp_append != "kv") throw UsageError("--mtp-append must be full or kv");
+    if (o.prefix_checkpoints < 0 || o.prefix_checkpoints > 64) throw UsageError("--prefix-checkpoints must be 0..64");
+    if (o.prefix_checkpoints > 0 && o.cmd != "serve")
+        throw UsageError("--prefix-checkpoints is a serve option (prefix rollback across requests)");
     {
         ArenaPolicy ap;
         if (!parse_arena_policy(o.arena_policy, &ap)) throw UsageError("--arena-policy must be lru or slru");
@@ -524,6 +528,22 @@ std::string mtp_json(const Engine& E) {
 
 static Json lm_check_json(const Stats::LmCheck& c);
 
+// perf-prefix-ckpt: the model's prefix-checkpoint counters + the active slot's valid positions.
+static std::string positions_json(const std::vector<int64_t>& v) {
+    std::string s = "[";
+    for (size_t i = 0; i < v.size(); ++i) s += (i ? "," : "") + std::to_string(v[i]);
+    return s + "]";
+}
+static Json prefix_ckpt_json(const Engine& E) {
+    const NemoModel::PrefixCkptStats& c = E.m->prefix_checkpoint_stats();
+    Json j;
+    j.i64("per_slot", E.m->prefix_checkpoint_capacity()).u64("bytes", E.m->prefix_checkpoint_bytes())
+        .u64("saves", c.saves).u64("refreshes", c.refreshes).u64("restores", c.restores).u64("evictions", c.evictions)
+        .u64("invalidated", c.invalidated).num("save_ms", c.save_us / 1e3).num("restore_ms", c.restore_us / 1e3)
+        .i64("restored_tokens", E.st.ckpt_reused).raw("valid", positions_json(E.m->prefix_checkpoint_positions(E.slot)));
+    return j;
+}
+
 Json vision_json(const Engine& E) {
     const Engine::Vis& v = E.vis;
     Json j;
@@ -606,6 +626,7 @@ Json summary_json(Engine& E) {
     pk.u64("kv_bytes", s.peak_kv).u64("gdp_bytes", E.gdp_bytes()).u64("arena_used_bytes", s.peak_arena_used)
         .u64("rss", s.peak_rss).u64("footprint", s.peak_fp);
     j.obj("peak", pk);
+    if (E.m && E.m->prefix_checkpoint_capacity() > 0) j.obj("prefix_checkpoints", prefix_ckpt_json(E));
     if (E.o.lm_head_check) j.obj("lm_head_check", lm_check_json(s.lmc));
     if (E.lref) j.obj("logits_ref_check", lm_check_json(s.lrc));
     j.str("dense", E.o.dense);
@@ -746,6 +767,10 @@ void load(Engine& E) {
     cfg.dense_quant_skip = o.dense_skip;
     cfg.dense_wide = o.dense_wide;
     cfg.dense_check = o.dense_check;
+    // Prefix checkpoints serve plain decoding only (Generator path k); reserve their GDP slots
+    // only when the run is sure to decode plainly (--spec off, or no --spec and --mtp off).
+    const bool plain_decode = o.spec.empty() ? o.mtp == "off" : o.spec == "off";
+    cfg.prefix_checkpoints = plain_decode ? o.prefix_checkpoints : 0;
     cfg.backend = o.backend == "metal" ? BackendKind::Metal : BackendKind::Cpu;
     cfg.backend_opts.source_root = o.kernels_dir;
     const bool kev = o.kernel_events == "on" || (o.kernel_events == "auto" && o.backend == "metal");
@@ -901,6 +926,12 @@ void load(Engine& E) {
         .str("dense_skip", o.dense_skip).b("dense_wide", o.dense_wide)
         .b("kernel_events", kev).b("tokenizer", bool(E.tok)).u64("hw_memsize", sysctl_u64("hw.memsize"))
         .u64("rss", pm.rss).u64("footprint", pm.footprint).num("init_us", init_us);
+    if (E.m->prefix_checkpoint_capacity() > 0) {   // perf-prefix-ckpt: only when enabled (log unchanged otherwise)
+        Json pc;
+        pc.i64("per_slot", E.m->prefix_checkpoint_capacity()).i64("slots", cfg.n_slots)
+            .u64("bytes", E.m->prefix_checkpoint_bytes()).u64("bytes_each", E.m->schedule().n_gdp > 0 ? E.m->gdp_state().slot_stride() : 0);
+        j.obj("prefix_checkpoints", pc);
+    }
     {
         // load-time residency (EngineConfig::resident_at_load): the 4 largest regions + total
         Json rj;
@@ -919,6 +950,9 @@ void load(Engine& E) {
     tp("init_event_build", t1);
     t1 = Clock::now();
     for (const std::string& n : sc.notes) E.log.warn("schedule note", Json().str("note", n));
+    if (o.prefix_checkpoints > 0 && E.m->prefix_checkpoint_capacity() == 0)
+        E.log.warn("prefix checkpoints need plain decoding (--spec off): disabled",
+                   Json().i64("requested", o.prefix_checkpoints).str("spec", E.spec));
 
     // ---- budget sanity warnings (warn loudly, never refuse) ------------------------------
     const uint64_t mem = sysctl_u64("hw.memsize");
@@ -1164,6 +1198,8 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
     last_interrupted_ = false;
     last_forwarded_ = 0;
     last_common_ = 0;
+    std::vector<int64_t> hints;   // perf-prefix-ckpt: this start()'s checkpoint hints (one use)
+    hints.swap(ckpt_hints_);
     try {   // diag::Interrupted bookkeeping at the end (body not re-indented)
     // mtp / lookup sessions reset the slot and do not track what they forward: nothing of the
     // slot is reusable afterwards (a later plain / auto start must not trust `cached`).
@@ -1202,6 +1238,9 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
                emb_at(E.cached_emb, reuse) == emb_at(emb, reuse))
             ++reuse;
         last_common_ = reuse;
+        // perf-prefix-ckpt: GDP prefix checkpoints (serve, plain decoding with rollback). Off: the
+        // a / b / c logic below runs exactly as before.
+        const bool ckpt_on = E.prefix_rollback && m.prefix_checkpoint_capacity() > 0;
         if (reuse < E.cached.size() || reuse == prompt.size()) {   // not a strict extension: start over
             const size_t L = E.snap.ids.size();
             auto snap_emb_match = [&] {
@@ -1209,8 +1248,20 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
                     if (emb_at(E.snap.emb, i) != emb_at(emb, i)) return false;
                 return true;
             };
-            if (E.prefix_rollback && E.snap.valid && L > 0 && prompt.size() >= L && E.cached.size() >= L && m.pos(E.slot) >= int64_t(L) &&
-                std::equal(E.snap.ids.begin(), E.snap.ids.end(), prompt.begin()) && snap_emb_match()) {
+            const bool b_ok = E.prefix_rollback && E.snap.valid && L > 0 && prompt.size() >= L && E.cached.size() >= L &&
+                              m.pos(E.slot) >= int64_t(L) && std::equal(E.snap.ids.begin(), E.snap.ids.end(), prompt.begin()) &&
+                              snap_emb_match();
+            // path k candidate: the deepest valid checkpoint inside the common prefix (ids and
+            // overrides match below it) that still leaves >= 1 token to forward (the first token is
+            // sampled from that forward's logits)
+            int ck = -1;
+            int64_t ck_pos = 0;
+            if (ckpt_on) {
+                const int64_t lim = std::min({int64_t(reuse), int64_t(prompt.size()) - 1, m.pos(E.slot), int64_t(E.cached.size())});
+                ck = m.prefix_checkpoint_find(E.slot, lim);
+                if (ck >= 0) ck_pos = m.prefix_checkpoint_pos(E.slot, ck);
+            }
+            if (b_ok && (ck < 0 || int64_t(L) >= ck_pos)) {
                 // serve, path B: roll back to the snapshot taken right after the previous prefill.
                 E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(reuse))
                                                      .str("action", "rollback").i64("to", int64_t(L)));
@@ -1221,6 +1272,16 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
                 if (!E.cached_emb.empty()) E.cached_emb.resize(L);
                 reuse = L;
                 last_path_ = 'b';
+            } else if (ck >= 0) {
+                // path k: truncate to the checkpoint, its GDP state back, prefill the rest
+                E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(reuse))
+                                                     .str("action", "rollback_checkpoint").i64("to", ck_pos));
+                m.prefix_checkpoint_restore(E.slot, ck);
+                E.cached.resize(size_t(ck_pos));
+                if (!E.cached_emb.empty()) E.cached_emb.resize(size_t(ck_pos));
+                reuse = size_t(ck_pos);
+                E.st.ckpt_reused += ck_pos;
+                last_path_ = 'k';
             } else {
                 if (!E.cached.empty())
                     E.log.emit(Level::Info, "prefix", Json().i64("cached", int64_t(E.cached.size())).i64("common", int64_t(reuse))
@@ -1241,10 +1302,37 @@ int32_t Generator::start(const std::vector<int32_t>& prompt, const std::vector<c
             first = logits_tap(E, lg, sp_, sampler_.sample(lg.data(), m.vocab()));
         } else {
             // Overrides at the absolute positions being forwarded: emb[reuse..] (path a: the new
-            // tail; b: from the snapshot length L; c: everything from 0).
-            const std::vector<float>& lg =
-                emb.empty() ? m.prefill(rest, E.slot)
-                            : m.prefill(rest, E.slot, std::vector<const float*>(emb.begin() + std::ptrdiff_t(reuse), emb.end()));
+            // tail; b: from the snapshot length L; k: from the checkpoint; c: everything from 0).
+            const std::vector<float>* lgp = nullptr;
+            if (ckpt_on) {
+                // The hinted checkpoints this prompt still shares stay fresh (the system/tools head
+                // of a conversation is touched by every request that reuses it).
+                const int64_t r0 = int64_t(reuse), end = int64_t(prompt.size());
+                for (int64_t h : hints) {
+                    if (h <= 0 || h > r0) continue;
+                    const int i = m.prefix_checkpoint_find(E.slot, h);
+                    if (i >= 0 && m.prefix_checkpoint_pos(E.slot, i) == h) m.prefix_checkpoint_touch(E.slot, i);
+                }
+                const NemoModel::PrefixCkptStats before = m.prefix_checkpoint_stats();
+                const CkptPrefillPlan plan =
+                    plan_checkpoint_prefill(r0, end, m.config().prefill_chunk, m.split_min_piece(), hints, kPrefixCkptTailMin);
+                lgp = &m.prefill_split(rest, E.slot, plan.splits, plan.saves,
+                                       emb.empty() ? std::vector<const float*>{}
+                                                   : std::vector<const float*>(emb.begin() + std::ptrdiff_t(reuse), emb.end()));
+                const NemoModel::PrefixCkptStats& after = m.prefix_checkpoint_stats();
+                E.log.emit(Level::Info, "prefix_ckpt",
+                           Json().str("path", std::string(1, last_path_)).i64("from", r0).i64("to", end)
+                               .i64("hints", int64_t(hints.size())).i64("splits", int64_t(plan.splits.size()))
+                               .raw("at", positions_json(plan.saves)).u64("copies", after.saves - before.saves)
+                               .u64("refreshed", after.refreshes - before.refreshes)
+                               .u64("evicted", after.evictions - before.evictions)
+                               .num("save_ms", (after.save_us - before.save_us) / 1e3)
+                               .raw("valid", positions_json(m.prefix_checkpoint_positions(E.slot))));
+            } else {
+                lgp = emb.empty() ? &m.prefill(rest, E.slot)
+                                  : &m.prefill(rest, E.slot, std::vector<const float*>(emb.begin() + std::ptrdiff_t(reuse), emb.end()));
+            }
+            const std::vector<float>& lg = *lgp;
             lm_head_check(E, lg, sp_);
             first = logits_tap(E, lg, sp_, sampler_.sample(lg.data(), m.vocab()));
             if (E.prefix_rollback) {   // serve: the rollback point for the next request

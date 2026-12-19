@@ -1001,11 +1001,12 @@ static void test_reuse_b_bitwise() {
     CHECK(std::memcmp(lbad.data(), lf.data(), V * sizeof(float)) != 0);
 }
 
-static void init_engine(app::Engine& E, int64_t ctx = 256) {
+static void init_engine(app::Engine& E, int64_t ctx = 256, int prefix_checkpoints = 0) {
     E.o.cmd = "serve";
     E.o.weights_dir = model_dir();
     E.o.backend = "cpu";
     E.o.ctx = ctx;
+    E.o.prefix_checkpoints = prefix_checkpoints;
     E.o.arena_mb = 1;
     E.o.chunk = 16;
     E.o.arena_warm = false;
@@ -4958,6 +4959,189 @@ static void test_prefix_core() {
     }
 }
 
+// perf-prefix-ckpt: GDP prefix checkpoints through Session (path 'k') vs the plain engine
+// =====================================================================================
+// Runs `prompt` on E (checkpoints on) and R (off) with the same hints. Both are greedy, so equal
+// prefill logits (E.snap.logits: the kept first-token logits) and equal transcripts are the
+// bitwise claim; path / cached are E's reuse decision.
+static bool run_pair(Session& S, app::Engine& E, Session& SR, app::Engine& R, const std::vector<int32_t>& prompt,
+                     const std::vector<int64_t>& hints, char path_e, int64_t cached_e, char path_r, JobResult* out = nullptr) {
+    auto je = mkjob(prompt, 5), jr = mkjob(prompt, 5);
+    je->spec.ckpt_hints = hints;
+    jr->spec.ckpt_hints = hints;
+    S.run(*je);
+    SR.run(*jr);
+    const JobResult &a = je->result(), &b = jr->result();
+    const bool logits = E.snap.valid && R.snap.valid && E.snap.logits.size() == R.snap.logits.size() &&
+                        std::memcmp(E.snap.logits.data(), R.snap.logits.data(), E.snap.logits.size() * sizeof(float)) == 0;
+    const bool ok = a.ok && b.ok && a.path == path_e && a.usage.cached == cached_e && b.path == path_r && a.gen == b.gen && logits;
+    if (!ok)
+        std::fprintf(stderr, "      prompt %zu: E path %c cached %lld (want %c %lld), R path %c (want %c), gen %s, logits %s\n",
+                     prompt.size(), a.path, (long long)a.usage.cached, path_e, (long long)cached_e, b.path, path_r,
+                     a.gen == b.gen ? "==" : "!=", logits ? "bitwise" : "DIFFER");
+    if (out) *out = a;
+    return ok;
+}
+
+static void test_prefix_ckpt_session() {
+    app::Engine E, R;
+    init_engine(E, 256, 3);
+    init_engine(R);
+    CHECK(E.prefix_rollback && E.m->prefix_checkpoint_capacity() == 3 && R.m->prefix_checkpoint_capacity() == 0);
+    CHECK(E.m->gdp_state().n_slots() == 2 + 3 && R.m->gdp_state().n_slots() == 2);   // 1 slot: live + scratch (+ 3)
+    Session S(E), SR(R);
+    using V64 = std::vector<int64_t>;
+    // a conversation: system + tools head (40 ids, hint 40) + one message (30)
+    const std::vector<int32_t> H = cat({1}, ids_range(21, 39)), T1 = ids_range(22, 30), T2 = ids_range(23, 30);
+    const std::vector<int32_t> Y = ids_range(25, 8);
+    CHECK(T1[0] != T2[0] && Y[0] != T2[20]);
+    const V64 hint{40};
+    // 1. cold: plan(0, 70, chunk 16, hints {40}, tail 8): split at 40, saves {40, 56 (tail)}
+    const std::vector<int32_t> Q1 = cat(H, T1);
+    CHECK(run_pair(S, E, SR, R, Q1, hint, 'c', 0, 'c'));
+    CHECK(E.m->prefix_checkpoint_positions(0) == (V64{40, 56}));
+    // 2. the live log's template tail: the next prompt shares all but the last 2 ids of the
+    //    previous one -> plain engine: reset; checkpoints: the tail checkpoint at 56
+    const std::vector<int32_t> Q2 = cat(std::vector<int32_t>(Q1.begin(), Q1.end() - 2), ids_range(24, 6));
+    CHECK(run_pair(S, E, SR, R, Q2, hint, 'k', 56, 'c'));
+    // 3. same head, another message: back to the head checkpoint (the tail one is dropped)
+    const std::vector<int32_t> Q3 = cat(H, T2);
+    CHECK(run_pair(S, E, SR, R, Q3, hint, 'k', 40, 'c'));
+    CHECK(E.m->prefix_checkpoint_positions(0) == (V64{40, 56}));   // 56 again: Q3's own tail
+    // 4. divergence in the middle of the message (at 60): the tail checkpoint inside it
+    const std::vector<int32_t> Q4 = cat(cat(H, std::vector<int32_t>(T2.begin(), T2.begin() + 20)), Y);
+    CHECK(run_pair(S, E, SR, R, Q4, hint, 'k', 56, 'c'));
+    // 5. an extension of the previous prompt (not of its reply): path b is deeper than any
+    //    checkpoint and stays preferred, on both engines
+    const std::vector<int32_t> Q5 = cat(Q4, ids_range(26, 5));
+    CHECK(run_pair(S, E, SR, R, Q5, hint, 'b', int64_t(Q4.size()), 'b'));
+    // 6. unrelated prompt (shares only <s>): no checkpoint below the common prefix -> the
+    //    unchanged reset path
+    CHECK(run_pair(S, E, SR, R, cat({1}, ids_range(27, 30)), hint, 'c', 0, 'c'));
+    CHECK(E.m->prefix_checkpoint_positions(0) == (V64{16}));   // the reset dropped all; Q6's tail
+    const NemoModel::PrefixCkptStats& st = E.m->prefix_checkpoint_stats();
+    CHECK(st.restores == 3 && E.st.ckpt_reused == 56 + 40 + 56);
+    std::printf("    6 requests, E (N=3) vs R (off): paths c k k k b c vs c c c c b c; prefill logits bitwise + greedy "
+                "transcripts equal; restored %llu x (%lld tokens not re-prefilled), %llu saves, %llu refreshes\n",
+                (unsigned long long)st.restores, (long long)E.st.ckpt_reused, (unsigned long long)st.saves,
+                (unsigned long long)st.refreshes);
+    // 7. hints from the server's own prompt builder: chat history through the synthetic template
+    {
+        NemoTokenizer tok(model_dir() + "/tekken.json");
+        chat::TemplateConfig tc;
+        tc.default_reasoning_effort = "high";
+        tc.allowed_reasoning_efforts = {"low", "high", "max"};
+        chat::ChatTemplate tmpl(tok, tc);
+        using chat::Message;
+        const std::vector<Message> m2 = {Message::system("be brief"), Message::user("hi"), Message::assistant("Hello there"),
+                                         Message::user("more")};
+        TurnRecord none;
+        const PromptBuild b = build_chat_prompt(tmpl, tok, m2, "high", "", false, none);
+        uint32_t inst = 0;
+        CHECK(tok.special_id("[INST]", &inst));
+        int64_t first = -1, lastp = -1;
+        for (size_t i = 0; i < b.ids.size(); ++i)
+            if (b.ids[i] == int32_t(inst)) {
+                if (first < 0) first = int64_t(i);
+                lastp = int64_t(i);
+            }
+        const V64& h = b.ckpt_hints;
+        CHECK(h == checkpoint_hints(tok, b.ids));
+        CHECK(h.size() == 3 && std::is_sorted(h.begin(), h.end()) && h.front() == first && h.back() == lastp);
+        CHECK(h.front() > 0 && h.back() < int64_t(b.ids.size()));
+        // the next turn's prompt keeps this one's ids up to every hint (prefix-stable encoding)
+        std::vector<Message> m3 = m2;
+        m3.push_back(Message::assistant("ok"));
+        m3.push_back(Message::user("again"));
+        const PromptBuild b3 = build_chat_prompt(tmpl, tok, m3, "high", "", false, none);
+        CHECK(b3.ids.size() > b.ids.size() && std::equal(b.ids.begin(), b.ids.begin() + h[1], b3.ids.begin()));
+        CHECK(b3.ckpt_hints.front() == first && b3.ckpt_hints.back() > h.back());
+        // no structure tokens: no hints
+        CHECK(checkpoint_hints(tok, ids_range(28, 40)).empty() && checkpoint_hints(tok, {}).empty());
+        std::printf("    chat hints (system + 2 user turns, %zu ids): {%lld, %lld, %lld}; next turn keeps the head hint\n",
+                    b.ids.size(), (long long)h[0], (long long)h[1], (long long)h[2]);
+    }
+}
+
+// A scaled long shared prefix (the live log's ~19.8K system + tools head, 1/20 scale on the
+// synthetic CPU model): the head checkpoint skips re-prefilling it.
+static void test_prefix_ckpt_long() {
+    app::Engine E, R;
+    init_engine(E, 2048, 2);
+    init_engine(R, 2048);
+    Session S(E), SR(R);
+    const std::vector<int32_t> H = cat({1}, ids_range(31, 991));   // 992 = 62 chunks of 16
+    const std::vector<int64_t> hint{int64_t(H.size())};
+    JobResult a1, a2;
+    CHECK(run_pair(S, E, SR, R, cat(H, ids_range(32, 40)), hint, 'c', 0, 'c', &a1));
+    CHECK(run_pair(S, E, SR, R, cat(H, ids_range(33, 40)), hint, 'k', int64_t(H.size()), 'c', &a2));
+    std::printf("    shared head %zu + 40-id message: path k cached %lld, prefill %.1f ms vs cold %.1f ms (synthetic CPU); "
+                "logits bitwise == plain engine\n",
+                H.size(), (long long)a2.usage.cached, a2.prefill_ms, a1.prefill_ms);
+}
+
+// The key, the flag, their validation; off by default everywhere.
+static void test_prefix_ckpt_config() {
+    ServeConfig c = serve_defaults();
+    CHECK(c.eng.prefix_checkpoints == 0);
+    CHECK(config_json(c).find("model")->find("advanced")->find("prefix_checkpoints")->as_int() == 0);
+    CHECK(apply_config_doc(P4J(kGuiDefaultDoc), &c).errors.empty() && c.eng.prefix_checkpoints == 0);   // GUI doc: key absent
+    CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_checkpoints":4}}})"), &c).errors.empty());
+    CHECK(c.eng.prefix_checkpoints == 4);
+    {
+        const Value j = config_json(c);
+        CHECK(j.find("model")->find("advanced")->find("prefix_checkpoints")->as_int() == 4);
+        ServeConfig c2 = serve_defaults();
+        CHECK(apply_config_doc(j, &c2).errors.empty() && c2.eng.prefix_checkpoints == 4);
+    }
+    for (const char* bad : {"65", "-1", "\"4\"", "1.5", "true"}) {
+        ServeConfig x = serve_defaults();
+        const ConfigReport r = apply_config_doc(P4J(std::string(R"({"model":{"advanced":{"prefix_checkpoints":)") + bad + "}}}"), &x);
+        CHECK(has_err(r, "model.advanced.prefix_checkpoints") && x.eng.prefix_checkpoints == 0);
+    }
+    {   // a model.* key: reload tier
+        ServeConfig cur = serve_defaults(), next;
+        const ConfigReport r = put_config(P4J(R"({"model":{"advanced":{"prefix_checkpoints":8}}})"), &cur, &next);
+        CHECK(r.errors.empty() && contains(r.needs_reload, "model.advanced.prefix_checkpoints") && next.eng.prefix_checkpoints == 8);
+        CHECK(cur.eng.prefix_checkpoints == 0);
+    }
+    // the flag
+    c = serve_defaults();
+    parse_args({"--weights-dir", "/w", "--prefix-checkpoints", "6"}, &c);
+    CHECK(c.eng.prefix_checkpoints == 6);
+    auto usage = [](std::vector<std::string> a) {
+        a.insert(a.begin(), {"--weights-dir", "/w"});
+        ServeConfig x = serve_defaults();
+        try {
+            parse_args(std::move(a), &x);
+        } catch (const app::UsageError&) {
+            return true;
+        }
+        return false;
+    };
+    CHECK(usage({"--prefix-checkpoints", "65"}) && usage({"--prefix-checkpoints", "-1"}) && !usage({"--prefix-checkpoints", "0"}));
+    // serve only: another command with it is a usage error
+    app::Opts o;
+    o.cmd = "bench";
+    o.weights_dir = "/w";
+    bool threw = false;
+    try {
+        app::validate_opts(o);
+        o.prefix_checkpoints = 2;
+        app::validate_opts(o);
+    } catch (const app::UsageError& e) {
+        threw = o.prefix_checkpoints == 2 && std::string(e.what()).find("prefix-checkpoints") != std::string::npos;
+    }
+    CHECK(threw);
+    // a speculative engine ignores it (no GDP checkpoint slots allocated)
+    {
+        app::Engine E;
+        E.o.spec = "lookup";
+        init_engine(E, 256, 4);
+        CHECK(E.spec == "lookup" && E.m->prefix_checkpoint_capacity() == 0 && E.m->gdp_state().n_slots() == 2);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: test_serve <scratch dir> [test name ...]\n");
@@ -4998,6 +5182,9 @@ int main(int argc, char** argv) {
         // perf-prefix-persist (item 7c): prefix state across unload / reload
         {"prefix_format", test_prefix_format}, {"prefix_model", test_prefix_model},
         {"prefix_session", test_prefix_session}, {"prefix_core", test_prefix_core},
+        // perf-prefix-ckpt: GDP prefix checkpoints (path k)
+        {"prefix_ckpt_session", test_prefix_ckpt_session}, {"prefix_ckpt_long", test_prefix_ckpt_long},
+        {"prefix_ckpt_config", test_prefix_ckpt_config},
     };
     int failed_tests = 0;
     int ran = 0;
