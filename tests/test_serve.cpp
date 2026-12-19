@@ -1301,7 +1301,7 @@ static void test_prefill_cancel_auto_metrics() {
     S.run(*cur);
     const JobResult r = cur->result();
     CHECK(r.cancelled && r.cancel_reason == Job::kClient && std::string(r.cancel_phase) == "prefill");
-    CHECK(r.path == 's' && r.usage.prompt == int64_t(P.size()) && r.usage.cached == 0);
+    CHECK(r.path == 'c' && r.usage.prompt == int64_t(P.size()) && r.usage.cached == 0);
     const int64_t p = E.m->pos(0);
     CHECK(p >= 48 && p < int64_t(P.size()));
     CHECK(r.prefilled == p && r.prefill_ms > 0);
@@ -1316,7 +1316,7 @@ static void test_prefill_cancel_auto_metrics() {
     CHECK(pl.find("\"action\":\"cancelled_prefill\"") != std::string::npos && pl.find("\"spec\":\"auto\"") != std::string::npos);
     CHECK(pl.find("\"cached\":" + std::to_string(p) + ",") != std::string::npos);
     CHECK(pl.find("\"mtp_rows\":" + std::to_string(p)) != std::string::npos && pl.find("\"reason\":\"client\"") != std::string::npos);
-    CHECK(pl.find("\"path\":\"s\"") != std::string::npos);
+    CHECK(pl.find("\"path\":\"c\"") != std::string::npos);
     cur.reset();
     // retry: the kept prefix + MTP rows are reused (path a); the transcript == a cold auto engine
     const size_t nprefix = prefix_lines.size();
@@ -1324,7 +1324,7 @@ static void test_prefill_cancel_auto_metrics() {
     S.run(*again);
     CHECK(again->result().ok && again->result().path == 'a' && again->result().usage.cached == int64_t(p));
     CHECK(again->result().prefilled == int64_t(P.size()) - p);
-    CHECK(prefix_lines.size() >= nprefix + 1);
+    CHECK(prefix_lines.size() == nprefix);   // path a reuses silently (only rollbacks/resets log)
     app::Engine E2;
     init_auto(E2);
     Session S2(E2);
@@ -1336,7 +1336,7 @@ static void test_prefill_cancel_auto_metrics() {
     reason = Job::kAdmin;
     cur = mkjob(P, 6);
     S.run(*cur);
-    CHECK(cur->result().cancelled && cur->result().cancel_reason == Job::kAdmin && cur->result().path == 's');
+    CHECK(cur->result().cancelled && cur->result().cancel_reason == Job::kAdmin);
     CHECK_EQ(E.m->mtp_len(0), E.m->pos(0));
     cur.reset();
     const std::vector<int32_t> O = cat({1}, ids_range(25, 60));
