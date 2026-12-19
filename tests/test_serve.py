@@ -1030,9 +1030,9 @@ def t_cancel_prefill():
                       f"[{spec}/{how}] prompt_tokens / prefill_ms set ({e})")
                 CHECK(0 < e.get("prefilled_tokens", 0) < e["prompt_tokens"] - e.get("cached_tokens", 0),
                       f"[{spec}/{how}] partial prefilled_tokens ({e})")
-                want_path = ("c" if how == "admin" else "a") if spec == "off" else "s"
+                want_path = "c" if kept == 0 else "a"
                 CHECK(e.get("path") == want_path, f"[{spec}/{how}] path {want_path} ({e.get('path')})")
-                CHECK(e.get("cached_tokens") == (kept if spec == "off" else 0), f"[{spec}/{how}] cached_tokens ({e})")
+                CHECK(e.get("cached_tokens") == kept, f"[{spec}/{how}] cached_tokens ({e})")
                 CHECK(e.get("generated") == 0 and e.get("ttft_ms") == 0 and e.get("error") == "generation cancelled",
                       f"[{spec}/{how}] no token, API error text unchanged ({e})")
                 pf = [l for l in events(S, "prefix") if l.get("action") == "cancelled_prefill" and l.get("id") == e.get("id")]
@@ -1045,8 +1045,7 @@ def t_cancel_prefill():
                       f"[{spec}/{how}] partial KV kept ({pf[-1:]})")
                 if spec == "auto":
                     CHECK(pf and pf[-1].get("mtp_rows") == pf[-1].get("cached"), f"[auto/{how}] MTP rows aligned ({pf[-1:]})")
-                if spec == "off":
-                    kept += e.get("prefilled_tokens", 0)
+                kept += e.get("prefilled_tokens", 0)
             st = status(S)
             CHECK(st["totals"].get("cancelled") == 2 and st["totals"].get("cancelled_prefill_ms", 0) > 0
                   and st["totals"]["errors"] == 0, f"[{spec}] status totals ({st['totals']})")
@@ -1057,10 +1056,8 @@ def t_cancel_prefill():
             CHECK(code == 200 and j["choices"][0]["finish_reason"] in ("length", "stop"), f"[{spec}] retry after the cancels ({code})")
             xn = j.get("x_nemo", {})
             cached = j["usage"].get("prompt_tokens_details", {}).get("cached_tokens")
-            if spec == "off":
-                CHECK(xn.get("prefix_path") == "a" and cached == kept, f"[off] retry reuses the kept prefix ({xn}, cached {cached}, kept {kept})")
-            else:
-                CHECK(xn.get("prefix_path") == "s", f"[auto] retry runs from a reset slot ({xn})")
+            CHECK(xn.get("prefix_path") == "a" and cached == kept,
+                  f"[{spec}] retry reuses the kept prefix ({xn}, cached {cached}, kept {kept})")
             code, _, j2 = jreq(S.port, "POST", "/v1/chat/completions", body)
             CHECK(code == 200 and j2["choices"][0]["message"] == j["choices"][0]["message"],
                   f"[{spec}] greedy output stable after cancel + resume")
