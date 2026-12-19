@@ -276,14 +276,23 @@ The script applies this rule and prints the decision.
   3.2 ms at 128K, per layer.
 - Over a 128K prompt that is ~28 s of ~7 min, so not a priority.
 - Decode (n = 1) costs 0.17–0.32 ms per layer.
+- **Done in REPORT-perf-dsa-indexer.md** (branch `perf-dsa-indexer`), bitwise.
+  - Decode / verify calls of ≤ 16 rows at ≥ 16K keys run a multi-threadgroup exact top-k:
+    synthetic 128K decode scores + top-k 170 → 54 µs per layer.
+  - Prefill chunks score on simdgroup matrices: 64-row chunk at 128K 1.9 → 1.15 ms per layer.
+  - The 64-row prefill top-k itself is unchanged.
 
-**Staging scratch.**
-- Each `dsa_indexer_topk` call stages `chunk × keys × 4 B` of scores. In deferred mode all
-  8 layers' scratch lives until the chunk's command buffer completes: ~0.27 GB at 128K context,
-  ~2.1 GB per chunk for a **1M-token prompt**.
-- The staging buffer grows by doubling and keeps retired buffers until completion.
-- Fine for the 8-token 1M smoke. A private reusable scores buffer (as the MMA partial planes use)
-  would bound it.
+**Staging scratch** (the memory note).
+- **Pre-round:** each `dsa_indexer_topk` call staged `chunk × keys × 4 B` of scores. In deferred
+  mode all 8 layers' scratch lived until the chunk's command buffer completed: ~0.27 GB at 128K
+  context, ~2.1 GB per chunk for a **1M-token prompt**. The staging buffer grows by doubling and
+  keeps retired buffers until completion.
+- **Fixed in REPORT-perf-dsa-indexer.md §4.**
+  - The scores now live in one private buffer reused by every call and layer, sized to one call
+    (33.6 MB at 128K × 64 rows) and capped at 64 MiB per pass. A 1M context runs 4 bitwise row
+    passes.
+  - Measured in a deferred 8-layer test: staging peak 0.0 MB.
+  - `Backend::scratch_stats()` reports the private buffers and the staging peak.
 
 ## 6. Gaps
 
@@ -294,9 +303,11 @@ The script applies this rule and prints the decision.
   real-dims top-k 2048 model forward at > 2K tokens ran only at layer level (§2.5, 8,192
   tokens), not through the full model.
 - **Coverage above 8,256 keys:** the MQA and pipeline tests stop there. Above that, top-k
-  exactness is checked on 18 timed rows at 32K/128K only.
-- **1M-token prompts:** never run (the staging growth in §5). The 1M smoke covers allocation and
-  decode only.
+  exactness is checked on 18 timed rows at 32K/128K vs the CPU. Since perf-dsa-indexer, §5b also
+  checks 42 shapes from 2,049 to 131,072 keys × 1–64 rows: every Metal indexer route against the
+  pre-round kernels, bitwise.
+- **1M-token prompts:** never run. The 1M smoke covers allocation and decode only. The indexer
+  staging growth in §5 is fixed (REPORT-perf-dsa-indexer.md §4); a real 1M prompt is still unrun.
 
 ## 7. Regression runs
 

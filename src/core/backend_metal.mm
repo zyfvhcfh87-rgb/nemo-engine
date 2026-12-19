@@ -4,7 +4,9 @@
 // MTLMathModeSafe (same as the kernel harnesses that verified them):
 //   kernels/gdp/gdp_kernels.metal       gdp_conv_silu, gdp_gates, gdp_recurrence_f32_c{1,2,4}, gdp_out_gate
 //   kernels/dsa/dsa_kernels.metal       dsa_kv_append, dsa_indexer_k_append, dsa_indexer_scores_q{1,8},
-//                                       dsa_topk, dsa_sparse_mqa_mma, dsa_mqa_merge (split-K, mqa round)
+//                                       dsa_topk, dsa_sparse_mqa_mma, dsa_mqa_merge (split-K, mqa round),
+//                                       dsa_indexer_scores_mma, dsa_topk_mt_{clear,hist0..2,count,emit}
+//                                       (perf-dsa-indexer round: same bits, faster routes)
 //   kernels/mxfp4/mxfp4_kernels.metal   mxfp4_matvec_f32, mxfp4_matvec_f32_batched
 //   kernels/backend/backend_kernels.metal  dense_matvec_{bf16,f32,fp8,i8}, dense_matmul_{bf16,f32,fp8,i8}_t,
 //                                       dense_matvec_{bf16,i8,fp8}_wide_t{1,8} (readout-class: lm head,
@@ -27,6 +29,9 @@
 // place. register_const() snapshots small immutable host vectors once (norm weights, conv
 // taps) into device buffers. Anything else is staged through a bump-allocated shared
 // scratch buffer (inputs copied in at encode time, outputs copied back after a wait).
+// Intermediates an op owns end to end live in private buffers reused by every call (the
+// serial encoder + tracked hazards order the reuse): split-K MMA planes, split-K MQA
+// partials, DSA indexer scores + top-k state (scratch_stats() reports all of them).
 //
 // Execution (batching round, REPORT-batching.md):
 //   synchronous (default): every op = encode into the open command buffer, commit, wait --
@@ -88,6 +93,23 @@ struct KVAppendParams { uint32_t T, pos0; float amax_floor; };
 struct IKAppendParams { uint32_t T, pos0; float eps, amax_floor; uint32_t bf16, norm; };
 struct ScoreParams { uint32_t C, pos0, nkeys, ld; float weights_scale, q_amax_floor; };
 struct TopkParams { uint32_t C, pos0, ld, K; };
+struct ScoreMmaParams { uint32_t C, pos0, nkeys, ld; float weights_scale, q_amax_floor; uint32_t kpt, pad; };   // == dsa_kernels.metal
+struct TopkMtParams { uint32_t C, pos0, ld, K, nseg, seg_len, row_stride, pad; };   // == dsa_kernels.metal
+constexpr uint32_t kTmtSlab = 5128, kTmtNT = 256;   // == TMT_SLAB (uints before the slab counts), TMT_NT
+constexpr uint32_t kSmQ = 16, kSmKt = 32;           // == SM_Q, SM_KT (dsa_indexer_scores_mma)
+
+// dsa_indexer_scores_mma keys per threadgroup: >= ~1024 threadgroups per call when the keys allow
+// (the M5 Max has 40 GPU cores; fewer, longer threadgroups measured slower), 256..512 keys, a
+// multiple of the 32-key tile. Small calls (a threadgroup is latency-bound: ~47 us at 256 keys)
+// drop the floor to 128 / 64 keys while that keeps >= 128 threadgroups -- e.g. 4K keys x 64 rows
+// 54 -> 49 us, 4K x 16 47 -> 22 us (REPORT-perf-dsa-indexer.md §3). Never changes a result.
+uint32_t scores_mma_kpt(size_t nkeys, size_t rows) {
+    const size_t qb = (rows + kSmQ - 1) / kSmQ, kb = std::max<size_t>(1, 1024 / qb);
+    size_t kmin = 256;
+    while (kmin > 64 && (nkeys + kmin - 1) / kmin * qb < 128) kmin /= 2;
+    const size_t k = std::clamp<size_t>((nkeys + kb - 1) / kb, kmin, 512);
+    return uint32_t((k + kSmKt - 1) / kSmKt * kSmKt);
+}
 struct MQAParams { uint32_t T, pos0, K, nsplit, dense; float sm_scale_log2; uint32_t split_keys, split_min; };
 static_assert(sizeof(MQAParams) == 32, "MQAParams must match dsa_kernels.metal");
 struct MergeParams { uint32_t T, nsplit; };
@@ -160,6 +182,9 @@ public:
             }
             env_int("NEMO_MQA_SPLIT_KEYS", opt_.mqa_split_keys);
             env_int("NEMO_MQA_SPLIT_MIN", opt_.mqa_split_min);
+            env_int("NEMO_DSA_SCORES_MMA", opt_.dsa_scores_mma);
+            env_int("NEMO_DSA_TOPK_MT_MIN", opt_.dsa_topk_mt_min);
+            env_int("NEMO_DSA_TOPK_MT_SEG", topk_mt_seg_);   // tuning only: segment length (0 = auto)
             std::string root = o.source_root;
             if (root.empty()) root = NEMO_SOURCE_ROOT;
             if (root.empty()) {
@@ -172,7 +197,8 @@ public:
                   "gdp_out_gate"});
             load(root + "/kernels/dsa/dsa_kernels.metal",
                  {"dsa_kv_append", "dsa_indexer_k_append", "dsa_indexer_scores_q1", "dsa_indexer_scores_q8", "dsa_topk",
-                  "dsa_sparse_mqa_mma", "dsa_mqa_merge"});
+                  "dsa_sparse_mqa_mma", "dsa_mqa_merge", "dsa_indexer_scores_mma", "dsa_topk_mt_clear", "dsa_topk_mt_hist0",
+                  "dsa_topk_mt_hist1", "dsa_topk_mt_hist2", "dsa_topk_mt_count", "dsa_topk_mt_emit"});
             load(root + "/kernels/mxfp4/mxfp4_kernels.metal", {"mxfp4_matvec_f32", "mxfp4_matvec_f32_batched", "mxfp4_matvec_f32_grouped",
                                                                "mxfp4_matvec_f32_grouped_t2", "mxfp4_matvec_f32_grouped_t4"});
             load(root + "/kernels/backend/backend_kernels.metal",
@@ -203,6 +229,12 @@ public:
             if ([dev_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
                 for (id<MTLCounterSet> cs in dev_.counterSets)
                     if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) ts_set_ = cs;
+            if (opt_.dsa_scores_mma < 0) {
+                scores_probe_ = true;
+                scores_mma_ = scores_mma_probe();
+            } else {
+                scores_mma_ = opt_.dsa_scores_mma > 0;
+            }
             calibrate(true);
         }
     }
@@ -386,6 +418,7 @@ public:
         if (inflight_.empty() && !cb_) {      // nothing references the staging memory any more
             stage_used_ = 0;
             retired_.clear();
+            retired_bytes_ = 0;
         }
     }
 
@@ -736,27 +769,155 @@ public:
         });
     }
 
+    // Indexer scores + top-k (perf-dsa-indexer round). The [rows, ld] fp32 scores live in ONE
+    // private buffer reused by every call (dsa_scores_): a call's scores are dead once its top-k
+    // ran, and the serial encoder + tracked hazards order the reuse (as mqa_part_ / mma_part_).
+    // Before this round each call staged them through the shared scratch, so a deferred prefill
+    // chunk held all 8 DSA layers' n x keys x 4 B until its command buffer completed (and the
+    // staging buffer kept the doubled capacity for the process lifetime). A pass holds at most
+    // BackendOptions::dsa_scores_bytes (or one row; 64 MiB = 64 rows x 256K keys, chunk 64 at 1M
+    // context = 4 passes), so long contexts run in passes of `rows` queries: every
+    // query's scores and selection depend on its own row only, so a pass split is bitwise.
+    // Routes (all bitwise the pre-round kernels; BackendOptions::dsa_scores_mma / dsa_topk_mt_min):
+    //   scores  rows == 1: dsa_indexer_scores_q1; >= kDsaScoresMmaMinN and the simdgroup-matrix
+    //           kernel enabled (init probe): dsa_indexer_scores_mma; else dsa_indexer_scores_q8
+    //   top-k   passes of <= kTopkMtMaxRows rows whose last query sees >= dsa_topk_mt_min keys:
+    //           dsa_topk_mt_* (segments of seg_len keys); else dsa_topk (one threadgroup per row)
     void dsa_indexer_topk(const ref::DsaDims& d, int n, int64_t p0, const float* q, const float* w,
                           const uint8_t* key_rows, const float* key_scales, int32_t* idx) override {
         ++seq_;
         if (n <= 0) return;
-        const size_t N = size_t(n), nkeys = size_t(p0) + N, ld = (nkeys + 3) & ~size_t(3);
+        const size_t N = size_t(n), nkeys = size_t(p0) + N, K = size_t(d.topk), qd = size_t(d.HI * d.DI);
         Call c(*this);
-        const Arg qa = c.in(q, N * size_t(d.HI * d.DI) * 4), wa = c.in(w, N * size_t(d.HI) * 4);
+        const Arg qa = c.in(q, N * qd * 4), wa = c.in(w, N * size_t(d.HI) * 4);
         const Arg kc = c.in(key_rows, nkeys * size_t(d.DI)), ks = c.in(key_scales, nkeys * 4);
-        const Arg sc = c.scratch(N * ld * 4);
-        const Arg ix = c.out(idx, N * size_t(d.topk) * 4);
+        const Arg ix = c.out(idx, N * K * 4);
         // == ref::indexer_q_quant's ws, bit for bit
         const float ws = float(std::pow(double(d.DI), -0.5) * std::pow(double(d.HI), -0.5));
-        const ScoreParams ps{u32(n), u32(p0), u32(int64_t(nkeys)), u32(int64_t(ld)), ws, 0.f};
-        const TopkParams pt{u32(n), u32(p0), u32(int64_t(ld)), u32(d.topk)};
-        const uint32_t qb = n == 1 ? 1 : 8;
-        const char* sk = qb == 1 ? "dsa_indexer_scores_q1" : "dsa_indexer_scores_q8";
+        const size_t ld_max = (nkeys + 3) & ~size_t(3);
+        size_t rows = std::min(N, std::max<size_t>(1, opt_.dsa_scores_bytes / (ld_max * 4)));
+        if (rows < N && rows > kSmQ) rows -= rows % kSmQ;   // full simdgroup-matrix query tiles
+        grow_private(dsa_scores_, rows * ld_max * 4, size_t(1) << 20, "dsa scores");
+        // > kTopkMtMaxRows rows: one threadgroup per row already fills the GPU (32 rows measured slower
+        // below 64K keys, 64 rows at every length; REPORT-perf-dsa-indexer.md §3)
+        const bool mt = opt_.dsa_topk_mt_min > 0 && nkeys >= size_t(opt_.dsa_topk_mt_min) && nkeys > K && rows <= kTopkMtMaxRows;
+        TopkMtParams mp{};
+        if (mt) {
+            mp = topk_mt_layout(nkeys);
+            grow_private(dsa_topk_, rows * size_t(mp.row_stride) * 4, size_t(1) << 20, "dsa top-k state");
+        }
         c.run([&](id<MTLComputeCommandEncoder> e) {
-            dispatch(e, sk, {qa, wa, kc, ks, sc}, &ps, sizeof ps, MTLSizeMake((nkeys + 255) / 256, (N + qb - 1) / qb, 1),
-                     MTLSizeMake(256, 1, 1));
-            dispatch(e, "dsa_topk", {sc, ix}, &pt, sizeof pt, MTLSizeMake(N, 1, 1), MTLSizeMake(1024, 1, 1));
+            const Arg sc{dsa_scores_, 0};
+            for (size_t r0 = 0; r0 < N; r0 += rows) {
+                const size_t m = std::min(rows, N - r0), nk = size_t(p0) + r0 + m, ld = (nk + 3) & ~size_t(3);
+                const Arg qr{qa.buf, qa.off + NSUInteger(r0 * qd * 4)}, wr{wa.buf, wa.off + NSUInteger(r0 * size_t(d.HI) * 4)};
+                const Arg ir{ix.buf, ix.off + NSUInteger(r0 * K * 4)};
+                const uint32_t pos = u32(p0 + int64_t(r0));
+                const ScoreParams ps{u32(int64_t(m)), pos, u32(int64_t(nk)), u32(int64_t(ld)), ws, 0.f};
+                if (m == 1 || !scores_mma_ || m < size_t(BackendOptions::kDsaScoresMmaMinN)) {
+                    const uint32_t qb = m == 1 ? 1 : 8;
+                    dispatch(e, qb == 1 ? "dsa_indexer_scores_q1" : "dsa_indexer_scores_q8", {qr, wr, kc, ks, sc}, &ps, sizeof ps,
+                             MTLSizeMake((nk + 255) / 256, (m + qb - 1) / qb, 1), MTLSizeMake(256, 1, 1));
+                } else {
+                    const uint32_t kpt = scores_mma_kpt(nk, m);
+                    const ScoreMmaParams pm{ps.C, ps.pos0, ps.nkeys, ps.ld, ps.weights_scale, ps.q_amax_floor, kpt, 0u};
+                    dispatch(e, "dsa_indexer_scores_mma", {qr, wr, kc, ks, sc}, &pm, sizeof pm,
+                             MTLSizeMake((nk + kpt - 1) / kpt, (m + kSmQ - 1) / kSmQ, 1), MTLSizeMake(128, 1, 1));
+                }
+                if (!mt) {
+                    const TopkParams pt{u32(int64_t(m)), pos, u32(int64_t(ld)), u32(d.topk)};
+                    dispatch(e, "dsa_topk", {sc, ir}, &pt, sizeof pt, MTLSizeMake(m, 1, 1), MTLSizeMake(1024, 1, 1));
+                    continue;
+                }
+                TopkMtParams pm = mp;   // the segment layout of the whole call: fixed seg_len / nseg
+                pm.C = u32(int64_t(m));
+                pm.pos0 = pos;
+                pm.ld = u32(int64_t(ld));
+                pm.K = u32(d.topk);
+                const Arg st{dsa_topk_, 0};
+                const MTLSize grid = MTLSizeMake(pm.nseg, m, 1), tg = MTLSizeMake(kTmtNT, 1, 1);
+                dispatch(e, "dsa_topk_mt_clear", {st}, &pm, sizeof pm, MTLSizeMake((5120 + kTmtNT - 1) / kTmtNT, m, 1), tg);
+                dispatch(e, "dsa_topk_mt_hist0", {sc, st}, &pm, sizeof pm, grid, tg);
+                dispatch(e, "dsa_topk_mt_hist1", {sc, st}, &pm, sizeof pm, grid, tg);
+                dispatch(e, "dsa_topk_mt_hist2", {sc, st}, &pm, sizeof pm, grid, tg);
+                dispatch(e, "dsa_topk_mt_count", {sc, st}, &pm, sizeof pm, grid, tg);
+                dispatch(e, "dsa_topk_mt_emit", {sc, ir, st}, &pm, sizeof pm, grid, tg);
+            }
         });
+    }
+
+    // Multi-threadgroup top-k segment layout for rows of up to `nkeys` keys: seg_len a multiple of
+    // 2048 (slabs of seg_len / 8, multiples of 32), ~32 segments per row (decode: 32 threadgroups),
+    // at most kTmtMaxSeg; row_stride = histograms + derived state + per-slab counts (uints).
+    TopkMtParams topk_mt_layout(size_t nkeys) const {
+        size_t seg = topk_mt_seg_ > 0 ? (size_t(topk_mt_seg_) + 2047) / 2048 * 2048 : 0;
+        if (!seg) seg = std::max<size_t>(2048, ((nkeys + 63) / 64 + 2047) / 2048 * 2048);
+        while ((nkeys + seg - 1) / seg > kTmtMaxSeg) seg *= 2;
+        TopkMtParams p{};
+        p.nseg = u32(int64_t((nkeys + seg - 1) / seg));
+        p.seg_len = u32(int64_t(seg));
+        p.row_stride = (kTmtSlab + p.nseg * 16 + 3) & ~3u;
+        return p;
+    }
+
+    void grow_private(__strong id<MTLBuffer>& b, size_t bytes, size_t min_cap, const char* what) {
+        if (b && size_t(b.length) >= bytes) return;
+        size_t cap = b ? size_t(b.length) : min_cap;
+        while (cap < bytes) cap *= 2;
+        b = [dev_ newBufferWithLength:cap options:MTLResourceStorageModePrivate];   // old one: retained by queued work
+        if (!b) fail(std::string(what) + " buffer allocation failed");
+    }
+
+    // Init probe for dsa_indexer_scores_mma (BackendOptions::dsa_scores_mma = -1): both scores
+    // kernels on adversarial synthetic inputs -- every finite e4m3 key code (subnormals, -0, the
+    // extremes), query rows spanning 2^-12..2^8 so the per-row fp8 q covers the whole e4m3 range,
+    // mixed-sign head weights, a causal edge and partial key / query tiles -- must agree bit for
+    // bit over every score. Most of these fp32 sums round (rounding order matters), so a device
+    // whose simdgroup-matrix step does not accumulate as a sequential fma chain fails here and
+    // keeps the scalar kernels. ~1 ms, synchronous, own buffers.
+    bool scores_mma_probe() {
+        constexpr uint32_t C = 37, HI = 4, DI = 128, NK = 2 * 256 + 45, P0 = NK - C - 9;   // last 9 keys are future
+        uint64_t st = 0x9E3779B97F4A7C15ull;
+        auto rnd = [&]() {   // splitmix64
+            uint64_t z = (st += 0x9E3779B97F4A7C15ull);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+            return z ^ (z >> 31);
+        };
+        auto uni = [&]() { return double(rnd() >> 11) * 0x1p-53; };
+        std::vector<float> q(size_t(C) * HI * DI), w(size_t(C) * HI), ks(NK);
+        std::vector<uint8_t> kc(size_t(NK) * DI);
+        for (float& x : q) x = float((rnd() & 1 ? -1.0 : 1.0) * std::ldexp(1.0 + uni(), int(rnd() % 21) - 12));
+        for (float& x : w) x = float(uni() * 4.0 - 1.0);
+        for (size_t i = 0; i < kc.size(); ++i) {
+            uint8_t b = uint8_t(i < 256 ? i : rnd() & 0xFF);
+            if ((b & 0x7F) == 0x7F) b ^= 1;   // no NaN codes (the engine's encoder never writes them)
+            kc[i] = b;
+        }
+        for (float& x : ks) x = std::ldexp(1.0f, int(rnd() % 9) - 12);
+        const uint32_t ld = (NK + 3) & ~3u;
+        const ScoreParams ps{C, P0, NK, ld, float(std::pow(128.0, -0.5) * std::pow(4.0, -0.5)), 0.f};
+        @autoreleasepool {
+            auto buf = [&](const void* p, size_t bytes) { return [dev_ newBufferWithBytes:p length:bytes options:MTLResourceStorageModeShared]; };
+            id<MTLBuffer> bq = buf(q.data(), q.size() * 4), bw = buf(w.data(), w.size() * 4), bk = buf(kc.data(), kc.size()),
+                          bs = buf(ks.data(), ks.size() * 4);
+            std::vector<uint32_t> poison(size_t(C) * ld, 0x7FC0DEADu);
+            id<MTLBuffer> o1 = buf(poison.data(), poison.size() * 4), o2 = buf(poison.data(), poison.size() * 4);
+            if (!bq || !bw || !bk || !bs || !o1 || !o2) return false;
+            id<MTLCommandBuffer> cb = [q_ commandBuffer];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+            const Arg aq{bq, 0}, aw{bw, 0}, ak{bk, 0}, as{bs, 0};
+            dispatch(e, "dsa_indexer_scores_q8", {aq, aw, ak, as, Arg{o1, 0}}, &ps, sizeof ps,
+                     MTLSizeMake((NK + 255) / 256, (C + 7) / 8, 1), MTLSizeMake(256, 1, 1));
+            const ScoreMmaParams pm{C, P0, NK, ld, ps.weights_scale, 0.f, 256u, 0u};   // 3 key blocks, the last partial
+            dispatch(e, "dsa_indexer_scores_mma", {aq, aw, ak, as, Arg{o2, 0}}, &pm, sizeof pm,
+                     MTLSizeMake((NK + 255) / 256, (C + kSmQ - 1) / kSmQ, 1), MTLSizeMake(128, 1, 1));
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) return false;
+            return std::memcmp(o1.contents, o2.contents, poison.size() * 4) == 0;
+        }
     }
 
     // Split-K (mqa round, BackendOptions::mqa_split_keys / mqa_split_min): the split layout
@@ -1196,6 +1357,20 @@ public:
         const MqaSplit s = mqa_split(2048);
         return {s.nsplit > 1 ? int(s.keys) : 0, s.nsplit > 1 ? int(s.min) : 0, int(s.nsplit)};
     }
+    DsaIndexerInfo dsa_indexer_info() const override {
+        return {scores_mma_, scores_probe_, std::max(0, opt_.dsa_topk_mt_min)};
+    }
+    ScratchStats scratch_stats() const override {
+        ScratchStats s;
+        s.stage = stage_buf_ ? size_t(stage_buf_.length) : 0;
+        s.stage_retired = retired_bytes_;
+        s.stage_peak = stage_peak_;
+        s.dsa_scores = dsa_scores_ ? size_t(dsa_scores_.length) : 0;
+        s.dsa_topk = dsa_topk_ ? size_t(dsa_topk_.length) : 0;
+        s.mqa_part = mqa_part_ ? size_t(mqa_part_.length) : 0;
+        s.mma_part = mma_part_ ? size_t(mma_part_.length) : 0;
+        return s;
+    }
 
 private:
     struct Region { uintptr_t base; size_t len; id<MTLBuffer> buf; NSUInteger off = 0; bool resident = false; int refs = 1; };
@@ -1467,7 +1642,10 @@ private:
     Arg stage(size_t bytes) {
         const size_t al = 256, need = (bytes + al - 1) / al * al;
         if (!stage_buf_ || stage_used_ + need > stage_buf_.length) {
-            if (stage_buf_ && stage_used_ > 0) retired_.push_back(stage_buf_);   // still referenced by queued ops
+            if (stage_buf_ && stage_used_ > 0) {   // still referenced by queued ops
+                retired_.push_back(stage_buf_);
+                retired_bytes_ += size_t(stage_buf_.length);
+            }
             size_t cap = stage_buf_ ? size_t(stage_buf_.length) : size_t(1) << 22;
             while (cap < need) cap *= 2;
             if (stage_buf_ && stage_used_ == 0 && size_t(stage_buf_.length) >= need) cap = stage_buf_.length;
@@ -1523,6 +1701,14 @@ private:
     id<MTLBuffer> mma_part_ = nil;   // split-K partial planes (mma_matmul)
     id<MTLBuffer> mqa_part_ = nil;   // split-K sparse MQA partials (dsa_sparse_mqa): o_part, lse_part
     static constexpr size_t kMqaPartBytes = size_t(32) << 20;   // one pass's partials at most
+    id<MTLBuffer> dsa_scores_ = nil;   // indexer scores [rows, ld] fp32 (dsa_indexer_topk), reused by every call
+    id<MTLBuffer> dsa_topk_ = nil;     // multi-threadgroup top-k state (histograms, slab counts), reused
+    static constexpr size_t kTmtMaxSeg = 256;   // segments per row (emit sums <= 8 x 256 slab counts)
+    static constexpr size_t kTopkMtMaxRows = 16;   // multi-threadgroup top-k only for calls of <= this many rows
+    bool scores_mma_ = false;          // dsa_indexer_scores_mma in use
+    bool scores_probe_ = false;        // ... decided by the init probe (dsa_scores_mma = -1)
+    int topk_mt_seg_ = 0;              // NEMO_DSA_TOPK_MT_SEG (tuning): fixed segment length, 0 = auto
+    size_t retired_bytes_ = 0, stage_peak_ = 0;
     id<MTLDevice> dev_ = nil;
     id<MTLCommandQueue> q_ = nil;
     size_t page_ = 16384;

@@ -34,6 +34,27 @@ LOG2E = 1.4426950408889634
 SM_LOG2 = np.float32(ref.SM_SCALE * LOG2E)
 MQA_THREADS = {"dsa_sparse_mqa": 512, "dsa_sparse_mqa_mma": 128}
 MQA_DEFAULT = "dsa_sparse_mqa_mma"
+SM_Q, SM_KT = 16, 32             # dsa_indexer_scores_mma: queries per threadgroup, keys per tile
+
+
+def scores_mma_kpt(nkeys, rows):
+    """== MetalBackend scores_mma_kpt: keys per threadgroup (never changes a result)."""
+    qb = (rows + SM_Q - 1) // SM_Q
+    kb = max(1, 1024 // qb)
+    kmin = 256
+    while kmin > 64 and (nkeys + kmin - 1) // kmin * qb < 128:
+        kmin //= 2
+    k = min(max((nkeys + kb - 1) // kb, kmin), 512)
+    return (k + SM_KT - 1) // SM_KT * SM_KT
+
+
+def topk_mt_layout(nkeys, seg_len=None):
+    """== MetalBackend::topk_mt_layout: (nseg, seg_len, row_stride uints)."""
+    seg = ((seg_len + 2047) // 2048 * 2048) if seg_len else max(2048, ((nkeys + 63) // 64 + 2047) // 2048 * 2048)
+    while (nkeys + seg - 1) // seg > 256:
+        seg *= 2
+    nseg = (nkeys + seg - 1) // seg
+    return nseg, seg, (5128 + nseg * 16 + 3) & ~3
 
 results = []   # (name, ok, detail)
 timings = []   # (label, info)
@@ -137,6 +158,25 @@ class Plan:
 
     def topk(self, bsc, bidx, C, pos0, ld, K):
         self.step("dsa_topk", (C, 1, 1), (1024, 1, 1), [bsc, bidx], struct.pack("<4I", C, pos0, ld, K))
+
+    def scores_mma(self, bq, bw, bkc, bks, bsc, C, pos0, ld, q_floor=0.0, kpt=None):
+        nkeys = pos0 + C
+        kpt = kpt or scores_mma_kpt(nkeys, C)
+        self.step("dsa_indexer_scores_mma", ((nkeys + kpt - 1) // kpt, (C + SM_Q - 1) // SM_Q, 1),
+                  (128, 1, 1), [bq, bw, bkc, bks, bsc],
+                  struct.pack("<4I2f2I", C, pos0, nkeys, ld, ref.WEIGHTS_SCALE, q_floor, kpt, 0))
+
+    def topk_mt(self, bsc, bidx, C, pos0, ld, K, seg_len=None):
+        """Multi-threadgroup top-k (dsa_topk_mt_*), the backend's layout (topk_mt_layout)."""
+        nkeys = pos0 + C
+        nseg, seg_len, stride = topk_mt_layout(nkeys, seg_len)
+        bst = self.scratch(C * stride * 4)
+        prm = struct.pack("<8I", C, pos0, ld, K, nseg, seg_len, stride, 0)
+        grid, tg = (nseg, C, 1), (256, 1, 1)
+        self.step("dsa_topk_mt_clear", ((5120 + 255) // 256, C, 1), tg, [bst], prm)
+        for k in ("dsa_topk_mt_hist0", "dsa_topk_mt_hist1", "dsa_topk_mt_hist2", "dsa_topk_mt_count"):
+            self.step(k, grid, tg, [bsc, bst], prm)
+        self.step("dsa_topk_mt_emit", grid, tg, [bsc, bidx, bst], prm)
 
     def mqa(self, bq, bkp, bvp, bidx, bo, blse, T, pos0, K, nsplit=1, dense=False, kernel=None,
             split_keys=0, split_min=0):
@@ -405,6 +445,104 @@ def test_scores(rng):
         check(f"indexer scores (fp8 q.k, relu, head weights, causal) QB={qb} vs exact fp64",
               mask_ok and err < REL_TOL,
               f"C={Cq} at pos {p0}, N={N}: max|d|/max|ref| {err:.2e}; -inf exactly on s > t")
+
+
+def adversarial_indexer(rng, N, C):
+    """Indexer inputs whose fp32 score sums round often (perf-dsa-indexer round): every finite
+    e4m3 key code (subnormals, -0, +-448), pow2 key scales, query rows spanning 2^-12..2^8 so the
+    per-row fp8 q covers the whole e4m3 range, mixed-sign head weights."""
+    codes = rng.integers(0, 256, (N, DI), dtype=np.uint8)
+    codes[:2] = np.arange(256, dtype=np.uint8).reshape(2, DI)
+    codes[(codes & 0x7F) == 0x7F] ^= 1                    # no NaN codes (never written by the encoders)
+    ks = (2.0 ** rng.integers(-12, -3, N)).astype(np.float32)
+    mag = 2.0 ** rng.integers(-12, 9, (C, HI, DI)) * (1 + rng.random((C, HI, DI)))
+    qI = (np.where(rng.random((C, HI, DI)) < 0.5, -1, 1) * mag).astype(np.float32)
+    wI = (rng.random((C, HI)) * 4 - 1).astype(np.float32)
+    return codes, ks, qI, wI
+
+
+def test_scores_mma(rng):
+    """dsa_indexer_scores_mma == dsa_indexer_scores_q8 == _q1, bit for bit (scores incl. -inf)."""
+    cases = [("adversarial, partial tiles + causal edge", 2 * 256 + 45, 37, 9),
+             ("adversarial, 4096 keys x 64 rows", 4096, 64, 0),
+             ("adversarial, 1 row (decode shape)", 777, 1, 0)]
+    for label, N, C, fut in cases:
+        codes, ks, qI, wI = adversarial_indexer(rng, N, C)
+        pos0 = N - C - fut
+        ld = (N + 3) & ~3
+        outs = {}
+        for kind in ("q8", "q1", "mma", "mma32", "mma2048"):
+            P = Plan()
+            bq, bw, bkc, bks = P.inp(qI), P.inp(wI), P.inp(codes), P.inp(ks)
+            bsc = P.out(C * ld * 4)
+            if kind.startswith("mma"):
+                P.scores_mma(bq, bw, bkc, bks, bsc, C, pos0, ld, kpt=int(kind[3:] or 0) or None)
+            else:
+                P.scores(bq, bw, bkc, bks, bsc, C, pos0, ld, qb=int(kind[1]))
+            outs[kind] = P.run()[bsc]
+        sc = f32(outs["q8"]).reshape(C, ld)[:, : pos0 + C]
+        exp = ref.indexer_scores(*ref.indexer_q_quant(qI, wI), codes, ks, pos0)[:, : pos0 + C]
+        fin = np.isfinite(exp)
+        rounded = int((sc[fin] != exp[fin].astype(np.float32)).sum())
+        check(f"scores_mma (keys per threadgroup auto / 32 / 2048) bitwise == scalar q8 == q1: {label}",
+              all(np.array_equal(outs[k], outs["q8"]) for k in ("q1", "mma", "mma32", "mma2048")),
+              f"N={N}, C={C}, pos0={pos0}; {int(fin.sum())} finite scores, {rounded} of them differ from the "
+              f"correctly rounded fp64 sum (the order is exercised)")
+
+
+def test_topk_mt(rng):
+    """Multi-threadgroup top-k (dsa_topk_mt_*) == dsa_topk == numpy oracle, bit for bit."""
+    cases = []
+    K = 2048
+    C, pos0 = 24, 2036                                   # rows below / at / above K in one call
+    ld = pos0 + C
+    cases.append(("random, n across K", C, pos0, ld, K, rng.standard_normal((C, ld)).astype(np.float32), None))
+    n = 20000
+    big = rng.standard_normal((4, n)).astype(np.float32)
+    big[1] = np.round(big[1] * 4) / 4                    # 0.25 ties
+    big[2] = rng.integers(-3, 4, n).astype(np.float32)   # 7-level ties: the K-th value spans segments
+    big[3] = 0.25                                        # all equal: the first K positions
+    cases.append(("n = 19997..20000 (random, 0.25-ties, 7-level, all equal), 2048-key segments", 4, n - 4, n, K, big, 2048))
+    cases.append(("the same, auto layout", 4, n - 4, n, K, big, None))
+    z = np.where(rng.random((3, 30000)) < 0.5, np.float32(0.0), np.float32(-0.0))
+    z[:, ::97] = 1.0
+    z[:, ::5] = -2.0
+    cases.append(("+0/-0 relu zeros (Ks = 0, ties across 8 segments)", 3, 30000 - 3, 30000, K, z, 4096))
+    n = 65536
+    big2 = rng.standard_normal((3, n)).astype(np.float32)
+    big2[1] = np.round(big2[1] * 4) / 4
+    big2[2] = rng.integers(-3, 4, n).astype(np.float32)
+    cases.append(("n = 65534..65536, auto layout", 3, n - 3, n, K, big2, None))
+    sm = (np.round(rng.standard_normal((6, 5000)) * 2)).astype(np.float32)
+    cases.append(("K=7, integer ties, n=4995..5000", 6, 4994, 5000, 7, sm, 2048))
+    cases.append(("K=4000 > one segment, integer ties", 6, 4994, 5000, 4000, sm, 2048))
+    for label, C, pos0, ld, K, sc, seg in cases:
+        P = Plan()
+        bs, bi = P.inp(sc), P.out(C * K * 4)
+        P.topk_mt(bs, bi, C, pos0, ld, K, seg)
+        got = i32(P.run()[bi]).reshape(C, K)
+        P = Plan()
+        bs, bi = P.inp(sc), P.out(C * K * 4)
+        P.topk(bs, bi, C, pos0, ld, K)
+        one = i32(P.run()[bi]).reshape(C, K)
+        exp = ref.topk_rows(sc, pos0, K, "low")
+        nseg = topk_mt_layout(pos0 + C, seg)[0]
+        check(f"top-k multi-threadgroup == dsa_topk == numpy (exact): {label}",
+              np.array_equal(got, one) and np.array_equal(got, exp),
+              f"C={C}, K={K}, n={pos0 + 1}..{pos0 + C}, {nseg} segments; rows differing from dsa_topk "
+              f"{int(np.any(got != one, 1).sum())}, from numpy {int(np.any(got != exp, 1).sum())}")
+    # +NaN ranks above +inf in both kernels (score_key); not a numpy-defined order
+    sc = rng.standard_normal((2, 9000)).astype(np.float32)
+    sc[:, 17::301] = np.nan
+    sc[:, 5::401] = np.inf
+    outs = []
+    for mt in (True, False):
+        P = Plan()
+        bs, bi = P.inp(sc), P.out(2 * 2048 * 4)
+        (P.topk_mt if mt else P.topk)(bs, bi, 2, 8998, 9000, 2048, *((2048,) if mt else ()))
+        outs.append(P.run()[bi])
+    check("top-k multi-threadgroup == dsa_topk with +NaN / +inf scores", np.array_equal(outs[0], outs[1]),
+          "2 rows x 9000, 5 segments")
 
 
 def test_attention(rng):
@@ -697,6 +835,8 @@ def main():
     test_indexer_k_append(rng)
     test_topk(rng)
     test_scores(rng)
+    test_scores_mma(rng)
+    test_topk_mt(rng)
     test_attention(rng)
     test_split_k(rng)
     test_pipeline(rng)

@@ -15,6 +15,9 @@
 //                              decode, exactly the op sequence of NemoModel's dsa_mixer
 //   5. Metal op timing         informational: us per op vs context (decode / prefill shapes),
 //                              plus exactness of the timed selections at 32K / 128K keys
+//   5b. indexer routes         perf-dsa-indexer round: pre-round kernels == default routes ==
+//                              forced routes (bitwise); 8 layers deferred: one private scores
+//                              buffer, nothing staged
 //   6. CPU mini-model          a prompt 16x the mini top-k == the independent RefModel bitwise
 //   7. Metal mini-model        a prompt 10x the mini top-k (real head dims): per-op witness
 //                              at long context, Metal vs CPU logits against a no-selection
@@ -796,6 +799,109 @@ static void test_metal_timing() {
 }
 
 // =====================================================================================
+// 5b. Indexer routes + reusable scores scratch (perf-dsa-indexer round)
+//   routes   the pre-round kernels (scalar scores, one-threadgroup top-k), the default routes
+//            (simdgroup-matrix scores after the init probe, multi-threadgroup top-k at >= 16K
+//            keys for <= 16 rows) and every route forced on with row-slab passes forced by a
+//            1 MiB scores cap: the selections are BITWISE identical on every shape.
+//   scratch  8 DSA "layers" of a 64-row prefill chunk queued in ONE deferred command buffer
+//            (all inputs registered, as in NemoModel): selections == the synchronous pre-round
+//            backend's, the scores live in one private buffer of one call's size, and the shared
+//            staging buffer holds none of them (pre-round: 8 x 64 x keys x 4 B in staging).
+// =====================================================================================
+static void test_indexer_routes() {
+    if (!g_mtl) return;
+    const ref::DsaDims d = LongFixture::dims();
+    const Synth syn(d, 11);
+    const int64_t NMAX = g_quick ? 20480 : 131072;
+    Pages keys(size_t(NMAX) * size_t(d.DI)), sc(size_t(NMAX) * 4);
+    for (int64_t b0 = 0; b0 < NMAX; b0 += 4096) {
+        std::vector<float> kr(size_t(4096) * size_t(d.DI)), k(size_t(d.HD)), v(size_t(d.HD));
+        for (int64_t t = 0; t < 4096; ++t) syn.kv(b0 + t, k.data(), v.data(), &kr[size_t(t) * size_t(d.DI)]);
+        g_cpu->dsa_indexer_k_append(d, 4096, kr.data(), syn.lnw.data(), syn.lnb.data(), 1e-6f, keys.p + size_t(b0) * size_t(d.DI),
+                                    sc.as<float>() + b0);
+    }
+    BackendOptions o_ref, o_force;
+    o_ref.dsa_scores_mma = 0;
+    o_ref.dsa_topk_mt_min = 0;
+    o_force.dsa_scores_mma = 1;
+    o_force.dsa_topk_mt_min = 2049;
+    o_force.dsa_scores_bytes = size_t(1) << 20;
+    std::unique_ptr<Backend> bref = make_backend(BackendKind::Metal, o_ref), bforce = make_backend(BackendKind::Metal, o_force);
+    Backend* bes[3] = {bref.get(), g_mtl.get(), bforce.get()};
+    for (Backend* b : bes) { b->register_region(keys.p, keys.n); b->register_region(sc.p, sc.n); }
+    const Backend::DsaIndexerInfo inf = g_mtl->dsa_indexer_info();
+    std::printf("    default routes: scores on simdgroup matrices %s (init probe %s), multi-threadgroup top-k from %d keys\n",
+                inf.scores_mma ? "on" : "off", inf.probe ? "ran" : "skipped", inf.topk_mt_min);
+    CHECK(!bref->dsa_indexer_info().scores_mma && bforce->dsa_indexer_info().scores_mma);
+    // 1. route equivalence
+    std::vector<int64_t> Ns = {2049, 8192, 16384, 20480};
+    if (!g_quick) Ns.insert(Ns.end(), {40000, 131072});
+    int shapes = 0, same = 0;
+    size_t rows_sel = 0;
+    std::vector<float> q, qi, wi;
+    for (int64_t N : Ns)
+        for (int n : {1, 3, 16, 17, 32, 33, 64}) {
+            if (N - n < 0) continue;
+            const int64_t p0 = N - n;
+            syn.queries(p0, n, q, qi, wi);
+            std::vector<int32_t> r[3];
+            for (int b = 0; b < 3; ++b) {
+                r[b].assign(size_t(n) * size_t(d.topk), 7);
+                bes[b]->dsa_indexer_topk(d, n, p0, qi.data(), wi.data(), keys.p, sc.as<float>(), r[b].data());
+            }
+            ++shapes;
+            const bool ok = r[0] == r[1] && r[0] == r[2];
+            same += ok;
+            if (!ok) std::printf("    MISMATCH keys %lld n %d: default %s, forced %s\n", (long long)N, n, r[0] == r[1] ? "==" : "!=",
+                                 r[0] == r[2] ? "==" : "!=");
+            for (int i = 0; i < n; ++i) rows_sel += (p0 + i + 1 > d.topk);
+        }
+    CHECK(shapes > 0 && same == shapes);
+    std::printf("    routes: %d/%d shapes (keys %lld..%lld x n 1..64, %zu selecting rows) bitwise identical: pre-round kernels == "
+                "default == forced (mma + multi-threadgroup >= 2049 keys + 1 MiB passes)\n",
+                same, shapes, (long long)Ns.front(), (long long)Ns.back(), rows_sel);
+    // 2. 8 layers of one 64-row chunk in one deferred command buffer, inputs registered
+    {
+        const int L = 8, n = 64;
+        const int64_t N = NMAX, p0 = N - n;
+        const size_t qd = size_t(d.HI * d.DI), K = size_t(d.topk), ld = (size_t(N) + 3) & ~size_t(3);
+        std::unique_ptr<Backend> be = make_backend(BackendKind::Metal, BackendOptions{});
+        Pages qp(size_t(L) * size_t(n) * qd * 4), wp(size_t(L) * size_t(n) * size_t(d.HI) * 4), ip(size_t(L) * size_t(n) * K * 4);
+        for (const Pages* pg : {&keys, &sc, &qp, &wp, &ip}) be->register_region(pg->p, pg->n);
+        std::vector<std::vector<int32_t>> want(static_cast<size_t>(L));
+        for (int l = 0; l < L; ++l) {   // layer l: the queries of positions shifted by l (different selections)
+            syn.queries(p0 - l * 977, n, q, qi, wi);
+            std::memcpy(qp.as<float>() + size_t(l) * size_t(n) * qd, qi.data(), qi.size() * 4);
+            std::memcpy(wp.as<float>() + size_t(l) * size_t(n) * size_t(d.HI), wi.data(), wi.size() * 4);
+            want[size_t(l)].assign(size_t(n) * K, 0);
+            bref->dsa_indexer_topk(d, n, p0, qi.data(), wi.data(), keys.p, sc.as<float>(), want[size_t(l)].data());
+        }
+        be->set_deferred(true);
+        for (int l = 0; l < L; ++l)
+            be->dsa_indexer_topk(d, n, p0, qp.as<float>() + size_t(l) * size_t(n) * qd, wp.as<float>() + size_t(l) * size_t(n) * size_t(d.HI),
+                                 keys.p, sc.as<float>(), ip.as<int32_t>() + size_t(l) * size_t(n) * K);
+        const Backend::BatchStats bs0 = be->batch_stats();
+        be->flush();
+        const Backend::BatchStats bs1 = be->batch_stats();
+        bool all = true;
+        for (int l = 0; l < L; ++l)
+            all = all && std::memcmp(want[size_t(l)].data(), ip.as<int32_t>() + size_t(l) * size_t(n) * K, size_t(n) * K * 4) == 0;
+        const Backend::ScratchStats ss = be->scratch_stats();
+        const size_t one = size_t(n) * ld * 4, pre = size_t(L) * one;
+        CHECK(all);
+        CHECK(bs1.command_buffers == bs0.command_buffers + 1);   // the 8 layers were queued, not flushed per op
+        CHECK(ss.stage_peak < one && ss.dsa_scores >= one && ss.dsa_scores < 2 * one);
+        std::printf("    deferred: %d layers x %d rows at %lld keys in 1 command buffer: selections == synchronous pre-round %s; "
+                    "scores scratch %.1f MB private (one call: %.1f MB), staging peak %.1f MB (pre-round: %d x %.1f = %.1f MB staged)\n",
+                    L, n, (long long)N, all ? "yes" : "NO", ss.dsa_scores / 1e6, one / 1e6, ss.stage_peak / 1e6, L, one / 1e6, pre / 1e6);
+        be->set_deferred(false);
+        for (const Pages* pg : {&keys, &sc, &qp, &wp, &ip}) be->unregister_region(pg->p, pg->n);
+    }
+    for (Backend* b : bes) { b->unregister_region(keys.p, keys.n); b->unregister_region(sc.p, sc.n); }
+}
+
+// =====================================================================================
 // 6. CPU mini-model: a prompt 16x the top-k, bitwise == the independent RefModel
 // =====================================================================================
 static std::string write_model(const char* name, synth::MiniDims dd, uint64_t seed) {
@@ -1231,6 +1337,7 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     mkdir(g_dir.c_str(), 0755);
+    for (const char* e : {"NEMO_DSA_SCORES_MMA", "NEMO_DSA_TOPK_MT_MIN", "NEMO_DSA_TOPK_MT_SEG"}) unsetenv(e);   // explicit options
     g_cpu = make_cpu_backend();
     if (g_metal) {
         try {
@@ -1246,6 +1353,7 @@ int main(int argc, char** argv) {
         {"sparse MQA over the selected keys vs independent reference", test_sparse_mqa},
         {"DSA layer pipeline: KVCache + IndexerCache, chunked prefill + decode", test_layer_pipeline},
         {"Metal DSA op timing vs context (informational)", test_metal_timing},
+        {"indexer routes (bitwise) + reusable scores scratch under deferred prefill", test_indexer_routes},
         {"CPU mini-model: long prompt == RefModel (bitwise)", test_model_cpu},
         {"Metal mini-model (real head dims): long prompt", test_model_metal},
     };

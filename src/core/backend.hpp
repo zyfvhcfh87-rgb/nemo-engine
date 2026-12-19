@@ -134,6 +134,27 @@ struct BackendOptions {
     int mqa_split_keys = 128;
     int mqa_split_min = 1024;
     static constexpr int kMqaMaxSplit = 64;
+    // Metal DSA indexer (perf-dsa-indexer round, REPORT-perf-dsa-indexer.md). Both routes keep
+    // the pre-round bits (the same scores, the same selection), so neither changes a token:
+    //   dsa_scores_mma   indexer scores of calls with >= kDsaScoresMmaMinN query rows on simdgroup
+    //                    matrices (dsa_indexer_scores_mma). Bitwise the scalar kernel only where the
+    //                    device accumulates each 8x8x8 step as a sequential fma chain (Apple M5 Max:
+    //                    yes), so -1 (default) = auto: on only if the init probe finds it bitwise
+    //                    equal to the scalar kernel on adversarial inputs; 0 = off; 1 = on without
+    //                    the probe (A/B runs). Env NEMO_DSA_SCORES_MMA.
+    //   dsa_topk_mt_min  calls of <= 16 rows (decode, verify, short tails) whose last query sees >= this
+    //                    many keys select on the multi-threadgroup top-k (dsa_topk_mt_*: one
+    //                    threadgroup per 2048+-key row segment, 6 dispatches; exact by construction --
+    //                    the same K-th key, the same tie rule). Larger calls (prefill chunks) keep one
+    //                    threadgroup per row (already parallel). 0 = off. Env NEMO_DSA_TOPK_MT_MIN.
+    int dsa_scores_mma = -1;
+    int dsa_topk_mt_min = 16384;
+    static constexpr int kDsaScoresMmaMinN = 16;
+    // Metal: the indexer scores of a dsa_indexer_topk call live in one private buffer reused by every
+    // call (perf-dsa-indexer round); a call whose [n, keys] fp32 scores exceed this many bytes runs in
+    // passes of fewer query rows (bitwise: rows are independent). 64 MiB = chunk 64 up to 256K keys
+    // in one pass. Tests lower it to force passes.
+    size_t dsa_scores_bytes = size_t(64) << 20;
 };
 
 // Projected GDP inputs of n tokens (see layouts above).
@@ -337,6 +358,20 @@ public:
     // the NEMO_MQA_SPLIT_* environment overrides; mqa round). keys 0 = one threadgroup per query.
     struct MqaSplitInfo { int keys = 0, min = 0, nsplit_at_topk_2048 = 1; };
     virtual MqaSplitInfo mqa_split_info() const { return {}; }
+    // Metal DSA indexer routes in effect (perf-dsa-indexer round; BackendOptions::dsa_scores_mma /
+    // dsa_topk_mt_min after the NEMO_DSA_* environment overrides): scores_mma = the simdgroup-matrix
+    // scores kernel is used (probe = its init probe ran; scores_mma is then the probe's verdict), topk_mt_min = the
+    // multi-threadgroup top-k threshold in keys (0 = off).
+    struct DsaIndexerInfo { bool scores_mma = false, probe = false; int topk_mt_min = 0; };
+    virtual DsaIndexerInfo dsa_indexer_info() const { return {}; }
+    // Device scratch the backend holds (Metal; perf-dsa-indexer round), bytes: the shared staging
+    // buffer (capacity; it is kept for the backend's lifetime) and its retired copies still
+    // referenced by queued work, the peak of their sum, and the private reusable buffers (DSA
+    // indexer scores and multi-threadgroup top-k state, split-K MQA partials, split-K MMA planes).
+    struct ScratchStats {
+        size_t stage = 0, stage_retired = 0, stage_peak = 0, dsa_scores = 0, dsa_topk = 0, mqa_part = 0, mma_part = 0;
+    };
+    virtual ScratchStats scratch_stats() const { return {}; }
     // Metal tensor-unit prefill projections (BackendOptions::mma_dense_min): the threshold in
     // effect, 0 when the route is off or unavailable (no Metal 4 / MetalPerformancePrimitives).
     virtual int mma_dense_min() const { return 0; }
