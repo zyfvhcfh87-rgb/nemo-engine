@@ -11,7 +11,7 @@ DIAG_VERSION := $(shell tr -d '[:space:]' < $(DIAG_ROOT)/VERSION 2>/dev/null || 
 
 DIAG_CORE = src/core/weights.cpp src/core/router.cpp src/core/arena.cpp src/core/kvcache.cpp \
             src/core/sampler.cpp src/core/mtp.cpp src/core/cpu_ops.cpp src/core/schedule.cpp \
-            src/core/model.cpp src/core/backend_cpu.cpp src/core/chat_template.cpp \
+            src/core/model.cpp src/core/prefix_state.cpp src/core/backend_cpu.cpp src/core/chat_template.cpp \
             src/core/vision.cpp src/core/image_io.cpp \
             src/tokenizer/nemo_tokenizer.cpp src/diag/log.cpp src/diag/tracer.cpp \
             src/app/engine_host.cpp src/app/eval.cpp $(SERVE_CORE) src/main.cpp

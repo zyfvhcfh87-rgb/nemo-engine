@@ -362,6 +362,16 @@ int Core::request_unload(bool force, std::string* msg) {
 bool Core::reset_cache(std::string* msg) {
     std::unique_lock<std::mutex> lk(mu_);
     if (!(state_ == State::Ready || state_ == State::Busy)) {
+        // perf-prefix-persist: while unloaded the only prefix cache is the persisted one
+        if (cfg_.eng.prefix_persist && (state_ == State::Unloaded || state_ == State::Error)) {
+            int removed = 0;
+            for (int k = 0; k < Session::kMaxPersistSlots; ++k) {
+                const std::string path = app::prefix_state_path(cfg_.eng, k);
+                removed += (remove_prefix_state(path) ? 1 : 0) + remove_prefix_temps(path);
+            }
+            *msg = "persisted prefix cache removed (" + std::to_string(removed) + " files)";
+            return true;
+        }
         *msg = "model not loaded";
         return false;
     }
@@ -525,6 +535,13 @@ void Core::do_load() {
             load_failed_ = false;
         }
         session_.reset_slots(n.slots);
+        // perf-prefix-persist: the slots' prefix caches saved at the last unload (consumed here)
+        if (E_.o.prefix_persist) {
+            const Session::PersistReport pr = session_.restore_prefix();
+            if (pr.restored + pr.rejected > 0)
+                E_.log.emit(Level::Info, "prefix_restore", diag::Json().i64("restored", pr.restored).i64("rejected", pr.rejected)
+                                                              .i64("tokens", pr.tokens).u64("bytes", pr.bytes).num("ms", pr.ms));
+        }
         publish_model_facts();
         last_save_ = std::chrono::steady_clock::now();
         arena_dirty_ = false;   // nothing ran on this arena yet (an unload before any request writes nothing)
@@ -574,6 +591,17 @@ void Core::do_unload(const char* reason) {
     const bool write = want_save && arena_dirty_;
     bool saved = true;
     const Clock::time_point t0 = Clock::now();
+    // perf-prefix-persist: the slots' prefix caches go to disk before the model is destroyed
+    const char* prefix = "off";
+    if (E_.m && E_.o.prefix_persist) {
+        try {
+            const Session::PersistReport pr = session_.save_prefix(reason);
+            prefix = pr.saved > 0 ? "saved" : "none";
+        } catch (const std::exception& e) {
+            prefix = "failed";
+            E_.log.error(std::string("prefix persist: ") + e.what());
+        }
+    }
     try {
         saved = app::unload(E_, write);
         arena_dirty_ = false;
@@ -586,7 +614,8 @@ void Core::do_unload(const char* reason) {
     publish_model_facts();
     if (std::strcmp(reason, "idle") == 0)
         E_.log.emit(Level::Info, "idle_unload", diag::Json().num("idle_s", idle_s).num("minutes", minutes).num("unload_ms", ms_since(t0))
-                                                    .str("snapshot", !want_save ? "off" : !write ? "current" : saved ? "saved" : "failed"));
+                                                    .str("snapshot", !want_save ? "off" : !write ? "current" : saved ? "saved" : "failed")
+                                                    .str("prefix", prefix));
     E_.log.flush();
     {
         // requests admitted meanwhile (idle.autoload) load the model again
@@ -743,6 +772,8 @@ void Core::engine_main() {
                 E_.log.emit(Level::Info, "prefix", diag::Json().str("action", "reset").str("trigger", "admin"));
             }
             session_.clear_record();
+            // a reset also forgets the prefix caches persisted at the last unload
+            if (E_.o.prefix_persist) session_.remove_prefix_files();
             publish_model_facts();
             std::lock_guard<std::mutex> g(mu_);
             reset_done_ = reset_seq_;
@@ -795,6 +826,14 @@ void Core::engine_main() {
         j->request_cancel(Job::kShutdown);
         session_.run(*j);
         on_job_end(*j);
+    }
+    // perf-prefix-persist: a clean shutdown keeps the prefix caches for the next start
+    if (E_.m && E_.o.prefix_persist) {
+        try {
+            session_.save_prefix("exit");
+        } catch (const std::exception& e) {
+            E_.log.error(std::string("prefix persist: ") + e.what());
+        }
     }
     {
         std::lock_guard<std::mutex> g(mu_);

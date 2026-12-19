@@ -28,6 +28,7 @@
 //
 // usage: test_serve <scratch dir> [test name ...]     (tests/run_serve.sh passes build/serve/<tag>/unit)
 #include <sys/socket.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -40,6 +41,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -3102,7 +3104,8 @@ struct CoreRig {
     app::Engine E;
     Captured cap;
     std::unique_ptr<Core> core;
-    CoreRig(double idle_min, bool autoload, const std::string& devdir, bool respect = true, int slots = 1) {
+    CoreRig(double idle_min, bool autoload, const std::string& devdir, bool respect = true, int slots = 1,
+            const std::function<void(ServeConfig&)>& tweak = nullptr) {
         E.log.set_stderr_mirror(false);
         E.tok = std::make_shared<NemoTokenizer>(model_dir() + "/tekken.json");
         chat::TemplateConfig tc;
@@ -3122,6 +3125,7 @@ struct CoreRig {
         c.respect_dev_lock = respect;
         c.dev_lock_dir = devdir;
         c.slots = slots;
+        if (tweak) tweak(c);
         E.o = c.eng;
         core.reset(new Core(c, E));
         core->tok = E.tok;
@@ -3542,6 +3546,718 @@ static void test_fuzz() {
 #undef FZ
 }
 
+
+// =====================================================================================
+// perf-prefix-persist (item 7c): prefix state across unload / reload. Synthetic only.
+// =====================================================================================
+static uint64_t le64(const std::string& b, size_t off) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= uint64_t(uint8_t(b[off + size_t(i)])) << (8 * i);
+    return v;
+}
+static void set_le64(std::string& b, size_t off, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b[off + size_t(i)] = char((v >> (8 * i)) & 0xFF);
+}
+static void set_le32(std::string& b, size_t off, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b[off + size_t(i)] = char((v >> (8 * i)) & 0xFF);
+}
+static void rehash_header(std::string& b) {   // a crafted header with a valid header hash
+    set_le64(b, 120, fnv1a64(reinterpret_cast<const uint8_t*>(b.data()), 120));
+}
+static std::string open_err(const std::string& path) {
+    PrefixStateReader rd;
+    std::string err;
+    return rd.open(path, &err) ? std::string("OK") : err;
+}
+static bool has(const std::string& hay, const std::string& needle) { return hay.find(needle) != std::string::npos; }
+static std::vector<std::string> ls(const std::string& dir) {
+    std::vector<std::string> v;
+    if (DIR* d = ::opendir(dir.c_str())) {
+        while (dirent* e = ::readdir(d))
+            if (std::strcmp(e->d_name, ".") && std::strcmp(e->d_name, "..")) v.push_back(e->d_name);
+        ::closedir(d);
+    }
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+static void test_prefix_format() {
+    const std::string dir = g_dir + "/pp_format";
+    mkdir(dir.c_str(), 0755);
+    // hash: split-invariant streaming, sensitive to one bit and to length
+    std::vector<uint8_t> blob(100003);
+    uint64_t z = 7;
+    for (uint8_t& b : blob) b = uint8_t((z = z * 6364136223846793005ull + 1442695040888963407ull) >> 56);
+    const uint64_t h0 = prefix_hash(blob.data(), blob.size());
+    {
+        PrefixHasher hs;
+        size_t o = 0;
+        for (size_t step : {size_t(1), size_t(3), size_t(31), size_t(32), size_t(33), size_t(4096), size_t(7)}) {
+            const size_t n = std::min(step, blob.size() - o);
+            hs.update(blob.data() + o, n);
+            o += n;
+        }
+        hs.update(blob.data() + o, blob.size() - o);
+        CHECK_EQ(hs.digest(), h0);
+        blob[50000] ^= 1;
+        CHECK(prefix_hash(blob.data(), blob.size()) != h0);
+        blob[50000] ^= 1;
+        CHECK(prefix_hash(blob.data(), blob.size() - 1) != h0);
+        std::vector<uint8_t> zeros(64, 0);
+        CHECK(prefix_hash(zeros.data(), 32) != prefix_hash(zeros.data(), 64));   // length is part of the digest
+    }
+    // round trip
+    std::vector<std::vector<uint8_t>> src = {std::vector<uint8_t>(), std::vector<uint8_t>(1000), std::vector<uint8_t>(37),
+                                             std::vector<uint8_t>((1 << 16) + 5)};
+    for (auto& r : src)
+        for (uint8_t& b : r) b = uint8_t((z = z * 6364136223846793005ull + 1442695040888963407ull) >> 56);
+    std::vector<ByteRegion> regions;
+    for (auto& r : src) regions.push_back({r.data(), r.size()});
+    PrefixStateMeta meta;
+    meta.manifest_hash = 0x1234abcdull;
+    meta.slot = 1;
+    meta.capacity = 4096;
+    meta.ids = ids_range(77, 100);
+    meta.snap_len = 40;
+    meta.mtp_len = 0;
+    meta.vocab = 64;
+    meta.dim = 16;
+    for (int i = 0; i < 64; ++i) meta.snap_logits.push_back(float(i) * 0.25f - 3.f);
+    meta.config = "format=test\nctx=4096\n";
+    meta.aux = "{\"x\":1}";
+    const std::string A = dir + "/sub/dir/a.bin";
+    std::string err;
+    PrefixIoStats st;
+    CHECK(write_prefix_state(A, meta, regions, &err, &st));
+    CHECK_STR(err, "");
+    struct stat sb {}, sd {};
+    CHECK(::stat(A.c_str(), &sb) == 0 && (sb.st_mode & 0777) == 0600);
+    CHECK(::stat((dir + "/sub/dir").c_str(), &sd) == 0 && (sd.st_mode & 0777) == 0700);
+    CHECK(ls(dir + "/sub/dir") == std::vector<std::string>{"a.bin"});   // no temp file left
+    CHECK_EQ(st.bytes, uint64_t(sb.st_size));
+    CHECK_EQ(st.state_bytes, uint64_t(1000 + 37 + (1 << 16) + 5));
+    {
+        PrefixStateReader rd;
+        CHECK(rd.open(A, &err));
+        const PrefixStateMeta& m = rd.meta();
+        CHECK(m.manifest_hash == meta.manifest_hash && m.slot == 1 && m.capacity == 4096 && m.ids == meta.ids);
+        CHECK(m.snap_len == 40 && m.mtp_len == 0 && m.vocab == 64 && m.dim == 16 && m.config == meta.config && m.aux == meta.aux);
+        CHECK(m.snap_logits == meta.snap_logits && m.created_unix_us > 0);
+        CHECK((m.region_bytes == std::vector<uint64_t>{0, 1000, 37, (1 << 16) + 5}));
+        std::vector<std::vector<uint8_t>> dst;
+        std::vector<ByteRegion> dr;
+        for (uint64_t b : m.region_bytes) dst.emplace_back(size_t(b), 0);
+        for (auto& d : dst) dr.push_back({d.data(), d.size()});
+        CHECK(rd.read_state(dr, &err));
+        CHECK(dst == src);
+        // region sizes must match exactly
+        dr[2].n = 36;
+        CHECK(!rd.read_state(dr, &err) && has(err, "size mismatch"));
+    }
+    // writer validation (nothing written)
+    {
+        const std::string W = dir + "/w.bin";
+        PrefixStateMeta bad = meta;
+        bad.ids.clear();
+        CHECK(!write_prefix_state(W, bad, regions, &err) && has(err, "token count"));
+        bad = meta;
+        bad.snap_logits.pop_back();
+        CHECK(!write_prefix_state(W, bad, regions, &err) && has(err, "snapshot logits"));
+        bad = meta;
+        bad.snap_len = 101;
+        CHECK(!write_prefix_state(W, bad, regions, &err) && has(err, "out of range"));
+        bad = meta;
+        bad.capacity = 50;
+        CHECK(!write_prefix_state(W, bad, regions, &err) && has(err, "token count"));
+        CHECK(!exists(W) && !write_prefix_state("", meta, regions, &err));
+    }
+    // corruption / truncation / crafted headers: all rejected, never a crash
+    const std::string good = slurp(A);
+    const std::string B = dir + "/b.bin";
+    auto with = [&](const std::string& bytes) {
+        spit(B, bytes);
+        return B;
+    };
+    const size_t state_off = good.size() - (1000 + 37 + (1 << 16) + 5);
+    {
+        std::string b = good;
+        b[state_off + 500] ^= 0x10;   // state block bit flip: header + meta fine, state hash fails
+        PrefixStateReader rd;
+        CHECK(rd.open(with(b), &err));
+        std::vector<std::vector<uint8_t>> dst;
+        std::vector<ByteRegion> dr;
+        for (uint64_t n : rd.meta().region_bytes) dst.emplace_back(size_t(n), 0);
+        for (auto& d : dst) dr.push_back({d.data(), d.size()});
+        CHECK(!rd.read_state(dr, &err) && has(err, "state hash mismatch"));
+    }
+    {
+        std::string b = good;
+        b[kPrefixHeaderBytes + 3] ^= 1;   // config text
+        CHECK(has(open_err(with(b)), "meta hash mismatch"));
+        b = good;
+        b[48] ^= 1;   // n_tokens, header hash not updated
+        CHECK(has(open_err(with(b)), "header hash mismatch"));
+        b = good;
+        b[0] = 'X';
+        CHECK(has(open_err(with(b)), "bad magic"));
+        b = good;
+        set_le32(b, 8, 2);
+        rehash_header(b);
+        CHECK(has(open_err(with(b)), "unsupported version"));
+        CHECK(has(open_err(with(good.substr(0, good.size() - 1))), "file size"));     // truncated by one byte
+        CHECK(has(open_err(with(good.substr(0, 50))), "truncated header"));
+        CHECK(has(open_err(with(good + "x")), "file size"));                          // trailing garbage
+        CHECK(has(open_err(with("")), "truncated header"));
+        // crafted header claiming huge counts (valid header hash): rejected before any allocation
+        b = good;
+        set_le64(b, 48, uint64_t(1) << 40);
+        rehash_header(b);
+        CHECK(has(open_err(with(b)), "token count out of range"));
+        b = good;
+        set_le64(b, 88, uint64_t(1) << 62);   // aux bytes
+        rehash_header(b);
+        CHECK(has(open_err(with(b)), "out of range"));
+        b = good;
+        set_le64(b, 112, uint64_t(good.size()) + 8);   // total lies about the size
+        rehash_header(b);
+        CHECK(has(open_err(with(b)), "file size"));
+        b = good;
+        set_le32(b, 36, 3);   // unknown flag bit
+        rehash_header(b);
+        CHECK(has(open_err(with(b)), "unknown flags"));
+        b = good;
+        set_le64(b, 56, 0);   // snap flag set but snap_len 0
+        rehash_header(b);
+        CHECK(has(open_err(with(b)), "snapshot length"));
+        // region sizes that do not add up to the file (meta hash recomputed by a crafted writer)
+        b = good;
+        const size_t reg_off = kPrefixHeaderBytes + ((meta.config.size() + 7) & ~size_t(7));
+        set_le64(b, reg_off + 8, 999);
+        const uint64_t meta_bytes = state_off - kPrefixHeaderBytes;
+        set_le64(b, 96, fnv1a64(reinterpret_cast<const uint8_t*>(b.data()) + kPrefixHeaderBytes, size_t(meta_bytes)));
+        rehash_header(b);
+        CHECK(has(open_err(with(b)), "state size != file size"));
+        PrefixStateReader rd;
+        CHECK(!rd.open(dir + "/none.bin", &err) && rd.missing() && err == "missing");
+        CHECK(!rd.open(dir, &err) && !rd.missing());   // a directory
+    }
+    // atomic replace: a failed write leaves the previous file untouched and no temp file
+    {
+        const std::string RO = dir + "/ro";
+        ::rmdir((RO + "/d.bin").c_str());   // a previous run's leftovers
+        ::unlink((RO + "/x.bin").c_str());
+        mkdir(RO.c_str(), 0700);
+        CHECK(write_prefix_state(RO + "/x.bin", meta, regions, &err));
+        const std::string before = slurp(RO + "/x.bin");
+        ::chmod(RO.c_str(), 0500);
+        PrefixStateMeta m2 = meta;
+        m2.aux = "changed";
+        const bool w = write_prefix_state(RO + "/x.bin", m2, regions, &err);
+        ::chmod(RO.c_str(), 0700);
+        CHECK(!w && has(err, "open tmp"));
+        CHECK(slurp(RO + "/x.bin") == before);
+        CHECK(ls(RO) == std::vector<std::string>{"x.bin"});
+        // rename onto a directory fails after the temp was written: the temp is removed
+        mkdir((RO + "/d.bin").c_str(), 0700);
+        CHECK(!write_prefix_state(RO + "/d.bin", meta, regions, &err) && has(err, "rename"));
+        CHECK((ls(RO) == std::vector<std::string>{"d.bin", "x.bin"}));
+        // parent is a regular file: cannot create the directory
+        CHECK(!write_prefix_state(RO + "/x.bin/y.bin", meta, regions, &err));
+        CHECK(remove_prefix_state(RO + "/x.bin") && !exists(RO + "/x.bin") && !remove_prefix_state(RO + "/x.bin"));
+        spit(RO + "/x.bin.tmp.1", "t");
+        spit(RO + "/x.bin.tmp.22", "t");
+        spit(RO + "/x.bin.tmpX", "keep");
+        CHECK(remove_prefix_temps(RO + "/x.bin") == 2 && exists(RO + "/x.bin.tmpX"));
+        ::unlink((RO + "/x.bin.tmpX").c_str());
+        ::rmdir((RO + "/d.bin").c_str());
+    }
+}
+
+// NemoModel level: export -> file -> import into a FRESH model; continuing there is bitwise
+// the uninterrupted model and a fresh full prefill (paths a and b, decode, MTP rows).
+static void test_prefix_model() {
+    WeightStore ws(model_dir());
+    const ModelParams p = ModelParams::load(model_dir() + "/params.json");
+    EngineConfig cfg;
+    cfg.n_slots = 1;
+    cfg.capacity = 256;
+    cfg.prefill_chunk = 16;
+    cfg.arena_budget = 40ull * 16384;
+    const std::string dir = g_dir + "/pp_model";
+    mkdir(dir.c_str(), 0755);
+    const std::vector<int32_t> P1 = ids_range(51, 37), reply = ids_range(52, 6), ext = ids_range(53, 11), ext2 = ids_range(54, 9),
+                               dec = ids_range(55, 4);
+    const size_t V = size_t(p.vocab_size);
+    auto same = [&](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    auto decode = [&](NemoModel& m) {
+        std::vector<float> all;
+        for (int32_t t : dec) {
+            const std::vector<float>& l = m.decode_step(0, t);
+            all.insert(all.end(), l.begin(), l.end());
+        }
+        return all;
+    };
+    auto save = [&](NemoModel& m, const std::string& path, const std::vector<int32_t>& ids, int64_t snap_len,
+                    const std::vector<float>& snap_logits, int64_t mtp_len) {
+        PrefixStateMeta meta;
+        meta.manifest_hash = m.manifest_hash();
+        meta.capacity = 256;
+        meta.ids = ids;
+        meta.snap_len = snap_len;
+        meta.snap_logits = snap_logits;
+        meta.mtp_len = mtp_len;
+        meta.vocab = uint32_t(V);
+        meta.dim = uint32_t(p.dim);
+        meta.config = m.prefix_state_config();
+        std::string err;
+        const bool ok = write_prefix_state(path, meta, m.export_slot_state(0, int64_t(ids.size()), mtp_len, snap_len > 0), &err);
+        if (!ok) std::fprintf(stderr, "      save: %s\n", err.c_str());
+        return ok;
+    };
+    auto load = [&](NemoModel& m, const std::string& path) {
+        PrefixStateReader rd;
+        std::string err;
+        if (!rd.open(path, &err)) return std::string("open: ") + err;
+        const PrefixStateMeta& mt = rd.meta();
+        if (mt.config != m.prefix_state_config() || mt.manifest_hash != m.manifest_hash()) return std::string("config");
+        if (mt.region_bytes != m.slot_state_layout(mt.n_tokens(), mt.mtp_len, mt.snap_len > 0)) return std::string("layout");
+        if (!rd.read_state(m.import_slot_state(0, mt.n_tokens(), mt.mtp_len, mt.snap_len > 0), &err)) {
+            m.reset(0);
+            return err;
+        }
+        return std::string("OK");
+    };
+    NemoModel m1(ws, model_dir(), p, cfg);
+    CHECK(m1.manifest_hash_ok());
+    // layout = what export returns; the descriptor names the cache geometry
+    CHECK(m1.prefix_state_config().find("capacity=256\n") != std::string::npos);
+    CHECK(m1.prefix_state_config().find("backend=cpu\n") != std::string::npos);
+    // ---- path a: prefill P1 (+ snapshot) + decoded reply, persisted, then continued ----
+    const std::vector<float> l1 = m1.prefill(P1, 0);
+    m1.snapshot_gdp(0);
+    for (int32_t t : reply) m1.decode_step(0, t);
+    const std::vector<int32_t> cached = cat(P1, reply);
+    CHECK_EQ(m1.pos(0), int64_t(cached.size()));
+    {
+        const std::vector<ByteRegion> r = m1.export_slot_state(0, int64_t(cached.size()), 0, true);
+        const std::vector<uint64_t> lay = m1.slot_state_layout(int64_t(cached.size()), 0, true);
+        CHECK_EQ(r.size(), lay.size());
+        uint64_t sum = 0;
+        for (size_t i = 0; i < r.size() && i < lay.size(); ++i) {
+            CHECK_EQ(uint64_t(r[i].n), lay[i]);
+            sum += r[i].n;
+        }
+        CHECK(sum > uint64_t(cached.size()) * 8);
+        bool threw = false;
+        try {
+            m1.export_slot_state(0, int64_t(cached.size()) - 1, 0, false);   // the GDP state is at pos only
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    const std::string F = dir + "/a.bin";
+    CHECK(save(m1, F, cached, int64_t(P1.size()), l1, 0));
+    // the uninterrupted reference: m1 continues
+    const std::vector<float> la_ref = m1.prefill(ext, 0);
+    const std::vector<float> da_ref = decode(m1);
+    {
+        NemoModel m2(ws, model_dir(), p, cfg);   // a fresh load
+        CHECK_STR(load(m2, F), "OK");
+        CHECK_EQ(m2.pos(0), int64_t(cached.size()));
+        CHECK(m2.kv().seq_len(0) == int64_t(cached.size()) && m2.indexer().seq_len(0) == int64_t(cached.size()));
+        const std::vector<float> la = m2.prefill(ext, 0);
+        CHECK(same(la, la_ref));
+        CHECK(same(decode(m2), da_ref));
+        // path b on the restored snapshot: rollback to P1, prefill ext2
+        m2.truncate(0, int64_t(P1.size()));
+        m2.restore_gdp(0);
+        const std::vector<float> lb = m2.prefill(ext2, 0);
+        NemoModel m3(ws, model_dir(), p, cfg);
+        const std::vector<float> lb_fresh = m3.prefill(cat(P1, ext2), 0);   // fresh full prefill
+        CHECK(same(lb, lb_fresh) && lb.size() == V);
+        CHECK(same(decode(m2), decode(m3)));
+    }
+    // ---- prefill-only persisted prefix == fresh full prefill of prefix + tail ----
+    {
+        NemoModel ma(ws, model_dir(), p, cfg);
+        const std::vector<float> lp = ma.prefill(P1, 0);
+        const std::string G = dir + "/g.bin";
+        CHECK(save(ma, G, P1, 0, {}, 0));
+        NemoModel mb(ws, model_dir(), p, cfg);
+        CHECK_STR(load(mb, G), "OK");
+        const std::vector<float> lt = mb.prefill(ext, 0);
+        NemoModel mc(ws, model_dir(), p, cfg);
+        CHECK(same(lt, mc.prefill(cat(P1, ext), 0)));
+        CHECK(same(decode(mb), decode(mc)));
+        (void)lp;
+    }
+    // ---- MTP rows (synthetic head): bytes round-trip and the next MTP step is bitwise ----
+    if (m1.has_mtp()) {
+        NemoModel ma(ws, model_dir(), p, cfg);
+        std::vector<float> hidden;
+        ma.forward(P1.data(), int(P1.size()), 0, nullptr, &hidden);
+        ma.mtp_append(0, hidden.data(), P1.data() + 1, int(P1.size()) - 1);
+        const int64_t ml = ma.mtp_len(0);
+        CHECK_EQ(ml, int64_t(P1.size()) - 1);
+        const std::string M = dir + "/m.bin";
+        CHECK(save(ma, M, P1, 0, {}, ml));
+        NemoModel mb(ws, model_dir(), p, cfg);
+        CHECK_STR(load(mb, M), "OK");
+        CHECK_EQ(mb.mtp_len(0), ml);
+        const KVView va = ma.mtp_kv().view(0, 0, {0, ml}), vb = mb.mtp_kv().view(0, 0, {0, ml});
+        CHECK(std::memcmp(va.k, vb.k, size_t(ml) * va.row_bytes) == 0 && std::memcmp(va.v, vb.v, size_t(ml) * va.row_bytes) == 0);
+        CHECK(same(ma.last_hidden(0), mb.last_hidden(0)));
+        std::vector<float> lga(V), lgb(V), hoa(size_t(p.dim)), hob(size_t(p.dim));
+        ma.mtp_step(0, ma.last_hidden(0).data(), 7, lga.data(), hoa.data());
+        mb.mtp_step(0, mb.last_hidden(0).data(), 7, lgb.data(), hob.data());
+        CHECK(same(lga, lgb) && same(hoa, hob));
+    }
+    // ---- a corrupt state block resets the slot (cold), and the model stays usable ----
+    {
+        std::string b = slurp(F);
+        b[b.size() - 100] ^= 0x40;
+        const std::string C = dir + "/c.bin";
+        spit(C, b);
+        NemoModel m4(ws, model_dir(), p, cfg);
+        CHECK(has(load(m4, C), "state hash mismatch"));
+        CHECK(m4.pos(0) == 0 && m4.kv().seq_len(0) == 0);
+        NemoModel m5(ws, model_dir(), p, cfg);
+        CHECK(same(m4.prefill(P1, 0), m5.prefill(P1, 0)));
+    }
+    // ---- another geometry (capacity) is a different descriptor ----
+    {
+        EngineConfig c2 = cfg;
+        c2.capacity = 512;
+        NemoModel m6(ws, model_dir(), p, c2);
+        CHECK_STR(load(m6, F), "config");
+        CHECK(m6.pos(0) == 0);
+        bool threw = false;
+        try {
+            m6.import_slot_state(0, 513, 0, false);
+        } catch (const std::out_of_range&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+}
+
+// Engine + Session: save at "unload", a real unload + load, restore; the resumed conversation is
+// greedy-identical to one that never unloaded (path a, path b, regenerate), the splice record
+// comes back, and every bad file is rejected + removed with a cold (still correct) fallback.
+static void test_prefix_session() {
+    const std::string dir = g_dir + "/pp_session";
+    mkdir(dir.c_str(), 0755);
+    const std::string base = dir + "/state.bin";
+    auto setup = [&](app::Engine& E, int64_t ctx = 256) {
+        E.o.prefix_persist = true;
+        E.o.prefix_persist_file = base;
+        init_engine(E, ctx);
+    };
+    auto reload = [&](app::Engine& E, Session& S, int64_t ctx = 256) {
+        app::unload(E, false);
+        S.reset_slots(1);
+        E.o.ctx = ctx;
+        app::load(E);
+        E.prefix_rollback = E.spec == "off";
+        S.reset_slots(1);
+        return S.restore_prefix();
+    };
+    const std::string F0 = app::prefix_state_path([&] { app::Opts o; o.prefix_persist_file = base; return o; }(), 0);
+    CHECK_STR(F0, base + ".slot0");
+    {
+        app::Opts o;
+        CHECK(has(app::prefix_state_path(o, 1), "/.cache/nemo-engine/prefix-state.bin.slot1"));
+    }
+    app::Engine E, R;   // E: persisted across reloads; R: the reference that never unloads
+    setup(E);
+    init_engine(R);
+    Session S(E), SR(R);
+    const std::vector<int32_t> P1 = cat({1}, ids_range(61, 30));
+    auto run = [](Session& s, const std::vector<int32_t>& prompt, int n, bool record = false) {
+        auto j = mkjob(prompt, n, record ? Api::Chat : Api::Completion);
+        if (record) {
+            j->spec.record_turn = true;
+            j->spec.msgs = {chat::Message::system("sys"), chat::Message::user("hi \xc3\xa9")};
+            j->spec.effort = "high";
+            j->spec.tools_json = "[{\"type\":\"function\"}]";
+        }
+        s.run(*j);
+        return j;
+    };
+    auto j1 = run(S, P1, 6, true), r1 = run(SR, P1, 6, true);
+    CHECK(j1->result().ok && j1->result().gen == r1->result().gen);
+    const std::vector<int32_t> cached1 = E.cached;
+    const TurnRecord rec1 = S.record();
+    CHECK(rec1.valid);
+    // save (as do_unload does) -> one file, slot 1 absent
+    Session::PersistReport pr = S.save_prefix("test");
+    CHECK(pr.saved == 1 && pr.tokens == int64_t(cached1.size()) && pr.bytes > 0);
+    CHECK(exists(F0) && !exists(base + ".slot1"));
+    // aux round trip of the splice record
+    {
+        TurnRecord back;
+        CHECK(Session::record_from_aux(Session::record_to_aux(rec1), &back));
+        CHECK(back.valid && back.prompt == rec1.prompt && back.gen == rec1.gen && back.content == rec1.content &&
+              back.reasoning == rec1.reasoning && back.msgs.size() == rec1.msgs.size() && back.tools_json == rec1.tools_json &&
+              back.effort == rec1.effort && back.has_think == rec1.has_think);
+        CHECK(match_last_turn(back.msgs, back.effort, back.json_schema, rec1, back.tools_json) ==
+              match_last_turn(rec1.msgs, rec1.effort, rec1.json_schema, rec1, rec1.tools_json));
+        CHECK(!Session::record_from_aux("", &back) && !Session::record_from_aux("{\"v\":2}", &back) &&
+              !Session::record_from_aux("[1,2", &back));
+        TurnRecord bad = rec1;
+        bad.content = "\xff\xfe";
+        CHECK(Session::record_to_aux(bad).empty());   // not UTF-8: no record (the KV is still persisted)
+    }
+    spit(F0 + ".tmp.99999", "a killed writer's leftover");
+    pr = reload(E, S);
+    CHECK(pr.restored == 1 && pr.rejected == 0 && pr.removed == 2);
+    CHECK(!exists(F0) && !exists(F0 + ".tmp.99999"));   // consumed; stale temp removed
+    CHECK(E.cached == cached1 && E.snap.valid && E.snap.ids == P1 && E.m->pos(0) == int64_t(cached1.size()));
+    {
+        const TurnRecord rr = S.record();
+        CHECK(rr.valid && rr.prompt == rec1.prompt && rr.gen == rec1.gen && rr.content == rec1.content);
+        CHECK(S.slot_info().size() == 1 && S.slot_info()[0].tokens == int64_t(cached1.size()));
+    }
+    // path a after the reload: reused, greedy-identical to the reference
+    const std::vector<int32_t> P2 = cat(cat(P1, j1->result().gen), ids_range(62, 5));
+    auto j2 = run(S, P2, 5), r2 = run(SR, P2, 5);
+    CHECK(j2->result().ok && j2->result().path == 'a' && j2->result().usage.cached == int64_t(cached1.size()));
+    CHECK(r2->result().path == 'a' && j2->result().gen == r2->result().gen);
+    // persist again; path b (extends P2 but not its reply) after the reload
+    CHECK(S.save_prefix("test").saved == 1);
+    CHECK(reload(E, S).restored == 1);
+    const std::vector<int32_t> P3 = cat(P2, ids_range(63, 4));
+    auto j3 = run(S, P3, 5), r3 = run(SR, P3, 5);
+    CHECK(j3->result().path == 'b' && j3->result().usage.cached == int64_t(P2.size()) && r3->result().path == 'b');
+    CHECK(j3->result().gen == r3->result().gen);
+    // regenerate (the same prompt) after a reload: the persisted snapshot logits
+    CHECK(S.save_prefix("test").saved == 1);
+    CHECK(reload(E, S).restored == 1);
+    auto j4 = run(S, P3, 5), r4 = run(SR, P3, 5);
+    CHECK(j4->result().path == 'b' && j4->result().usage.cached == int64_t(P3.size()) && j4->result().gen == r4->result().gen);
+    CHECK(j4->result().gen == j3->result().gen);
+    // the cold reference: same ids as a fresh engine
+    {
+        app::Engine C;
+        init_engine(C);
+        Session SC(C);
+        auto c3 = run(SC, P3, 5);
+        CHECK(c3->result().path == 'c' && c3->result().gen == j3->result().gen);
+    }
+
+    // ---- rejections: each file is removed and the slot starts cold (path c, correct output) ----
+    const std::vector<int32_t> P5 = cat(E.cached, ids_range(64, 3));
+    auto cold_ok = [&](const char* what) {
+        auto j = run(S, P5, 4);
+        app::Engine C;
+        init_engine(C);
+        Session SC(C);
+        auto c = run(SC, P5, 4);
+        const bool ok = j->result().ok && j->result().path == 'c' && j->result().usage.cached == 0 && j->result().gen == c->result().gen;
+        if (!ok) std::fprintf(stderr, "      cold fallback failed after: %s\n", what);
+        return ok;
+    };
+    auto reject = [&](const std::function<void(std::string&)>& corrupt, const char* needle, int64_t ctx = 256) {
+        if (E.cached.empty()) run(S, P1, 4);   // a rejected reload left the slot cold: fill it again
+        if (S.save_prefix("test").saved != 1) return false;
+        std::string b = slurp(F0);
+        corrupt(b);
+        spit(F0, b);
+        std::vector<std::string> lines;
+        E.log.set_sink([&](diag::Level, const char* ev, const std::string& l) {
+            if (std::strcmp(ev, "prefix_persist") == 0) lines.push_back(l);
+        }, diag::Level::Info);
+        const Session::PersistReport rp = reload(E, S, ctx);
+        E.log.set_sink(nullptr, diag::Level::Info);
+        bool logged = false;
+        for (const std::string& l : lines) logged = logged || (has(l, "\"reject\"") && has(l, needle));
+        if (!logged) std::fprintf(stderr, "      no reject event with '%s'\n", needle);
+        return rp.restored == 0 && rp.rejected == 1 && !exists(F0) && E.cached.empty() && !E.snap.valid && E.m->pos(0) == 0 && logged;
+    };
+    const size_t hdr = kPrefixHeaderBytes;
+    CHECK(reject([&](std::string& b) { b[b.size() - 7] ^= 1; }, "state hash mismatch"));
+    CHECK(cold_ok("state flip"));
+    CHECK(reject([&](std::string& b) { b.resize(b.size() / 2); }, "file size"));
+    CHECK(cold_ok("truncated"));
+    CHECK(reject([&](std::string& b) { b[hdr + 2] ^= 1; }, "meta hash mismatch"));
+    CHECK(reject([&](std::string& b) { b[30] ^= 1; }, "header hash mismatch"));
+    CHECK(reject([&](std::string& b) { set_le64(b, 16, le64(b, 16) ^ 1); rehash_header(b); }, "manifest hash mismatch"));
+    CHECK(reject([&](std::string&) {}, "config mismatch: file 'capacity=256' vs model 'capacity=512'", 512));
+    CHECK(cold_ok("ctx change"));
+    E.o.ctx = 256;
+    CHECK(reject([&](std::string& b) { b = "garbage"; }, "truncated header"));
+    // a file for a slot the load does not have (model.slots 2 -> 1) is removed
+    {
+        run(S, P1, 4);
+        spit(base + ".slot1", "whatever");
+        CHECK(S.save_prefix("test").saved == 1);
+        CHECK(!exists(base + ".slot1"));   // save removes the files of the slots it does not write
+        spit(base + ".slot1", "whatever");
+        const Session::PersistReport rp = reload(E, S);
+        CHECK(rp.restored == 1 && rp.rejected == 1 && !exists(base + ".slot1") && !exists(F0));
+    }
+    // not persistable: embedding overrides, an empty slot, spec != off -> skipped (old file removed)
+    {
+        static const float row[1] = {0.f};
+        E.cached_emb.assign(E.cached.size(), nullptr);
+        E.cached_emb[3] = row;
+        spit(F0, "old");
+        CHECK(S.save_prefix("test").saved == 0 && !exists(F0));
+        E.cached_emb.clear();
+        E.spec = "lookup";
+        CHECK(S.save_prefix("test").saved == 0 && !exists(F0));
+        E.spec = "off";
+        CHECK(S.save_prefix("test").saved == 1 && exists(F0));
+        E.spec = "auto";   // a load in another decoding mode: rejected
+        CHECK(!app::load_prefix_state(E, 0, F0, nullptr).ok);
+        E.spec = "off";
+        E.reset_cache();
+        CHECK(S.save_prefix("test").saved == 0 && !exists(F0));   // empty slot
+        // ids out of step with the model position: refused
+        E.cached = P1;
+        CHECK(!app::save_prefix_state(E, 0, app::PrefixSlot{P1, {}, "", 0}, F0).ok && !exists(F0));
+        E.cached.clear();
+    }
+    // two slots: both persisted (each with its own snapshot), LRU order + MRU record restored
+    {
+        app::Engine E2;
+        E2.n_slots = 2;
+        setup(E2);
+        Session S2(E2);
+        S2.reset_slots(2);
+        const std::vector<int32_t> A = cat({1}, ids_range(65, 24)), B = cat({1}, ids_range(66, 20));
+        auto ja = run(S2, A, 4, true);
+        auto jb = run(S2, B, 4);
+        CHECK(ja->result().slot == 0 && jb->result().slot == 1);
+        const std::vector<int32_t> ca = E2.cached;   // slot 1 is active now
+        const Session::PersistReport sp = S2.save_prefix("test");
+        CHECK(sp.saved == 2 && exists(base + ".slot0") && exists(base + ".slot1"));
+        app::unload(E2, false);
+        S2.reset_slots(1);
+        app::load(E2);
+        E2.prefix_rollback = true;
+        S2.reset_slots(2);
+        const Session::PersistReport rp = S2.restore_prefix();
+        CHECK(rp.restored == 2 && !exists(base + ".slot0") && !exists(base + ".slot1"));
+        CHECK(S2.route(cat(A, ids_range(67, 2))) == 0 && S2.route(cat(B, ids_range(67, 2))) == 1);
+        const std::vector<int32_t> A2 = cat(cat(A, std::vector<int32_t>(ja->result().gen.begin(), ja->result().gen.end() - 1)), ids_range(68, 3));
+        auto ja2 = run(S2, A2, 4);
+        CHECK(ja2->result().slot == 0 && ja2->result().path == 'a' && ja2->result().usage.cached == int64_t(A.size() + 3));
+        const std::vector<int32_t> B2 = cat(B, ids_range(69, 3));
+        auto jb2 = run(S2, B2, 4);
+        CHECK(jb2->result().slot == 1 && jb2->result().path == 'b' && jb2->result().usage.cached == int64_t(B.size()));
+        // reference without unload
+        app::Engine R2;
+        R2.n_slots = 2;
+        init_engine(R2);
+        Session SR2(R2);
+        SR2.reset_slots(2);
+        run(SR2, A, 4, true);
+        run(SR2, B, 4);
+        auto ra2 = run(SR2, A2, 4);
+        auto rb2 = run(SR2, B2, 4);
+        CHECK(ja2->result().gen == ra2->result().gen && jb2->result().gen == rb2->result().gen);
+        (void)ca;
+    }
+}
+
+// The Core on the synthetic model: idle unload saves, the autoloaded request resumes from the
+// persisted prefix (path a) with the same greedy output as a server that never persisted;
+// /admin/reset-cache while unloaded forgets the files; feature off writes nothing.
+static void test_prefix_core() {
+    const std::string dl = g_dir + "/pp_core_dev/.realrun.lockdir";
+    const std::string dir = g_dir + "/pp_core";
+    mkdir(dir.c_str(), 0755);
+    const std::string base = dir + "/state.bin";
+    auto on = [&](ServeConfig& c) {
+        c.eng.prefix_persist = true;
+        c.eng.prefix_persist_file = base;
+    };
+    const std::vector<int32_t> A = cat({1}, ids_range(71, 40));
+    auto submit = [](CoreRig& R, const std::vector<int32_t>& prompt, int n) -> std::shared_ptr<Job> {
+        auto j = mkjob(prompt, n);
+        int ahead = 0;
+        bool autoload = false;
+        if (R.core->submit(j, &ahead, &autoload) != Core::kAdmitted) return nullptr;
+        if (!wait_for([&] { return j->done(); }, 60)) return nullptr;
+        return j;
+    };
+    std::vector<int32_t> gen_persist, gen_ref;
+    int64_t cached_persist = -1, cached_ref = -1;
+    char path_persist = '?', path_ref = '?';
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool persist = pass == 0;
+        rm_lockdir(dl);
+        CoreRig R(0.005, true, dl, true, 1, persist ? std::function<void(ServeConfig&)>(on) : nullptr);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        auto ja = submit(R, A, 4);
+        CHECK(ja && ja->result().ok && ja->result().path == 'c');
+        if (!ja) return;
+        CHECK(R.wait_state(State::Unloaded, 10));
+        const std::string iu = R.cap.find("idle_unload");
+        CHECK(has(iu, persist ? "\"prefix\":\"saved\"" : "\"prefix\":\"off\""));
+        CHECK(exists(base + ".slot0") == persist);
+        if (persist) CHECK(!R.cap.find("prefix_persist", {"\"action\":\"save\"", "\"trigger\":\"idle\"", "\"ok\":true"}).empty());
+        // the conversation resumes: the previous prompt + the forwarded reply + a new tail
+        const std::vector<int32_t> B =
+            cat(cat(A, std::vector<int32_t>(ja->result().gen.begin(), ja->result().gen.end() - 1)), ids_range(72, 6));
+        auto jb = submit(R, B, 5);
+        CHECK(jb && jb->result().ok);
+        if (!jb) return;
+        (persist ? gen_persist : gen_ref) = jb->result().gen;
+        (persist ? cached_persist : cached_ref) = jb->result().usage.cached;
+        (persist ? path_persist : path_ref) = jb->result().path;
+        if (persist) {
+            CHECK(!exists(base + ".slot0"));   // consumed at the load
+            CHECK(!R.cap.find("prefix_restore", {"\"restored\":1", "\"rejected\":0"}).empty());
+            CHECK(!R.cap.find("prefix_persist", {"\"action\":\"restore\"", "\"record\":false"}).empty());
+            // next idle unload saves again; reset-cache while unloaded removes the file
+            CHECK(R.wait_state(State::Unloaded, 10));
+            CHECK(exists(base + ".slot0"));
+            std::string msg;
+            CHECK(R.core->reset_cache(&msg) && has(msg, "1 files"));
+            CHECK(!exists(base + ".slot0"));
+            // shutdown while loaded saves too ("exit")
+            auto jc = submit(R, A, 2);
+            CHECK(jc && jc->result().ok && jc->result().path == 'c');
+            R.core->stop();
+            CHECK(exists(base + ".slot0"));
+            CHECK(!R.cap.find("prefix_persist", {"\"trigger\":\"exit\"", "\"ok\":true"}).empty());
+            remove_prefix_state(base + ".slot0");
+        } else {
+            CHECK(R.wait_state(State::Unloaded, 10));
+            std::string msg;
+            CHECK(!R.core->reset_cache(&msg) && msg == "model not loaded");   // unchanged without the feature
+            R.core->stop();
+            CHECK(ls(dir).empty());
+        }
+    }
+    CHECK(path_persist == 'a' && cached_persist == int64_t(A.size() + 3));
+    CHECK(path_ref == 'c' && cached_ref == 0);
+    CHECK(!gen_persist.empty() && gen_persist == gen_ref);
+    rm_lockdir(dl);
+    // config keys: off by default, round-trip, type errors
+    {
+        ServeConfig c = serve_defaults();
+        CHECK(!c.eng.prefix_persist && c.eng.prefix_persist_file.empty());
+        CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_persist":true,"prefix_persist_file":"~/pp/x.bin"}}})"), &c).errors.empty());
+        const char* home = std::getenv("HOME");
+        CHECK(c.eng.prefix_persist && c.eng.prefix_persist_file == std::string(home ? home : "") + "/pp/x.bin");
+        const Value j = config_json(c);
+        CHECK(j.find("model")->find("advanced")->find("prefix_persist")->as_bool());
+        CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_persist_file":""}}})"), &c).errors.empty() && c.eng.prefix_persist_file.empty());
+        const ConfigReport r = apply_config_doc(P4J(R"({"model":{"advanced":{"prefix_persist":1,"prefix_persist_file":3}}})"), &c);
+        CHECK(has_err(r, "model.advanced.prefix_persist") && has_err(r, "model.advanced.prefix_persist_file"));
+        ServeConfig cur = serve_defaults(), next;
+        const ConfigReport t = put_config(P4J(R"({"model":{"advanced":{"prefix_persist":true}}})"), &cur, &next);
+        CHECK(contains(t.needs_reload, "model.advanced.prefix_persist"));
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: test_serve <scratch dir> [test name ...]\n");
@@ -3573,6 +4289,9 @@ int main(int argc, char** argv) {
         {"slots", test_slots},     {"fuzz", test_fuzz},
         // P5: app.updates.* config keys
         {"config_p5", test_config_p5},
+        // perf-prefix-persist (item 7c): prefix state across unload / reload
+        {"prefix_format", test_prefix_format}, {"prefix_model", test_prefix_model},
+        {"prefix_session", test_prefix_session}, {"prefix_core", test_prefix_core},
     };
     int failed_tests = 0;
     int ran = 0;

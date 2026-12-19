@@ -325,6 +325,16 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross
                 d.field(adv, "model.advanced", "kernels_dir", path_or_start(c->start_kernels_dir, [&e](const std::string& s) { e.kernels_dir = s; }));
                 d.field(adv, "model.advanced", "tekken", path_or_start(c->start_tekken, [&e](const std::string& s) { e.tekken = s; }));
                 d.field(adv, "model.advanced", "stall_factor", number_in(1, 1000, [&e](double x) { e.stall_factor = x; }));
+                // perf-prefix-persist (opt-in): the slots' prefix caches survive unload / reload
+                d.field(adv, "model.advanced", "prefix_persist", boolean([&e](bool b) { e.prefix_persist = b; }));
+                d.field(adv, "model.advanced", "prefix_persist_file", [&e](const Value& v, std::string* m) {
+                    if (!v.is_string()) {
+                        *m = "must be a string (\"\" = ~/.cache/nemo-engine/prefix-state.bin)";
+                        return false;
+                    }
+                    e.prefix_persist_file = v.as_string().empty() ? std::string() : expand_home(v.as_string());
+                    return true;
+                });
             }
         }
     }
@@ -469,6 +479,8 @@ json::Value config_json(const ServeConfig& c) {
     adv->set("kernels_dir", e.kernels_dir == c.start_kernels_dir ? std::string() : e.kernels_dir);
     adv->set("tekken", e.tekken == c.start_tekken ? std::string() : e.tekken);
     adv->set("stall_factor", e.stall_factor);
+    adv->set("prefix_persist", e.prefix_persist);
+    adv->set("prefix_persist_file", e.prefix_persist_file);
     Value& g = sec("gen");
     g.set("temperature", c.gen.temperature);
     g.set("top_p", c.gen.top_p);

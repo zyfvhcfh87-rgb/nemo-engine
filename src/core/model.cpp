@@ -2017,6 +2017,145 @@ void NemoModel::rollback_verify(int slot, int n_keep) {
 const std::vector<float>& NemoModel::last_hidden(int slot) const { return last_h_.at(static_cast<size_t>(slot)); }
 
 // =====================================================================================
+// Prefix-state persistence (prefix_state.hpp)
+// =====================================================================================
+std::string NemoModel::prefix_state_config() const {
+    std::string s;
+    auto kv = [&s](const char* k, const std::string& v) { s += std::string(k) + "=" + v + "\n"; };
+    auto ki = [&kv](const char* k, int64_t v) { kv(k, std::to_string(v)); };
+    kv("format", "nemo-prefix-state/1");
+    kv("backend", backend_name(cfg_.backend));
+    ki("n_layers", p_.n_layers);
+    ki("dim", p_.dim);
+    ki("vocab", p_.vocab_size);
+    ki("n_dsa", sched_.n_dsa);
+    ki("n_indexer", sched_.n_indexer);
+    ki("n_gdp", sched_.n_gdp);
+    kv("dsa_sharing", p_.dsa_sharing);
+    ki("kv_row_bytes", kv_ ? int64_t(kv_->row_bytes()) : 0);
+    ki("idx_key_row_bytes", idx_ ? int64_t(idx_->key_row_bytes()) : 0);
+    ki("idx_k_heads", idx_ ? idx_->k_heads() : 0);
+    ki("gdp_slot_stride", gdp_ ? int64_t(gdp_->slot_stride()) : 0);
+    ki("gdp_layer_bytes", gdp_ ? int64_t(gdp_->shape().layer_bytes()) : 0);
+    ki("mtp", mtp_ ? 1 : 0);
+    ki("mtp_kv_row_bytes", mtp_kv_ ? int64_t(mtp_kv_->row_bytes()) : 0);
+    ki("mtp_idx_key_row_bytes", mtp_idx_ ? int64_t(mtp_idx_->key_row_bytes()) : 0);
+    ki("capacity", cfg_.capacity);
+    ki("prefill_chunk", cfg_.prefill_chunk);
+    kv("dense_quant", dense_quant_name(cfg_.dense_quant));
+    ki("dense_quant_group", cfg_.dense_quant_group);
+    kv("dense_quant_skip", cfg_.dense_quant_skip);
+    ki("dense_wide", cfg_.dense_wide ? 1 : 0);
+    kv("lm_head", lm_head_name(cfg_.lm_head));
+    ki("lm_head_group", cfg_.lm_head_group);
+    ki("group_experts", cfg_.backend_opts.group_experts ? 1 : 0);
+    ki("tile_dense", cfg_.backend_opts.tile_dense ? 1 : 0);
+    ki("sw_dense_min", cfg_.backend_opts.sw_dense_min);
+    ki("mma_dense_min", cfg_.backend_opts.mma_dense_min);
+    ki("mma_dense_xs", cfg_.backend_opts.mma_dense_xs ? 1 : 0);
+    ki("expert_waves", cfg_.expert_waves ? 1 : 0);
+    return s;
+}
+
+std::vector<uint64_t> NemoModel::slot_state_layout(int64_t len, int64_t mtp_len, bool with_snap) const {
+    std::vector<uint64_t> v;
+    v.push_back(uint64_t(p_.dim) * 4);
+    if (kv_)
+        for (int l = 0; l < kv_->n_layers(); ++l) {
+            v.push_back(uint64_t(len) * kv_->row_bytes());
+            v.push_back(uint64_t(len) * kv_->row_bytes());
+        }
+    if (idx_)
+        for (int l = 0; l < idx_->n_layers(); ++l) {
+            v.push_back(uint64_t(len) * idx_->key_row_bytes());
+            v.push_back(uint64_t(len) * uint64_t(idx_->k_heads()) * 4);
+        }
+    if (gdp_) {
+        v.push_back(gdp_->slot_stride());
+        if (with_snap) v.push_back(gdp_->slot_stride());
+    }
+    if (mtp_ && mtp_len > 0) {
+        v.push_back(uint64_t(mtp_len) * mtp_kv_->row_bytes());
+        v.push_back(uint64_t(mtp_len) * mtp_kv_->row_bytes());
+        v.push_back(uint64_t(mtp_len) * mtp_idx_->key_row_bytes());
+        v.push_back(uint64_t(mtp_len) * uint64_t(mtp_idx_->k_heads()) * 4);
+    }
+    return v;
+}
+
+std::vector<ByteRegion> NemoModel::export_slot_state(int slot, int64_t len, int64_t mtp_len, bool with_snap) {
+    if (slot < 0 || slot >= cfg_.n_slots) throw std::out_of_range("model: export_slot_state slot");
+    if (len <= 0 || len != pos_.at(size_t(slot))) throw std::logic_error("model: export_slot_state needs len == pos(slot) > 0");
+    if (mtp_len < 0 || mtp_len > len || (mtp_len > 0 && (!mtp_ || mtp_len > this->mtp_len(slot))))
+        throw std::logic_error("model: export_slot_state mtp_len beyond the MTP rows");
+    sync_all();   // the GPU must have finished writing every row / the GDP state
+    std::vector<ByteRegion> r;
+    r.push_back({reinterpret_cast<uint8_t*>(last_h_[size_t(slot)].data()), size_t(p_.dim) * 4});
+    const TokenRange all{0, len};
+    if (kv_)
+        for (int l = 0; l < kv_->n_layers(); ++l) {
+            const KVView v = kv_->view(l, slot, all);
+            r.push_back({const_cast<uint8_t*>(v.k), size_t(len) * v.row_bytes});
+            r.push_back({const_cast<uint8_t*>(v.v), size_t(len) * v.row_bytes});
+        }
+    if (idx_)
+        for (int l = 0; l < idx_->n_layers(); ++l) {
+            const IndexerView v = idx_->view(l, slot, all);
+            r.push_back({const_cast<uint8_t*>(v.key), size_t(len) * v.key_row_bytes});
+            r.push_back({reinterpret_cast<uint8_t*>(const_cast<float*>(v.scale)), size_t(len) * size_t(v.k_heads) * 4});
+        }
+    if (gdp_) {
+        r.push_back({gdp_->base() + gdp_->offset(slot, 0), gdp_->slot_stride()});
+        if (with_snap) r.push_back({gdp_->base() + gdp_->offset(slot + cfg_.n_slots, 0), gdp_->slot_stride()});
+    }
+    if (mtp_ && mtp_len > 0) {
+        const TokenRange m{0, mtp_len};
+        const KVView v = mtp_kv_->view(0, slot, m);
+        r.push_back({const_cast<uint8_t*>(v.k), size_t(mtp_len) * v.row_bytes});
+        r.push_back({const_cast<uint8_t*>(v.v), size_t(mtp_len) * v.row_bytes});
+        const IndexerView iv = mtp_idx_->view(0, slot, m);
+        r.push_back({const_cast<uint8_t*>(iv.key), size_t(mtp_len) * iv.key_row_bytes});
+        r.push_back({reinterpret_cast<uint8_t*>(const_cast<float*>(iv.scale)), size_t(mtp_len) * size_t(iv.k_heads) * 4});
+    }
+    return r;
+}
+
+std::vector<ByteRegion> NemoModel::import_slot_state(int slot, int64_t len, int64_t mtp_len, bool with_snap) {
+    if (slot < 0 || slot >= cfg_.n_slots) throw std::out_of_range("model: import_slot_state slot");
+    if (len <= 0 || len > cfg_.capacity) throw std::out_of_range("model: import_slot_state length beyond capacity");
+    if (mtp_len < 0 || mtp_len > len || (mtp_len > 0 && !mtp_)) throw std::out_of_range("model: import_slot_state mtp_len");
+    reset(slot);   // syncs; cursors 0, GDP zero, last_h zero
+    std::vector<ByteRegion> r;
+    r.push_back({reinterpret_cast<uint8_t*>(last_h_[size_t(slot)].data()), size_t(p_.dim) * 4});
+    if (kv_)
+        for (int l = 0; l < kv_->n_layers(); ++l) {
+            const KVSpan s = kv_->reserve(l, slot, len);
+            r.push_back({s.k, size_t(len) * s.row_bytes});
+            r.push_back({s.v, size_t(len) * s.row_bytes});
+        }
+    if (idx_)
+        for (int l = 0; l < idx_->n_layers(); ++l) {
+            const IndexerSpan s = idx_->reserve(l, slot, len);
+            r.push_back({s.key, size_t(len) * s.key_row_bytes});
+            r.push_back({reinterpret_cast<uint8_t*>(s.scale), size_t(len) * size_t(s.k_heads) * 4});
+        }
+    if (gdp_) {
+        r.push_back({gdp_->base() + gdp_->offset(slot, 0), gdp_->slot_stride()});
+        if (with_snap) r.push_back({gdp_->base() + gdp_->offset(slot + cfg_.n_slots, 0), gdp_->slot_stride()});
+    }
+    if (mtp_ && mtp_len > 0) {
+        const KVSpan s = mtp_kv_->reserve(0, slot, mtp_len);
+        r.push_back({s.k, size_t(mtp_len) * s.row_bytes});
+        r.push_back({s.v, size_t(mtp_len) * s.row_bytes});
+        const IndexerSpan is = mtp_idx_->reserve(0, slot, mtp_len);
+        r.push_back({is.key, size_t(mtp_len) * is.key_row_bytes});
+        r.push_back({reinterpret_cast<uint8_t*>(is.scale), size_t(mtp_len) * size_t(is.k_heads) * 4});
+    }
+    pos_[size_t(slot)] = len;
+    return r;
+}
+
+// =====================================================================================
 // MTP head
 // =====================================================================================
 int64_t NemoModel::mtp_len(int slot) const { return mtp_kv_ ? mtp_kv_->length(0, slot) : 0; }

@@ -126,6 +126,10 @@ by the GUI. Prompt text is never logged unless "Log prompts" (debug aid) is on; 
   decode is warm from the first token.
 - **What is lost.** KV/prefix cache. The first request after a reload pays full prefill (~3 ms/token: 512 tok ≈ 1.5–1.9
   s, a 20K-token agent prompt ≈ 1 min). The setting's help text says so; heavy agent users should pick 30–60 min.
+  Opt-in since perf-prefix-persist (item 7c): `model.advanced.prefix_persist` writes each slot's prefix cache (ids,
+  KV/indexer/GDP/MTP rows, rollback snapshot, splice record; ~5.3 KB/token + 63 MB) at unload and restores it after
+  the reload, so the resumed conversation skips the re-prefill (docs/serve-api.md §9,
+  docs/reports/REPORT-perf-prefix-persist.md). Default off until the parent's real-weight validation.
 - **Memory pressure.** GUI listens for `.critical` memory pressure and, when idle, unloads early (toggle, default on):
   the arena collapses to ~0.3 tok/s under pressure anyway (REPORT-arena.md).
 - **Start mode.** `idle.load_on_start`: `eager` (manual Start: load immediately) / `lazy` (always used at login).
