@@ -369,7 +369,7 @@ void Session::run(Job& job) {
     job.prefill_pos.store(0);
     app::Generator g(E);
     g.set_sampling(s.sp, s.seed);
-    g.set_checkpoint_hints(s.ckpt_hints);   // read only with --prefix-checkpoints N (plain decoding)
+    g.set_checkpoint_hints(s.ckpt_hints);   // read only with --prefix-checkpoints N (spec off / auto)
     int32_t first = 0;
     try {
         first = g.start(s.prompt);

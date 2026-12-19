@@ -1790,23 +1790,28 @@ def t_slots():
 
 def t_prefix_ckpt():
     """perf-prefix-ckpt: --prefix-checkpoints 3 vs off over HTTP, through tools/prefix_ckpt_ab.py (the
-    parent's real-weight replay): paths c k k k vs c c c c, identical greedy replies, log events."""
+    parent's real-weight replay): paths c k k k vs c c c c, identical greedy replies, log events.
+    perf2-ckpt-auto: the same under --spec auto (checkpoints saved by the auto prefill, path k
+    resumes the MTP rows too): c k k k, replies identical to the plain engine's."""
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "prefix_ckpt_ab.py")
     rows = {}
-    for n in (0, 3):
-        S = Server(f"pfx{n}", ctx=1024, extra=["--prefix-checkpoints", str(n)])
+    runs = [("pfx0", 0, []), ("pfx3", 3, []), ("pfxa3", 3, ["--spec", "auto"])]
+    for name, n, spec in runs:
+        S = Server(name, ctx=1024, extra=["--prefix-checkpoints", str(n)] + spec)
         try:
             cmd = [sys.executable, "-I", script, "--port", str(S.port), "--system-words", "80", "--max-tokens", "4",
                    "--admin-token", TOKEN]
             if n:
                 cmd += ["--compare", out("pfx0_ab.jsonl")]
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-            with open(out(f"pfx{n}_ab.jsonl"), "w", encoding="utf-8") as f:
+            with open(out(f"{name}_ab.jsonl"), "w", encoding="utf-8") as f:
                 f.write(p.stdout)
-            rows[n] = [json.loads(l) for l in p.stdout.splitlines() if l.startswith("{")]
-            CHECK(p.returncode == 0 and len(rows[n]) == 4, f"replay N={n}: rc {p.returncode}, {len(rows[n])} steps {p.stderr[-400:]}")
+            rows[name] = [json.loads(l) for l in p.stdout.splitlines() if l.startswith("{")]
+            CHECK(p.returncode == 0 and len(rows[name]) == 4, f"replay {name}: rc {p.returncode}, {len(rows[name])} steps {p.stderr[-400:]}")
             code, _, cfg = admin(S.port, "GET", "/admin/config")
-            CHECK(code == 200 and cfg["model"]["advanced"]["prefix_checkpoints"] == n, f"config prefix_checkpoints {n}")
+            CHECK(code == 200 and cfg["model"]["advanced"]["prefix_checkpoints"] == n, f"config prefix_checkpoints {name}")
+            if spec:
+                CHECK(cfg["model"]["spec"] == "auto", f"config spec auto ({cfg['model'].get('spec')})")
         finally:
             S.stop()
         if n:
@@ -1814,18 +1819,25 @@ def t_prefix_ckpt():
             rb = [e for e in evs if e["ev"] == "prefix" and e.get("action") == "rollback_checkpoint"]
             pc = [e for e in evs if e["ev"] == "prefix_ckpt"]
             init = [e for e in evs if e["ev"] == "init"]
+            warn = [e for e in evs if "prefix checkpoints need" in str(e.get("msg", ""))]
             s = S.summary()
-            CHECK(len(rb) == 3 and all(0 < e["to"] <= e["common"] for e in rb), f"3 rollback_checkpoint events ({rb})")
-            CHECK(len(pc) == 4 and all(e["copies"] + e["refreshed"] >= 1 for e in pc), f"prefix_ckpt per prefill ({pc})")
-            CHECK(init and init[0].get("prefix_checkpoints", {}).get("per_slot") == 3, "init: prefix_checkpoints")
-            CHECK(s and s.get("prefix_checkpoints", {}).get("restores") == 3, f"summary prefix_checkpoints ({s and s.get('prefix_checkpoints')})")
-    if len(rows.get(0, [])) == 4 and len(rows.get(3, [])) == 4:
-        p0, p3 = [r["prefix_path"] for r in rows[0]], [r["prefix_path"] for r in rows[3]]
+            CHECK(len(rb) == 3 and all(0 < e["to"] <= e["common"] for e in rb), f"{name}: 3 rollback_checkpoint events ({rb})")
+            CHECK(len(pc) == 4 and all(e["copies"] + e["refreshed"] >= 1 for e in pc), f"{name}: prefix_ckpt per prefill ({pc})")
+            CHECK(init and init[0].get("prefix_checkpoints", {}).get("per_slot") == 3, f"{name}: init prefix_checkpoints")
+            CHECK(not warn, f"{name}: no 'disabled' warning ({warn})")
+            CHECK(s and s.get("prefix_checkpoints", {}).get("restores") == 3,
+                  f"{name}: summary prefix_checkpoints ({s and s.get('prefix_checkpoints')})")
+    if all(len(rows.get(k, [])) == 4 for k, _, _ in runs):
+        p0 = [r["prefix_path"] for r in rows["pfx0"]]
         CHECK(p0 == ["c", "c", "c", "c"], f"off: every miss resets ({p0})")
-        CHECK(p3 == ["c", "k", "k", "k"] and all(r["cached_tokens"] > 0 for r in rows[3][1:]), f"N=3: path k ({rows[3]})")
-        CHECK(all(r.get("same_ids") for r in rows[3]), "greedy replies identical to the plain engine")
-        print("    replay: " + ", ".join(f"{r['step']} {r['prefix_path']} cached {r['cached_tokens']}/{r['prompt_tokens']}"
-                                    for r in rows[3]))
+        for name in ("pfx3", "pfxa3"):
+            pk = [r["prefix_path"] for r in rows[name]]
+            CHECK(pk == ["c", "k", "k", "k"] and all(r["cached_tokens"] > 0 for r in rows[name][1:]), f"{name}: path k ({rows[name]})")
+            CHECK(all(r.get("same_ids") for r in rows[name]), f"{name}: greedy replies identical to the plain engine")
+            CHECK([r["cached_tokens"] for r in rows[name]] == [r["cached_tokens"] for r in rows["pfx3"]],
+                  f"{name}: same restore points as plain")
+            print(f"    replay {name}: " + ", ".join(f"{r['step']} {r['prefix_path']} cached {r['cached_tokens']}/{r['prompt_tokens']}"
+                                              for r in rows[name]))
 
 
 def main():

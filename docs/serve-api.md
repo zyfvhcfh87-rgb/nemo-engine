@@ -136,7 +136,7 @@ the history (a `tool` message must follow a tool call, else 400 `invalid_tool_me
 | `usage.prompt_tokens_details.cached_tokens` | prefix reused from the KV cache |
 | `usage.completion_tokens` | sampled tokens including reasoning; the end-of-sequence token is not counted |
 | `usage.completion_tokens_details.reasoning_tokens` | the reasoning span, markers included |
-| `x_nemo.prefix_path` | `a` = prompt extended the cache, only the tail was prefilled; `b` = rolled back to the previous prompt, then prefilled the rest; `k` = rolled back to a prefix checkpoint inside the common prefix (`model.advanced.prefix_checkpoints` > 0), then prefilled the rest; `c` = cold, full prefill (`spec off` and `spec auto`); `s` = `spec mtp` / `lookup` session, always cold |
+| `x_nemo.prefix_path` | `a` = prompt extended the cache, only the tail was prefilled; `b` = rolled back to the previous prompt, then prefilled the rest; `k` = rolled back to a prefix checkpoint inside the common prefix (`model.advanced.prefix_checkpoints` > 0; `spec off` and `spec auto`), then prefilled the rest; `c` = cold, full prefill (`spec off` and `spec auto`); `s` = `spec mtp` / `lookup` session, always cold |
 
 ### Streaming (SSE)
 
@@ -577,7 +577,7 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.stall_factor` | 1–1000 (P4) | `3` | `--stall-factor` | reload |
 | `model.advanced.prefix_persist` | bool: keep each slot's prefix cache across unload / reload (below; `spec: off` only) | `false` | — | reload |
 | `model.advanced.prefix_persist_file` | path; `""` = `~/.cache/nemo-engine/prefix-state.bin`; slot k uses `<path>.slot<k>` | `""` | — | reload |
-| `model.advanced.prefix_checkpoints` | 0–64, 0 = off. GDP prefix checkpoints per slot (below); `model.spec: off` only (ignored with a warning otherwise). Each costs one GDP state copy: 31.65 MB on the real model (32 GDP layers × 0.99 MB), so N = 4 adds 127 MB per slot, reserved at load | `0` | `--prefix-checkpoints` | reload |
+| `model.advanced.prefix_checkpoints` | 0–64, 0 = off. GDP prefix checkpoints per slot (below); `model.spec: off` or `auto` (ignored with a warning otherwise). Each costs one GDP state copy: 31.65 MB on the real model (32 GDP layers × 0.99 MB), so N = 4 adds 127 MB per slot, reserved at load | `0` | `--prefix-checkpoints` | reload |
 | `model.advanced.prefetch_vote` | 0–512; prefill lookahead keeps experts predicted by ≥ N chunk tokens (0/1 = every predicted expert). IO only, logits bitwise equal (REPORT-perf-prefetch-mtp.md) | `0` | `--prefetch-vote` | reload |
 | `model.advanced.prefetch_vote_min_n` | 1–65536; the vote / top-B / budget filter applies only to forwards of ≥ M tokens (decode / verify keep the union) | `16` | `--prefetch-vote-min-n` | reload |
 | `model.advanced.prefetch_top_b` | 0–512, 0 = no cap; at most B lookahead targets per layer, most votes first | `0` | `--prefetch-top-b` | reload |
@@ -685,3 +685,16 @@ caveat as paths `a`/`b`). Memory: one GDP state copy per checkpoint (31.65 MB on
 copies reserved at load; the load-time arena clamp counts them, the `arena_mb: "auto"` estimate does not. Log events: `prefix` with
 `action: "rollback_checkpoint"`, and `prefix_ckpt` per prefill (`from`, `to`, `at`, `copies`, `evicted`,
 `valid`); the `summary` gains a `prefix_checkpoints` object.
+
+**Prefix checkpoints under `model.spec: auto` (perf2-ckpt-auto).** The same key works with `spec: auto`: the
+auto prefill takes the checkpoints at the same positions, each right after that forward's MTP-head rows, and
+path `k` resumes the speculative session there (KV, GDP state, last hidden state and the MTP rows of the
+prefix), so a prompt that diverges inside the cached one re-prefills only from the checkpoint instead of from
+token 0. Paths `a` (extension) and `b` (the previous prompt + more, or the same prompt again) keep priority when
+they reuse at least as much. On the CPU backend the result is bitwise a full prefill (greedy and sampled
+replies); on Metal the target state follows the planner rule above, and the MTP rows of the re-prefilled tail
+can round differently only where a batch crosses `mma_dense` rows. That can change drafts (and so the later
+verify batch shapes), but not the prefilled target state or the first token's logits (the same caveat as auto
+paths `a`/`b`). Memory under `auto`: N checkpoint copies + the auto
+prefix snapshot (one more copy) per slot. Neither checkpoints nor auto prefixes are written by
+`prefix_persist` (which keeps `spec: off` slots only); a reload starts without checkpoints.

@@ -170,7 +170,7 @@ const char* kUsage =
     "  --kernels-dir DIR          source root holding kernels/*/*.metal (metal)\n"
     "  --tekken PATH              tokenizer (default <weights-dir>/tekken.json)\n"
     "  --stall-factor X           warn when a step is X times slower than the running median (default 3)\n"
-    "  --prefix-checkpoints N     serve, --spec off: GDP prefix checkpoints per KV slot, 0..64 (default 0 =\n"
+    "  --prefix-checkpoints N     serve, --spec off|auto: GDP prefix checkpoints per KV slot, 0..64 (default 0 =\n"
     "                             off). A prompt that diverges from the cached one resumes from the deepest\n"
     "                             checkpoint <= the common prefix (message boundaries + prompt tail) instead\n"
     "                             of a full re-prefill. Memory: N x 31.65 MB per slot on the real model\n"

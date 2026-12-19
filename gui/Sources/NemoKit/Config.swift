@@ -127,7 +127,7 @@ public struct NemoConfig: Sendable, Equatable {
         public var arenaSlruProtected = 0.67  // slru: protected segment share of the slots (0.05–0.95)
         public var prefixPersist = false      // keep each slot's prefix cache across unload / reload (spec off)
         public var prefixPersistFile = ""     // "" = ~/.cache/nemo-engine/prefix-state.bin; slot k: <file>.slot<k>
-        public var prefixCheckpoints = 0      // 0 = off; GDP prefix checkpoints per slot (spec off, 0–64)
+        public var prefixCheckpoints = 0      // 0 = off; GDP prefix checkpoints per slot (spec off / auto, 0–64)
         // Prefill prefetch selection (REPORT-perf-prefetch-mtp.md, REPORT-perf2-prefetch-budget.md); IO only.
         public var prefetchVote = 0           // 0–512; 0/1 = every predicted expert
         public var prefetchVoteMinN = 16      // the vote / top-B / budget filter applies to forwards of ≥ N tokens

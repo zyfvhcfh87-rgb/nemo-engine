@@ -2,7 +2,8 @@
 """prefix_ckpt_ab.py -- replay the live log's prefix-reuse misses against a RUNNING `nemo serve`
 (perf-prefix-ckpt, docs/reports/REPORT-perf-prefix-ckpt.md). Python stdlib only; it never starts
 a server and never touches weights: point it at a server the caller started (real weights: under
-tools/realrun_lock.sh, `--spec off`, once with `--prefix-checkpoints 0` and once with N > 0).
+tools/realrun_lock.sh, `--spec off` or `--spec auto`, once with `--prefix-checkpoints 0` and once with
+N > 0).
 
 Steps (greedy, temperature 0, fixed seed; one conversation slot):
   cold   chat [system S, user U1]                         -> full prefill (path c)

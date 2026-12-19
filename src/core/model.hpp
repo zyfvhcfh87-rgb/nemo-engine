@@ -59,7 +59,8 @@
 //   of a slot, valid while the slot is not truncated below them (prefix_checkpoint_* below).
 //
 //   GDP store slots: [0, n) live, [n, 2n) verify scratch (snapshot_gdp), then n * N
-//   prefix-checkpoint slots (slot s, record i at 2n + s*N + i).
+//   prefix-checkpoint slots (slot s, record i at 2n + s*N + i), then the n prefix-snapshot
+//   slots of EngineConfig::gdp_prefix_bank ((2 + N) * n + s).
 #pragma once
 #include <algorithm>
 #include <array>
@@ -687,11 +688,21 @@ public:
     // recently used one (save / restore / touch). A save at a position that already has a valid
     // record only refreshes it (same tokens [0, P) -> same state; no copy). The verify scratch
     // (snapshot_gdp / restore_gdp) and the checkpoint slots never touch each other.
+    //
+    // --spec auto (perf2-ckpt-auto): AutoSession::start saves with mtp_rows = true right after a
+    // forward AND its MTP rows (lockstep: mtp_len >= P - 1, the rows of tokens [0, P)). Only such
+    // a record can feed AutoSession::start(reuse P) after a restore: a plain prefill forwards
+    // without MTP rows, so the rows a plain save counts may belong to other tokens.
+    // prefix_checkpoint_find(slot, max, resumable = true) skips every other record (when the
+    // model has an MTP head). A refresh with mtp_rows = true marks an existing record resumable.
     int prefix_checkpoint_capacity() const { return cfg_.prefix_checkpoints; }   // N per slot (0 = off)
     uint64_t prefix_checkpoint_bytes() const;                     // GDP bytes reserved for them (all slots)
-    int prefix_checkpoint_save(int slot);                         // at pos(slot) (> 0) -> record index
-    int prefix_checkpoint_find(int slot, int64_t max_pos) const;  // deepest valid P <= max_pos, else -1
+    int prefix_checkpoint_save(int slot, bool mtp_rows = false);  // at pos(slot) (> 0) -> record index
+    // deepest valid P <= max_pos (resumable: also an auto resume point, see above), else -1
+    int prefix_checkpoint_find(int slot, int64_t max_pos, bool resumable = false) const;
     int64_t prefix_checkpoint_pos(int slot, int i) const;         // its P, -1 if invalid
+    int64_t prefix_checkpoint_mtp_len(int slot, int i) const;     // its MTP row count, -1 if invalid
+    bool prefix_checkpoint_resumable(int slot, int i) const;      // valid and an auto resume point
     void prefix_checkpoint_restore(int slot, int i);
     void prefix_checkpoint_touch(int slot, int i);                // LRU use without a restore
     std::vector<int64_t> prefix_checkpoint_positions(int slot) const;   // valid P, ascending
@@ -709,6 +720,13 @@ public:
     // plan before any forward.
     const std::vector<float>& prefill_split(const std::vector<int32_t>& tokens, int slot, const std::vector<int64_t>& splits,
                                             const std::vector<int64_t>& saves, const std::vector<const float*>& emb = {});
+    // The forwards prefill_split runs for positions [p0, end) (each segment between the splits
+    // chunked by prefill_chunk from its own start), after checking the plan: splits sorted in
+    // (p0, end), saves sorted in [max(p0, 1), end] on forward boundaries (p0 = before the first
+    // forward), saves only with checkpoints on. Throws std::invalid_argument / std::logic_error.
+    // AutoSession::start runs the same forwards with its MTP rows in between.
+    std::vector<TokenRange> split_forward_ranges(int64_t p0, int64_t end, const std::vector<int64_t>& splits,
+                                                 const std::vector<int64_t>& saves) const;
     // The shortest forward a split may create without moving tokens to another kernel route than
     // a full chunk takes: the backend's mma_dense_min (Metal tensor-unit projections), else 1.
     int split_min_piece() const;
@@ -878,6 +896,7 @@ private:
         bool valid = false;
         int64_t pos = 0;
         int64_t mtp_len = 0;
+        bool mtp_rows = false;           // saved by an auto prefill: MTP rows 0..mtp_len-1 are the prefix's (resumable)
         uint64_t used = 0;               // LRU stamp (ckpt_seq_)
         std::vector<float> last_h;
     };
@@ -1064,8 +1083,17 @@ public:
     // (prompt_repeat_frac, start depth) always reads the whole prompt, so a resumed session
     // is the same session object a fresh start would build; the caches are bitwise a fresh
     // prefill's wherever the backend's per-row ops are (CPU: always).
+    //
+    // ckpt (perf2-ckpt-auto; serve --prefix-checkpoints N under --spec auto): a
+    // plan_checkpoint_prefill plan of [reuse, |prompt|). The prefill then runs
+    // NemoModel::split_forward_ranges (extra forward boundaries at ckpt->splits) and calls
+    // prefix_checkpoint_save(slot, mtp_rows = true) at each ckpt->saves position, right after
+    // that forward's MTP rows went in (reuse itself: before the first forward), so every such
+    // record is an auto resume point (MTP rows >= P - 1). The plan is checked before the slot is
+    // touched. With a planner plan the caches are bitwise those of the unsplit prefill on CPU and
+    // on Metal's trunk routes (NemoModel::split_min_piece); MTP rows are computed per forward.
     std::vector<int32_t> start(const std::vector<int32_t>& prompt, Sampler& first, size_t reuse = 0,
-                               const float* logits = nullptr);
+                               const float* logits = nullptr, const CkptPrefillPlan* ckpt = nullptr);
     // Moves the deferred MTP rows (plain / lookup steps queue them; the next MTP draft or 512
     // rows flush them) out of the session: h rows [n*dim] and tokens [n] are appended to the
     // vectors, the session's queue is emptied. The rows belong right after the slot's

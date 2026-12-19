@@ -28,6 +28,7 @@
 #include "core/sampler.hpp"
 #include "core/schedule.hpp"
 #include "core/weights.hpp"
+#include "auto_ckpt_check.hpp"
 #include "auto_resume_check.hpp"
 #include "mtp_append_check.hpp"
 #include "orch_ref.hpp"
@@ -2628,6 +2629,38 @@ static void test_prefix_checkpoints() {
                 (unsigned long long)st.evictions, (unsigned long long)st.invalidated, double(m.gdp_state().slot_stride()) / 1024.0);
 }
 
+// perf2-ckpt-auto: prefix checkpoints under --spec auto (tests/auto_ckpt_check.hpp) on the default
+// and the checkpoint-shaped MTP head: planned auto prefill == unplanned, path k (restore + planned
+// resume) == a fresh start (greedy / sampled, twice, after drafted decodes), path b after path k,
+// plain records never resumed, an interrupt inside the resumed prefill, the plan contract.
+static void test_auto_prefix_ckpt() {
+    for (const std::string& dir : {model_dir(), mtpreal_dir()}) {
+        WeightStore ws(dir);
+        const ModelParams p = ModelParams::load(dir + "/params.json");
+        const int V = p.vocab_size;
+        StopAtObserver stop;
+        EngineConfig c = small_cfg();   // 2 slots, chunk 8
+        c.gdp_prefix_bank = true;
+        c.prefix_checkpoints = 4;
+        c.observer = &stop;
+        NemoModel m(ws, dir, p, c);
+        CHECK(m.has_mtp() && m.prefix_snapshots() && m.prefix_checkpoint_capacity() == 4);
+        // GDP store: 2 live + 2 scratch + 2 x 4 checkpoints + 2 prefix-bank slots
+        CHECK(m.gdp_state().n_slots() == 2 * 2 + 2 * 4 + 2);
+        std::printf("    [%s]\n", dir == model_dir() ? "default MTP head" : "checkpoint-shaped MTP head");
+        AutoCkptSpec sp;
+        sp.p1 = make_prompt(61, 81, V);
+        sp.hints = {20, 37};
+        sp.c2 = 45;
+        sp.t2 = make_prompt(20, 82, V);
+        sp.hints2 = {37, 50};
+        sp.c3 = 30;
+        sp.t3 = make_prompt(15, 83, V);
+        sp.xb = make_prompt(9, 84, V);
+        CHECK(auto_ckpt_matches_fresh(m, sp, &stop));
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_orchestrator <scratch dir>\n"); return 2; }
     g_dir = argv[1];
@@ -2673,6 +2706,7 @@ int main(int argc, char** argv) {
         {"MTP gate: legacy equivalence, synthetic open/close/cooldown, calibration", test_spec_gate},
         {"RowPool: persistent verify-row helpers, exceptions, bitwise, timing", test_row_pool},
         {"adaptive spec: prefix resume (paths a/b) == fresh prefill", test_auto_resume},
+        {"adaptive spec: prefix checkpoints (path k) == fresh prefill", test_auto_prefix_ckpt},
         {"chat template (Mistral v5 / tekken v15)", test_chat_template},
         {"chat -> tokens -> prefill -> sampled decode", test_chat_to_decode},
         {"params/manifest contract errors", test_contracts},

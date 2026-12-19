@@ -1481,9 +1481,9 @@ static void test_generator_overrides() {
 // --spec auto prefix reuse through Generator + Session (perf-prefix-auto)
 // =====================================================================================
 // serve + auto: load() gives the model the GDP prefix bank; path b follows server/core.cpp's rule.
-static void init_engine_auto(app::Engine& E, int64_t ctx = 256) {
+static void init_engine_auto(app::Engine& E, int64_t ctx = 256, int prefix_checkpoints = 0) {
     E.o.spec = "auto";
-    init_engine(E, ctx);
+    init_engine(E, ctx, prefix_checkpoints);
     E.prefix_rollback = E.spec == "off" || (E.spec == "auto" && E.m->prefix_snapshots());
 }
 
@@ -5557,6 +5557,222 @@ static void test_core_pressure() {
     CHECK(!exists(dl));
 }
 
+// =====================================================================================
+// perf2-ckpt-auto: prefix checkpoints under --spec auto through Session (path 'k')
+// =====================================================================================
+// One request on each engine (same hints, same sampling): E auto with checkpoints, R auto
+// without, P plain with checkpoints. E and R: equal kept prefill logits (bitwise; both auto
+// snapshots) and transcripts; P: equal transcript (greedy: auto == plain) and path.
+struct TrioWant {
+    char e, r, p;
+    int64_t cached_e;
+};
+static bool run_trio(Session& SE, app::Engine& E, Session& SR, app::Engine& R, Session& SP, app::Engine& P,
+                     const std::vector<int32_t>& prompt, const std::vector<int64_t>& hints, TrioWant w, JobResult* out = nullptr) {
+    auto je = mkjob(prompt, 5), jr = mkjob(prompt, 5), jp = mkjob(prompt, 5);
+    for (auto* j : {&je, &jr, &jp}) (*j)->spec.ckpt_hints = hints;
+    SE.run(*je);
+    SR.run(*jr);
+    SP.run(*jp);
+    const JobResult &a = je->result(), &b = jr->result(), &c = jp->result();
+    const bool logits = E.snap.valid && R.snap.valid && E.snap.logits.size() == R.snap.logits.size() &&
+                        std::memcmp(E.snap.logits.data(), R.snap.logits.data(), E.snap.logits.size() * sizeof(float)) == 0;
+    // plain prefill == auto prefill on CPU (same trunk forwards; auto also reads the hiddens)
+    const bool logits_p = P.snap.valid && P.snap.logits.size() == E.snap.logits.size() &&
+                          std::memcmp(E.snap.logits.data(), P.snap.logits.data(), E.snap.logits.size() * sizeof(float)) == 0;
+    const bool ok = a.ok && b.ok && c.ok && a.path == w.e && a.usage.cached == w.cached_e && b.path == w.r && c.path == w.p &&
+                    (w.p != 'k' || c.usage.cached == w.cached_e) && a.gen == b.gen && a.gen == c.gen && logits && logits_p;
+    if (!ok)
+        std::fprintf(stderr, "      prompt %zu: E path %c cached %lld (want %c %lld), R path %c (want %c), P path %c cached %lld (want %c), "
+                     "gen E%sR E%sP, logits E-R %s E-P %s\n", prompt.size(), a.path, (long long)a.usage.cached, w.e, (long long)w.cached_e,
+                     b.path, w.r, c.path, (long long)c.usage.cached, w.p, a.gen == b.gen ? "==" : "!=", a.gen == c.gen ? "==" : "!=",
+                     logits ? "bitwise" : "DIFFER", logits_p ? "bitwise" : "DIFFER");
+    if (out) *out = a;
+    return ok;
+}
+
+static void test_prefix_ckpt_auto_session() {
+    app::Engine E, R, P;
+    init_engine_auto(E, 256, 3);
+    init_engine_auto(R);
+    init_engine(P, 256, 3);
+    CHECK(E.spec == "auto" && E.prefix_rollback && E.m->prefix_snapshots() && E.m->prefix_checkpoint_capacity() == 3);
+    CHECK(R.spec == "auto" && R.m->prefix_checkpoint_capacity() == 0 && P.spec == "off" && P.m->prefix_checkpoint_capacity() == 3);
+    // 1 slot: live + verify scratch + 3 checkpoints + the prefix bank (auto); R: no checkpoint slots
+    CHECK(E.m->gdp_state().n_slots() == 2 + 3 + 1 && R.m->gdp_state().n_slots() == 2 + 1 && P.m->gdp_state().n_slots() == 2 + 3);
+    Session S(E), SR(R), SP(P);
+    using V64 = std::vector<int64_t>;
+    // the plain suite's conversation (test_prefix_ckpt_session): system + tools head (40 ids, hint
+    // 40) + one message (30). The first message repeats a 10-id block 3 times (repeated 6-gram
+    // coverage 0.29 >= 0.25): auto starts with lookup drafts, so verifies (scratch bank, rollbacks)
+    // run between the first saves and the later restores.
+    const std::vector<int32_t> X = ids_range(22, 10), T2 = ids_range(23, 30);
+    const std::vector<int32_t> H = cat({1}, ids_range(21, 39)), T1 = cat(cat(X, X), X);
+    const std::vector<int32_t> Y = ids_range(25, 8);
+    const V64 hint{40};
+    // 1. cold: plan(0, 70, chunk 16, hints {40}, tail 8): split at 40, saves {40, 56}
+    const std::vector<int32_t> Q1 = cat(H, T1);
+    CHECK(run_trio(S, E, SR, R, SP, P, Q1, hint, {'c', 'c', 'c', 0}));
+    CHECK(E.m->prefix_checkpoint_positions(0) == (V64{40, 56}));
+    for (int i = 0; i < 3; ++i) CHECK(E.m->prefix_checkpoint_pos(0, i) < 0 || E.m->prefix_checkpoint_resumable(0, i));
+    // 2. the template tail: all but the last 2 ids shared -> the tail checkpoint at 56
+    const std::vector<int32_t> Q2 = cat(std::vector<int32_t>(Q1.begin(), Q1.end() - 2), ids_range(24, 6));
+    CHECK(run_trio(S, E, SR, R, SP, P, Q2, hint, {'k', 'c', 'k', 56}));
+    // 3. same head, another message: the head checkpoint (it survived two drafted decodes)
+    const std::vector<int32_t> Q3 = cat(H, T2);
+    CHECK(run_trio(S, E, SR, R, SP, P, Q3, hint, {'k', 'c', 'k', 40}));
+    CHECK(E.m->prefix_checkpoint_positions(0) == (V64{40, 56}));
+    // 4. divergence in the middle of the message (at 60): the tail checkpoint inside it
+    const std::vector<int32_t> Q4 = cat(cat(H, std::vector<int32_t>(T2.begin(), T2.begin() + 20)), Y);
+    CHECK(run_trio(S, E, SR, R, SP, P, Q4, hint, {'k', 'c', 'k', 56}));
+    // 5. an extension of the previous prompt (not of its reply): path b (deeper) on all three
+    const std::vector<int32_t> Q5 = cat(Q4, ids_range(26, 5));
+    CHECK(run_trio(S, E, SR, R, SP, P, Q5, hint, {'b', 'b', 'b', int64_t(Q4.size())}));
+    // 6. regenerate (same prompt): path b, the kept logits, no prefill and no checkpoint event
+    CHECK(run_trio(S, E, SR, R, SP, P, Q5, hint, {'b', 'b', 'b', int64_t(Q5.size())}));
+    // 7. unrelated prompt: no checkpoint below the common prefix -> reset (all dropped; Q7's tail)
+    CHECK(run_trio(S, E, SR, R, SP, P, cat({1}, ids_range(27, 30)), hint, {'c', 'c', 'c', 0}));
+    CHECK(E.m->prefix_checkpoint_positions(0) == (V64{16}));
+    const NemoModel::PrefixCkptStats& st = E.m->prefix_checkpoint_stats();
+    CHECK(st.restores == 3 && E.st.ckpt_reused == 56 + 40 + 56);
+    CHECK(P.m->prefix_checkpoint_stats().restores == 3 && P.st.ckpt_reused == E.st.ckpt_reused);
+    // sampled: path k (head) == the same request on the cold auto engine, per seed; seeds differ
+    {
+        auto jh = mkjob(Q1, 4);   // the head + its checkpoint again
+        jh->spec.ckpt_hints = hint;
+        S.run(*jh);
+        CHECK(jh->result().ok && jh->result().path == 'c' && E.m->prefix_checkpoint_positions(0) == (V64{40, 56}));
+        const std::vector<int32_t> Q8 = cat(H, ids_range(29, 30));
+        auto js = mkjob_sampled(Q8, 10, 77);
+        js->spec.ckpt_hints = hint;
+        S.run(*js);
+        CHECK(js->result().ok && js->result().path == 'k' && js->result().usage.cached == 40);
+        app::Engine C;
+        init_engine_auto(C);
+        Session SC(C);
+        auto cs = mkjob_sampled(Q8, 10, 77), cd = mkjob_sampled(Q8, 10, 78);
+        SC.run(*cs);
+        SC.run(*cd);
+        CHECK(cs->result().path == 'c' && cs->result().gen == js->result().gen && cd->result().gen != cs->result().gen);
+    }
+    const uint64_t drafted = E.mtp_total.drafted;
+    std::printf("    7 requests, E (auto, N=3) / R (auto, off) / P (plain, N=3): paths c k k k b b c / c c c c b b c / "
+                "c k k k b b c;\n    prefill logits E == R bitwise, greedy transcripts E == R == P; restored %llu x (%lld tokens "
+                "not re-prefilled); sampled path k == cold per seed; %llu drafted tokens on E\n",
+                (unsigned long long)st.restores, (long long)E.st.ckpt_reused, (unsigned long long)drafted);
+    CHECK(drafted > 0);   // verifies ran between the saves and the restores
+}
+
+// Cancel inside a path-k prefill (spec off and auto, N = 3): the checkpoints saved before the
+// interrupt stay usable, a retry continues from the forwarded prefix (path a), and -- the
+// rollback snapshot of the previous prompt is gone with the rows the restore gave up: a prompt
+// extending that OLD prompt must not take path b (it would pair the old GDP state with the new
+// prompt's KV rows [common, L)). Every result == a cold engine of the same mode.
+static void test_prefix_ckpt_auto_cancel() {
+    for (const char* mode : {"off", "auto"}) {
+        const bool autom = std::string(mode) == "auto";
+        auto init = [&](app::Engine& X, int n) {
+            if (autom) init_engine_auto(X, 256, n);
+            else init_engine(X, 256, n);
+        };
+        // H 40 (hint), Q1 = H + 80 (plan: split 40, saves {40, 104}); Q2 = H + 100 with a message
+        // start at 88 (plan from 40: split 88, saves {40, 88, 120}); cancelled at the forward that
+        // ends past 128 (pos 136 > |Q1|)
+        const std::vector<int32_t> H = cat({1}, ids_range(41, 39));
+        const std::vector<int32_t> Q1 = cat(H, ids_range(42, 80)), Q2 = cat(H, ids_range(43, 100));
+        const std::vector<int64_t> h1{40}, h2{40, 88};
+        auto job = [](const std::vector<int32_t>& p, const std::vector<int64_t>& h, int64_t mt = 5) {
+            auto j = mkjob(p, mt);
+            j->spec.ckpt_hints = h;
+            return j;
+        };
+        auto cold = [&](const std::vector<int32_t>& p, const std::vector<int64_t>& h, JobResult* r, std::vector<float>* lg) {
+            app::Engine C;
+            init(C, 0);
+            Session SC(C);
+            auto j = job(p, h);
+            SC.run(*j);
+            *r = j->result();
+            *lg = C.snap.logits;
+        };
+        auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+            return !a.empty() && a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+        };
+        for (int variant = 0; variant < 2; ++variant) {   // 0: retry the cancelled prompt; 1: extend the OLD prompt
+            app::Engine E;
+            std::shared_ptr<Job> cur;
+            E.on_forward_end = [&](int, int64_t pos) {
+                if (cur && pos >= 128 && cur->phase.load() == Job::kPrefill) cur->request_cancel(Job::kClient);
+            };
+            init(E, 3);
+            Session S(E);
+            auto j1 = job(Q1, h1);
+            S.run(*j1);
+            CHECK(j1->result().ok && j1->result().path == 'c' && E.snap.valid);
+            CHECK(E.m->prefix_checkpoint_positions(0) == (std::vector<int64_t>{40, 104}));
+            cur = job(Q2, h2);
+            S.run(*cur);
+            const JobResult rc = cur->result();
+            cur.reset();
+            CHECK(rc.cancelled && rc.path == 'k' && rc.usage.cached == 40);
+            CHECK(E.cached.size() == 136 && E.m->pos(0) == 136 && std::equal(E.cached.begin(), E.cached.end(), Q2.begin()));
+            CHECK(!E.snap.valid);   // the restore to 40 < |Q1| gave up the snapshot's rows
+            CHECK(E.m->prefix_checkpoint_positions(0) == (std::vector<int64_t>{40, 88, 120}));   // saved before the cancel
+            for (int i = 0; i < 3; ++i) CHECK(!autom || E.m->prefix_checkpoint_resumable(0, i));
+            JobResult rf;
+            std::vector<float> lf;
+            if (variant == 0) {
+                // retry: continues from the forwarded prefix; then a divergence at 100 -> the
+                // checkpoint at 88 the cancelled request saved
+                auto jr = job(Q2, h2);
+                S.run(*jr);
+                cold(Q2, h2, &rf, &lf);
+                CHECK(jr->result().ok && jr->result().path == 'a' && jr->result().usage.cached == 136);
+                CHECK(jr->result().gen == rf.gen && same(E.snap.logits, lf));
+                const std::vector<int32_t> Q4 = cat(std::vector<int32_t>(Q2.begin(), Q2.begin() + 100), ids_range(44, 12));
+                auto j4 = job(Q4, h2);
+                S.run(*j4);
+                cold(Q4, h2, &rf, &lf);
+                CHECK(j4->result().ok && j4->result().path == 'k' && j4->result().usage.cached == 88);
+                CHECK(j4->result().gen == rf.gen && same(E.snap.logits, lf));
+            } else {
+                // the old prompt again, extended: before this round path b (the stale snapshot);
+                // now the head checkpoint (common 40 with the cancelled prompt's rows)
+                const std::vector<int32_t> Q3 = cat(Q1, ids_range(45, 5));
+                auto j3 = job(Q3, h1);
+                S.run(*j3);
+                cold(Q3, h1, &rf, &lf);
+                CHECK(j3->result().ok && j3->result().path == 'k' && j3->result().usage.cached == 40);
+                CHECK(j3->result().gen == rf.gen && same(E.snap.logits, lf));
+            }
+        }
+        std::printf("    %s: path k cancelled at 136 of 140 (> |previous prompt| 120): snapshot dropped, checkpoints {40, 88, 120} "
+                    "kept;\n      retry -> a (136) == cold, divergence at 100 -> k (88) == cold; old prompt + 5 -> k (40), not b, == cold\n",
+                    mode);
+    }
+}
+
+// Under --spec auto the flag reserves the checkpoint slots too; mtp / lookup still ignore it.
+static void test_prefix_ckpt_auto_config() {
+    {
+        app::Engine E;
+        init_engine_auto(E, 256, 4);
+        CHECK(E.spec == "auto" && E.m->prefix_checkpoint_capacity() == 4 && E.prefix_rollback);
+        CHECK(E.m->gdp_state().n_slots() == 2 + 4 + 1);   // live + scratch + 4 + prefix bank
+        CHECK(E.m->prefix_checkpoint_bytes() == uint64_t(4) * E.m->gdp_state().slot_stride());
+        CHECK(E.gdp_bytes() == uint64_t(7) * E.m->gdp_state().slot_stride());
+        // gpu_memory / the load-time arena clamp count the store's reserved bytes: checkpoints included
+        CHECK(app::gpu_memory(E).caches >= E.gdp_bytes());
+    }
+    for (const char* sp : {"mtp", "lookup"}) {
+        app::Engine E;
+        E.o.spec = sp;
+        init_engine(E, 256, 4);
+        CHECK(E.spec == sp && E.m->prefix_checkpoint_capacity() == 0);
+    }
+    std::printf("    spec auto N=4: 7 GDP store slots per KV slot (live, scratch, 4 checkpoints, prefix bank); mtp / lookup: 0\n");
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: test_serve <scratch dir> [test name ...]\n");
@@ -5604,6 +5820,11 @@ int main(int argc, char** argv) {
         {"prefetch_config", test_prefetch_config},
         // perf2-pressure-guard: engine-side idle.on_memory_pressure
         {"pressure_unit", test_pressure_unit}, {"core_pressure", test_core_pressure},
+}
+
+        // perf2-ckpt-auto: prefix checkpoints under --spec auto
+        {"prefix_ckpt_auto_session", test_prefix_ckpt_auto_session}, {"prefix_ckpt_auto_cancel", test_prefix_ckpt_auto_cancel},
+        {"prefix_ckpt_auto_config", test_prefix_ckpt_auto_config},
     };
     int failed_tests = 0;
     int ran = 0;

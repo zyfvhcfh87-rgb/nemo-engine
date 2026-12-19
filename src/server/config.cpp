@@ -366,7 +366,7 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross
                 // expert-arena replacement policy (REPORT-perf-arena-slru.md); IO scheduling only
                 d.field(adv, "model.advanced", "arena_policy", one_of({"lru", "slru"}, [&e](const std::string& s) { e.arena_policy = s; }));
                 d.field(adv, "model.advanced", "arena_slru_protected", number_in(0.05, 0.95, [&e](double x) { e.arena_slru_protected = x; }));
-                // perf-prefix-ckpt: GDP prefix checkpoints per slot (serve plain decoding only)
+                // perf-prefix-ckpt: GDP prefix checkpoints per slot (model.spec off or auto; perf2-ckpt-auto)
                 d.field(adv, "model.advanced", "prefix_checkpoints", int_in(0, 64, [&e](int64_t x) { e.prefix_checkpoints = int(x); }));
                 // selective prefill prefetch (REPORT-perf-prefetch-mtp.md) + vote-ordered read budget
                 // (REPORT-perf2-prefetch-budget.md); IO scheduling / bitwise-identical rows only
