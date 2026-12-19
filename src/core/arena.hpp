@@ -188,6 +188,7 @@ struct ArenaStats {
     uint64_t prefetch_issued = 0;   // reads started by prefetch
     uint64_t prefetch_resident = 0; // prefetch target already resident/loading (just touched)
     uint64_t prefetch_skipped = 0;  // prefetch target dropped (no evictable slot / unknown expert)
+    uint64_t prefetch_over_budget = 0; // prefetch target not resident, dropped: the call's read budget was spent
     uint64_t evictions = 0;
     uint64_t bytes_read = 0;
     uint64_t io_errors = 0;
@@ -275,6 +276,15 @@ public:
     // Returns the number of reads issued. A prefetch never evicts a pinned or
     // loading slot, nor a slot this same call loaded.
     size_t prefetch(int layer, const std::vector<int>& expert_ids);
+    // Read-budgeted prefetch (EngineConfig::prefetch_budget, perf2-prefetch-budget round):
+    // walks `expert_ids` IN THE GIVEN ORDER (callers pass them by votes, likeliest first, so the
+    // reader's FIFO prefetch queue also reads them first) and starts at most `max_reads` reads.
+    // Resident / in-flight targets are touched exactly as by prefetch() (no read, no budget);
+    // a target that would need a read after the budget is spent is dropped
+    // (stats.prefetch_over_budget). `kept` (optional) receives, in call order, every id that was
+    // not dropped for budget. The access trace records the kept ids only, so a same-capacity
+    // replay matches. Returns the number of reads issued (<= max_reads).
+    size_t prefetch(int layer, const std::vector<int>& expert_ids, size_t max_reads, std::vector<int>* kept = nullptr);
     // MacSeek-style lookahead: while `layer` computes, warm next_moe_layer(layer)
     // for the predicted ids (e.g. the next router applied to the current hidden).
     size_t prefetch_next_layer(int layer, const std::vector<int>& selected_ids);
@@ -310,6 +320,7 @@ public:
     // Introspection (tests / telemetry).
     bool resident(int layer, int expert) const;  // Ready
     bool loading(int layer, int expert) const;
+    bool present(int layer, int expert) const;   // Ready or Loading: a prefetch of it reads nothing
     size_t slot_count() const { return slots_.size(); }
     uint64_t slot_bytes() const { return slot_bytes_; }
     uint64_t capacity_bytes() const { return slot_bytes_ * slots_.size(); }

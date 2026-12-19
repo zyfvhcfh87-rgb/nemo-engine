@@ -126,6 +126,14 @@ public struct NemoConfig: Sendable, Equatable {
         public var prefixPersist = false      // keep each slot's prefix cache across unload / reload (spec off)
         public var prefixPersistFile = ""     // "" = ~/.cache/nemo-engine/prefix-state.bin; slot k: <file>.slot<k>
         public var prefixCheckpoints = 0      // 0 = off; GDP prefix checkpoints per slot (spec off, 0–64)
+        // Prefill prefetch selection (REPORT-perf-prefetch-mtp.md, REPORT-perf2-prefetch-budget.md); IO only.
+        public var prefetchVote = 0           // 0–512; 0/1 = every predicted expert
+        public var prefetchVoteMinN = 16      // the vote / top-B / budget filter applies to forwards of ≥ N tokens
+        public var prefetchTopB = 0           // 0–512; 0 = no cap
+        public var prefetchBudget = 0         // 0–512; 0 = off; reads per MoE layer per prefill forward, most votes first
+        public var prefetchFirstMoe = false
+        public var demoteUnusedPrefetch = true
+        public var mtpAppendKvOnly = false    // cache-only MTP rows (bitwise the same)
         public init() {}
     }
 
@@ -223,6 +231,10 @@ extension NemoConfig {
             ("arena_policy", .string(a.arenaPolicy.rawValue)), ("arena_slru_protected", .double(a.arenaSlruProtected)),
             ("prefix_persist", .bool(a.prefixPersist)), ("prefix_persist_file", .string(a.prefixPersistFile)),
             ("prefix_checkpoints", .int(Int64(a.prefixCheckpoints))),
+            ("prefetch_vote", .int(Int64(a.prefetchVote))), ("prefetch_vote_min_n", .int(Int64(a.prefetchVoteMinN))),
+            ("prefetch_top_b", .int(Int64(a.prefetchTopB))), ("prefetch_budget", .int(Int64(a.prefetchBudget))),
+            ("prefetch_first_moe", .bool(a.prefetchFirstMoe)), ("demote_unused_prefetch", .bool(a.demoteUnusedPrefetch)),
+            ("mtp_append_kv_only", .bool(a.mtpAppendKvOnly)),
         ]
         let modelJ: [(String, JSONValue)] = [
             ("weights_dir", .string(model.weightsDir)), ("backend", .string(model.backend.rawValue)),
@@ -359,6 +371,13 @@ extension NemoConfig {
         r.read(adv, "model.advanced.prefix_persist", &a.prefixPersist)
         r.read(adv, "model.advanced.prefix_persist_file", &a.prefixPersistFile)
         r.read(adv, "model.advanced.prefix_checkpoints", &a.prefixCheckpoints)
+        r.read(adv, "model.advanced.prefetch_vote", &a.prefetchVote)
+        r.read(adv, "model.advanced.prefetch_vote_min_n", &a.prefetchVoteMinN)
+        r.read(adv, "model.advanced.prefetch_top_b", &a.prefetchTopB)
+        r.read(adv, "model.advanced.prefetch_budget", &a.prefetchBudget)
+        r.read(adv, "model.advanced.prefetch_first_moe", &a.prefetchFirstMoe)
+        r.read(adv, "model.advanced.demote_unused_prefetch", &a.demoteUnusedPrefetch)
+        r.read(adv, "model.advanced.mtp_append_kv_only", &a.mtpAppendKvOnly)
         model.advanced = a
 
         r.read(ge, "gen.temperature", &gen.temperature)

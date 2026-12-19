@@ -109,5 +109,11 @@ RouteResult route(const uint8_t* gate_w_bf16, const float* x, size_t dim,
 // top_b == 0 give the plain union (every expert with a vote).
 std::vector<int> vote_select(const std::vector<uint32_t>& votes, int min_votes, int top_b);
 
+// Vote-ordered prefetch (perf2-prefetch-budget round). The same selection as vote_select, but
+// ordered by votes DESCENDING (ties -> lower expert id first), so a FIFO prefetch queue and a
+// read budget (ExpertArena::prefetch with max_reads) take the likeliest experts first.
+// Deterministic; as a set it equals vote_select(votes, min_votes, top_b).
+std::vector<int> vote_select_ranked(const std::vector<uint32_t>& votes, int min_votes, int top_b);
+
 }  // namespace router
 }  // namespace nemo

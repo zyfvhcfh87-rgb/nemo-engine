@@ -57,7 +57,9 @@ void Tracer::layer_end(int block, int layer_id, LayerKind k, int n, double us) {
             if (wave_.n_cand > 0)   // prefetch vote replay (tools/prefetch_vote_replay.py)
                 j.i64("cand", wave_.n_cand).i64("cand_hit", wave_.n_cand_hit)
                     .ints("vote_all", std::vector<int32_t>(wave_.vote_all.begin(), wave_.vote_all.end()))
-                    .ints("vote_hit", std::vector<int32_t>(wave_.vote_hit.begin(), wave_.vote_hit.end()));
+                    .ints("vote_hit", std::vector<int32_t>(wave_.vote_hit.begin(), wave_.vote_hit.end()))
+                    .ints("vote_res", std::vector<int32_t>(wave_.vote_res.begin(), wave_.vote_res.end()))
+                    .ints("vote_res_hit", std::vector<int32_t>(wave_.vote_res_hit.begin(), wave_.vote_res_hit.end()));
         }
         log_.emit(Level::Debug, "layer", j);
     } catch (...) {

@@ -210,6 +210,11 @@ struct MoeWaveInfo {
     int n_cand_hit = 0;
     std::array<int, kVoteBuckets> vote_all{};
     std::array<int, kVoteBuckets> vote_hit{};
+    // perf2-prefetch-budget: of vote_all / vote_hit, the candidates already resident or loading
+    // when the prefetch call was made (a prefetch of them reads nothing), so a read budget can be
+    // replayed offline (prefetch_vote_replay.py --budget).
+    std::array<int, kVoteBuckets> vote_res{};
+    std::array<int, kVoteBuckets> vote_res_hit{};
     double route_wait_us = 0;  // waiting for the router logits (GPU drains the queue up to the router)
     double io_wait_us = 0;     // acquiring + pinning the experts (arena hits, reads, blocking)
 };
@@ -296,6 +301,16 @@ struct EngineConfig {
     int prefetch_vote = 0;
     int prefetch_vote_min_n = 16;
     int prefetch_top_b = 0;
+    // Vote-ordered read budget (perf2-prefetch-budget round, REPORT-perf2-prefetch-budget.md).
+    // > 0: forwards of >= prefetch_vote_min_n tokens pass each lookahead's selection (the
+    // vote / top-B filter above, or the union) to the arena ordered by votes DESCENDING (ties:
+    // lower id), and the arena starts at most prefetch_budget reads per target MoE layer per
+    // forward (resident targets are only touched and cost nothing; the rest are dropped once the
+    // budget is spent). Unit = issued reads per layer per forward: with prefetch_depth 2 the N+2
+    // and N+1 lookaheads into one layer share its budget; the first-MoE prefetch uses its layer's.
+    // 0 = off: ascending ids, no cap (the old paths, bit-for-bit the same arena calls). Smaller
+    // forwards (decode, verify) are never budgeted. IO scheduling only: logits bitwise the same.
+    int prefetch_budget = 0;
     // Cross-chunk prefetch of the FIRST MoE layer (which has no router lookahead): a forward of
     // >= prefetch_vote_min_n tokens remembers that layer's routed experts with their token
     // counts; the next such forward prefetches them (same vote / top-B filter) before its first
@@ -337,6 +352,7 @@ struct EngineConfig {
     bool resident_at_load = true;
     bool strict_pattern = true;          // throw if manifest schedule != hybrid_layer_pattern
     bool record_events = false;          // arena event log (tests)
+    bool record_prefetch_calls = false;  // lookahead prefetch call log (tests: NemoModel::prefetch_calls)
     BackendKind backend = BackendKind::Cpu;  // compute backend, chosen at construction
     BackendOptions backend_opts;
     // Optional: builds the backend instead of make_backend(backend, backend_opts) (tests wrap
@@ -471,6 +487,19 @@ struct ArenaEvent {
     int layer;
     int expert;                          // -1 for a prefetch call (n = number of ids)
     int n;
+};
+
+// One lookahead / first-MoE prefetch call (EngineConfig::record_prefetch_calls; tests).
+struct PrefetchCall {
+    int layer = -1;               // target MoE layer
+    int n = 0;                    // tokens of the forward
+    uint64_t fwd = 0;             // forward() sequence number (the budget is per layer per forward)
+    bool budgeted = false;        // prefetch_budget path (vote-descending order + read budget)
+    std::vector<int> ids;         // as passed to the arena, in order
+    std::vector<uint32_t> votes;  // votes[i] of ids[i]
+    size_t budget_left = 0;       // reads the layer still had for this forward (budgeted only)
+    size_t issued = 0;            // reads the arena started (budgeted only; else not tracked: 0)
+    std::vector<int> kept;        // ids not dropped for budget, in order (unbudgeted: == ids)
 };
 
 // Small typed view of a manifest tensor.
@@ -694,7 +723,8 @@ public:
     void clear_profile() { prof_ = OpProfile{}; }
     const ExpertLayout& expert_layout() const { return elay_; }
     const std::vector<ArenaEvent>& events() const { return events_; }
-    void clear_events() { events_.clear(); }
+    void clear_events() { events_.clear(); prefetch_calls_.clear(); }
+    const std::vector<PrefetchCall>& prefetch_calls() const { return prefetch_calls_; }
     // Dense prefault (EngineConfig::warm_threads): wall time of the warm-up and how long the
     // first forward waited for it (0 when it finished during init). -1 = not run.
     double dense_warm_us() const { return warm_us_.load(); }
@@ -783,6 +813,13 @@ private:
     bool prefetch_filter_on(int n) const {
         return n >= std::max(1, cfg_.prefetch_vote_min_n) && (cfg_.prefetch_vote > 1 || cfg_.prefetch_top_b > 0);
     }
+    bool prefetch_budget_on(int n) const {
+        return cfg_.prefetch_budget > 0 && n >= std::max(1, cfg_.prefetch_vote_min_n);
+    }
+    // Lookahead / first-MoE prefetch into `layer` for a forward of n tokens: the vote selection
+    // router::vote_select(votes, min_votes, top_b) as the old ascending call, or (prefetch_budget_on)
+    // vote-descending through the arena's read-budgeted prefetch.
+    void prefetch_selected(int layer, int n, const std::vector<uint32_t>& votes, int min_votes, int top_b);
     bool first_moe_prefetch_on(int n) const {
         return cfg_.prefetch && cfg_.prefetch_first_moe && n >= std::max(1, cfg_.prefetch_vote_min_n) &&
                !sched_.moe_tensor_ids.empty();
@@ -853,9 +890,14 @@ private:
     void ckpt_invalidate_above(int slot, int64_t len);
     std::map<int, std::vector<int>> look_pred_;   // diag: lookahead ids predicted per layer this forward
     std::map<int, std::vector<uint32_t>> look_votes_;   // diag: per-expert votes behind look_pred_
+    std::map<int, std::vector<uint8_t>> look_res_;      // diag: candidate resident / loading at prefetch time
     // prefetch_first_moe: routed-token count per expert of the first MoE layer in the last
     // forward of >= prefetch_vote_min_n tokens (empty: none yet).
     std::vector<uint32_t> first_moe_votes_;
+    // prefetch_budget: reads issued per target MoE layer in the current forward (reset by forward()).
+    std::map<int, size_t> pf_budget_used_;
+    uint64_t pf_fwd_seq_ = 0;                    // forward() calls (PrefetchCall::fwd)
+    std::vector<PrefetchCall> prefetch_calls_;   // EngineConfig::record_prefetch_calls
     std::shared_ptr<ExpertReader> reader_;
     std::shared_ptr<ThreadedPreadReader> warm_reader_;   // private F_NOCACHE restore reader
     std::unique_ptr<ExpertArena> arena_;

@@ -103,7 +103,7 @@ final class EngineArgsTests: XCTestCase {
         XCTAssertEqual(EngineArgs.number(0.35), "0.35")
     }
 
-    /// The GUI writes exactly the 22 `model.advanced.*` keys of design §4 "Advanced" (the P4 contract's names),
+    /// The GUI writes exactly the `model.advanced.*` keys of design §4 "Advanced" (the P4 contract's names),
     /// and nothing else under `model.advanced`.
     func testAdvancedKeysAreTheDesignTable() throws {
         guard case .object(let adv)? = NemoConfig().toJSON()["model"]?["advanced"] else { return XCTFail("advanced") }
@@ -117,7 +117,11 @@ final class EngineArgsTests: XCTestCase {
         let ns = para as NSString
         let keys = re.matches(in: para, range: NSRange(location: 0, length: ns.length)).map { m -> String in
             let flag = ns.substring(with: m.range(at: 1))
-            return "model.advanced." + (flag == "no-prefetch" ? "prefetch" : flag.replacingOccurrences(of: "-", with: "_"))
+            switch flag {
+            case "no-prefetch": return "model.advanced.prefetch"
+            case "mtp-append": return "model.advanced.mtp_append_kv_only"   // bool key: false = full, true = kv
+            default: return "model.advanced." + flag.replacingOccurrences(of: "-", with: "_")
+            }
         }
         XCTAssertEqual(keys, EngineArgs.advancedConfigKeys)
     }

@@ -243,4 +243,21 @@ final class ValidationTests: XCTestCase {
         let owner = PortProbe.owner(port: port)
         XCTAssertNotNil(owner, "lsof finds this test process as the listener")
     }
+
+    /// perf2-prefetch-budget: the prefetch-selection ranges match the server (vote / top-B / budget 0–512, min-n ≥ 1).
+    func testPrefetchSelectionRanges() {
+        var c = base()
+        c.model.advanced.prefetchVote = 513
+        c.model.advanced.prefetchVoteMinN = 0
+        c.model.advanced.prefetchTopB = -1
+        c.model.advanced.prefetchBudget = 513
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())),
+                       ["model.advanced.prefetch_vote", "model.advanced.prefetch_vote_min_n", "model.advanced.prefetch_top_b",
+                        "model.advanced.prefetch_budget"])
+        c.model.advanced.prefetchVote = 512
+        c.model.advanced.prefetchVoteMinN = 1
+        c.model.advanced.prefetchTopB = 0
+        c.model.advanced.prefetchBudget = 512
+        XCTAssertEqual(Validator.validate(c, context: ctx()), [])
+    }
 }

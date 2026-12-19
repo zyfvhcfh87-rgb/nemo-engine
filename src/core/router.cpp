@@ -126,5 +126,12 @@ std::vector<int> vote_select(const std::vector<uint32_t>& votes, int min_votes, 
     return ids;
 }
 
+std::vector<int> vote_select_ranked(const std::vector<uint32_t>& votes, int min_votes, int top_b) {
+    std::vector<int> ids = vote_select(votes, min_votes, top_b);   // ascending ids
+    // stable on ascending ids: equal votes keep the lower id first
+    std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return votes[size_t(a)] > votes[size_t(b)]; });
+    return ids;
+}
+
 }  // namespace router
 }  // namespace nemo

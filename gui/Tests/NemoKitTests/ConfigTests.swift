@@ -274,4 +274,45 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(expandTilde("/abs/~/p", home: "/Users/x"), "/abs/~/p")
         XCTAssertEqual(expandTilde("~other/p", home: "/Users/x"), "~other/p")
     }
+
+    /// perf2-prefetch-budget: the prefill prefetch-selection keys — defaults = the server's previous behaviour
+    /// (demote on, the rest off), round trip, wrong types keep the default, and the server parser knows each key.
+    func testPrefetchSelectionKeysRoundTrip() throws {
+        let d = NemoConfig().model.advanced
+        XCTAssertEqual([d.prefetchVote, d.prefetchVoteMinN, d.prefetchTopB, d.prefetchBudget], [0, 16, 0, 0])
+        XCTAssertFalse(d.prefetchFirstMoe)
+        XCTAssertTrue(d.demoteUnusedPrefetch)
+        XCTAssertFalse(d.mtpAppendKvOnly)
+        var c = NemoConfig()
+        c.model.advanced.prefetchVote = 3
+        c.model.advanced.prefetchVoteMinN = 32
+        c.model.advanced.prefetchTopB = 64
+        c.model.advanced.prefetchBudget = 48
+        c.model.advanced.prefetchFirstMoe = true
+        c.model.advanced.demoteUnusedPrefetch = false
+        c.model.advanced.mtpAppendKvOnly = true
+        let text = ConfigDocument(config: c).serialized()
+        let back = try ConfigDocument(parsing: Data(text.utf8))
+        XCTAssertEqual(back.issues, [])
+        XCTAssertEqual(back.config, c)
+        let a = back.json["model"]?["advanced"]
+        XCTAssertEqual(a?["prefetch_budget"], 48)
+        XCTAssertEqual(a?["demote_unused_prefetch"], false)
+        XCTAssertEqual(a?["mtp_append_kv_only"], true)
+        // an older document without the keys decodes to the defaults
+        let old = try ConfigDocument(parsing: Data(#"{"model":{"advanced":{"io_threads":2}}}"#.utf8))
+        XCTAssertEqual(old.issues, [])
+        XCTAssertEqual(old.config.model.advanced.prefetchBudget, 0)
+        XCTAssertTrue(old.config.model.advanced.demoteUnusedPrefetch)
+        let bad = try ConfigDocument(parsing: Data(#"{"model":{"advanced":{"prefetch_budget":"64","demote_unused_prefetch":"off"}}}"#.utf8))
+        XCTAssertEqual(bad.config.model.advanced.prefetchBudget, 0)
+        XCTAssertTrue(bad.config.model.advanced.demoteUnusedPrefetch)
+        XCTAssertEqual(Set(bad.issues.map { String($0.split(separator: ":")[0]) }),
+                       ["model.advanced.prefetch_budget", "model.advanced.demote_unused_prefetch"])
+        let src = try Repo.text("src/server/config.cpp")
+        for k in ["prefetch_vote", "prefetch_vote_min_n", "prefetch_top_b", "prefetch_budget", "prefetch_first_moe",
+                  "demote_unused_prefetch", "mtp_append_kv_only"] {
+            XCTAssertTrue(src.contains(#"d.field(adv, "model.advanced", "\#(k)""#), k)
+        }
+    }
 }
