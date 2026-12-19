@@ -200,6 +200,16 @@ std::function<bool(const Value&, std::string*)> string_list(size_t max_n, std::f
     };
 }
 
+// app.updates.skipped_version: as gui/Sources/NemoKit/Validation.swift UpdateSettingsRules.
+bool valid_skipped_version(const Value& v) {
+    if (!v.is_string()) return false;
+    const std::string& s = v.as_string();
+    if (s.empty() || s.size() > 128) return false;
+    for (unsigned char ch : s)
+        if (ch <= 0x20 || ch >= 0x7f) return false;
+    return true;
+}
+
 // The shortest decimal that reads back as the same float (0.6f -> 0.6, not 0.6000000238...).
 double float_json(float f) {
     char buf[32];
@@ -359,6 +369,30 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross
     }
     if (const Value* ap = d.section(doc, "app")) {
         d.field(ap, "app", "log_level", one_of({"warn", "info", "debug"}, [c](const std::string& s) { c->eng.log_level = s; }));
+        // design §11 (P5): the GUI's update settings; validated and kept, never acted on here
+        const Value* up = ap->find("updates");
+        if (up && !up->is_null() && !up->is_object()) {
+            d.err("app.updates", "must be an object");
+        } else if (up && up->is_object()) {
+            AppUpdates& u = c->updates;
+            d.field(up, "app.updates", "check", one_of({"off", "launch", "daily"}, [&u](const std::string& s) { u.check = s; }));
+            d.field(up, "app.updates", "channel", one_of({"releases", "main"}, [&u](const std::string& s) { u.channel = s; }));
+            d.field(up, "app.updates", "auto_download", boolean([&u](bool b) { u.auto_download = b; }));
+            d.field(up, "app.updates", "skipped_version", [&u](const Value& v, std::string* m) {
+                if (v.is_null()) {
+                    u.skipped_set = false;
+                    u.skipped_version.clear();
+                    return true;
+                }
+                if (!valid_skipped_version(v)) {
+                    *m = "must be null or a commit sha / version tag (1..128 printable characters, no spaces)";
+                    return false;
+                }
+                u.skipped_set = true;
+                u.skipped_version = v.as_string();
+                return true;
+            });
+        }
     }
     // gen.max_tokens_default > model.ctx is fine: every request is clamped to ctx - prompt - 9
     if (r.errors.empty() && cross) check_cross(*c, &r);
@@ -455,6 +489,12 @@ json::Value config_json(const ServeConfig& c) {
     id.set("load_on_start", c.load_on_start);
     Value& ap = sec("app");
     ap.set("log_level", c.eng.log_level);
+    Value* up = ap.find("updates");
+    if (!up || !up->is_object()) up = &ap.set("updates", Value::object());
+    up->set("check", c.updates.check);
+    up->set("channel", c.updates.channel);
+    up->set("auto_download", c.updates.auto_download);
+    up->set("skipped_version", c.updates.skipped_set ? Value(c.updates.skipped_version) : Value());
     return o;
 }
 

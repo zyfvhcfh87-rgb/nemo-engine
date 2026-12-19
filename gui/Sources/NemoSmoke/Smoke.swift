@@ -551,6 +551,12 @@ struct Smoke {
 @main
 struct SmokeMain {
     static func main() async {
+        // tests/gui_smoke.sh without a built app: the same §11 diagnostic check as `NemoEngine --update-check-json`
+        if UpdateDiagnostic.requested(CommandLine.arguments) {
+            let (out, code) = await UpdateDiagnostic.run(arguments: CommandLine.arguments, build: BuildInfo(version: "", commit: ""))
+            print(out)
+            exit(code)
+        }
         let args = Args.parse()
         let s = Smoke(a: args)
         let t0 = Date()

@@ -23,6 +23,7 @@ struct MainWindow: View {
     @State private var tab: Tab? = .dashboard
 
     var body: some View {
+        @Bindable var updates = model.updates
         NavigationSplitView {
             List(Tab.allCases, selection: $tab) { t in
                 Label(t.title, systemImage: t.symbol).tag(t)
@@ -54,6 +55,10 @@ struct MainWindow: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .nemoShowTab)) { n in
             if let s = n.object as? String, let t = Tab(rawValue: s) { tab = t }
+        }
+        .sheet(isPresented: $updates.showSheet) {
+            UpdateSheet().environment(model)
+                .interactiveDismissDisabled(model.updates.running)
         }
     }
 }
@@ -136,6 +141,10 @@ struct DashboardView: View {
                     LabeledContent("Totals", value: "\(t.requests) requests · \(t.generatedTokens.formatted()) tokens · \(t.errors) errors")
                 }
                 if let q = model.status?.queue, q.depth > 0 { LabeledContent("Queue", value: "\(q.depth) of \(q.max)") }
+            }
+
+            Section("Updates") {
+                UpdateRows()
             }
 
             Section("About") {

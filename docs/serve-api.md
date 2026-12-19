@@ -528,8 +528,13 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `idle.autoload` | bool (P4: load on request, above) | `true` | `--autoload on\|off` | live |
 | `idle.on_memory_pressure` | bool. The GUI acts on it (it calls `POST /admin/unload`); the server only stores it | — | — | live |
 | `app.log_level` | `warn` \| `info` \| `debug` | `info` | `--log-level` | restart |
+| `app.updates.check` | `off` \| `launch` \| `daily` (P5: the GUI's update check; the server validates and keeps it) | `launch` | — | restart |
+| `app.updates.channel` | `releases` \| `main` (P5; v1 builds update from their source checkout, so `main`) | `main` | — | restart |
+| `app.updates.auto_download` | bool (P5; ignored in v1) | `false` | — | restart |
+| `app.updates.skipped_version` | `null` \| a commit sha or release tag (1–128 printable characters, no spaces) (P5) | `null` | — | restart |
 
-Other `app.*` keys belong to the GUI and are ignored by the server. Flags accept wider ranges than the file in a
+The `app.updates.*` keys (design §11) are validated, kept and written back by `GET /admin/config`, but the
+server never acts on them. Other `app.*` keys belong to the GUI and are ignored by the server. Flags accept wider ranges than the file in a
 few places (`--queue` 0–64, `--max-body-mb` 1–4096, `--ctx` any positive value).
 
 **`reasoning.history = splice`.** Most clients send the assistant's previous answer back without its reasoning.

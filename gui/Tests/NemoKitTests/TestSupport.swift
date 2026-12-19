@@ -80,13 +80,21 @@ final class StubHTTPServer: @unchecked Sendable {
 
     let port: Int
     private let fd: Int32
-    private let handler: @Sendable (Request) -> (Int, String)
+    private let handler: @Sendable (Request) -> (Int, [String: String], String)
     private let lock = NSLock()
     private var stopped = false
     private var log: [Request] = []
     private var thread: Thread?
 
-    init(_ handler: @escaping @Sendable (Request) -> (Int, String)) throws {
+    convenience init(_ handler: @escaping @Sendable (Request) -> (Int, String)) throws {
+        try self.init(withHeaders: { r in
+            let (st, body) = handler(r)
+            return (st, [:], body)
+        })
+    }
+
+    /// A handler that also returns extra response headers (e.g. `Location` for a redirect).
+    init(withHeaders handler: @escaping @Sendable (Request) -> (Int, [String: String], String)) throws {
         self.handler = handler
         let sock = socket(AF_INET, SOCK_STREAM, 0)
         guard sock >= 0 else { throw NSError(domain: "stub", code: 1) }
@@ -132,6 +140,8 @@ final class StubHTTPServer: @unchecked Sendable {
             if r <= 0 { continue }
             let c = accept(fd, nil, nil)
             if c < 0 { continue }
+            var one: Int32 = 1   // a client that timed out must not SIGPIPE the test runner
+            setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
             serve(c)
             close(c)
         }
@@ -157,9 +167,10 @@ final class StubHTTPServer: @unchecked Sendable {
         }
         let req = Request(method: first.count > 0 ? String(first[0]) : "", path: first.count > 1 ? String(first[1]) : "", headers: headers)
         lock.withLock { log.append(req) }
-        let (st, body) = handler(req)
+        let (st, extra, body) = handler(req)
         let b = Data(body.utf8)
-        let head = "HTTP/1.1 \(st) X\r\nContent-Type: application/json\r\nContent-Length: \(b.count)\r\nConnection: close\r\n\r\n"
+        let more = extra.map { "\($0.key): \($0.value)\r\n" }.joined()
+        let head = "HTTP/1.1 \(st) X\r\nContent-Type: application/json\r\nContent-Length: \(b.count)\r\n\(more)Connection: close\r\n\r\n"
         let out = Data(head.utf8) + b
         out.withUnsafeBytes { p in _ = write(c, p.baseAddress, p.count) }
     }

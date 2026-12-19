@@ -100,6 +100,65 @@ final class ConfigTests: XCTestCase {
         XCTAssertTrue(src.contains(#"d.field(mo, "model", "slots""#))
     }
 
+    /// P5 (§11): app.updates.* — v1 defaults (channel main), round trip, null skip, old documents, bad types,
+    /// validation, and the server's parser knows the same keys.
+    func testUpdateSettingsRoundTripAndValidation() throws {
+        let d = NemoConfig().app.updates
+        XCTAssertEqual(d.check, .launch)
+        XCTAssertEqual(d.channel, .main, "v1 is source-checkout mode: channel main")
+        XCTAssertFalse(d.autoDownload)
+        XCTAssertNil(d.skippedVersion)
+        XCTAssertEqual(NemoConfig().toJSON()["app"]?["updates"],
+                       ["check": "launch", "channel": "main", "auto_download": false, "skipped_version": nil])
+        var c = NemoConfig()
+        c.app.updates.check = .daily
+        c.app.updates.channel = .releases
+        c.app.updates.autoDownload = true
+        c.app.updates.skippedVersion = "0123456789abcdef0123456789abcdef01234567"
+        let text = ConfigDocument(config: c).serialized()
+        let back = try ConfigDocument(parsing: Data(text.utf8))
+        XCTAssertEqual(back.issues, [])
+        XCTAssertEqual(back.config, c)
+        XCTAssertEqual(back.serialized(), text)
+        c.app.updates.skippedVersion = nil   // "Clear" writes null
+        XCTAssertEqual(ConfigDocument(config: c).json["app"]?["updates"]?["skipped_version"], .null)
+        // a P1–P4 document without app.updates decodes to the defaults without issues
+        let old = try ConfigDocument(parsing: Data(#"{"app":{"log_level":"warn"}}"#.utf8))
+        XCTAssertEqual(old.issues, [])
+        XCTAssertEqual(old.config.app.updates, NemoConfig.Updates())
+        XCTAssertEqual(old.json["app"]?["updates"]?["channel"], "main", "and the defaults are written back")
+        // wrong types keep the defaults and name the key
+        let bad = try ConfigDocument(parsing: Data(#"{"app":{"updates":{"check":"hourly","channel":5,"auto_download":"yes","skipped_version":7}}}"#.utf8))
+        XCTAssertEqual(bad.config.app.updates, NemoConfig.Updates())
+        XCTAssertEqual(Set(bad.issues.map { String($0.split(separator: ":")[0]) }),
+                       ["app.updates.check", "app.updates.channel", "app.updates.auto_download", "app.updates.skipped_version"])
+        let notObject = try ConfigDocument(parsing: Data(#"{"app":{"updates":"weekly"}}"#.utf8))
+        XCTAssertEqual(notObject.issues, ["app.updates: must be an object"])
+        // validation
+        func issues(_ f: (inout NemoConfig) -> Void) -> [ValidationIssue] {
+            var x = NemoConfig()
+            f(&x)
+            return Validator.validate(x, context: ValidationContext()).filter { $0.key.hasPrefix("app.updates") }
+        }
+        XCTAssertEqual(issues { _ in }, [])
+        XCTAssertEqual(issues { $0.app.updates.skippedVersion = "v0.2.0" }, [])
+        XCTAssertEqual(issues { $0.app.updates.skippedVersion = String(repeating: "a", count: 128) }, [])
+        for bad in ["", "has space", String(repeating: "a", count: 129), "tab\there", "é"] {
+            let i = issues { $0.app.updates.skippedVersion = bad }
+            XCTAssertEqual(i.map(\.key), ["app.updates.skipped_version"], bad)
+            XCTAssertEqual(i.first?.severity, .error)
+            XCTAssertEqual(i.first?.fix, "Clear")
+        }
+        let ad = issues { $0.app.updates.autoDownload = true }
+        XCTAssertEqual(ad.map(\.severity), [.warning], "auto_download is accepted but unused in v1")
+        // the server validates and keeps the same keys (src/server/config.cpp)
+        let src = try Repo.text("src/server/config.cpp")
+        for k in ["check", "channel", "auto_download", "skipped_version"] {
+            XCTAssertTrue(src.contains(#"d.field(up, "app.updates", "\#(k)""#), "server lacks app.updates.\(k)")
+        }
+        XCTAssertTrue(src.contains(#"one_of({"off", "launch", "daily"}"#) && src.contains(#"one_of({"releases", "main"}"#))
+    }
+
     func testUnknownKeysArePreserved() throws {
         let original = """
         { "version": 1,

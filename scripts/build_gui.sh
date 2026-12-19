@@ -10,8 +10,13 @@
 #                                         <root>/kernels/<group>/*.metal)
 #        Contents/Info.plist              local.nemo.engine, LSUIElement, LSMinimumSystemVersion 15.0,
 #                                         CFBundleShortVersionString = VERSION, NemoBuildCommit = git short
-#                                         hash (+ -dirty)
+#                                         hash (+ -dirty), NemoSourceRoot = this checkout's absolute path
+#                                         (§11 P5: the app's Update & Restart pulls + rebuilds it; empty when
+#                                         not built from a git checkout, or with NEMO_NO_SOURCE_ROOT=1 — such
+#                                         a bundle cannot update itself)
 #   4. ad-hoc signature: codesign --force --deep -s -
+#   Steps 3–4 run in build/.staging; the finished bundle replaces build/NemoEngine.app only at the end, so a
+#   failed build never leaves a half-assembled app behind.
 #
 # usage: scripts/build_gui.sh            build + assemble + sign
 #        scripts/build_gui.sh --check    the above, then `swift test` and the headless smoke
@@ -27,7 +32,7 @@ CHECK=0
 case "${1:-}" in
   "") ;;
   --check) CHECK=1 ;;
-  -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
   *) echo "usage: $0 [--check]" >&2; exit 2 ;;
 esac
 
@@ -46,27 +51,37 @@ if [ "$COMMIT" != unknown ] && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/
 BUILDNUM="$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "VERSION must be x.y.z (got '$VERSION')" >&2; exit 1; }
 
+# Assembled and signed in build/.staging, then swapped in: a failure anywhere before the swap leaves the
+# previous build/NemoEngine.app intact (§11: a failed in-app update keeps the old app; it may be running).
+STAGE_DIR="$BUILD/.staging"
+STAGE="$STAGE_DIR/NemoEngine.app"
 step "assemble $APP ($VERSION, $COMMIT)"
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
-cp "$BIN/NemoEngine" "$APP/Contents/MacOS/NemoEngine"
-cp "$BUILD/nemo" "$APP/Contents/Helpers/nemo"
+rm -rf "$STAGE_DIR"
+mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Helpers" "$STAGE/Contents/Resources"
+cp "$BIN/NemoEngine" "$STAGE/Contents/MacOS/NemoEngine"
+cp "$BUILD/nemo" "$STAGE/Contents/Helpers/nemo"
 ( cd "$ROOT" && find kernels -type f -name '*.metal' ) | while read -r k; do
-  mkdir -p "$APP/Contents/Resources/$(dirname "$k")"
-  cp "$ROOT/$k" "$APP/Contents/Resources/$k"
+  mkdir -p "$STAGE/Contents/Resources/$(dirname "$k")"
+  cp "$ROOT/$k" "$STAGE/Contents/Resources/$k"
 done
 sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILDNUM/" -e "s/__COMMIT__/$COMMIT/" \
-  "$ROOT/gui/Resources/Info.plist" > "$APP/Contents/Info.plist"
-plutil -lint -s "$APP/Contents/Info.plist"
-printf 'APPL????' > "$APP/Contents/PkgInfo"
+  "$ROOT/gui/Resources/Info.plist" > "$STAGE/Contents/Info.plist"
+SOURCE_ROOT=""
+if [ -z "${NEMO_NO_SOURCE_ROOT:-}" ] && git -C "$ROOT" rev-parse --show-toplevel >/dev/null 2>&1; then SOURCE_ROOT="$ROOT"; fi
+plutil -replace NemoSourceRoot -string "$SOURCE_ROOT" "$STAGE/Contents/Info.plist"   # any path characters, no sed quoting
+plutil -lint -s "$STAGE/Contents/Info.plist"
+printf 'APPL????' > "$STAGE/Contents/PkgInfo"
 for k in backend/backend_kernels backend/glue_kernels backend/mma_kernels dsa/dsa_kernels gdp/gdp_kernels \
          mxfp4/mxfp4_kernels vision/vision_kernels; do
-  [ -f "$APP/Contents/Resources/kernels/$k.metal" ] || { echo "missing kernel source kernels/$k.metal" >&2; exit 1; }
+  [ -f "$STAGE/Contents/Resources/kernels/$k.metal" ] || { echo "missing kernel source kernels/$k.metal" >&2; exit 1; }
 done
 
 step "codesign (ad-hoc)"
-codesign --force --deep -s - "$APP"
-codesign --verify --deep --strict "$APP"
+codesign --force --deep -s - "$STAGE"
+codesign --verify --deep --strict "$STAGE"
+rm -rf "$APP"
+mv "$STAGE" "$APP"
+rmdir "$STAGE_DIR" 2>/dev/null || true
 echo "built $APP"
 
 if [ "$CHECK" = 1 ]; then

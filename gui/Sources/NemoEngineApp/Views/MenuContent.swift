@@ -33,6 +33,15 @@ struct MenuContent: View {
                     Text(ContextPreset.label(for: model.config.model.ctx)).tag(model.config.model.ctx)
                 }
             }
+            if let b = model.updates.badge {
+                Button {
+                    showUpdates()
+                } label: {
+                    Label(b, systemImage: "arrow.down.circle.fill")
+                }
+                .buttonStyle(.borderless)
+                .help("Open the update sheet")
+            }
             if let r = model.toast {
                 HStack {
                     Text(verbatim: r).font(.caption).foregroundStyle(.orange).lineLimit(3)
@@ -41,6 +50,12 @@ struct MenuContent: View {
                 }
             }
             Divider()
+            HStack(spacing: 6) {
+                Text(verbatim: model.bundleVersion).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+                if model.updates.isDevBuild { DevBuildBadge() }
+                Spacer()
+                Button("Check for Updates…") { showUpdates() }.buttonStyle(.borderless).font(.caption)
+            }
             HStack {
                 Button("Open Window") {
                     openWindow(id: "main")
@@ -48,12 +63,18 @@ struct MenuContent: View {
                 }
                 .keyboardShortcut("o")
                 Spacer()
-                Text(verbatim: model.bundleVersion).font(.caption2).foregroundStyle(.tertiary)
                 Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
             }
         }
         .padding(14)
         .frame(width: 380)
+    }
+
+    /// The sheet lives on the main window: open it, then check.
+    private func showUpdates() {
+        openWindow(id: "main")
+        DockPolicy.windowOpened()
+        model.updates.check(.manual)
     }
 
     private var contextBinding: Binding<Int> {
