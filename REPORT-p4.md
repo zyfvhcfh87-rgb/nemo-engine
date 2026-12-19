@@ -384,3 +384,15 @@ Evidence on the merged tree (synthetic models only):
 | `bash scripts/build_gui.sh --check` (merge, then again after the follow-up) | exit 0: XCTest 86 tests (1 skipped), 0 failures; smoke prints `server capabilities: p4=true (idle.timer active, dev_lock present)`; **7 cases, 110 checks, 0 failed**; `build_gui --check: OK` |
 | server code | unchanged by the merge (main's side touched no `src/`), so §5.1 stands for the server and engine suites |
 
+
+## 11. Parent real-weight acceptance (2026-12-19, Metal, this Mac, `tools/idle_cycles.sh`)
+
+Run after merging P4 on main (`edd3e64`: serve/GUI default `advanced.dense_skip = "router,idx_k"` per REPORT-longctx §8; chat CLI default unchanged).
+
+1. **`tools/idle_cycles.sh --weights-dir weights` (default ctx 1M, 1 slot): 12/12 PASS.**
+   - 10 × `/admin/unload` → `/admin/load`: every cycle `saved`, `/health` ready, greedy hash == H0; unload wall 311–622 ms; footprint while unloaded **178 MB** (limit 500 MB); load 4.0–4.8 s warm; footprint loaded 19.9 GB (arena touched); warm entries restored 4807.
+   - idle: `PUT idle.minutes 1` → unload after 60 s, reason `idle`, `idle_unload` diag event, footprint 178 MB, `idle.unload_at` null while unloaded; streaming request gets `: loading` after 23 ms (3 keep-alives), first token after 5.53 s; `model_load trigger=request`, greedy hash == H0.
+   - SIGTERM → exit 0; `server.lock` removed.
+   - **`--devlock --cycles 2`: 21/21 PASS.** server holds `.realrun.lockdir` while loaded, a real run waits (`realrun_lock.sh` exit 75), unload releases it; competing bench holds it → `POST /admin/load` fails fast (43 ms, reason `dev_lock`, owner named), requests 503 meanwhile; after the bench load succeeds, hash == H0; SIGTERM releases lockdir + lock file.
+   - **`--slots 2 --ctx 262144 --cycles 3`: 12/12 PASS.** load 4.9 s, footprint 20.9 GB loaded, warm 5155, unload footprint 90–171 MB, load 4.2–4.9 s, hash == H0; idle-unload/reload works with 2 slots. (Multi-slot routing/splice semantics covered by synthetic tests.)
+2. Not run here: the `execv` fallback (not built). The default 1M-ctx run above did exercise 1M KV reservation with 1 slot.
