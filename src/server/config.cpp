@@ -532,6 +532,9 @@ json::Value config_json(const ServeConfig& c) {
     adv->set("arena_policy", e.arena_policy);
     adv->set("arena_slru_protected", e.arena_slru_protected);
     adv->set("prefix_checkpoints", int64_t(e.prefix_checkpoints));
+    adv->set("prefix_spill", e.prefix_spill);
+    adv->set("prefix_spill_file", e.prefix_spill_file);
+    adv->set("prefix_spill_min_tokens", e.prefix_spill_min_tokens);
     adv->set("prefetch_vote", int64_t(e.prefetch_vote));
     adv->set("prefetch_vote_min_n", int64_t(e.prefetch_vote_min_n));
     adv->set("prefetch_top_b", int64_t(e.prefetch_top_b));
@@ -539,9 +542,6 @@ json::Value config_json(const ServeConfig& c) {
     adv->set("prefetch_first_moe", e.prefetch_first_moe);
     adv->set("demote_unused_prefetch", e.demote_unused);
     adv->set("mtp_append_kv_only", e.mtp_append == "kv");
-    adv->set("prefix_spill", e.prefix_spill);
-    adv->set("prefix_spill_file", e.prefix_spill_file);
-    adv->set("prefix_spill_min_tokens", e.prefix_spill_min_tokens);
     Value& g = sec("gen");
     g.set("temperature", c.gen.temperature);
     g.set("top_p", c.gen.top_p);

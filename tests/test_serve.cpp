@@ -5233,9 +5233,10 @@ static void test_prefetch_config() {
         // emitted after prefix_checkpoints, in the GUI's order (EngineArgs.advancedConfigKeys)
         std::vector<std::string> keys;
         for (const auto& kv : a->members()) keys.push_back(kv.first);
-        const std::vector<std::string> tail = {"prefix_checkpoints", "prefetch_vote", "prefetch_vote_min_n", "prefetch_top_b",
-                                               "prefetch_budget", "prefetch_first_moe", "demote_unused_prefetch",
-                                               "mtp_append_kv_only"};
+        const std::vector<std::string> tail = {"prefix_checkpoints", "prefix_spill", "prefix_spill_file",
+                                               "prefix_spill_min_tokens", "prefetch_vote", "prefetch_vote_min_n",
+                                               "prefetch_top_b", "prefetch_budget", "prefetch_first_moe",
+                                               "demote_unused_prefetch", "mtp_append_kv_only"};
         CHECK(keys.size() >= tail.size() && std::vector<std::string>(keys.end() - long(tail.size()), keys.end()) == tail);
     }
     // the GUI default document (keys absent) keeps every default
