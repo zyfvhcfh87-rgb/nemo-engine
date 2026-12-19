@@ -69,6 +69,13 @@ struct Opts {
     int64_t arena_mb = 24576;             // 24 GB: measured 21.3 -> 23.3 tok/s decode vs 16 GB; RSS ~24 GB.
                                           // 26/28/32 GB COLLAPSE to ~0.3 tok/s on the 64 GB Mac (memory
                                           // pressure on the GPU-bound set; REPORT-arena.md) -- do not raise.
+    // --arena-mb auto-max (perf-arena-automax, docs/serve-api.md "Arena memory policy"): request
+    // 38 GiB (or memory_target_gb - planned caches) and clamp it to the measured headroom at load:
+    // avail - planned (KV + indexer + GDP + MTP caches) - prefill staging - memory_reserve_gb.
+    // Manual --arena-mb above 24576 uses the same clamp; <= 24576 keeps the legacy clamp.
+    std::string arena_policy;             // "" = --arena-mb MiB | "auto-max"
+    double memory_target_gb = 0;          // auto-max: arena + planned caches target, GiB (0 = off)
+    double memory_reserve_gb = 6;         // extended clamp reserve, GiB (4..16)
     int io_threads = 4;
     bool prefetch = true;
     int prefetch_depth = 1;
@@ -171,6 +178,8 @@ bool stop_in_prefill();
 // small system probes
 // =====================================================================================
 uint64_t sysctl_u64(const char* name);
+// sysctl iogpu.wired_limit_mb (0 = OS default; a session-only GPU wired ceiling in MiB); -1 = absent.
+int64_t wired_limit_mb();
 double resident_frac(const uint8_t* base, size_t len);
 uint64_t file_size(const std::string& p);
 double pct(std::vector<double> v, double q);   // nearest rank
@@ -286,6 +295,20 @@ struct Engine {
     void reset_cache();
 };
 
+// GPU memory picture of a loaded engine (perf-arena-automax guards / init / summary / status).
+struct GpuMemory {
+    uint64_t gpu_dense = 0;          // NemoModel::gpu_dense_bytes()
+    uint64_t arena = 0;              // arena capacity
+    uint64_t caches = 0;             // KV + indexer + GDP + MTP caches reserved
+    uint64_t gpu_bound = 0;          // gpu_dense + arena + caches
+    uint64_t staging = 0;            // planned worst-case prefill staging (prefill_staging_bytes; Metal)
+    uint64_t staging_now = 0, staging_peak = 0;   // backend staging held now / peak
+    uint64_t max_buffer = 0, recommended_working_set = 0;   // Backend::mem_limits()
+    int64_t wired_limit_mb = -1;     // sysctl iogpu.wired_limit_mb
+    uint64_t unbound_regions = 0, unbound_largest = 0;
+};
+GpuMemory gpu_memory(const Engine& E);
+diag::Json gpu_memory_json(const GpuMemory& g);
 std::string arena_json(const ArenaStats& a);
 std::string mtp_json(const Engine& E);
 diag::Json vision_json(const Engine& E);

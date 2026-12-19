@@ -3,7 +3,8 @@
 // the document GET /admin/config returns); tools.* is ignored in P1.
 //
 // Serve defaults that differ from the chat CLI (design §4 / §10.1): backend metal, ctx 1048576,
-// arena auto (min(24 GiB, floor(0.60 RAM - dense.bin - planned(ctx))), floor 8 GiB), sampling
+// arena auto (min(24 GiB, floor(0.60 RAM - dense.bin - planned(ctx))), floor 8 GiB; opt-in
+// "auto-max": up to 38 GiB clamped to the measured headroom at load, docs/serve-api.md), sampling
 // temperature 1.0 / top_p 1.0 / min_p 0.005 / seed random per request, max_tokens 4096,
 // reasoning effort high, reasoning.history splice, port 6366 on 127.0.0.1, queue 4.
 //
@@ -37,6 +38,7 @@ namespace nemo {
 namespace server {
 
 extern const char* const kCanonicalModel;   // "nemochonk-nano"
+extern const char* const kArenaAutoMax;     // "auto-max" (model.arena_mb / --arena-mb)
 
 // app.updates.* (GUI-side; validated + round-tripped only).
 struct AppUpdates {
@@ -49,7 +51,7 @@ struct AppUpdates {
 
 struct ServeConfig {
     app::Opts eng;                       // engine options (cmd "serve")
-    bool arena_auto = true;              // --arena-mb auto
+    bool arena_auto = true;              // --arena-mb auto (auto-max: eng.arena_policy == "auto-max")
     // network
     std::string host = "127.0.0.1";
     int port = 6366;

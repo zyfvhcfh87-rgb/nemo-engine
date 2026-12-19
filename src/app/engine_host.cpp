@@ -57,7 +57,18 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
         o.ctx = to_i64(a, val());
         o.ctx_set = true;
     }
-    else if (a == "--arena-mb") o.arena_mb = to_i64(a, val());
+    else if (a == "--arena-mb") {
+        const std::string v = val();
+        if (v == "auto-max") {
+            o.arena_policy = "auto-max";
+            o.arena_mb = kArenaMaxMB;   // the request ceiling; the load-time clamp decides
+        } else {
+            o.arena_mb = to_i64(a, v);
+            o.arena_policy.clear();
+        }
+    }
+    else if (a == "--memory-target-gb") o.memory_target_gb = to_f64(a, val());
+    else if (a == "--memory-reserve-gb") o.memory_reserve_gb = to_f64(a, val());
     else if (a == "--io-threads") o.io_threads = int(to_i64(a, val()));
     else if (a == "--no-prefetch") o.prefetch = false;
     else if (a == "--prefetch-depth") o.prefetch_depth = int(to_i64(a, val()));
@@ -159,6 +170,14 @@ void validate_opts(Opts& o) {
     if ((!o.logits_dump.empty() || !o.logits_ref.empty()) && (o.cmd != "bench" || o.mtp == "on"))
         throw UsageError("--logits-dump / --logits-ref are bench options and need --mtp off");
     if (o.chunk <= 0 || o.ctx <= 0 || o.arena_mb <= 0 || o.io_threads < 0 || o.warm_threads < 0) throw UsageError("sizes must be positive");
+    if (o.arena_mb > kArenaMaxMB)
+        throw UsageError("--arena-mb must be at most 38912 MiB (38 GiB): the expert arena is one no-copy MTLBuffer and "
+                         "Metal's maxBufferLength is 38.88 GiB on the M5 Max (39 GiB is refused)");
+    if (o.ctx > kMaxCtxTokens)
+        throw UsageError("--ctx must be at most 1048576 (the model's max_position_embeddings; no rope scaling)");
+    if (!(o.memory_target_gb == 0 || (o.memory_target_gb >= 8 && o.memory_target_gb <= 1024)))
+        throw UsageError("--memory-target-gb must be 0 (off) or 8..1024");
+    if (!(o.memory_reserve_gb >= 4 && o.memory_reserve_gb <= 16)) throw UsageError("--memory-reserve-gb must be 4..16");
     if (o.arena_warm_interval < 0) throw UsageError("--arena-warm-interval must be >= 0");
     if ((o.cmd == "chat" || o.cmd == "serve") && !o.arena_warm_interval_set) o.arena_warm_interval = 60.0;
     if (o.prefetch_depth < 1 || o.prefetch_depth > 2) throw UsageError("--prefetch-depth must be 1 or 2");
@@ -254,6 +273,53 @@ uint64_t sysctl_u64(const char* name) {
     size_t len = sizeof v;
     if (sysctlbyname(name, &v, &len, nullptr, 0) != 0) return 0;
     return v;
+}
+
+int64_t wired_limit_mb() {
+    size_t len = 0;
+    if (sysctlbyname("iogpu.wired_limit_mb", nullptr, &len, nullptr, 0) != 0 || len == 0 || len > 8) return -1;
+    uint64_t v = 0;
+    if (sysctlbyname("iogpu.wired_limit_mb", &v, &len, nullptr, 0) != 0) return -1;
+    if (len == 4) return int64_t(int32_t(uint32_t(v)));
+    return int64_t(v);
+}
+
+GpuMemory gpu_memory(const Engine& E) {
+    GpuMemory g;
+    g.wired_limit_mb = wired_limit_mb();
+    if (!E.m) return g;
+    const Backend::MemLimits lim = E.m->backend().mem_limits();
+    g.max_buffer = lim.max_buffer;
+    g.recommended_working_set = lim.recommended_working_set;
+    const LayerSchedule& sc = E.m->schedule();
+    const ArenaBudgetInfo& abi = E.m->arena_budget_info();
+    g.gpu_dense = E.m->gpu_dense_bytes();
+    g.arena = E.has_arena() ? E.m->arena().capacity_bytes() : 0;
+    g.caches = (sc.n_dsa > 0 ? E.m->kv().reserved_bytes() : 0) + (sc.n_indexer > 0 ? E.m->indexer().reserved_bytes() : 0) +
+               E.gdp_bytes();
+    if (E.m->has_mtp_caches()) g.caches += E.m->mtp_kv().reserved_bytes() + E.m->mtp_indexer().reserved_bytes();
+    g.staging = abi.extended ? abi.staging_bytes
+                             : (E.m->backend().kind() == BackendKind::Metal
+                                    ? prefill_staging_bytes(sc.n_indexer, E.o.chunk, E.o.ctx) : 0);
+    g.gpu_bound = g.gpu_dense + g.arena + g.caches;
+    const Backend::StagingInfo st = E.m->backend().staging_info();
+    g.staging_now = st.bytes;
+    g.staging_peak = st.peak;
+    const Backend::UnboundRegions ub = E.m->backend().unbound_regions();
+    g.unbound_regions = ub.count;
+    g.unbound_largest = ub.largest;
+    return g;
+}
+
+diag::Json gpu_memory_json(const GpuMemory& g) {
+    diag::Json j;
+    j.u64("gpu_dense_bytes", g.gpu_dense).u64("arena_bytes", g.arena).u64("caches_bytes", g.caches)
+        .u64("gpu_bound_bytes", g.gpu_bound).u64("planned_staging_bytes", g.staging)
+        .u64("staging_bytes", g.staging_now).u64("staging_peak_bytes", g.staging_peak)
+        .u64("max_buffer_length", g.max_buffer).u64("recommended_working_set", g.recommended_working_set)
+        .i64("wired_limit_mb", g.wired_limit_mb).u64("unbound_regions", g.unbound_regions)
+        .u64("unbound_largest_bytes", g.unbound_largest);
+    return j;
 }
 
 // Fraction of a mapping resident in memory (mincore: no page is faulted in). The scan is
@@ -509,8 +575,12 @@ Json summary_json(Engine& E) {
             Json bj;
             bj.u64("requested_bytes", abi.requested_bytes).u64("effective_bytes", abi.effective_bytes)
                 .u64("avail_bytes", abi.avail_bytes).u64("planned_bytes", abi.planned_bytes)
-                .u64("reserve_bytes", abi.reserve_bytes).b("sampled", abi.sampled).b("clamped", abi.clamped);
+                .u64("reserve_bytes", abi.reserve_bytes).b("sampled", abi.sampled).b("clamped", abi.clamped)
+                .str("policy", abi.policy).b("extended", abi.extended).u64("target_bytes", abi.target_bytes)
+                .u64("staging_bytes", abi.staging_bytes).u64("mtp_bytes", abi.mtp_bytes)
+                .u64("headroom_bytes", abi.headroom_bytes).str("reason", abi.reason);
             j.obj("arena_budget", bj);
+            j.obj("gpu_memory", gpu_memory_json(gpu_memory(E)));
         }
     }
     if (E.vis.done) j.obj("vision", vision_json(E));
@@ -566,6 +636,12 @@ void load(Engine& E) {
     cfg.capacity = o.ctx;
     cfg.prefill_chunk = o.chunk;
     cfg.arena_budget = uint64_t(o.arena_mb) << 20;
+    cfg.arena_auto_max = o.arena_policy == "auto-max";
+    cfg.memory_target_gb = o.memory_target_gb;
+    cfg.memory_reserve_bytes = uint64_t(o.memory_reserve_gb * double(1ull << 30));
+    // MTP caches (660 B/token/slot) only when a speculative mode (or the MTP probe) can use them:
+    // the same rule load() applies to E.spec below, decided before the model exists.
+    cfg.mtp_caches = !(o.spec == "off" || (o.spec.empty() && o.mtp == "off")) || o.mtp_probe;
     cfg.io_threads = o.io_threads;
     cfg.prefetch = o.prefetch;
     cfg.prefetch_depth = o.prefetch_depth;
@@ -700,6 +776,9 @@ void load(Engine& E) {
             .u64("requested_bytes", abi.requested_bytes).b("budget_clamped", abi.clamped)
             .b("avail_sampled", abi.sampled).u64("avail_bytes", abi.avail_bytes)
             .u64("planned_bytes", abi.planned_bytes).u64("reserve_bytes", abi.reserve_bytes)
+            .str("budget_policy", abi.policy).b("budget_extended", abi.extended).u64("target_bytes", abi.target_bytes)
+            .u64("staging_bytes", abi.staging_bytes).u64("mtp_bytes", abi.mtp_bytes)
+            .u64("headroom_bytes", abi.headroom_bytes).str("clamp_reason", abi.reason)
             .u64("capacity_bytes", a.capacity_bytes()).u64("slots", a.slot_count())
             .u64("slot_bytes", a.slot_bytes()).u64("expert_span_bytes", E.m->expert_layout().span)
             .i64("io_threads", o.io_threads).b("prefetch", o.prefetch).i64("prefetch_depth", o.prefetch_depth).i64("prefetch_width", o.prefetch_width)
@@ -739,7 +818,9 @@ void load(Engine& E) {
     Json mq;   // split-K sparse MQA in effect (mqa round; NEMO_MQA_SPLIT_KEYS / _MIN override it)
     mq.i64("split_keys", msi.keys).i64("split_min", msi.min).i64("nsplit_at_topk_2048", msi.nsplit_at_topk_2048);
     Json j;
+    const GpuMemory gm = gpu_memory(E);
     j.str("cmd", o.cmd).str("backend", E.m->backend().name()).str("weights_dir", o.weights_dir).obj("mmap", mm).obj("mqa", mq)
+        .obj("gpu_memory", gpu_memory_json(gm))
         .obj("arena", ar).obj("kv", kv).u64("gdp_bytes", E.gdp_bytes()).obj("schedule", sj).obj("mtp", mt)
         .obj("params", pj).obj("sampler", smp).i64("prefill_chunk", o.chunk)
         .str("lm_head", o.lm_head).str("lm_head_dtype", E.m->lm_head_weight().dt).str("dense", o.dense)
@@ -768,33 +849,77 @@ void load(Engine& E) {
     // ---- budget sanity warnings (warn loudly, never refuse) ------------------------------
     const uint64_t mem = sysctl_u64("hw.memsize");
     const uint64_t want = E.ws->dense_bytes() + (E.has_arena() ? E.m->arena().capacity_bytes() : 0) + kv_res + ix_res + E.gdp_bytes();
+    constexpr double kGiB = double(1ull << 30);
     if (mem && double(want) > 0.85 * double(mem))
         E.log.warn("planned resident set exceeds 85% of physical memory",
                    Json().u64("planned_bytes", want).u64("hw_memsize", mem).u64("dense", E.ws->dense_bytes())
                        .u64("arena", E.has_arena() ? E.m->arena().capacity_bytes() : 0).u64("kv", kv_res + ix_res));
-    // Metal binds the whole arena + dense mapping as no-copy GPU buffers. Measured on the
-    // 64 GB M5 Max (REPORT-arena.md): arena 24 GiB (planned 57% of RAM) decodes at ~23-24
-    // tok/s; 28 and 32 GiB (planned 64% / 70%) collapse to ~0.3 tok/s (3.4 s/step) under
+    // Metal binds the whole arena + the GPU-read dense set as no-copy GPU buffers. Measured on
+    // the 64 GB M5 Max (REPORT-arena.md, bf16 dense): arena 24 GiB (planned 57% of RAM) decodes at
+    // ~23-24 tok/s; 28 and 32 GiB (planned 64% / 70%) collapse to ~0.3 tok/s (3.4 s/step) under
     // ordinary desktop load -- the VM compresses/pages arena + dense pages and every GPU
-    // submission faults them back. Warn well before that cliff.
-    else if (mem && o.backend == "metal" && double(want) > 0.60 * double(mem))
+    // submission faults them back. Warn well before that cliff. The GPU-bound set counts the dense
+    // bytes the GPU actually reads (int8 dense + int8 head ~3.5 GiB, not the 12.72 GiB dense.bin)
+    // plus every cache reservation (perf-arena-automax). Extended loads (auto-max / > 24 GiB) were
+    // clamped to the measured headroom instead: an info event states it, the risk stays (other
+    // apps growing after the load can still push the arena out).
+    else if (mem && o.backend == "metal" && !abi.extended && double(gm.gpu_bound) > 0.60 * double(mem))
         E.log.warn("planned GPU-bound set exceeds 60% of physical memory: measured decode collapse (~0.3 tok/s) "
                    "at arena 28 GiB on a 64 GB Mac; lower --arena-mb",
-                   Json().u64("planned_bytes", want).u64("hw_memsize", mem).u64("dense", E.ws->dense_bytes())
+                   Json().u64("planned_bytes", gm.gpu_bound).u64("hw_memsize", mem).u64("dense", gm.gpu_dense)
+                       .u64("dense_file", E.ws->dense_bytes())
                        .u64("arena", E.has_arena() ? E.m->arena().capacity_bytes() : 0));
+    if (E.has_arena() && abi.extended) {
+        char msg[320];
+        std::snprintf(msg, sizeof msg,
+                      "arena %s: %.2f GiB (requested %.2f; avail %.2f, planned %.2f, staging %.2f, reserve %.2f, headroom %.2f GiB); "
+                      "memory pressure after load (other apps) can still collapse decode -- watch swap / compressor",
+                      abi.policy.c_str(), double(abi.effective_bytes) / kGiB, double(abi.requested_bytes) / kGiB,
+                      double(abi.avail_bytes) / kGiB, double(abi.planned_bytes) / kGiB, double(abi.staging_bytes) / kGiB,
+                      double(abi.reserve_bytes) / kGiB, double(abi.headroom_bytes) / kGiB);
+        E.log.emit(Level::Info, "arena_budget", Json().str("msg", msg).str("policy", abi.policy)
+                                                    .u64("effective_bytes", abi.effective_bytes).u64("gpu_bound_bytes", gm.gpu_bound)
+                                                    .u64("hw_memsize", mem));
+        if (abi.effective_bytes < kArenaExtWarnBytes)
+            E.log.warn("arena below 8 GiB on the extended policy: expect constant misses and slow decode; close other apps or "
+                       "lower model.ctx / model.slots",
+                       Json().u64("effective_bytes", abi.effective_bytes).u64("headroom_bytes", abi.headroom_bytes));
+    }
+    // Metal's advertised working-set ceiling (recommendedMaxWorkingSetSize: 51.84 GiB at
+    // iogpu.wired_limit_mb = 0 on the 64 GB M5 Max). Raising the sysctl is a session-only ceiling,
+    // not more RAM; only worth it when the GPU-bound set truly exceeds the ceiling.
+    if (gm.recommended_working_set && gm.gpu_bound + gm.staging > gm.recommended_working_set)
+        E.log.warn("GPU-bound set + prefill staging exceeds Metal's recommendedMaxWorkingSetSize: lower --arena-mb / --ctx "
+                   "(raising iogpu.wired_limit_mb is a session-only ceiling, resets on reboot, and adds no RAM)",
+                   Json().u64("gpu_bound_bytes", gm.gpu_bound).u64("staging_bytes", gm.staging)
+                       .u64("recommended_working_set", gm.recommended_working_set).i64("wired_limit_mb", gm.wired_limit_mb));
+    if (gm.wired_limit_mb > 0 && uint64_t(gm.wired_limit_mb) << 20 < gm.gpu_bound + gm.staging)
+        E.log.warn("iogpu.wired_limit_mb is set below the GPU-bound set + prefill staging: the GPU may not keep the arena "
+                   "resident; 0 (the OS default) gives the full recommended working set",
+                   Json().i64("wired_limit_mb", gm.wired_limit_mb).u64("gpu_bound_bytes", gm.gpu_bound)
+                       .u64("staging_bytes", gm.staging));
     if (E.has_arena() && E.m->arena().slot_count() < size_t(p.top_k) * 2)
         E.log.warn("arena holds fewer than 2 layers' worth of selected experts: expect constant misses",
                    Json().u64("slots", E.m->arena().slot_count()).i64("top_k", p.top_k));
     if (E.has_arena() && abi.clamped) {
-        char msg[256];
-        std::snprintf(msg, sizeof msg,
-                      "arena clamped from %.2f GiB to %.2f GiB (avail %.2f, planned %.2f, reserve %.2f)",
-                      double(abi.requested_bytes) / double(1ull << 30), double(abi.effective_bytes) / double(1ull << 30),
-                      double(abi.avail_bytes) / double(1ull << 30), double(abi.planned_bytes) / double(1ull << 30),
-                      double(abi.reserve_bytes) / double(1ull << 30));
+        char msg[320];
+        if (abi.extended)
+            std::snprintf(msg, sizeof msg,
+                          "arena clamped from %.2f GiB to %.2f GiB (avail %.2f, planned %.2f, staging %.2f, reserve %.2f; reason %s): "
+                          "close apps or lower ctx for a larger arena",
+                          double(abi.requested_bytes) / kGiB, double(abi.effective_bytes) / kGiB,
+                          double(abi.avail_bytes) / kGiB, double(abi.planned_bytes) / kGiB,
+                          double(abi.staging_bytes) / kGiB, double(abi.reserve_bytes) / kGiB, abi.reason.c_str());
+        else
+            std::snprintf(msg, sizeof msg,
+                          "arena clamped from %.2f GiB to %.2f GiB (avail %.2f, planned %.2f, reserve %.2f)",
+                          double(abi.requested_bytes) / kGiB, double(abi.effective_bytes) / kGiB,
+                          double(abi.avail_bytes) / kGiB, double(abi.planned_bytes) / kGiB,
+                          double(abi.reserve_bytes) / kGiB);
         E.log.warn(msg, Json().u64("requested_bytes", abi.requested_bytes).u64("effective_bytes", abi.effective_bytes)
                             .u64("avail_bytes", abi.avail_bytes).u64("planned_bytes", abi.planned_bytes)
-                            .u64("reserve_bytes", abi.reserve_bytes));
+                            .u64("reserve_bytes", abi.reserve_bytes).u64("staging_bytes", abi.staging_bytes)
+                            .str("reason", abi.reason));
     }
     if (wi.enabled && !wi.ok && !wi.missing)
         E.log.warn("arena warm-start snapshot rejected; cold start",

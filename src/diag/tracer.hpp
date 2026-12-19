@@ -98,6 +98,10 @@ public:
     void register_const(const void* p, size_t len) override { in_->register_const(p, len); }
     void check_dims(const ref::GdpDims& g, const ref::DsaDims& d) const override { in_->check_dims(g, d); }
     std::vector<Residency> make_resident(const void* only = nullptr) override { return in_->make_resident(only); }
+    MemLimits mem_limits() const override { return in_->mem_limits(); }
+    bool bound_in_place(const void* p, size_t len) const override { return in_->bound_in_place(p, len); }
+    UnboundRegions unbound_regions() const override { return in_->unbound_regions(); }
+    StagingInfo staging_info() const override { return in_->staging_info(); }
     int expert_batch() const override { return in_->expert_batch(); }
     void set_deferred(bool on) override { in_->set_deferred(on); }
     bool deferred() const override { return in_->deferred(); }

@@ -90,20 +90,53 @@ final class ValidationTests: XCTestCase {
         XCTAssertEqual(keys(Validator.validate(c, context: ctx())), [])
         c.model.arenaMB = .mb(4096)
         XCTAssertEqual(keys(Validator.validate(c, context: ctx())), ["model.arena_mb"])
+        // perf-arena-automax: manual arenas go up to 38 912 MiB (one MTLBuffer; Metal's limit is 38.88 GiB)
         c.model.arenaMB = .mb(30000)
-        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), ["model.arena_mb"])
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), [])
+        c.model.arenaMB = .mb(38912)
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), [])
+        c.model.arenaMB = .mb(38913)
+        let over = Validator.validate(c, context: ctx())
+        XCTAssertEqual(keys(over), ["model.arena_mb"])
+        XCTAssertTrue(over[0].message.contains("38.88 GiB"), over[0].message)
+        c.model.arenaMB = .autoMax
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), [])
         c.model.arenaMB = .mb(24576)
         XCTAssertEqual(keys(Validator.validate(c, context: ctx())), [])
     }
 
+    /// perf-arena-automax: memory target / reserve ranges, and the Metal working-set hint only when exceeded.
+    func testAutoMaxKnobsAndCeilingHint() {
+        var c = base()
+        c.model.arenaMB = .autoMax
+        c.model.memoryTargetGB = 4
+        c.model.memoryReserveGB = 2
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx())), ["model.memory_target_gb", "model.memory_reserve_gb"])
+        c.model.memoryTargetGB = 48
+        c.model.memoryReserveGB = 8
+        XCTAssertEqual(Validator.validate(c, context: ctx()), [], "auto-max 38 GiB @ 1M on 64 GB stays under the 51.84 GiB ceiling")
+        // a 48 GB Mac (ceiling 0.81 × 48 = 38.9 GiB): auto-max's 38 GiB request + caches + staging exceeds it
+        let small = Validator.validate(c, context: ctx(ram: 48 << 30))
+        XCTAssertEqual(keys(small, .warning), ["model.arena_mb"])
+        XCTAssertTrue(small[0].message.contains("iogpu.wired_limit_mb=49152"), small[0].message)
+        XCTAssertEqual(keys(small), [], "a warning, never a blocker")
+        // CPU backend: no Metal ceiling
+        c.model.backend = .cpu
+        XCTAssertEqual(keys(Validator.validate(c, context: ctx(ram: 48 << 30)), .warning), [])
+    }
+
     func testPlannedMemoryWarnings() {
         var c = base()
-        // manual 24 GiB arena at 1M on 64 GB: 12.7 + 24 + 5.8 + 0.06 = 42.6 GiB = 66.5 % → red (warning)
+        // manual 24 GiB arena at 1M on 64 GB with bf16 dense: 12.7 + 24 + 5.8 + 0.06 = 42.6 GiB = 66.5 % → red (warning)
         c.model.arenaMB = .mb(24576)
+        c.model.dense = .bf16
         let i = Validator.validate(c, context: ctx())
         XCTAssertEqual(keys(i, .warning), ["model.arena_mb"])
         XCTAssertTrue(i[0].message.contains("60 %"), i[0].message)
         XCTAssertEqual(keys(i), [], "a warning, not a blocker (the engine still clamps)")
+        // int8 dense (the default) reads ~4.8 GB, not dense.bin's 12.7 GiB: 4.5 + 24 + 5.8 + 0.06 = 34.3 GiB = 54 % → fine
+        c.model.dense = .int8
+        XCTAssertEqual(Validator.validate(c, context: ctx()), [])
         // auto at 1M on 64 GB = 19 GiB: fine. On 48 GB auto drops below 16 GiB → amber
         c.model.arenaMB = .auto
         XCTAssertEqual(Validator.validate(c, context: ctx()), [])

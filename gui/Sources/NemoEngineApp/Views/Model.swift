@@ -57,7 +57,11 @@ struct ModelView: View {
             }
 
             Section("Expert arena") {
-                Toggle("Automatic (60 % rule)", isOn: arenaAuto)
+                Picker("Arena size", selection: arenaMode) {
+                    Text("Automatic (60 % rule, ≤ 24 GiB)").tag(ArenaMode.auto)
+                    Text("Use available memory up to 38 GiB (auto-max)").tag(ArenaMode.autoMax)
+                    Text("Manual").tag(ArenaMode.manual)
+                }
                 if case .mb = model.config.model.arenaMB {
                     LabeledContent("Arena (MiB)") {
                         Stepper(value: arenaMB, in: MemoryConstants.arenaMinMB...MemoryConstants.arenaMaxMB, step: 1024) {
@@ -65,10 +69,28 @@ struct ModelView: View {
                         }
                     }
                 }
+                if model.config.model.arenaMB.isAutoMax {
+                    LabeledContent("Memory target (GiB, 0 = off)") {
+                        Stepper(value: $model.config.model.memoryTargetGB, in: 0...1024, step: 4) {
+                            Text(model.config.model.memoryTargetGB == 0 ? "off (up to 38 GiB)" : "\(Int(model.config.model.memoryTargetGB)) GiB")
+                                .monospacedDigit()
+                        }
+                    }
+                    FieldIssues(keys: ["model.memory_target_gb"])
+                }
+                if model.config.model.arenaMB.isAutoMax || arenaMB.wrappedValue > MemoryConstants.arenaLegacyMaxMB {
+                    LabeledContent("Keep free for macOS + apps (GiB)") {
+                        Stepper(value: $model.config.model.memoryReserveGB, in: MemoryConstants.reserveRangeGB, step: 1) {
+                            Text("\(Int(model.config.model.memoryReserveGB)) GiB").monospacedDigit()
+                        }
+                    }
+                    FieldIssues(keys: ["model.memory_reserve_gb"])
+                }
                 let e = model.estimate
-                LabeledContent("Planned set", value: "\(Format.gib(e.plannedSetBytes)) = \(Format.percent(e.plannedFraction)) of RAM · arena \(e.arenaMB / 1024) GiB")
+                LabeledContent("Planned set", value: "\(Format.gib(e.plannedSetBytes)) = \(Format.percent(e.plannedFraction)) of RAM · arena \(e.arenaIsAutoMax ? "≤ " : "")\(e.arenaMB / 1024) GiB")
+                LabeledContent("GPU-bound incl. prefill staging", value: "\(Format.gib(e.gpuBoundBytes)) · Metal working set \(Format.gib(e.recommendedWorkingSetBytes))")
                 FieldIssues(keys: ["model.arena_mb"])
-                Text("The engine's load-time clamp (available − planned − 6 GiB) still applies; the Dashboard shows \"clamped\" when it does.")
+                Text(arenaNote)
                     .font(.caption).foregroundStyle(.secondary)
             }
 
@@ -131,9 +153,35 @@ struct ModelView: View {
         return s
     }
 
-    private var arenaAuto: Binding<Bool> {
-        Binding(get: { model.config.model.arenaMB == .auto },
-                set: { model.config.model.arenaMB = $0 ? .auto : .mb(model.estimate.arenaMB) })
+    enum ArenaMode: Hashable { case auto, autoMax, manual }
+
+    private var arenaMode: Binding<ArenaMode> {
+        Binding(get: {
+            switch model.config.model.arenaMB {
+            case .auto: return .auto
+            case .autoMax: return .autoMax
+            case .mb: return .manual
+            }
+        }, set: { mode in
+            switch mode {
+            case .auto: model.config.model.arenaMB = .auto
+            case .autoMax: model.config.model.arenaMB = .autoMax
+            case .manual:
+                if case .mb = model.config.model.arenaMB { return }
+                model.config.model.arenaMB = .mb(min(MemoryConstants.arenaLegacyMaxMB, max(MemoryConstants.arenaMinMB, model.estimate.arenaMB)))
+            }
+        })
+    }
+
+    private var arenaNote: String {
+        if model.config.model.arenaMB == .auto {
+            return "The engine's load-time clamp (available − planned − 6 GiB) still applies; the Dashboard shows \"clamped\" when it does."
+        }
+        return "Above 24 GiB and with auto-max the engine sizes the arena at load from the memory actually free "
+            + "(available − KV/indexer/MTP caches − prefill staging − the reserve), never above 38 GiB (one GPU buffer), "
+            + "and refuses to load below 2 GiB. Apps opened after the load can still push the arena out of RAM and "
+            + "collapse decode: close heavy apps first. No sysctl change is needed — macOS already allows a "
+            + "\(Format.gib(model.estimate.recommendedWorkingSetBytes)) GPU working set."
     }
 
     private var arenaMB: Binding<Int> {
@@ -150,12 +198,14 @@ struct MemoryTable: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let rows = model.estimator.presetTable(arena: model.config.model.arenaMB, slots: max(1, min(2, model.config.model.slots)))
+        let rows = model.estimator.presetTable(arena: model.config.model.arenaMB, slots: max(1, min(2, model.config.model.slots)),
+                                               dense: model.config.model.dense, chunk: model.config.model.chunk,
+                                               targetGB: model.config.model.memoryTargetGB)
         Grid(alignment: .trailing, horizontalSpacing: 14, verticalSpacing: 4) {
             GridRow {
                 Text("Preset").gridColumnAlignment(.leading)
                 Text("KV reserved")
-                Text(model.config.model.arenaMB == .auto ? "Auto arena" : "Arena")
+                Text(model.config.model.arenaMB == .auto ? "Auto arena" : model.config.model.arenaMB.isAutoMax ? "Arena (max)" : "Arena")
                 Text("Planned set")
                 Text("Full-window prefill")
             }

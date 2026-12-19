@@ -398,6 +398,10 @@ The numbers above are illustrative.
 | `memory.footprint`, `rss` | live process numbers, bytes |
 | `memory.dense`, `arena_*`, `kv_*` | engine snapshot taken after each state change and request, not during one |
 | `memory.arena_clamped` | the engine's memory guard reduced the arena below the request |
+| `memory.arena_policy` | `auto` \| `auto-max` \| `manual` (the configured policy) |
+| `memory.arena_requested`, `arena_clamp_reason`, `avail_at_load`, `headroom_at_load`, `staging_planned` | the last load's arena budget ([Arena memory policy](#arena-memory-policy)); `0` / `""` before a load |
+| `memory.gpu_dense`, `gpu_bound` | dense bytes the GPU reads, and dense + arena + every cache reservation |
+| `memory.recommended_working_set`, `max_buffer_length`, `wired_limit_mb` | Metal's limits and `sysctl iogpu.wired_limit_mb` (`0` = OS default, `-1` = absent) |
 | `cache.slot0_tokens` | tokens held in the KV cache |
 | `cache.slots` | P4: one entry per KV slot: `tokens`, `requests`, `last_used_at` (unix seconds or `null`) |
 | `idle` | P4: `minutes` (rounded up), `seconds` (exact), `autoload`, `load_on_start`, `unload_at` (unix seconds while loaded and idle, else `null`), `timer` (`"active"`, or `"off"` when `minutes` is 0). A P1–P3 server reports `timer: "not_implemented"` |
@@ -485,7 +489,9 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.weights_dir` | directory with `dense.bin`, `experts.bin`, `manifest.json`, `params.json`, `tekken.json`; `~` expands | required | `--weights-dir` | reload |
 | `model.backend` | `metal` \| `cpu` | `metal` | `--backend` | reload |
 | `model.ctx` | 2048–1048576 | `1048576` | `--ctx` | reload |
-| `model.arena_mb` | `"auto"` \| 8192–24576 | `"auto"` = min(24 GiB, 60 % RAM − dense − slots × planned KV), floor 8 GiB | `--arena-mb` | reload |
+| `model.arena_mb` | `"auto"` \| `"auto-max"` \| 8192–38912 (38 GiB: one MTLBuffer, see [Arena memory policy](#arena-memory-policy)) | `"auto"` = min(24 GiB, 60 % RAM − dense − slots × planned KV), floor 8 GiB | `--arena-mb` (`auto`, `auto-max` or MiB) | reload |
+| `model.memory_target_gb` | 0 (off) \| 8–1024 GiB: `auto-max` asks for min(38 GiB, target − planned caches) | `0` | `--memory-target-gb` | reload |
+| `model.memory_reserve_gb` | 4–16 GiB kept free by the extended clamp (`auto-max`, manual > 24576) | `6` | `--memory-reserve-gb` | reload |
 | `model.dense`, `model.lm_head` | `int8` \| `bf16` | `int8` | `--dense`, `--lm-head` | reload |
 | `model.spec` | `off` \| `auto` \| `mtp` \| `lookup`. Anything but `off` disables the prefix cache | `off` | `--spec` | reload |
 | `model.chunk` | 16–256 | `64` | `--chunk` | reload |
@@ -535,7 +541,58 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 
 The `app.updates.*` keys (design §11) are validated, kept and written back by `GET /admin/config`, but the
 server never acts on them. Other `app.*` keys belong to the GUI and are ignored by the server. Flags accept wider ranges than the file in a
-few places (`--queue` 0–64, `--max-body-mb` 1–4096, `--ctx` any positive value).
+few places (`--queue` 0–64, `--max-body-mb` 1–4096, `--ctx` 1–1048576, `--arena-mb` 1–38912 MiB for synthetic test models).
+
+### Arena memory policy
+
+The expert arena is the engine's cache of MoE expert spans (3.2 MiB each, 14 848 in the real checkpoint). A larger
+arena means fewer SSD reads per token: on real 8K text the parent's A/B measured arena 22 → 32 GiB raising prefill
+167–177 → 262 tok/s and the arena hit rate 92 → 98 %, decode p50 16.2 → 14.4 ms, with a 39.8 GB footprint on a quiet
+64 GB Mac. Short synthetic benchmarks barely change (24 GiB already holds ~98 % of their accesses). The arena only
+helps while it stays in RAM: with other apps resident, 26–32 GiB arenas collapsed decode to ~0.3 tok/s (the VM pages
+arena and dense pages out and every GPU submission faults them back). Three policies:
+
+| `arena_mb` | Size | Load-time clamp |
+|---|---|---|
+| `"auto"` (default) | min(24 GiB, floor(0.60 × RAM − dense.bin − slots × planned KV)), floor 8 GiB | legacy: avail − kv − indexer − GDP − 6 GiB, never below 8 GiB |
+| manual ≤ 24576 | as given | legacy (unchanged) |
+| `"auto-max"` (opt-in) | 38 GiB, or min(38 GiB, `memory_target_gb` − planned caches) | **extended**, below |
+| manual 24577–38912 | as given | **extended**, below |
+
+**Extended clamp** (sampled after the dense weights are loaded and their dead pages dropped, before the arena exists):
+`avail = (free + inactive + speculative) × page_size`; `planned = KV + indexer + GDP + MTP caches` (the MTP head's
+caches exist only when a speculative mode is on); `staging = 8 × chunk × ctx × 4 B` (Metal: the prefill DSA
+indexer-scores scratch of one chunk, all 8 indexer layers alive until the chunk's command buffer completes —
+1 GiB at 512K, 2 GiB at 1M, 8 GiB at 1M with chunk 256; conservative until a reusable scores buffer lands);
+`headroom = avail − planned − staging − memory_reserve_gb`; `arena = min(request, floor_GiB(headroom))`. There is no
+8 GiB floor: below 2 GiB the load **fails** with the numbers (`arena budget: … < 2 GiB minimum`), below 8 GiB it warns.
+Closing apps and reloading re-samples the headroom, so the next load gets a larger arena.
+
+**38 GiB cap.** The arena is one no-copy `MTLBuffer`. Metal reports `maxBufferLength` 38.88 GiB on the M5 Max and
+`newBufferWithBytesNoCopy` returns nil at 39 GiB (38 GiB works), so 38912 MiB is the largest arena; config and
+flags reject more. If a region still cannot be bound (another device, a driver refusal) the load fails with
+`arena … could not be bound as one GPU buffer (maxBufferLength …)` instead of silently staging every expert per call.
+
+**Wired limit facts.** `sysctl iogpu.wired_limit_mb` is `0` by default, meaning "the OS picks", and on the 64 GB M5 Max
+Metal then already reports `recommendedMaxWorkingSetSize` = 51.84 GiB (0.81 × RAM). Every safe budget here
+(≤ 38 GiB arena + ≤ 5.9 GiB caches + ~3.5 GiB int8 dense + staging ≤ 49.4 GiB) fits under it, so **no sysctl change
+is needed**. Setting `iogpu.wired_limit_mb=49152` is a session-only ceiling in MiB (resets on reboot), adds no RAM,
+cannot stop the VM reclaiming arena pages and may even lower the advertised ceiling to 48 GiB. The engine logs
+`gpu_memory.{recommended_working_set, max_buffer_length, wired_limit_mb}` and warns only when GPU-bound + staging
+exceeds the recommended working set, or when a non-zero wired limit is below it.
+
+**Risk that remains.** The clamp sees load-time headroom only. Apps opened afterwards (browsers, IDEs, other models)
+can still push the arena out of RAM and collapse decode; nothing resizes a live arena. Watch `vm_stat` swapouts and
+the compressor; unload (`POST /admin/unload`) or reload with a smaller arena when memory gets tight.
+`idle.on_memory_pressure` is acted on by the GUI only (an engine-side pressure monitor is a follow-up).
+
+**Diagnostics.** The `init` event's `arena` object adds `budget_policy`, `budget_extended`, `target_bytes`,
+`staging_bytes`, `mtp_bytes`, `headroom_bytes`, `clamp_reason` (`""`, `headroom`, `max_buffer`, `headroom_below_min`,
+`request_below_min`, `target_below_planned`); `init` and the exit summary carry `gpu_memory` (`gpu_dense_bytes` — what
+the GPU reads: int8 dense + int8 head ≈ 3.5 GiB, not dense.bin's 12.72 GiB —, `gpu_bound_bytes`, `planned_staging_bytes`,
+`staging_peak_bytes`, Metal limits, `wired_limit_mb`, `unbound_regions`); the summary's `arena_budget` gets the same
+policy fields. The 60 % "GPU-bound set" warning now counts the GPU-read dense bytes, applies to legacy loads only
+(extended loads log an `arena_budget` info line instead) and the 85 % guard is unchanged.
 
 **`reasoning.history = splice`.** Most clients send the assistant's previous answer back without its reasoning.
 Re-encoding that history would differ from what the model actually produced, so the prefix cache would miss and

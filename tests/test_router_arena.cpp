@@ -1384,6 +1384,71 @@ static void test_arena_snapshot_atomic() {
     CHECK(read_bytes(path).size() == 96 + 16 * 4);
 }
 
+// perf-arena-automax: snapshot geometry at the slot counts of 22..38 GiB arenas (real slot =
+// 3,342,336 B = 204 pages -> 321.25 slots/GiB). Tiny 64 B slots stand in for the real spans so
+// the test allocates < 1 MB: 12,207 slots (38 GiB) -> 96 + 16 x 12,207 = 195,408 B, and the restore
+// into a 7,067-slot (22 GiB) arena truncates to its capacity, MRU kept.
+struct ZeroReader : ExpertReader {
+    bool read(uint64_t, uint64_t n, uint8_t* dst) override {
+        std::memset(dst, 0, size_t(n));
+        return true;
+    }
+};
+static void test_arena_snapshot_large_slot_counts() {
+    constexpr uint64_t kRealSlot = 3342336;   // 204 x 16 KiB
+    CHECK(kRealSlot % 16384 == 0);
+    const struct { int gib; uint32_t slots; uint64_t file; } rows[] = {
+        {22, 7067, 113168}, {24, 7710, 123456}, {30, 9637, 154288}, {32, 10280, 164576},
+        {36, 11565, 185136}, {38, 12207, 195408}};
+    for (const auto& r : rows) {
+        CHECK(uint32_t((uint64_t(r.gib) << 30) / kRealSlot) == r.slots);
+        CHECK(96 + 16 * uint64_t(r.slots) == r.file);
+    }
+    CHECK((uint64_t(38) << 30) / kRealSlot < 14848);   // 38 GiB still holds fewer than all 14,848 spans
+    const int kLayers = 29, kExperts = 512;
+    SpanResolver res = [](int l, int e, ExpertRange* out) {
+        if (l < 0 || l >= kLayers || e < 0 || e >= kExperts) return false;
+        out->off = uint64_t(l * kExperts + e) * 64;
+        out->n = 64;
+        return true;
+    };
+    auto rd = std::make_shared<ZeroReader>();
+    auto make = [&](uint32_t n_slots) {
+        ArenaConfig c;
+        c.slot_bytes = 64;
+        c.slot_align = 64;
+        c.budget_bytes = uint64_t(n_slots) * 64;
+        for (int l = 0; l < kLayers; ++l) c.moe_layers.push_back(l);
+        return std::make_unique<ExpertArena>(c, res, rd);
+    };
+    const std::string path = g_synth + ".snapshot_large.bin";
+    std::remove(path.c_str());
+    auto big = make(12207);
+    CHECK(big->slot_count() == 12207);
+    int n = 0;
+    for (int l = 0; l < kLayers && n < 12207; ++l)
+        for (int e = 0; e < kExperts && n < 12207; ++e, ++n) CHECK(big->fetch(l, e) != nullptr);
+    big->wait_idle();
+    CHECK(big->used_slots() == 12207 && big->stats().evictions == 0);
+    std::string err;
+    CHECK(big->save_snapshot(path, 7, 14848ull * 64, &err) && err.empty());
+    CHECK(read_bytes(path).size() == 195408);
+    // same geometry: everything comes back
+    auto same = make(12207);
+    ArenaRestoreResult rr = same->restore_snapshot(path, 7, 14848ull * 64, rd, true);
+    same->wait_restore();
+    CHECK(rr.ok && rr.entries == 12207 && same->used_slots() == 12207);
+    // 22 GiB geometry: truncated to capacity, the most recently used entries kept
+    auto small = make(7067);
+    rr = small->restore_snapshot(path, 7, 14848ull * 64, rd, true);
+    small->wait_restore();
+    CHECK(rr.ok && rr.entries == 7067 && small->used_slots() == 7067);
+    CHECK(small->resident((12207 - 1) / kExperts, (12207 - 1) % kExperts));   // the last fetch (MRU) survived
+    CHECK(!small->resident(0, 0));                                 // the first (LRU) did not
+    CHECK(small->check_invariants().empty());
+    std::remove(path.c_str());
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: test_router_arena <router_golden.txt> <synthetic experts file>\n");
@@ -1425,6 +1490,7 @@ int main(int argc, char** argv) {
     run("wave: unknown / oversize / io error / abort", test_arena_wave_errors);
     run("snapshot: round-trip / header / FNV / LRU / prefetched flag", test_arena_snapshot_roundtrip);
     run("snapshot: corrupt / mismatch / missing -> cold fallback", test_arena_snapshot_corrupt);
+    run("snapshot: 22..38 GiB slot counts (12,207 entries, truncating restore)", test_arena_snapshot_large_slot_counts);
     run("snapshot: smaller/larger arena, MRU truncation, eviction", test_arena_snapshot_budget);
     run("snapshot: atomic save, failed write leaves old intact", test_arena_snapshot_atomic);
 

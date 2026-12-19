@@ -423,7 +423,19 @@ void Core::publish_model_facts() {
             f.arena_capacity = E_.m->arena().capacity_bytes();
             f.arena_used = E_.arena_used();
         }
-        f.arena_clamped = E_.m->arena_budget_info().clamped;
+        const ArenaBudgetInfo& abi = E_.m->arena_budget_info();
+        f.arena_clamped = abi.clamped;
+        f.arena_reason = abi.reason;
+        f.arena_requested = abi.requested_bytes;
+        f.avail_at_load = abi.avail_bytes;
+        f.headroom_at_load = abi.headroom_bytes;
+        const app::GpuMemory gm = app::gpu_memory(E_);
+        f.staging_planned = gm.staging;
+        f.gpu_dense = gm.gpu_dense;
+        f.gpu_bound = gm.gpu_bound;
+        f.recommended_working_set = gm.recommended_working_set;
+        f.max_buffer = gm.max_buffer;
+        f.wired_limit_mb = gm.wired_limit_mb;
         f.kv_used = E_.kv_bytes();
         const LayerSchedule& sc = E_.m->schedule();
         f.kv_reserved = (sc.n_dsa > 0 ? E_.m->kv().reserved_bytes() : 0) + (sc.n_indexer > 0 ? E_.m->indexer().reserved_bytes() : 0);
@@ -506,6 +518,8 @@ void Core::do_load() {
         if (test_load_delay_ms_ > 0) std::this_thread::sleep_for(std::chrono::milliseconds(test_load_delay_ms_));
         app::Opts o = n.eng;
         if (n.arena_auto) o.arena_mb = auto_arena_mb(o.weights_dir, o.ctx, n.slots);
+        // "auto-max": o.arena_policy carries it; NemoModel sizes the request and clamps it to the
+        // headroom it measures after the dense load (no 60 % rule, no 24 GiB cap; 38 GiB max)
         // the engine's log/sink and stop hooks stay; only the model options change
         o.cmd = "serve";
         E_.o = o;
@@ -858,6 +872,19 @@ Value Core::status_json() const {
     mem.set("arena_capacity", uint64_t(facts_.arena_capacity));
     mem.set("arena_used", uint64_t(facts_.arena_used));
     mem.set("arena_clamped", facts_.arena_clamped);
+    // perf-arena-automax: the configured policy and, once loaded, the load-time budget numbers
+    mem.set("arena_policy", cfg_.arena_auto ? std::string("auto")
+                            : cfg_.eng.arena_policy == kArenaAutoMax ? std::string(kArenaAutoMax) : std::string("manual"));
+    mem.set("arena_requested", uint64_t(facts_.arena_requested));
+    mem.set("arena_clamp_reason", facts_.arena_reason);
+    mem.set("avail_at_load", uint64_t(facts_.avail_at_load));
+    mem.set("headroom_at_load", uint64_t(facts_.headroom_at_load));
+    mem.set("staging_planned", uint64_t(facts_.staging_planned));
+    mem.set("gpu_dense", uint64_t(facts_.gpu_dense));
+    mem.set("gpu_bound", uint64_t(facts_.gpu_bound));
+    mem.set("recommended_working_set", uint64_t(facts_.recommended_working_set));
+    mem.set("max_buffer_length", uint64_t(facts_.max_buffer));
+    mem.set("wired_limit_mb", facts_.loaded ? facts_.wired_limit_mb : app::wired_limit_mb());
     mem.set("kv_used", uint64_t(facts_.kv_used));
     mem.set("kv_reserved", uint64_t(facts_.kv_reserved));
     mem.set("hw_memsize", uint64_t(app::sysctl_u64("hw.memsize")));

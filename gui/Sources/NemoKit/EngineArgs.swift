@@ -24,7 +24,8 @@ public enum EngineArgs {
     /// Flags of `app::parse_common_option` (src/app/engine_host.cpp), shared with chat / bench.
     public static let commonFlags: [String: Bool] = [
         "--weights-dir": true, "--backend": true, "--log-file": true, "--log-level": true, "--kernel-events": true,
-        "--summary-file": true, "--chunk": true, "--ctx": true, "--arena-mb": true, "--io-threads": true,
+        "--summary-file": true, "--chunk": true, "--ctx": true, "--arena-mb": true, "--memory-target-gb": true,
+        "--memory-reserve-gb": true, "--io-threads": true,
         "--no-prefetch": false, "--prefetch-depth": true, "--prefetch-width": true, "--no-demand-request": false,
         "--demote-unused-prefetch": false, "--io-nocache": false, "--arena-warm": true, "--no-arena-warm": false,
         "--arena-warm-file": true, "--arena-warm-save": true, "--arena-warm-interval": true,

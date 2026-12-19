@@ -217,7 +217,14 @@ public:
         const uintptr_t b = reinterpret_cast<uintptr_t>(base);
         if (b % page_) return;                               // not wrappable: ops stage through scratch
         const size_t rl = (len + page_ - 1) / page_ * page_;
-        if (rl > dev_.maxBufferLength) return;
+        // Above maxBufferLength (38.88 GiB on the M5 Max) no single no-copy buffer can wrap the
+        // range: it stays unbound and every op touching it is staged per call. Recorded
+        // (unbound_regions) so NemoModel can fail the load for the expert arena instead of
+        // silently degrading (perf-arena-automax).
+        if (rl > dev_.maxBufferLength) {
+            note_unbound(rl);
+            return;
+        }
         if (auto it = regions_.find(b); it != regions_.end() && it->second.len == len) {
             ++it->second.refs;                               // the same range again: nest
             return;
@@ -232,10 +239,27 @@ public:
         @autoreleasepool {
             id<MTLBuffer> buf = [dev_ newBufferWithBytesNoCopy:const_cast<void*>(base) length:rl
                                                        options:MTLResourceStorageModeShared deallocator:nil];
-            if (!buf) return;
+            if (!buf) {
+                note_unbound(rl);   // newBufferWithBytesNoCopy refused it (e.g. 39 GiB on the M5 Max)
+                return;
+            }
             regions_[b] = Region{b, len, buf};
         }
         update_outer();
+    }
+
+    MemLimits mem_limits() const override {
+        return MemLimits{uint64_t(dev_.maxBufferLength), uint64_t(dev_.recommendedMaxWorkingSetSize)};
+    }
+    bool bound_in_place(const void* p, size_t len) const override {
+        Arg a;
+        return p && len && resolve_region(p, len, a);
+    }
+    UnboundRegions unbound_regions() const override { return unbound_; }
+    StagingInfo staging_info() const override {
+        uint64_t now = stage_buf_ ? uint64_t(stage_buf_.length) : 0;
+        for (id<MTLBuffer> r : retired_) now += uint64_t(r.length);
+        return StagingInfo{now, std::max(stage_peak_, now)};
     }
 
     void unregister_region(const void* base, size_t len) override {
@@ -1345,6 +1369,9 @@ private:
             stage_buf_ = [dev_ newBufferWithLength:cap options:MTLResourceStorageModeShared];
             if (!stage_buf_) fail("scratch allocation failed");
             stage_used_ = 0;
+            uint64_t held = uint64_t(stage_buf_.length);
+            for (id<MTLBuffer> r : retired_) held += uint64_t(r.length);
+            stage_peak_ = std::max(stage_peak_, held);
         }
         Arg a{stage_buf_, NSUInteger(stage_used_)};
         stage_used_ += need;
@@ -1402,6 +1429,12 @@ private:
     id<MTLBuffer> stage_buf_ = nil;
     size_t stage_used_ = 0;
     std::vector<id<MTLBuffer>> retired_;
+    uint64_t stage_peak_ = 0;          // stage buffer + retired copies, max over the backend's life
+    UnboundRegions unbound_;           // register_region() ranges that could not be bound
+    void note_unbound(size_t rl) {
+        ++unbound_.count;
+        unbound_.largest = std::max<uint64_t>(unbound_.largest, uint64_t(rl));
+    }
     // batching
     bool deferred_ = false;
     id<MTLCommandBuffer> cb_ = nil;

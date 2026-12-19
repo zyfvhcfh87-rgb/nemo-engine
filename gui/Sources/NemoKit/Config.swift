@@ -30,14 +30,17 @@ public enum UpdateCheckMode: String, CaseIterable, Sendable, Codable { case off,
 /// `app.updates.channel`: tagged GitHub releases, or commits on `main` (source builds; v1 default).
 public enum UpdateChannel: String, CaseIterable, Sendable, Codable { case releases, main }
 
-/// `model.arena_mb`: `"auto"` or MiB (8 192–24 576).
+/// `model.arena_mb`: `"auto"` (≤ 24 GiB, 60 % rule), `"auto-max"` (opt-in: up to 38 GiB, clamped at load to
+/// the measured headroom; perf-arena-automax) or MiB (8 192–38 912; 38 GiB = the largest single MTLBuffer).
 public enum ArenaSetting: Sendable, Equatable, Hashable {
     case auto
+    case autoMax
     case mb(Int)
 
     public var json: JSONValue {
         switch self {
         case .auto: return "auto"
+        case .autoMax: return "auto-max"
         case .mb(let m): return .int(Int64(m))
         }
     }
@@ -72,6 +75,10 @@ public struct NemoConfig: Sendable, Equatable {
         public var backend: Backend = .metal
         public var ctx = 1_048_576
         public var arenaMB: ArenaSetting = .auto
+        /// `auto-max` only: arena + planned caches target in GiB (0 = off: request 38 GiB).
+        public var memoryTargetGB = 0.0
+        /// Extended clamp reserve in GiB (auto-max / manual > 24 GiB): kept free for macOS and other apps.
+        public var memoryReserveGB = 6.0
         public var dense: Quant = .int8
         public var lmHead: Quant = .int8
         public var spec: SpecMode = .off
@@ -210,6 +217,7 @@ extension NemoConfig {
         let modelJ: [(String, JSONValue)] = [
             ("weights_dir", .string(model.weightsDir)), ("backend", .string(model.backend.rawValue)),
             ("ctx", .int(Int64(model.ctx))), ("arena_mb", model.arenaMB.json),
+            ("memory_target_gb", .double(model.memoryTargetGB)), ("memory_reserve_gb", .double(model.memoryReserveGB)),
             ("dense", .string(model.dense.rawValue)), ("lm_head", .string(model.lmHead.rawValue)),
             ("spec", .string(model.spec.rawValue)), ("chunk", .int(Int64(model.chunk))),
             ("warm_start", .bool(model.warmStart)), ("slots", .int(Int64(model.slots))),
@@ -295,12 +303,16 @@ extension NemoConfig {
         if let v = mo?["arena_mb"] {
             if v.stringValue == "auto" {
                 model.arenaMB = .auto
+            } else if v.stringValue == "auto-max" {
+                model.arenaMB = .autoMax
             } else if let i = v.intValue {
                 model.arenaMB = .mb(Int(i))
             } else {
-                r.issue("model.arena_mb", "must be \"auto\" or an integer")
+                r.issue("model.arena_mb", "must be \"auto\", \"auto-max\" or an integer")
             }
         }
+        r.read(mo, "model.memory_target_gb", &model.memoryTargetGB)
+        r.read(mo, "model.memory_reserve_gb", &model.memoryReserveGB)
         r.readEnum(mo, "model.dense", &model.dense)
         r.readEnum(mo, "model.lm_head", &model.lmHead)
         r.readEnum(mo, "model.spec", &model.spec)

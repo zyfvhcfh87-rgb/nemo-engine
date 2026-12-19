@@ -121,8 +121,17 @@ public enum Validator {
         if !(2048...1_048_576).contains(m.ctx) {
             err("model.ctx", "Context must be in 2 048–1 048 576 tokens", fix: "Use 1M")
         }
-        if case .mb(let a) = m.arenaMB, !(MemoryConstants.arenaMinMB...MemoryConstants.arenaMaxMB).contains(a) {
-            err("model.arena_mb", "Arena must be auto or 8 192–24 576 MiB", fix: "Use auto")
+        if case .mb(let a) = m.arenaMB, a > MemoryConstants.arenaMaxMB {
+            err("model.arena_mb", "Arena must be at most 38 912 MiB (38 GiB): it is one GPU buffer and Metal's limit is 38.88 GiB",
+                fix: "Use auto-max")
+        } else if case .mb(let a) = m.arenaMB, !(MemoryConstants.arenaMinMB...MemoryConstants.arenaMaxMB).contains(a) {
+            err("model.arena_mb", "Arena must be auto, auto-max or 8 192–38 912 MiB", fix: "Use auto")
+        }
+        if !(m.memoryTargetGB == 0 || MemoryConstants.targetRangeGB.contains(m.memoryTargetGB)) {
+            err("model.memory_target_gb", "Memory target must be 0 (off) or 8–1 024 GiB", fix: "Use 0")
+        }
+        if !MemoryConstants.reserveRangeGB.contains(m.memoryReserveGB) {
+            err("model.memory_reserve_gb", "Memory reserve must be 4–16 GiB", fix: "Use 6")
         }
         range("model.chunk", m.chunk, 16...256, "Prefill chunk")
         if !(1...2).contains(m.slots) {
@@ -138,7 +147,9 @@ public enum Validator {
             warn("model.spec", "Speculative modes disable the prompt cache (every request re-prefills)")
         }
         if (2048...1_048_576).contains(m.ctx) {
-            let est = MemoryEstimator(ramBytes: x.ramBytes).estimate(ctx: m.ctx, arena: m.arenaMB, slots: max(1, min(2, m.slots)))
+            let est = MemoryEstimator(ramBytes: x.ramBytes).estimate(
+                ctx: m.ctx, arena: m.arenaMB, slots: max(1, min(2, m.slots)), dense: m.dense, chunk: m.chunk,
+                targetGB: m.memoryTargetGB)
             switch est.level {
             case .red:
                 warn("model.arena_mb",
@@ -149,6 +160,10 @@ public enum Validator {
                      "The auto arena had to drop to \(est.arenaMB / 1024) GiB for this context (decode is slower below 16 GiB)",
                      fix: "Pick a smaller context")
             case .ok: break
+            }
+            // Metal's working-set ceiling: the sysctl hint only when the GPU-bound set truly exceeds it
+            if m.backend == .metal, let hint = est.ceilingHint {
+                warn("model.arena_mb", hint, fix: m.arenaMB.isAutoMax ? "Pick a smaller context" : "Use auto-max")
             }
         }
         let a = m.advanced

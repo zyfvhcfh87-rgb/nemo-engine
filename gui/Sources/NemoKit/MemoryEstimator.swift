@@ -15,7 +15,29 @@ public enum MemoryConstants {
     public static let referenceRAM: Int64 = 64 << 30
     public static let gib = Double(1 << 30)
     public static let arenaMinMB = 8192
-    public static let arenaMaxMB = 24576
+    /// Manual arena ceiling: the expert arena is ONE no-copy MTLBuffer and Metal refuses buffers above
+    /// maxBufferLength (38.88 GiB on the M5 Max; 38 GiB works, 39 GiB returns nil) — perf-arena-automax.
+    public static let arenaMaxMB = 38912
+    /// Up to here the engine keeps the legacy load-time clamp (`auto` never goes above it); above it, and for
+    /// `auto-max`, the extended clamp (available − planned caches − prefill staging − reserve, no floor).
+    public static let arenaLegacyMaxMB = 24576
+    /// Dense bytes the GPU actually reads (engine `NemoModel::gpu_dense_bytes`): int8 dense + int8 head ≈ 3.5 GiB
+    /// GPU-bound, ≈ 4.8 GB non-arena footprint measured live (rounded up to the footprint); bf16 = dense.bin.
+    public static let int8DenseBytes: Int64 = 4_800_000_000
+    public static let bf16DenseBytes: Int64 = denseBytes
+    /// Metal's recommendedMaxWorkingSetSize at `iogpu.wired_limit_mb = 0` measured on the 64 GB M5 Max:
+    /// 55 662 788 608 B = 51.84 GiB ≈ 0.81 × RAM (docs/research/residency-set-spike.md). The GUI's estimate
+    /// before a load; /admin/status.memory.recommended_working_set carries the device's own number.
+    public static let recommendedWorkingSetFraction = 0.81
+    /// Worst-case prefill DSA indexer-scores staging per chunk: 8 indexer layers × chunk × ctx × 4 B
+    /// (engine `prefill_staging_bytes`; 2 GiB at 1M / chunk 64).
+    public static let indexerLayers: Int64 = 8
+    /// `model.memory_reserve_gb` default (extended clamp reserve) and its range; `model.memory_target_gb` 0 = off.
+    public static let defaultReserveGB = 6.0
+    public static let reserveRangeGB: ClosedRange<Double> = 4...16
+    public static let targetRangeGB: ClosedRange<Double> = 8...1024
+    /// The session-only ceiling hint (MiB) shown only when the GPU-bound set exceeds the recommended working set.
+    public static let wiredLimitHintMB = 49152
     /// The measured guard line: a planned set above 60 % of RAM collapses decode (REPORT-arena.md).
     public static let guardFraction = 0.60
     /// Below this the auto arena is flagged amber (§4 Validation).
@@ -46,6 +68,11 @@ public enum MemoryLevel: String, Sendable, Equatable {
     case red     // planned set above 60 % of RAM with a manual arena
 }
 
+/// `ArenaSetting` → the engine's arena policy names (`"auto"`, `"auto-max"`, manual MiB).
+public extension ArenaSetting {
+    var isAutoMax: Bool { if case .autoMax = self { return true } else { return false } }
+}
+
 public struct MemoryEstimate: Sendable, Equatable {
     public let ctx: Int
     public let ramBytes: Int64
@@ -62,8 +89,26 @@ public struct MemoryEstimate: Sendable, Equatable {
     public let slots: Int
     public let coldPrefillSeconds: Double
     public let level: MemoryLevel
+    /// `auto-max`: `arenaBytes` is the request (38 GiB, or target − planned); the engine clamps it at load to
+    /// the measured headroom, so the real arena is at most this.
+    public var arenaIsAutoMax: Bool = false
+    /// Worst-case prefill staging (8 × chunk × ctx × 4 B; Metal).
+    public var stagingBytes: Int64 = 0
+    /// GPU-bound set + staging vs Metal's recommended working set (0.81 × RAM before a load).
+    public var recommendedWorkingSetBytes: Int64 = 0
 
     public var plannedFraction: Double { Double(plannedSetBytes) / Double(ramBytes) }
+    /// dense + arena + KV + GDP + staging: what the engine compares with recommendedMaxWorkingSetSize.
+    public var gpuBoundBytes: Int64 { plannedSetBytes + stagingBytes }
+    /// The `sudo sysctl iogpu.wired_limit_mb` hint is offered only when this is true (default 0 already gives
+    /// 51.84 GiB on the 64 GB M5 Max; raising it is a session-only ceiling, never more RAM).
+    public var exceedsWorkingSet: Bool { recommendedWorkingSetBytes > 0 && gpuBoundBytes > recommendedWorkingSetBytes }
+    public var ceilingHint: String? {
+        guard exceedsWorkingSet else { return nil }
+        return "GPU-bound \(Format.gib(gpuBoundBytes)) exceeds Metal's working-set ceiling \(Format.gib(recommendedWorkingSetBytes)): "
+            + "lower the arena or context. Raising it is a session-only ceiling (sudo sysctl iogpu.wired_limit_mb="
+            + "\(MemoryConstants.wiredLimitHintMB); resets on reboot; leave ≥ 10 GiB for macOS)."
+    }
     public var arenaMB: Int { Int(arenaBytes >> 20) }
 
     public static func gib(_ bytes: Int64) -> Double { Double(bytes) / MemoryConstants.gib }
@@ -97,41 +142,73 @@ public struct MemoryEstimator: Sendable {
         return Int(clamped) * 1024
     }
 
+    /// Dense bytes the GPU reads for `model.dense` (int8 ≈ 4.8 GB footprint, bf16 = dense.bin).
+    public func gpuDenseBytes(_ q: Quant) -> Int64 { q == .int8 ? MemoryConstants.int8DenseBytes : denseBytes }
+
+    /// Worst-case prefill DSA indexer staging of one chunk (engine `prefill_staging_bytes`).
+    public func stagingBytes(ctx: Int, chunk: Int) -> Int64 {
+        MemoryConstants.indexerLayers * Int64(max(0, chunk)) * Int64(max(0, ctx)) * 4
+    }
+
+    /// `auto-max` request (engine `auto_max_request_bytes`), MiB: target 0 → 38 GiB; else
+    /// min(38 GiB, floor(target − planned caches)) (0 when the target does not cover the caches).
+    public func autoMaxRequestMB(ctx: Int, slots: Int = 1, targetGB: Double = 0) -> Int {
+        guard targetGB > 0 else { return MemoryConstants.arenaMaxMB }
+        let planned = Double(plannedKV(ctx: ctx)) * Double(max(1, slots))
+        let room = ((targetGB * MemoryConstants.gib - planned) / MemoryConstants.gib).rounded(.down)
+        return room <= 0 ? 0 : min(MemoryConstants.arenaMaxMB, Int(room) * 1024)
+    }
+
     /// `slots` multiplies the KV + GDP reservation (each slot holds a full window). The auto arena subtracts
     /// one window per slot, as the server's `auto_arena_mb(…, slots)` does.
-    public func estimate(ctx: Int, arena: ArenaSetting, slots: Int = 1) -> MemoryEstimate {
+    /// `dense`: nil keeps the design §4 table's accounting (the dense.bin size); `.int8` / `.bf16` count the
+    /// dense bytes the GPU actually reads (engine guards since perf-arena-automax). `chunk` sizes the
+    /// prefill staging term (`stagingBytes`); `targetGB` is `model.memory_target_gb` (auto-max only).
+    public func estimate(ctx: Int, arena: ArenaSetting, slots: Int = 1, dense: Quant? = nil, chunk: Int = 64,
+                         targetGB: Double = 0) -> MemoryEstimate {
         let isAuto: Bool
         let arenaMB: Int
         switch arena {
         case .auto:
             isAuto = true
             arenaMB = autoArenaMB(ctx: ctx, slots: slots)
+        case .autoMax:
+            isAuto = false
+            arenaMB = autoMaxRequestMB(ctx: ctx, slots: slots, targetGB: targetGB)
         case .mb(let m):
             isAuto = false
             arenaMB = m
         }
+        let dBytes = dense.map(gpuDenseBytes) ?? denseBytes
         let arenaBytes = Int64(arenaMB) << 20
         let n = Int64(max(1, slots))
         let kv = kvReserved(ctx: ctx) * n
         let gdp = MemoryConstants.gdpBytes * n
-        let planned = denseBytes + arenaBytes + kv + gdp
+        let planned = dBytes + arenaBytes + kv + gdp
         let level: MemoryLevel
-        if !isAuto && Double(planned) > MemoryConstants.guardFraction * Double(ramBytes) {
+        if !isAuto && !arena.isAutoMax && Double(planned) > MemoryConstants.guardFraction * Double(ramBytes) {
             level = .red
         } else if isAuto && arenaMB < MemoryConstants.arenaAmberMB {
             level = .amber
         } else {
             level = .ok
         }
-        return MemoryEstimate(
-            ctx: ctx, ramBytes: ramBytes, denseBytes: denseBytes, kvReservedBytes: kv, gdpBytes: gdp,
+        var e = MemoryEstimate(
+            ctx: ctx, ramBytes: ramBytes, denseBytes: dBytes, kvReservedBytes: kv, gdpBytes: gdp,
             arenaBytes: arenaBytes, arenaIsAuto: isAuto, plannedSetBytes: planned, slots: Int(n),
             coldPrefillSeconds: Double(ctx) * MemoryConstants.prefillMsPerToken / 1000.0, level: level)
+        e.arenaIsAutoMax = arena.isAutoMax
+        e.stagingBytes = stagingBytes(ctx: ctx, chunk: chunk)
+        e.recommendedWorkingSetBytes = Int64(MemoryConstants.recommendedWorkingSetFraction * Double(ramBytes))
+        return e
     }
 
     /// One row per context preset (the live table in the Model tab).
-    public func presetTable(arena: ArenaSetting = .auto, slots: Int = 1) -> [(preset: ContextPreset, estimate: MemoryEstimate)] {
-        ContextPreset.all.map { ($0, estimate(ctx: $0.tokens, arena: arena, slots: slots)) }
+    public func presetTable(arena: ArenaSetting = .auto, slots: Int = 1, dense: Quant? = nil, chunk: Int = 64,
+                            targetGB: Double = 0) -> [(preset: ContextPreset, estimate: MemoryEstimate)] {
+        ContextPreset.all.map {
+            ($0, estimate(ctx: $0.tokens, arena: arena, slots: slots, dense: dense, chunk: chunk, targetGB: targetGB))
+        }
     }
 }
 
@@ -175,7 +252,7 @@ public struct MemoryBar: Sendable, Equatable {
     /// From a live status: dense, the arena in use, KV in use; "other" = footprint − the three
     /// (never negative).
     public init(status m: AdminStatus.Memory) {
-        let dense = m.dense ?? 0
+        let dense = m.gpuDense ?? m.dense ?? 0   // the GPU-read dense set when the server reports it
         let arena = m.arenaUsed ?? 0
         let kv = m.kvUsed ?? 0
         let fp = m.footprint ?? 0

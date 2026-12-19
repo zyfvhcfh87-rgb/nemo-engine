@@ -151,7 +151,8 @@ final class AppModel {
 
     var estimator: MemoryEstimator { MemoryEstimator() }
     var estimate: MemoryEstimate {
-        estimator.estimate(ctx: config.model.ctx, arena: config.model.arenaMB, slots: max(1, min(2, config.model.slots)))
+        estimator.estimate(ctx: config.model.ctx, arena: config.model.arenaMB, slots: max(1, min(2, config.model.slots)),
+                           dense: config.model.dense, chunk: config.model.chunk, targetGB: config.model.memoryTargetGB)
     }
 
     /// What the connected server can do (P4 vs earlier), from its status.
