@@ -45,21 +45,20 @@ Sources: [round 7](docs/decode-speed-round7-levers.md) (short context),
 
 ```mermaid
 flowchart LR
+    R{{"<b>Router</b><br/>picks 10 of 512 experts<br/>per MoE layer"}}
+    subgraph SSD["Internal NVMe"]
+        E["<b>experts.bin</b><br/>49.6 GB of routed experts<br/>one 3.3 MB span each"]
+    end
     subgraph RAM["Unified memory"]
         direction TB
-        D["<b>Dense weights</b><br/>13.7 GB, always resident<br/>attention, routers, embeddings"]
         A["<b>Hot-expert arena</b><br/>up to 24 GiB, LRU"]
-        K["<b>KV + indexer cache</b><br/>fp8, 8 sparse-attention layers"]
+        D["<b>Dense weights</b><br/>13.7 GB, always resident"]
+        K["<b>KV + indexer cache</b><br/>fp8, 0.7 GB at 128K"]
     end
-    subgraph SSD["Internal NVMe"]
-        E["<b>experts.bin</b><br/>49.6 GB<br/>512 experts per MoE layer"]
-    end
-    R{{"Router<br/>top-10 of 512"}}
-    D --> R
     R -- "hit" --> A
-    R -- "miss: one read, 3.3 MB" --> E
-    R -. "prefetch next layer" .-> E
-    E --> A
+    R -- "miss: one read" --> E
+    R -. "prefetch for the next layer" .-> E
+    E -- "load, evict the coldest" --> A
 ```
 
 Each token touches 10 of 512 experts in each of 28 MoE layers. Reading them all from disk would cap decode near
