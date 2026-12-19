@@ -123,6 +123,9 @@ public struct NemoConfig: Sendable, Equatable {
         public var stallFactor = 3.0
         public var arenaPolicy: ArenaPolicy = .lru
         public var arenaSlruProtected = 0.67  // slru: protected segment share of the slots (0.05–0.95)
+        public var prefixPersist = false      // keep each slot's prefix cache across unload / reload (spec off)
+        public var prefixPersistFile = ""     // "" = ~/.cache/nemo-engine/prefix-state.bin; slot k: <file>.slot<k>
+        public var prefixCheckpoints = 0      // 0 = off; GDP prefix checkpoints per slot (spec off, 0–64)
         public init() {}
     }
 
@@ -218,6 +221,8 @@ extension NemoConfig {
             ("arena_warm_file", .string(a.arenaWarmFile)), ("arena_warm_interval", .double(a.arenaWarmInterval)),
             ("kernels_dir", .string(a.kernelsDir)), ("tekken", .string(a.tekken)), ("stall_factor", .double(a.stallFactor)),
             ("arena_policy", .string(a.arenaPolicy.rawValue)), ("arena_slru_protected", .double(a.arenaSlruProtected)),
+            ("prefix_persist", .bool(a.prefixPersist)), ("prefix_persist_file", .string(a.prefixPersistFile)),
+            ("prefix_checkpoints", .int(Int64(a.prefixCheckpoints))),
         ]
         let modelJ: [(String, JSONValue)] = [
             ("weights_dir", .string(model.weightsDir)), ("backend", .string(model.backend.rawValue)),
@@ -351,6 +356,9 @@ extension NemoConfig {
         r.read(adv, "model.advanced.stall_factor", &a.stallFactor)
         r.readEnum(adv, "model.advanced.arena_policy", &a.arenaPolicy)
         r.read(adv, "model.advanced.arena_slru_protected", &a.arenaSlruProtected)
+        r.read(adv, "model.advanced.prefix_persist", &a.prefixPersist)
+        r.read(adv, "model.advanced.prefix_persist_file", &a.prefixPersistFile)
+        r.read(adv, "model.advanced.prefix_checkpoints", &a.prefixCheckpoints)
         model.advanced = a
 
         r.read(ge, "gen.temperature", &gen.temperature)

@@ -140,6 +140,8 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
     else if (a == "--tekken") o.tekken = val();
     else if (a == "--stall-factor") o.stall_factor = to_f64(a, val());
     else if (a == "--prefix-checkpoints") o.prefix_checkpoints = int(to_i64(a, val()));
+    else if (a == "--prefix-persist") o.prefix_persist = on_off(a, val());
+    else if (a == "--prefix-persist-file") o.prefix_persist_file = val();
     else return false;
     return true;
 }
@@ -234,6 +236,8 @@ void validate_opts(Opts& o) {
     if (o.prefix_checkpoints < 0 || o.prefix_checkpoints > 64) throw UsageError("--prefix-checkpoints must be 0..64");
     if (o.prefix_checkpoints > 0 && o.cmd != "serve")
         throw UsageError("--prefix-checkpoints is a serve option (prefix rollback across requests)");
+    if ((o.prefix_persist || !o.prefix_persist_file.empty()) && o.cmd != "serve")
+        throw UsageError("--prefix-persist is a serve option (prefix cache across unload / reload)");
     {
         ArenaPolicy ap;
         if (!parse_arena_policy(o.arena_policy, &ap)) throw UsageError("--arena-policy must be lru or slru");

@@ -39,6 +39,10 @@ public enum EngineArgs {
         "--mtp2-thresh": true, "--mtp2-q2-thresh": true, "--temp": true, "--top-p": true, "--min-p": true,
         "--seed": true, "--kernels-dir": true, "--tekken": true, "--stall-factor": true,
         "--arena-policy": true, "--arena-slru-protected": true, "--arena-trace": true,
+        "--wide-small-tb": true, "--spec-cost-d1": true, "--spec-cost-d2": true,
+        "--spec-gate-close": true, "--spec-gate-close-flat": true, "--spec-cost-calib": true,
+        "--spec-gate-backoff": true, "--prefix-checkpoints": true, "--prefix-persist": true,
+        "--prefix-persist-file": true,
     ]
 
     /// Everything `nemo serve` accepts (flag → takes a value).
@@ -53,7 +57,7 @@ public enum EngineArgs {
         "io_threads", "prefetch", "prefetch_depth", "prefetch_width", "dense_skip", "dense_warm_threads",
         "resident_at_load", "sw_dense", "mma_dense", "mma_xs", "spec_depth", "lookup_ngram", "lookup_min_ngram",
         "mtp2_thresh", "mtp2_q2_thresh", "arena_warm_file", "arena_warm_interval", "kernels_dir", "tekken", "stall_factor",
-        "arena_policy", "arena_slru_protected",
+        "arena_policy", "arena_slru_protected", "prefix_persist", "prefix_persist_file", "prefix_checkpoints",
     ].map { "model.advanced." + $0 }
 
     /// P1–P3 servers (src/server/config.cpp before P4) read only io_threads, prefetch, prefetch_depth,
