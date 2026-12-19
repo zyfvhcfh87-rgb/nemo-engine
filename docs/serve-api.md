@@ -374,6 +374,30 @@ model and weight mappings. The process keeps listening, and the tokenizer stays 
 - **Load failure.** Every waiting request gets 503, and the state becomes `error`. In `error`, a request retries
   the load at most once per 5 s; within that window it gets 503 with the error at once.
 - **Autoload off.** 503 `model_not_loaded` with `retry-after: 5` until `/admin/load`.
+- **Memory pressure** (`idle.on_memory_pressure`, default on; perf2-pressure-guard). An arena that no longer fits in
+  RAM (other apps grew after the load) collapses decode to ~0.3 tok/s, so the server unloads an idle model under
+  sustained critical pressure instead of keeping it:
+  - *Sampling.* Only while the state is `ready` and nothing is active, queued or pending (load, unload,
+    reset-cache): the engine thread reads `sysctl kern.memorystatus_vm_pressure_level` (1 normal, 2 warning,
+    4 critical) every **2 s**, starting at once when the engine becomes idle, plus the available memory
+    (`(free + inactive + speculative) × page size`, `host_statistics64`, for the log). Nothing is sampled while
+    unloaded, loading, busy, or with the key off. A request that starts also samples once.
+  - *Unload.* **3 consecutive `critical` samples** (≥ 4 s) unload the model through the idle-unload path, decided
+    under the same lock as the idle timer: warm-start snapshot as for an idle unload, prefix caches saved when
+    `model.advanced.prefix_persist` is on (`prefix_persist` trigger `pressure`), dev lock released, state
+    `unloaded`, reason `pressure`, log event `pressure_unload` (warn) with `level`, `samples`, `critical_s`,
+    `interval_ms`, `idle_s`, `avail_bytes`, `unload_ms`, `snapshot`, `prefix`. Autoload reloads on the next
+    generation request (an `auto-max` arena re-measures its headroom at that load).
+  - *Never.* A single critical sample, any `warning` level, or a sample that is not `critical` resets the streak.
+    A running or queued request is never cancelled: a request that starts under critical pressure runs (log event
+    `memory_pressure` `action: deferred`, at most once a minute) and the streak restarts when the engine is idle
+    again. Load, unload, reset-cache and every request restart the streak.
+  - *Log.* `memory_pressure` events on level changes (`level`, `previous`, `action` `watch`|`deferred`|`unload`,
+    `critical_samples`, `unload_after`, `avail_bytes`, `id` at a request start); warn level when critical.
+  - The GUI keeps its own immediate unload on the kernel's critical event (`POST /admin/unload`, reason `manual`);
+    the two agree because both only unload an idle model. `idle.on_memory_pressure: false` (live) turns both off.
+  - Tests only: env `NEMO_TEST_MEM_PRESSURE` replaces the sysctl level (`normal`|`warning`|`critical`, or a file
+    path whose first word is one, re-read on every sample) and `NEMO_TEST_MEM_PRESSURE_MS` the period (10–60000 ms).
 
 **Prefix persistence (opt-in, `model.advanced.prefix_persist`, default off).** Normally an unload drops every KV
 slot's prefix cache, so the first request after a reload re-prefills its whole prompt. With the key on:
@@ -403,7 +427,10 @@ slot's prefix cache, so the first request after a reload re-prefills its whole p
            "arena_used":20401094656,"arena_clamped":false,"kv_used":84300000,"kv_reserved":6228541440,
            "hw_memsize":68719476736},
  "cache":{"slot0_tokens":20480,"slots":[{"slot":0,"tokens":20480,"requests":37,"last_used_at":1797635400}]},
- "idle":{"minutes":15,"seconds":900,"autoload":true,"load_on_start":"eager","unload_at":null,"timer":"active"},
+ "idle":{"minutes":15,"seconds":900,"autoload":true,"load_on_start":"eager","unload_at":null,"timer":"active",
+         "memory_pressure":{"enabled":true,"watching":false,"source":"sysctl","level":"normal",
+                            "available_bytes":9126805504,"checked_at":1797635399,"critical_samples":0,"unload_after":3,
+                            "interval_s":2,"samples":412,"deferred":0,"unloads":0,"last_unload_at":null}},
  "dev_lock":{"respect":true,"held":true,"owner":"14:02:11 pid=4242 nemo serve (port 6366)",
              "path":"/Users/me/nemo-engine/.realrun.lockdir"},
  "queue":{"depth":0,"max":4},
@@ -418,7 +445,7 @@ The numbers above are illustrative.
 | Field | Meaning |
 |---|---|
 | `state` | `unloaded`, `loading`, `ready`, `busy`, `unloading`, `stopping`, `error` |
-| `reason` | for `unloaded`: `startup` (lazy start), `manual` or `idle` (P4); for `error`: `load_failed` or `dev_lock` (P4); else `null` |
+| `reason` | for `unloaded`: `startup` (lazy start), `manual` or `idle` (P4), `pressure` (sustained critical memory pressure, perf2-pressure-guard); for `error`: `load_failed` or `dev_lock` (P4); else `null` |
 | `build` | git commit the binary was built from |
 | `model.ctx`, `backend`, `spec` | loaded values, or the configured ones while unloaded |
 | `model.load_ms` | last load time; `null` while unloaded |
@@ -434,6 +461,7 @@ The numbers above are illustrative.
 | `cache.slot0_tokens` | tokens held in the KV cache |
 | `cache.slots` | P4: one entry per KV slot: `tokens`, `requests`, `last_used_at` (unix seconds or `null`) |
 | `idle` | P4: `minutes` (rounded up), `seconds` (exact), `autoload`, `load_on_start`, `unload_at` (unix seconds while loaded and idle, else `null`), `timer` (`"active"`, or `"off"` when `minutes` is 0). A P1–P3 server reports `timer: "not_implemented"` |
+| `idle.memory_pressure` | perf2-pressure-guard (absent on older servers): `enabled` (`idle.on_memory_pressure`), `watching` (sampling right now: ready, idle, nothing pending), `source` (`sysctl`; `env`/`test` in tests), `level` (`normal`\|`warning`\|`critical`\|`unknown` of the last sample, `null` before the first), `available_bytes` (`null` if not sampled), `checked_at` (unix seconds of the last sample), `critical_samples` (current streak), `unload_after` (3), `interval_s` (2), `samples`, `deferred` (requests started under critical pressure), `unloads`, `last_unload_at` (unix seconds or `null`). The last sample stays while nothing is sampled (unloaded / busy) |
 | `dev_lock` | P4: `respect` (`model.respect_dev_lock`), `held` (this server holds the lockdir), `owner` (our owner line while held, else the holder that refused the last load, or `null`), `path` |
 | `queue` | waiting requests and the limit |
 | `request` | the active request, live; `null` when idle. `phase`: `queued`, `prefill`, `generating`. `api`: `openai.chat`, `openai.completions` |
@@ -571,7 +599,7 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `idle.load_on_start` | `eager` (load at startup) \| `lazy` (listen at once; load on `/admin/load` or, with autoload, the first generation request) | `eager` | `--load-on-start` | live |
 | `idle.minutes` | 0–720, 0 = off (P4: the idle timer above; `--idle-min` also takes a fraction ≥ 0.016 for tests) | `15` | `--idle-min` | live |
 | `idle.autoload` | bool (P4: load on request, above) | `true` | `--autoload on\|off` | live |
-| `idle.on_memory_pressure` | bool. The GUI acts on it (it calls `POST /admin/unload`); the server only stores it | — | — | live |
+| `idle.on_memory_pressure` | bool. Sustained critical memory pressure unloads an idle model (§9 Memory pressure; the GUI also acts on it with `POST /admin/unload`) | `true` | — | live |
 | `app.log_level` | `warn` \| `info` \| `debug` | `info` | `--log-level` | restart |
 | `app.updates.check` | `off` \| `launch` \| `daily` (P5: the GUI's update check; the server validates and keeps it) | `launch` | — | restart |
 | `app.updates.channel` | `releases` \| `main` (P5; v1 builds update from their source checkout, so `main`) | `main` | — | restart |
@@ -623,7 +651,9 @@ exceeds the recommended working set, or when a non-zero wired limit is below it.
 **Risk that remains.** The clamp sees load-time headroom only. Apps opened afterwards (browsers, IDEs, other models)
 can still push the arena out of RAM and collapse decode; nothing resizes a live arena. Watch `vm_stat` swapouts and
 the compressor; unload (`POST /admin/unload`) or reload with a smaller arena when memory gets tight.
-`idle.on_memory_pressure` is acted on by the GUI only (an engine-side pressure monitor is a follow-up).
+`idle.on_memory_pressure` (default on) unloads an **idle** model after ≥ 4 s of critical pressure (§9), and the
+autoloaded reload re-measures the headroom; a generation already running under pressure is not interrupted and can
+still be slow until it ends.
 
 **Diagnostics.** The `init` event's `arena` object adds `budget_policy`, `budget_extended`, `target_bytes`,
 `staging_bytes`, `mtp_bytes`, `headroom_bytes`, `clamp_reason` (`""`, `headroom`, `max_buffer`, `headroom_below_min`,

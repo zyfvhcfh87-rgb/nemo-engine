@@ -131,7 +131,11 @@ by the GUI. Prompt text is never logged unless "Log prompts" (debug aid) is on; 
   the reload, so the resumed conversation skips the re-prefill (docs/serve-api.md §9,
   docs/reports/REPORT-perf-prefix-persist.md). Default off until the parent's real-weight validation.
 - **Memory pressure.** GUI listens for `.critical` memory pressure and, when idle, unloads early (toggle, default on):
-  the arena collapses to ~0.3 tok/s under pressure anyway (REPORT-arena.md).
+  the arena collapses to ~0.3 tok/s under pressure anyway (REPORT-arena.md). Since perf2-pressure-guard the server
+  acts on the same key by itself (headless `nemo serve` included): while the model is ready and nothing is active,
+  queued or pending it samples `kern.memorystatus_vm_pressure_level` every 2 s, and 3 consecutive `critical` samples
+  unload it through the idle-unload path (reason `pressure`, prefix caches persisted when enabled; autoload reloads).
+  A request is never interrupted (docs/serve-api.md §9, docs/reports/REPORT-perf2-pressure-guard.md).
 - **Start mode.** `idle.load_on_start`: `eager` (manual Start: load immediately) / `lazy` (always used at login).
 
 ## 4. Settings model

@@ -55,6 +55,10 @@ def env_base(extra=None):
     LOCK_SEQ[0] += 1
     e["NEMO_LOCK_FILE"] = out(f"server{LOCK_SEQ[0]}.lock")
     e["NEMO_DEV_LOCK_DIR"] = out(f"devlock{LOCK_SEQ[0]}.lockdir")
+    # perf2-pressure-guard: idle.on_memory_pressure is on by default; pin the sampled level so a
+    # real critical level on the test machine never unloads a server under an unrelated test
+    # (t_pressure drives it through a file)
+    e.setdefault("NEMO_TEST_MEM_PRESSURE", "normal")
     if extra:
         e.update(extra)
     return e
@@ -1368,6 +1372,111 @@ def t_idle():
     CHECK(states.count("unloaded") >= 4 and states.count("loading") >= 5, f"lifecycle lines on stdout {states}")
 
 
+def t_pressure():
+    """perf2-pressure-guard: the engine-side memory-pressure guard (idle.on_memory_pressure, default on).
+    NEMO_TEST_MEM_PRESSURE points at a file the test rewrites (the level the server samples instead of
+    sysctl kern.memorystatus_vm_pressure_level) and NEMO_TEST_MEM_PRESSURE_MS shortens the sampling
+    period to 100 ms (production: 2 s; 3 critical samples in a row unload). Sustained critical unloads
+    the idle model (reason pressure, event pressure_unload) and the next request autoloads; warning, a
+    transient and the key off never unload; a generation under critical pressure finishes (never
+    cancelled) and the unload waits until nothing is active or queued."""
+    lvl = out("pressure_level")
+
+    def setlvl(s):
+        with open(lvl + ".tmp", "w", encoding="utf-8") as f:
+            f.write(s + "\n")
+        os.replace(lvl + ".tmp", lvl)   # atomic: the server never reads half a file
+
+    setlvl("normal")
+    S = Server("pressure", ctx=8192, extra=["--idle-min", "0"],
+               env={"NEMO_TEST_MEM_PRESSURE": lvl, "NEMO_TEST_MEM_PRESSURE_MS": "100", "NEMO_SERVE_KEEPALIVE_MS": "200"})
+    dl = S.env["NEMO_DEV_LOCK_DIR"]
+    try:
+        CHECK(wait_for(lambda: status(S)["idle"]["memory_pressure"]["samples"] >= 2, timeout=10),
+              "the watch samples while ready and idle")
+        mp = status(S)["idle"]["memory_pressure"]
+        CHECK(mp["enabled"] is True and mp["watching"] is True and mp["source"] == "env" and mp["level"] == "normal"
+              and isinstance(mp["available_bytes"], int) and mp["available_bytes"] > 0 and isinstance(mp["checked_at"], int)
+              and abs(mp["checked_at"] - time.time()) < 10 and mp["unload_after"] == 3 and abs(mp["interval_s"] - 0.1) < 1e-9
+              and mp["unloads"] == 0 and mp["last_unload_at"] is None and mp["deferred"] == 0,
+              f"status.idle.memory_pressure {mp}")
+        code, _, cfg = admin(S.port, "GET", "/admin/config")
+        CHECK(code == 200 and cfg["idle"]["on_memory_pressure"] is True, "GET /admin/config: idle.on_memory_pressure (default true)")
+        CHECK(any(e.get("on_memory_pressure") is True for e in events(S, "listening")), "listening event: on_memory_pressure")
+        # warning, sustained: the model stays
+        setlvl("warning")
+        time.sleep(0.8)
+        st = status(S)
+        CHECK(st["state"] == "ready" and st["idle"]["memory_pressure"]["level"] == "warning", f"warning keeps the model ({st['state']})")
+        # a transient critical blip (at most 1-2 samples): the model stays
+        setlvl("critical")
+        time.sleep(0.05)
+        setlvl("normal")
+        time.sleep(0.6)
+        CHECK(state_of(S) == "ready" and not events(S, "pressure_unload"), "a transient critical sample keeps the model")
+        # critical while a generation runs and another waits: both finish; the unload waits for idle
+        g = Streamer(S.port, long_body(1500))
+        g.start()
+        CHECK(wait_for(lambda: busy(S), timeout=30), "busy with a long generation")
+        setlvl("critical")
+        q = Streamer(S.port, {"messages": [{"role": "user", "content": "queued"}], "temperature": 0, "max_tokens": 3, "stream": True})
+        q.start()
+        CHECK(wait_for(lambda: b": queued 1" in q.buf or q.done.is_set(), timeout=20), "a second request queued behind it")
+        time.sleep(0.5)   # 5 sampling periods under critical pressure while busy
+        CHECK(state_of(S) == "busy" or g.done.is_set(), "still generating under critical pressure")
+        CHECK(g.done.wait(120) and b"data: [DONE]" in g.buf, "the long generation completes under critical pressure")
+        CHECK(q.done.wait(60) and b"data: [DONE]" in q.buf, "the queued request completes under critical pressure")
+        CHECK(wait_for(lambda: state_of(S) == "unloaded", timeout=15), "sustained critical -> unloaded once idle")
+        st = status(S)
+        CHECK(st["reason"] == "pressure" and not st["model"]["loaded"] and st["idle"]["unload_at"] is None,
+              f"unloaded (reason pressure) {st['reason']}")
+        CHECK(not st["dev_lock"]["held"] and not os.path.exists(dl), "the pressure unload releases the dev lock")
+        mp = st["idle"]["memory_pressure"]
+        CHECK(mp["unloads"] == 1 and isinstance(mp["last_unload_at"], int) and mp["level"] == "critical"
+              and mp["watching"] is False and mp["deferred"] >= 1, f"status after the unload {mp}")
+        evs = S.log_events()
+        pu = [i for i, e in enumerate(evs) if e.get("ev") == "pressure_unload"]
+        rq = [i for i, e in enumerate(evs) if e.get("ev") == "request"]
+        CHECK(len(pu) == 1 and len(rq) >= 2 and pu[0] > rq[-1], "pressure_unload after the last request event")
+        p = evs[pu[0]] if pu else {}
+        CHECK(p.get("level") == "critical" and p.get("samples") == 3 and p.get("interval_ms") == 100 and p.get("avail_bytes", 0) > 0
+              and p.get("snapshot") == "off" and p.get("prefix") == "off" and p.get("unload_ms", -1) >= 0, f"pressure_unload event {p}")
+        CHECK(all(e.get("finish") != "cancelled" for e in evs if e.get("ev") == "request"), "no request was cancelled")
+        CHECK(any(e.get("ev") == "memory_pressure" and e.get("action") == "deferred" and e.get("level") == "critical" for e in evs),
+              "memory_pressure deferred: a request started under critical pressure")
+        CHECK(not events(S, "idle_unload"), "no idle_unload (timer off)")
+        # nothing is sampled while unloaded; a request autoloads (pressure gone) and the model stays
+        n0 = status(S)["idle"]["memory_pressure"]["samples"]
+        time.sleep(0.5)
+        CHECK(status(S)["idle"]["memory_pressure"]["samples"] == n0, "no sampling while unloaded")
+        setlvl("normal")
+        code, _, j = jreq(S.port, "POST", "/v1/chat/completions", chat_body())
+        CHECK(code == 200 and j["usage"]["completion_tokens"] > 0, f"the next request autoloads ({code})")
+        CHECK(any(e.get("trigger") == "request" for e in events(S, "model_load")), "model_load trigger request")
+        time.sleep(0.6)
+        st = status(S)
+        CHECK(st["state"] == "ready" and st["dev_lock"]["held"], f"reloaded and kept ({st['state']})")
+        # the key is live: off -> critical is ignored; on again -> unloads
+        code, _, rep = admin(S.port, "PUT", "/admin/config", {"idle": {"on_memory_pressure": False}})
+        CHECK(code == 200 and "idle.on_memory_pressure" in rep["applied"], f"idle.on_memory_pressure is live ({rep})")
+        setlvl("critical")
+        n0 = status(S)["idle"]["memory_pressure"]["samples"]
+        time.sleep(0.8)
+        st = status(S)
+        mp = st["idle"]["memory_pressure"]
+        CHECK(st["state"] == "ready" and mp["enabled"] is False and mp["watching"] is False and mp["samples"] == n0,
+              f"off: never sampled, never unloads ({st['state']} {mp})")
+        code, _, rep = admin(S.port, "PUT", "/admin/config", {"idle": {"on_memory_pressure": True}})
+        CHECK(code == 200 and "idle.on_memory_pressure" in rep["applied"], "turned on again")
+        CHECK(wait_for(lambda: state_of(S) == "unloaded", timeout=15), "on again under critical pressure -> unloaded")
+        CHECK(len(events(S, "pressure_unload")) == 2, "second pressure_unload")
+    finally:
+        rc = S.stop()
+    CHECK(rc == 0 and not os.path.exists(dl), f"exit 0, dev lock released ({rc})")
+    states = [json.loads(l)["state"] for l in S.lines if l.startswith("{\"ev\":\"state\"")]
+    CHECK(states.count("unloaded") >= 2 and states.count("loading") >= 2, f"lifecycle lines on stdout {states}")
+
+
 def t_autoload_off():
     S = Server("noauto", extra=["--idle-min", "0.016", "--autoload", "off"])
     try:
@@ -1738,7 +1847,9 @@ def main():
              # perf-cancel-metrics
              t_cancel_prefill,
              # perf-prefix-ckpt
-             t_prefix_ckpt]
+             t_prefix_ckpt,
+             # perf2-pressure-guard
+             t_pressure]
     if ARGS.only:
         keep = set(ARGS.only.split(","))
         shared = [t for t in shared if t.__name__ in keep]

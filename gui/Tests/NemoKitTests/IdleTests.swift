@@ -39,6 +39,11 @@ final class IdleTests: XCTestCase {
                        "Idle — model unloaded after idle (manual load)")
         XCTAssertEqual(StatusText.line(phase: .unloaded(reason: "manual"), idle: idle, autoload: true, unloadCause: .memoryPressure, now: now),
                        "Idle — model unloaded under memory pressure (loads on next request)")
+        // perf2-pressure-guard: the server's own pressure unload reads the same
+        XCTAssertEqual(StatusText.line(phase: .unloaded(reason: "pressure"), idle: idle, autoload: true, now: now),
+                       "Idle — model unloaded under memory pressure (loads on next request)")
+        XCTAssertEqual(StatusText.line(phase: .unloaded(reason: "pressure"), idle: idle, autoload: false, now: now),
+                       "Idle — model unloaded under memory pressure (manual load)")
         let busy = ServerPhase.error(ServerFault(kind: .portBusy, message: "Port 6366 is in use", fix: .useNextFreePort))
         XCTAssertEqual(StatusText.line(phase: busy, idle: nil, autoload: true, portOwner: "python3 (pid 9)", now: now),
                        "Port 6366 is in use — held by python3 (pid 9)")

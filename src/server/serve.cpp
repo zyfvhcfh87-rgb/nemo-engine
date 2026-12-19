@@ -1117,7 +1117,8 @@ int serve_main(int argc, char** argv) {
     }
     E.log.emit(Level::Info, "listening", diag::Json().str("host", cfg.host).i64("port", L.port()).b("admin", std::getenv("NEMO_ADMIN_TOKEN") != nullptr)
                                               .b("api_key", !cfg.api_key.empty()).str("lock_file", cfg.lock_file)
-                                              .num("idle_min", cfg.idle_min).b("autoload", cfg.autoload).i64("slots", cfg.slots)
+                                              .num("idle_min", cfg.idle_min).b("autoload", cfg.autoload)
+                                              .b("on_memory_pressure", cfg.on_memory_pressure).i64("slots", cfg.slots)
                                               .b("respect_dev_lock", cfg.respect_dev_lock).str("dev_lock_dir", cfg.dev_lock_dir));
     std::printf("{\"ev\":\"listening\",\"host\":%s,\"port\":%d,\"pid\":%d}\n", json::quote(cfg.host).c_str(), L.port(), int(getpid()));
     std::fflush(stdout);

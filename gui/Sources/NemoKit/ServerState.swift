@@ -119,7 +119,8 @@ public enum ServerPhase: Sendable, Equatable {
         case .stopped: return "Server stopped"
         case .starting: return "Starting…"
         case .unloaded(let r):
-            let why = r == "idle" ? " after idle" : ""
+            // "pressure": the server's own memory-pressure unload (perf2-pressure-guard), worded like the GUI's
+            let why = r == "idle" ? " after idle" : r == "pressure" ? " under memory pressure" : ""
             return "Idle — model unloaded\(why) (\(IdleDisplay.autoloadLabel(autoload)))"
         case .loading(let p): return p.map { "Loading: \(LoadPhases.label($0))" } ?? "Loading…"
         case .ready: return "Ready"

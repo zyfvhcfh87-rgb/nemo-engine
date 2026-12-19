@@ -10,7 +10,9 @@ import Foundation
 // accept_any_model_name,advanced.{io_threads,prefetch,prefetch_depth,prefetch_width,dense_skip}},
 // gen.*, reasoning.{default,policy,expose,history}, idle.*, app.log_level. A P4 server (contract) also
 // reads the other model.advanced.* knobs, model.respect_dev_lock and model.slots 1–2. Everything else
-// here is GUI-side (app.*, tools.*, idle.on_memory_pressure: the app watches memory pressure).
+// here is GUI-side (app.*, tools.*). idle.on_memory_pressure is read by both: the app watches memory
+// pressure (and unloads an idle model at once on .critical), and a perf2-pressure-guard server unloads
+// an idle model by itself after sustained critical pressure (reason "pressure").
 // app.updates.{check,channel,auto_download,skipped_version} (P5, design §11) are GUI-only too; a P5
 // server validates and round-trips them as restart-tier keys so a PUT of the whole document never
 // rejects or drops them.

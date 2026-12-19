@@ -110,7 +110,7 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(bad.config.model.slots, 1)
         XCTAssertEqual(Set(bad.issues.map { String($0.split(separator: ":")[0]) }), ["idle.on_memory_pressure", "model.slots"])
         let src = try Repo.text("src/server/config.cpp")
-        XCTAssertTrue(src.contains(#"d.field(id, "idle", "on_memory_pressure""#), "the server accepts the key (and ignores it)")
+        XCTAssertTrue(src.contains(#"d.field(id, "idle", "on_memory_pressure""#), "the server accepts the key (and acts on it)")
         XCTAssertTrue(src.contains(#"d.field(mo, "model", "slots""#))
     }
 

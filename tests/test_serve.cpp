@@ -3502,6 +3502,18 @@ struct Captured {
         for (const std::string& l : lines) n += l.compare(0, std::strlen(ev) + 1, std::string(ev) + " ") == 0;
         return n;
     }
+    // index of the first line of event ev containing all of `needles` (-1: none)
+    int pos(const char* ev, std::initializer_list<const char*> needles = {}) {
+        std::lock_guard<std::mutex> g(mu);
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const std::string& l = lines[i];
+            if (l.compare(0, std::strlen(ev) + 1, std::string(ev) + " ") != 0) continue;
+            bool all = true;
+            for (const char* n : needles) all = all && l.find(n) != std::string::npos;
+            if (all) return int(i);
+        }
+        return -1;
+    }
 };
 
 template <class F>
@@ -3523,9 +3535,15 @@ double since(std::chrono::steady_clock::time_point t) {
 struct CoreRig {
     app::Engine E;
     Captured cap;
+    // perf2-pressure-guard: every rig gets a scripted memory-pressure probe (never the host's: a
+    // real critical level must not unload the model under unrelated tests), sampled every 25 ms so
+    // the idle timer and the pressure watch share the engine thread's wait in every Core test
+    std::atomic<int> mem_level{int(MemPressure::Normal)};
+    std::atomic<int> mem_pattern{0};   // 1: critical, critical, normal, ... (never 3 critical in a row)
+    std::atomic<int> mem_calls{0};
     std::unique_ptr<Core> core;
     CoreRig(double idle_min, bool autoload, const std::string& devdir, bool respect = true, int slots = 1,
-            const std::function<void(ServeConfig&)>& tweak = nullptr) {
+            const std::function<void(ServeConfig&)>& tweak = nullptr, int mem_interval_ms = 25) {
         E.log.set_stderr_mirror(false);
         E.tok = std::make_shared<NemoTokenizer>(model_dir() + "/tekken.json");
         chat::TemplateConfig tc;
@@ -3550,6 +3568,17 @@ struct CoreRig {
         core.reset(new Core(c, E));
         core->tok = E.tok;
         core->tmpl = E.tmpl;
+        core->set_memory_probe(
+            [this] {
+                const int n = mem_calls.fetch_add(1);
+                MemSample s;
+                s.level = mem_pattern.load() == 1 ? (n % 3 == 2 ? MemPressure::Normal : MemPressure::Critical)
+                                                  : MemPressure(mem_level.load());
+                s.avail_bytes = 3ull << 30;
+                s.avail_ok = true;
+                return s;
+            },
+            mem_interval_ms);
         E.log.set_sink([this](diag::Level, const char* ev, const std::string& l) { cap.add(ev, l); }, diag::Level::Info);
     }
     ~CoreRig() {
@@ -5260,6 +5289,274 @@ static void test_prefix_ckpt_config() {
     }
 }
 
+// perf2-pressure-guard: the host sampler (read-only sysctl + host_statistics64), the
+// NEMO_TEST_MEM_PRESSURE override forms, and idle.on_memory_pressure in the config (default on,
+// parsed, written back, live tier).
+static void test_pressure_unit() {
+    CHECK_STR(mem_pressure_name(MemPressure::Normal), "normal");
+    CHECK_STR(mem_pressure_name(MemPressure::Warning), "warning");
+    CHECK_STR(mem_pressure_name(MemPressure::Critical), "critical");
+    CHECK_STR(mem_pressure_name(MemPressure::Unknown), "unknown");
+    CHECK(parse_mem_pressure("normal") == MemPressure::Normal && parse_mem_pressure("1") == MemPressure::Normal);
+    CHECK(parse_mem_pressure("warning") == MemPressure::Warning && parse_mem_pressure("warn") == MemPressure::Warning &&
+          parse_mem_pressure("2") == MemPressure::Warning);
+    CHECK(parse_mem_pressure("critical") == MemPressure::Critical && parse_mem_pressure("4") == MemPressure::Critical);
+    CHECK(parse_mem_pressure("") == MemPressure::Unknown && parse_mem_pressure("0") == MemPressure::Unknown &&
+          parse_mem_pressure("3") == MemPressure::Unknown && parse_mem_pressure("Critical") == MemPressure::Unknown);
+    // the host: whatever the level is right now, it is one of the three, and memory is available
+    const MemSample h = sample_host_memory();
+#ifdef __APPLE__
+    CHECK(h.level == MemPressure::Normal || h.level == MemPressure::Warning || h.level == MemPressure::Critical);
+    CHECK(h.avail_ok && h.avail_bytes > (64ull << 20));
+#else
+    CHECK(h.level == MemPressure::Unknown && !h.avail_ok);
+#endif
+    // the override: a level name, or a file holding one (re-read per sample); available bytes stay the host's
+    CHECK(sample_host_memory("critical").level == MemPressure::Critical);
+    CHECK(sample_host_memory("warning").level == MemPressure::Warning);
+    CHECK(sample_host_memory("normal").level == MemPressure::Normal);
+    CHECK(sample_host_memory("bogus").level == MemPressure::Unknown);
+#ifdef __APPLE__
+    CHECK(sample_host_memory("critical").avail_ok);
+#endif
+    const std::string f = g_dir + "/mem_pressure_level";
+    spit(f, "warning\n");
+    CHECK(sample_host_memory(f).level == MemPressure::Warning);
+    spit(f, "  critical  extra\n");
+    CHECK(sample_host_memory(f).level == MemPressure::Critical);
+    spit(f, "");
+    CHECK(sample_host_memory(f).level == MemPressure::Unknown);
+    ::unlink(f.c_str());
+    CHECK(sample_host_memory(f).level == MemPressure::Unknown);   // missing file
+    // config: idle.on_memory_pressure (design default on) is parsed, written back and live
+    ServeConfig c = serve_defaults();
+    CHECK(c.on_memory_pressure);
+    CHECK(config_json(c).find("idle")->find("on_memory_pressure")->as_bool());
+    CHECK(apply_config_doc(P4J(R"({"idle":{"on_memory_pressure":false}})"), &c).errors.empty() && !c.on_memory_pressure);
+    CHECK(!config_json(c).find("idle")->find("on_memory_pressure")->as_bool());
+    CHECK(has_err(apply_config_doc(P4J(R"({"idle":{"on_memory_pressure":"yes"}})"), &c), "idle.on_memory_pressure"));
+    ServeConfig cur = serve_defaults(), next;
+    ConfigReport r = put_config(P4J(R"({"idle":{"on_memory_pressure":false}})"), &cur, &next);
+    CHECK(r.errors.empty() && contains(r.applied, "idle.on_memory_pressure") && r.needs_reload.empty() && r.needs_restart.empty());
+    CHECK(!cur.on_memory_pressure && !next.on_memory_pressure);
+    r = put_config(P4J(R"({"idle":{"minutes":5}})"), &cur, &next);   // absent: kept
+    CHECK(r.errors.empty() && !cur.on_memory_pressure && !contains(r.applied, "idle.on_memory_pressure"));
+}
+
+namespace {
+Value mem_status(CoreRig& R) {
+    const Value st = R.core->status_json();
+    const Value* id = st.find("idle");
+    const Value* mp = id ? id->find("memory_pressure") : nullptr;
+    return mp ? *mp : Value();
+}
+}  // namespace
+
+// perf2-pressure-guard: the engine-side memory-pressure guard on the synthetic model (scripted
+// probe, 25 ms period unless stated): sustained critical unloads an idle model (reason pressure)
+// and autoload brings it back; warning / transients / the key off / unloaded / loading / admin
+// actions never unload; a request that runs under critical pressure finishes (never cancelled)
+// and the unload waits until the engine is idle again; the prefix caches are persisted.
+static void test_core_pressure() {
+    const std::string dl = g_dir + "/core_pressure/.realrun.lockdir";
+    ::mkdir((g_dir + "/core_pressure").c_str(), 0755);
+    rm_lockdir(dl);
+    const int K = Core::kPressureCriticalSamples;
+    // ---- normal -> warning -> transients -> sustained critical -> unload -> autoload ----
+    {
+        CoreRig R(0, true, dl);   // idle timer off: only the pressure guard can unload
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        CHECK(wait_for([&] { return R.mem_calls.load() >= 4; }, 10));
+        Value m = mem_status(R);
+        CHECK(m.find("enabled") && m.find("enabled")->as_bool() && m.find("watching")->as_bool());
+        CHECK(m.find("source")->as_string() == "test" && m.find("level")->as_string() == "normal");
+        CHECK(m.find("available_bytes")->as_int() == int64_t(3ull << 30));
+        CHECK(m.find("checked_at")->is_integral() && m.find("checked_at")->as_int() >= int64_t(std::time(nullptr)) - 5);
+        CHECK(m.find("unload_after")->as_int() == K && m.find("unloads")->as_int() == 0 && m.find("deferred")->as_int() == 0);
+        CHECK(std::fabs(m.find("interval_s")->as_number() - 0.025) < 1e-9 && m.find("samples")->as_int() >= 4);
+        CHECK(m.find("last_unload_at")->is_null() && m.find("critical_samples")->as_int() == 0);
+        CHECK(!R.cap.find("memory_pressure", {"\"level\":\"normal\"", "\"previous\":\"unknown\"", "\"action\":\"watch\""}).empty());
+        CHECK(R.cap.count("memory_pressure") == 1);   // transitions only
+        // warning, sustained: logged once, never unloads
+        R.mem_level.store(int(MemPressure::Warning));
+        int c0 = R.mem_calls.load();
+        CHECK(wait_for([&] { return R.mem_calls.load() >= c0 + 10; }, 10));
+        CHECK(R.core->state() == State::Ready && mem_status(R).find("level")->as_string() == "warning");
+        CHECK(!R.cap.find("memory_pressure", {"\"level\":\"warning\"", "\"previous\":\"normal\""}).empty());
+        CHECK(R.cap.count("memory_pressure") == 2);
+        // transient critical samples (at most K - 1 in a row): no unload
+        R.mem_pattern.store(1);
+        c0 = R.mem_calls.load();
+        CHECK(wait_for([&] { return R.mem_calls.load() >= c0 + 5 * K; }, 10));
+        CHECK(R.core->state() == State::Ready && R.cap.count("pressure_unload") == 0);
+        CHECK(mem_status(R).find("critical_samples")->as_int() < K);
+        // back to normal (the streak is gone), then sustained critical: unloaded after K samples
+        R.mem_level.store(int(MemPressure::Normal));
+        R.mem_pattern.store(0);
+        c0 = R.mem_calls.load();
+        CHECK(wait_for([&] { return R.mem_calls.load() >= c0 + 2; }, 10));
+        const auto t0 = std::chrono::steady_clock::now();
+        R.mem_level.store(int(MemPressure::Critical));
+        CHECK(R.wait_state(State::Unloaded, 10));
+        CHECK(since(t0) >= 0.025 * (K - 1) * 0.8);   // K samples one period apart, not one
+        Value st = R.core->status_json();
+        CHECK(st.find("reason")->as_string() == "pressure" && !st.find("model")->find("loaded")->as_bool());
+        CHECK(!st.find("dev_lock")->find("held")->as_bool() && !exists(dl));
+        CHECK(!R.E.m && R.E.tok && R.E.tmpl);
+        CHECK(st.find("idle")->find("unload_at")->is_null());
+        m = mem_status(R);
+        CHECK(m.find("unloads")->as_int() == 1 && m.find("last_unload_at")->is_integral() && !m.find("watching")->as_bool());
+        CHECK(m.find("level")->as_string() == "critical");
+        CHECK(R.cap.count("pressure_unload") == 1 && R.cap.count("idle_unload") == 0);
+        const std::string ks = "\"samples\":" + std::to_string(K);
+        CHECK(!R.cap.find("pressure_unload", {"\"level\":\"critical\"", ks.c_str(), "\"avail_bytes\":3221225472",
+                                               "\"interval_ms\":25", "\"snapshot\":\"off\"", "\"prefix\":\"off\""}).empty());
+        CHECK(!R.cap.find("memory_pressure", {"\"level\":\"critical\"", "\"action\":\"unload\""}).empty());
+        CHECK(!R.cap.find("dev_lock", {"\"action\":\"released\""}).empty());
+        // unloaded: nothing is sampled
+        c0 = R.mem_calls.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        CHECK(R.mem_calls.load() == c0 && R.core->state() == State::Unloaded);
+        // autoload: the next request loads; with the pressure gone the model stays
+        R.mem_level.store(int(MemPressure::Normal));
+        auto j = R.run(61);
+        CHECK(j && j->result().ok && j->result().usage.completion == 4);
+        CHECK(!R.cap.find("model_load", {"\"trigger\":\"request\"", "\"waiting\":1"}).empty());
+        CHECK(R.core->status_json().find("dev_lock")->find("held")->as_bool());
+        CHECK(R.wait_state(State::Ready, 10));
+        c0 = R.mem_calls.load();
+        CHECK(wait_for([&] { return R.mem_calls.load() >= c0 + 4; }, 10));
+        CHECK(R.core->state() == State::Ready && R.cap.count("pressure_unload") == 1);
+        R.core->stop();
+    }
+    CHECK(!exists(dl));
+    // ---- critical while requests run: both finish (never cancelled); the unload waits for idle ----
+    setenv("NEMO_TEST_PREFILL_DELAY_MS", "40", 1);   // read by the Core constructor
+    {
+        CoreRig R(0, true, dl);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        auto a = mkjob(cat({1}, ids_range(62, 150)), 4);   // ~10 prefill forwards x 40 ms
+        a->spec.request_id = "req_long";
+        auto b = mkjob(cat({1}, ids_range(63, 12)), 4);
+        b->spec.request_id = "req_queued";
+        int ahead = 0;
+        CHECK(R.core->submit(a, &ahead) == Core::kAdmitted);
+        CHECK(wait_for([&] { return a->done() || a->phase.load() == Job::kPrefill; }, 30));
+        R.mem_level.store(int(MemPressure::Critical));
+        CHECK(R.core->submit(b, &ahead) == Core::kAdmitted && ahead == 1);
+        const int c0 = R.mem_calls.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));   // 4 periods
+        const int c1 = R.mem_calls.load();
+        if (!a->done()) CHECK(c1 == c0);   // a still running (b not started): no sampling at all
+        CHECK(wait_for([&] { return a->done() && b->done(); }, 60));
+        CHECK(a->result().ok && !a->result().cancelled && a->result().usage.completion == 4);
+        CHECK(b->result().ok && !b->result().cancelled && b->result().usage.completion == 4);
+        // b started under critical pressure: logged as deferred, not cancelled
+        CHECK(!R.cap.find("memory_pressure", {"\"action\":\"deferred\"", "\"id\":\"req_queued\"", "\"level\":\"critical\""}).empty());
+        // idle again and still critical: unloaded after the debounce, after both requests ended
+        CHECK(R.wait_state(State::Unloaded, 10));
+        CHECK(R.core->status_json().find("reason")->as_string() == "pressure");
+        const Value m = mem_status(R);
+        CHECK(m.find("deferred")->as_int() == 1 && m.find("unloads")->as_int() == 1);
+        const int pa = R.cap.pos("request", {"\"id\":\"req_long\""}), pb = R.cap.pos("request", {"\"id\":\"req_queued\""});
+        const int pu = R.cap.pos("pressure_unload");
+        CHECK(pa >= 0 && pb > pa && pu > pb);
+        CHECK(R.cap.find("request", {"\"finish\":\"cancelled\""}).empty());
+        R.core->stop();
+    }
+    unsetenv("NEMO_TEST_PREFILL_DELAY_MS");
+    // ---- idle.on_memory_pressure off: never sampled; a live PUT turns it on ----
+    {
+        CoreRig R(0, true, dl, true, 1, [](ServeConfig& c) { c.on_memory_pressure = false; });
+        R.mem_level.store(int(MemPressure::Critical));
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        auto j = R.run(64);
+        CHECK(j && j->result().ok);
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));   // 10 periods
+        CHECK(R.core->state() == State::Ready && R.mem_calls.load() == 0);
+        const Value m = mem_status(R);
+        CHECK(!m.find("enabled")->as_bool() && !m.find("watching")->as_bool() && m.find("level")->is_null());
+        CHECK(m.find("samples")->as_int() == 0 && m.find("checked_at")->is_null() && m.find("available_bytes")->is_null());
+        CHECK(R.cap.count("memory_pressure") == 0 && R.cap.count("pressure_unload") == 0);
+        const ConfigReport r = R.core->put_config(P4J(R"({"idle":{"on_memory_pressure":true}})"));
+        CHECK(r.errors.empty() && contains(r.applied, "idle.on_memory_pressure"));
+        CHECK(R.wait_state(State::Unloaded, 10));
+        CHECK(R.core->status_json().find("reason")->as_string() == "pressure");
+        R.core->stop();
+    }
+    // ---- loading: not sampled; after the load the idle model unloads; autoload under critical
+    //      pressure still answers the request, then unloads again ----
+    setenv("NEMO_TEST_LOAD_DELAY_MS", "300", 1);
+    {
+        CoreRig R(0, true, dl);
+        R.mem_level.store(int(MemPressure::Critical));
+        R.core->start(true);
+        CHECK(R.wait_state(State::Loading, 5));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        CHECK(R.core->state() == State::Loading && R.mem_calls.load() == 0);
+        CHECK(R.wait_state(State::Unloaded, 20));
+        CHECK(R.cap.count("pressure_unload") == 1 && R.cap.pos("model_load") >= 0 && R.cap.pos("model_load") < R.cap.pos("pressure_unload"));
+        auto j = R.run(65);
+        CHECK(j && j->result().ok && j->result().usage.completion == 4);
+        CHECK(R.cap.count("model_load") == 2);
+        CHECK(wait_for([&] { return R.cap.count("pressure_unload") == 2; }, 10));
+        CHECK(R.wait_state(State::Unloaded, 10));
+        R.core->stop();
+    }
+    unsetenv("NEMO_TEST_LOAD_DELAY_MS");
+    // ---- admin actions restart the debounce: reset-cache every 30 ms keeps the model (150 ms period) ----
+    {
+        CoreRig R(0, true, dl, true, 1, nullptr, 150);
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        R.mem_level.store(int(MemPressure::Critical));
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string msg;
+        int resets = 0;
+        bool all_ok = true;   // one CHECK (a fixed check count whatever the timing)
+        while (since(t0) < 0.6) {
+            all_ok = R.core->reset_cache(&msg) && all_ok;
+            ++resets;
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        CHECK(all_ok && resets >= 5);
+        CHECK(R.core->state() == State::Ready && R.cap.count("pressure_unload") == 0);
+        CHECK(mem_status(R).find("critical_samples")->as_int() < K);
+        CHECK(R.wait_state(State::Unloaded, 10));   // left alone: K samples later
+        R.core->stop();
+    }
+    // ---- prefix persistence: the pressure unload saves the slot's cache; the autoload restores it ----
+    {
+        const std::string dir = g_dir + "/core_pressure_pp";
+        ::mkdir(dir.c_str(), 0755);
+        const std::string base = dir + "/state.bin";
+        remove_prefix_state(base + ".slot0");
+        CoreRig R(0, true, dl, true, 1, [&](ServeConfig& c) {
+            c.eng.prefix_persist = true;
+            c.eng.prefix_persist_file = base;
+        });
+        R.core->start(true);
+        CHECK(R.wait_state(State::Ready));
+        auto j = R.run(66);
+        CHECK(j && j->result().ok);
+        R.mem_level.store(int(MemPressure::Critical));
+        CHECK(R.wait_state(State::Unloaded, 10));
+        CHECK(!R.cap.find("pressure_unload", {"\"prefix\":\"saved\""}).empty());
+        CHECK(!R.cap.find("prefix_persist", {"\"action\":\"save\"", "\"trigger\":\"pressure\"", "\"ok\":true"}).empty());
+        CHECK(exists(base + ".slot0"));
+        R.mem_level.store(int(MemPressure::Normal));
+        auto k = R.run(66);
+        CHECK(k && k->result().ok && k->result().usage.cached > 0);
+        CHECK(!R.cap.find("prefix_restore", {"\"restored\":1", "\"rejected\":0"}).empty());
+        R.core->stop();
+        remove_prefix_state(base + ".slot0");   // the clean stop saved it again ("exit")
+    }
+    CHECK(!exists(dl));
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: test_serve <scratch dir> [test name ...]\n");
@@ -5305,6 +5602,8 @@ int main(int argc, char** argv) {
         {"prefix_ckpt_config", test_prefix_ckpt_config},
         // perf2-prefetch-budget: prefetch selection keys / flags
         {"prefetch_config", test_prefetch_config},
+        // perf2-pressure-guard: engine-side idle.on_memory_pressure
+        {"pressure_unit", test_pressure_unit}, {"core_pressure", test_core_pressure},
     };
     int failed_tests = 0;
     int ran = 0;

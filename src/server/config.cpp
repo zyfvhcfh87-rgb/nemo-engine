@@ -417,7 +417,7 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross
         d.field(id, "idle", "minutes", int_in(0, 720, [c](int64_t x) { c->idle_min = double(x); }));
         d.field(id, "idle", "autoload", boolean([c](bool b) { c->autoload = b; }));
         d.field(id, "idle", "load_on_start", one_of({"eager", "lazy"}, [c](const std::string& s) { c->load_on_start = s; }));
-        d.field(id, "idle", "on_memory_pressure", boolean([](bool) {}));
+        d.field(id, "idle", "on_memory_pressure", boolean([c](bool b) { c->on_memory_pressure = b; }));
     }
     if (const Value* ap = d.section(doc, "app")) {
         d.field(ap, "app", "log_level", one_of({"warn", "info", "debug"}, [c](const std::string& s) { c->eng.log_level = s; }));
@@ -555,6 +555,7 @@ json::Value config_json(const ServeConfig& c) {
     else id.set("minutes", c.idle_min);   // a fractional --idle-min (tests)
     id.set("autoload", c.autoload);
     id.set("load_on_start", c.load_on_start);
+    id.set("on_memory_pressure", c.on_memory_pressure);
     Value& ap = sec("app");
     ap.set("log_level", c.eng.log_level);
     Value* up = ap.find("updates");
@@ -611,6 +612,7 @@ ConfigReport put_config(const json::Value& doc, ServeConfig* cur, ServeConfig* n
     cur->idle_min = n.idle_min;
     cur->autoload = n.autoload;
     cur->load_on_start = n.load_on_start;
+    cur->on_memory_pressure = n.on_memory_pressure;
     cur->doc = n.doc;
     if (next) *next = std::move(n);
     return r;

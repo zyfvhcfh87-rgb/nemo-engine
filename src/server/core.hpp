@@ -22,10 +22,22 @@
 //     load fails the waiting requests with 503. Autoload off: 503 model_not_loaded.
 //   * Dev lock (model.respect_dev_lock): taken (non-blocking) right before a load, released at
 //     unload / shutdown; a held lock fails the load at once with the owner line.
+//
+// perf2-pressure-guard: the engine side of idle.on_memory_pressure (default on). While the model
+// is `ready` and nothing is active, queued or pending (load / unload / reset-cache), the engine
+// thread samples the host memory pressure (sysctl kern.memorystatus_vm_pressure_level) every
+// kPressureSampleMs. kPressureCriticalSamples consecutive `critical` samples unload the idle model
+// through the idle-unload path (reason "pressure"; diag event pressure_unload; the prefix caches
+// are persisted when model.advanced.prefix_persist is on), decided under the admission lock like the
+// idle timer. A single sample, `warning`, or anything while a request runs never unloads; a request
+// that starts under critical pressure runs to completion (memory_pressure action "deferred", at most
+// one log line per kPressureDeferLogS) and the streak restarts when it ends. Autoload reloads on the
+// next generation request. Off: nothing is sampled (behaviour of the server before this change).
 #pragma once
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -43,6 +55,24 @@ namespace server {
 
 enum class State { Unloaded, Loading, Ready, Busy, Unloading, Stopping, Error };
 const char* state_name(State s);
+
+// Host memory pressure (perf2-pressure-guard). The values are the dispatch levels that
+// sysctl kern.memorystatus_vm_pressure_level reports: 1 normal, 2 warning, 4 critical.
+enum class MemPressure : int { Unknown = 0, Normal = 1, Warning = 2, Critical = 4 };
+const char* mem_pressure_name(MemPressure p);   // "unknown" | "normal" | "warning" | "critical"
+// "normal" | "warning" (or "warn") | "critical" | "1" | "2" | "4"; anything else -> Unknown.
+MemPressure parse_mem_pressure(const std::string& s);
+struct MemSample {
+    MemPressure level = MemPressure::Unknown;
+    uint64_t avail_bytes = 0;   // (free + inactive + speculative) pages x page size (host_statistics64)
+    bool avail_ok = false;      // avail_bytes was sampled
+};
+// One host sample: the sysctl level + available bytes (macOS; elsewhere Unknown / not sampled).
+// override_spec (env NEMO_TEST_MEM_PRESSURE, tests only): a level name, or a path (contains '/')
+// to a file whose first word is one (re-read on every sample; missing/garbled -> Unknown),
+// replaces the sysctl level; available bytes are still the host's.
+MemSample sample_host_memory(const std::string& override_spec = std::string());
+using MemProbe = std::function<MemSample()>;
 
 // SSE fan-out for /admin/events. Each subscriber has a bounded frame queue (overflow drops the
 // subscriber: its connection closes, the GUI reconnects and re-reads /admin/status).
@@ -142,10 +172,25 @@ public:
     // Seconds of the idle timer (fractional --idle-min allowed; 0 = off).
     static double idle_seconds(const ServeConfig& c) { return c.idle_min > 0 ? c.idle_min * 60.0 : 0.0; }
 
+    // ---- memory-pressure guard (idle.on_memory_pressure; header comment) ----------------------
+    static constexpr int kPressureSampleMs = 2000;        // sampling period while ready + idle
+    static constexpr int kPressureCriticalSamples = 3;    // consecutive critical samples -> unload (>= 4 s)
+    static constexpr double kPressureDeferLogS = 60;      // "deferred" log throttle (critical at a request start)
+    // Tests: replace the host sampler; interval_ms > 0 replaces the sampling period. Call before
+    // start() (the engine thread calls the probe). Env NEMO_TEST_MEM_PRESSURE / _MS do the same
+    // for the binary (read by the constructor).
+    void set_memory_probe(MemProbe probe, int interval_ms = 0);
+
 private:
     void engine_main();
     void do_load();
     void do_unload(const char* reason);
+    // memory-pressure guard (engine thread; *_locked under mu_)
+    bool pressure_watch_locked() const;                      // sampling allowed right now
+    bool pressure_deadline_locked(Clock::time_point* t);     // next sample (schedules the first)
+    void pressure_sample();                                  // sample; may unload ("pressure")
+    void pressure_at_job(const Job& j);                      // a request starts: sample, restart the streak
+    void pressure_log(const MemSample& s, const char* action, int streak, const Job* j);
     void set_state(State s, const char* reason);
     bool set_state_locked(State s, const char* reason);   // under mu_; true if it changed
     void announce_state(State s, const char* reason);     // events + stdout line (not under mu_)
@@ -184,6 +229,29 @@ private:
     bool arena_dirty_ = false;        // engine thread: a request ran since the last snapshot save
     int test_load_delay_ms_ = 0;      // env NEMO_TEST_LOAD_DELAY_MS (tests only): sleep before each load
     int test_prefill_delay_ms_ = 0;   // env NEMO_TEST_PREFILL_DELAY_MS (tests only): sleep after each prefill forward
+    // memory-pressure guard: probe + settings are fixed before start(); the rest is under mu_
+    struct MemWatch {
+        MemProbe probe;                     // engine thread only
+        std::string source = "sysctl";      // sysctl | env (NEMO_TEST_MEM_PRESSURE) | test
+        int interval_ms = kPressureSampleMs;
+        bool scheduled = false;             // a sample is scheduled at `next` (this idle period)
+        Clock::time_point next{};
+        bool have = false;                  // s / at_unix hold a sample
+        MemSample s;                        // the last sample
+        double at_unix = 0;
+        int streak = 0;                     // consecutive critical samples in this idle period
+        Clock::time_point streak_since{};
+        int64_t samples = 0, unloads = 0, deferred = 0;
+        double last_unload_unix = 0;
+    } mw_;
+    MemPressure mw_logged_ = MemPressure::Unknown;   // engine thread: the level the log last reported
+    Clock::time_point mw_defer_logged_{};            // engine thread: last "deferred" log line
+    bool mw_defer_any_ = false;
+    struct PressureUnload {                          // engine thread: what triggered do_unload("pressure")
+        MemSample s;
+        int samples = 0;
+        double critical_s = 0;
+    } mw_unload_;
     // dev lock (engine thread mutates; status reads under mu_)
     DevLock dev_lock_;
     bool dev_held_ = false;
