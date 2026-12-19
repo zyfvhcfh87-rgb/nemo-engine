@@ -84,6 +84,11 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
         o.mma_dense = v == "off" ? 0 : int(to_i64(a, v));
     }
     else if (a == "--mma-xs") o.mma_xs = on_off(a, val());
+    else if (a == "--mma-experts") {
+        const std::string v = val();
+        o.mma_experts = v == "off" ? 0 : int(to_i64(a, v));
+    }
+    else if (a == "--mma-experts-xs") o.mma_experts_xs = on_off(a, val());
     else if (a == "--lm-head") o.lm_head = val();
     else if (a == "--lm-head-check") o.lm_head_check = true;
     else if (a == "--dense") o.dense = val();
@@ -153,6 +158,7 @@ void validate_opts(Opts& o) {
     if (o.lm_head != "bf16" && o.lm_head != "int8") throw UsageError("--lm-head must be bf16 or int8");
     if (o.sw_dense != "off" && o.sw_dense != "multi" && o.sw_dense != "all") throw UsageError("--sw-dense must be off, multi or all");
     if (o.mma_dense < 0) throw UsageError("--mma-dense must be off or a token count >= 1");
+    if (o.mma_experts < 0) throw UsageError("--mma-experts must be off or a token count >= 1");
     if (o.lm_head_check && o.lm_head != "int8") throw UsageError("--lm-head-check needs --lm-head int8");
     if (o.dense != "bf16" && o.dense != "int8") throw UsageError("--dense must be bf16 or int8");
     if (o.dense_check && o.dense != "int8") throw UsageError("--dense-check needs --dense int8");
@@ -442,7 +448,8 @@ Json summary_json(Engine& E) {
             .str("tekken", o.tekken.empty() ? o.weights_dir + "/tekken.json" : o.tekken).str("log_file", o.log_file);
         Json c;
         c.str("dense", o.dense).str("dense_skip", o.dense_skip).str("lm_head", o.lm_head).i64("mma_dense", o.mma_dense)
-            .b("mma_xs", o.mma_xs).b("dense_wide", o.dense_wide).str("sw_dense", o.sw_dense).b("tiled_dense", o.tile_dense)
+            .b("mma_xs", o.mma_xs).i64("mma_experts", o.mma_experts).b("mma_experts_xs", o.mma_experts_xs)
+            .b("dense_wide", o.dense_wide).str("sw_dense", o.sw_dense).b("tiled_dense", o.tile_dense)
             .i64("chunk", o.chunk).i64("ctx", o.ctx);
         j.obj("config", c);
         if (E.m) {
@@ -594,6 +601,8 @@ void load(Engine& E) {
     cfg.backend_opts.sw_dense_min = o.sw_dense == "off" ? 0 : o.sw_dense == "all" ? 1 : 2;
     cfg.backend_opts.mma_dense_min = o.mma_dense;
     cfg.backend_opts.mma_dense_xs = o.mma_xs;
+    cfg.backend_opts.mma_experts_min = o.mma_experts;
+    cfg.backend_opts.mma_experts_xs = o.mma_experts_xs;
     cfg.lm_head = lm_head_of(o.lm_head);
     cfg.lm_head_check = o.lm_head_check;
     cfg.dense_quant = dense_quant_of(o.dense);
@@ -706,6 +715,8 @@ void load(Engine& E) {
             .b("demand_request", o.demand_request).b("demote_unused_prefetch", o.demote_unused).b("reader_nocache", o.io_nocache)
             .b("expert_waves", o.expert_waves).b("grouped_experts", o.grouped_experts).b("tiled_dense", o.tile_dense)
             .str("sw_dense", o.sw_dense).i64("mma_dense", o.mma_dense).b("mma_xs", o.mma_xs)
+            .i64("mma_experts", o.mma_experts).b("mma_experts_xs", o.mma_experts_xs)
+            .i64("mma_experts_active", E.m->backend().mma_experts_min())   // 0: route off / kernels unavailable
             .b("warmstart", wi.enabled).str("warmstart_path", wi.path).b("warm_ok", wi.ok)
             .b("warm_missing", wi.missing).str("warm_error", wi.error)
             .u64("warm_entries", wi.restored).u64("warm_expected_bytes", wi.expected_bytes)

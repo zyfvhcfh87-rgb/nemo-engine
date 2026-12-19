@@ -30,7 +30,7 @@ public enum EngineArgs {
         "--arena-warm-file": true, "--arena-warm-save": true, "--arena-warm-interval": true,
         "--arena-warm-prefetched": true, "--dense-warm-threads": true, "--resident-at-load": true,
         "--expert-waves": true, "--grouped-experts": true, "--tiled-dense": true, "--sw-dense": true,
-        "--mma-dense": true, "--mma-xs": true, "--lm-head": true, "--lm-head-check": false, "--dense": true,
+        "--mma-dense": true, "--mma-xs": true, "--mma-experts": true, "--mma-experts-xs": true, "--lm-head": true, "--lm-head-check": false, "--dense": true,
         "--dense-skip": true, "--dense-wide": true, "--dense-check": false, "--mtp": true, "--mtp-depth": true,
         "--spec": true, "--spec-depth": true, "--lookup-ngram": true, "--lookup-min-ngram": true,
         "--mtp2-thresh": true, "--mtp2-q2-thresh": true, "--temp": true, "--top-p": true, "--min-p": true,

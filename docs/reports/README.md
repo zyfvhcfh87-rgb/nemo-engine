@@ -58,6 +58,7 @@ The round-by-round speed story is in [`../decode-speed-round*.md`](..); the desi
 | [REPORT-batching.md](REPORT-batching.md) | Metal command-buffer batching for decode |
 | [REPORT-prefill-batch.md](REPORT-prefill-batch.md) | Prefill expert-union batching (lever 5) |
 | [REPORT-prefill-mma.md](REPORT-prefill-mma.md) | Prefill dense projections on the GPU tensor units |
+| [REPORT-perf-expert-mma.md](REPORT-perf-expert-mma.md) | Prefill routed MXFP4 experts on the GPU tensor units (`--mma-experts`, default off) |
 
 ## Tokenizer, vision, evaluation and diagnostics
 

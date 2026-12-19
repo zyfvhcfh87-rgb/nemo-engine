@@ -142,6 +142,7 @@ public:
     int sw_dense_min() const override { return in_->sw_dense_min(); }
     void set_sw_dense_min(int n) override { in_->set_sw_dense_min(n); }
     int mma_dense_min() const override { return in_->mma_dense_min(); }
+    int mma_experts_min() const override { return in_->mma_experts_min(); }
     MqaSplitInfo mqa_split_info() const override { return in_->mqa_split_info(); }
 
 private:
