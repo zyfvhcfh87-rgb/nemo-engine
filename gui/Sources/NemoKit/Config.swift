@@ -136,7 +136,7 @@ public struct NemoConfig: Sendable, Equatable {
         public var prefetchFirstMoe = false
         public var demoteUnusedPrefetch = true
         public var mtpAppendKvOnly = false    // cache-only MTP rows (bitwise the same)
-        public var prefillBlock = 0           // 0–8192; 0 = off; long prompts run layer by layer over blocks of ≤ N tokens
+        public var prefillBlock = 1024        // 0–8192; 0 = off; long prompts run layer by layer over blocks of ≤ N tokens
         public var prefixSpill = true         // spill a long prefix cache to disk before a request replaces it (spec off)
         public var prefixSpillFile = ""       // "" = ~/.cache/nemo-engine/prefix-spill.bin; bank entry k: <file>.<k>
         public var prefixSpillMinTokens = 1024  // only caches at least this long are spilled (1–1048576)

@@ -69,8 +69,9 @@ struct Opts {
                                           // (REPORT-mtp.md): ~56% depth-1 acceptance on natural text,
                                           // but decode is still below plain (verify cost, see report).
     int chunk = 64;
-    int prefill_block = 0;                // block prefill: long prompts run layer by layer over blocks of up to N
-                                          // tokens, one expert pass per layer (0 = off; REPORT-prefill-block.md)
+    int prefill_block = 1024;             // block prefill: long prompts run layer by layer over blocks of up to N
+                                          // tokens, one expert pass per layer (0 = off). Real weights, 8K prompt:
+                                          // 261 -> 479 tok/s, same tokens (REPORT-prefill-block.md §6)
     int64_t ctx = 8192;
     int64_t arena_mb = 24576;             // 24 GB: measured 21.3 -> 23.3 tok/s decode vs 16 GB; RSS ~24 GB.
                                           // 26/28/32 GB COLLAPSE to ~0.3 tok/s on the 64 GB Mac (memory

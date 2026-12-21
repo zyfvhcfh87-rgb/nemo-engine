@@ -680,7 +680,7 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.prefetch_first_moe` | bool; prefetch the first MoE layer from the previous prefill chunk's routing | `false` | `--prefetch-first-moe on\|off` | reload |
 | `model.advanced.demote_unused_prefetch` | bool; mispredicted prefetches become the next eviction victims at the end of their layer. Honoured in every `spec` mode (an explicit `false` also applies under `auto`) | `true` | `--demote-unused-prefetch on\|off` | reload |
 | `model.advanced.mtp_append_kv_only` | bool; cache-only MTP rows (`spec: auto` / `mtp`), bitwise the same rows | `false` | `--mtp-append full\|kv` | reload |
-| `model.advanced.prefill_block` | 0–8192, 0 = off; prompts (or their parts between prefix checkpoints) of ≥ 256 tokens run layer by layer over blocks of up to N tokens, so each MoE layer's experts are read once per block. Logits and caches bitwise those of the chunked prefill; progress events and a cancel wait for the end of a block; + 0.249 GiB staging at 2048. Below 2 × `chunk` it has no effect (REPORT-prefill-block.md) | `0` | `--prefill-block` | reload |
+| `model.advanced.prefill_block` | 0–8192, 0 = off; prompts (or their parts between prefix checkpoints) of ≥ 256 tokens run layer by layer over blocks of up to N tokens, so each MoE layer's experts are read once per block. Logits and caches bitwise those of the chunked prefill; progress events and a cancel wait for the end of a block; + 0.16 GiB staging at 1024. Below 2 × `chunk` it has no effect (REPORT-prefill-block.md) | `1024` | `--prefill-block` | reload |
 | `gen.temperature` | 0–2 | `1.0` | `--temp` | live |
 | `gen.top_p` | (0, 1] | `1.0` | `--top-p` | live |
 | `gen.min_p` | [0, 1) | `0.005` | `--min-p` | live |

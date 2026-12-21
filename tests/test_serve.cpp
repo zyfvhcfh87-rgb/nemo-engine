@@ -5263,15 +5263,15 @@ static void test_prefetch_config() {
                                                "demote_unused_prefetch", "mtp_append_kv_only", "prefill_block"};
         CHECK(keys.size() >= tail.size() && std::vector<std::string>(keys.end() - long(tail.size()), keys.end()) == tail);
     }
-    // block prefill (REPORT-prefill-block.md): off by default, key and flag, 0..8192, reload tier
+    // block prefill (REPORT-prefill-block.md): 1024 by default (the engine library: off), key and flag, 0..8192, reload tier
     {
         ServeConfig b = serve_defaults();
-        CHECK(b.eng.prefill_block == 0 && EngineConfig{}.prefill_block == 0);
+        CHECK(b.eng.prefill_block == 1024 && EngineConfig{}.prefill_block == 0);
         CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefill_block":2048}}})"), &b).errors.empty());
         CHECK(b.eng.prefill_block == 2048 && config_json(b).find("model")->find("advanced")->find("prefill_block")->as_int() == 2048);
         ServeConfig cur = serve_defaults(), next;
-        CHECK(contains(put_config(P4J(R"({"model":{"advanced":{"prefill_block":1024}}})"), &cur, &next).needs_reload, "model.advanced.prefill_block"));
-        CHECK(next.eng.prefill_block == 1024 && cur.eng.prefill_block == 0);
+        CHECK(contains(put_config(P4J(R"({"model":{"advanced":{"prefill_block":0}}})"), &cur, &next).needs_reload, "model.advanced.prefill_block"));
+        CHECK(next.eng.prefill_block == 0 && cur.eng.prefill_block == 1024);
         ServeConfig f = serve_defaults();
         parse_args({"--weights-dir", "/w", "--prefill-block", "4096"}, &f);
         CHECK(f.eng.prefill_block == 4096);
@@ -5286,7 +5286,7 @@ static void test_prefetch_config() {
     }
     // the GUI default document (keys absent) keeps every default
     CHECK(apply_config_doc(P4J(kGuiDefaultDoc), &c).errors.empty());
-    CHECK(c.eng.prefill_block == 0 && c.eng.prefetch_budget == 0 && c.eng.demote_unused && c.eng.mtp_append == "full" && c.eng.prefetch_vote_min_n == 16);
+    CHECK(c.eng.prefill_block == 1024 && c.eng.prefetch_budget == 0 && c.eng.demote_unused && c.eng.mtp_append == "full" && c.eng.prefetch_vote_min_n == 16);
     // every key maps onto the engine options and round-trips
     const char* doc = R"({"model":{"advanced":{"prefetch_vote":3,"prefetch_vote_min_n":32,"prefetch_top_b":64,
         "prefetch_budget":48,"prefetch_first_moe":true,"demote_unused_prefetch":false,"mtp_append_kv_only":true}}})";

@@ -1012,8 +1012,10 @@ def t_cancel_prefill():
     prefill; the retry works (spec off: continues from the kept prefix, path a)."""
     text = " ".join(f"item{i} lorem ipsum dolor sit amet" for i in range(20))   # ~420 synthetic tokens
     body = {"messages": [{"role": "user", "content": text}], "temperature": 0, "max_tokens": 4}
-    for spec in ("off", "auto"):
-        S = Server(f"cancel_{spec}", ctx=4096, extra=["--spec", spec], env={"NEMO_TEST_PREFILL_DELAY_MS": "20"})
+    # chunked prefill (16 tokens per step), then block prefill: the cancel lands at the end of a 64-token block
+    for spec, block, delay in (("off", "0", "20"), ("auto", "0", "20"), ("off", "64", "60"), ("auto", "64", "60")):
+        S = Server(f"cancel_{spec}_{block}", ctx=4096, extra=["--spec", spec, "--prefill-block", block],
+                   env={"NEMO_TEST_PREFILL_DELAY_MS": delay})
         cancelled = []
         try:
             kept = 0
@@ -1821,7 +1823,8 @@ def t_drain():
     """perf2-reload-drain: POST /admin/reload and /admin/unload drain a busy engine (no cancel), the
     force path keeps the immediate cancel, idle = immediate, admissions while draining wait (pending
     reload / unload with autoload) or get 503 (unload, autoload off), shutdown drops the drain.
-    NEMO_TEST_PREFILL_DELAY_MS / NEMO_TEST_DECODE_DELAY_MS stretch the synthetic forwards."""
+    NEMO_TEST_PREFILL_DELAY_MS / NEMO_TEST_DECODE_DELAY_MS stretch the synthetic forwards.
+    --prefill-block 0: the prompt must take several prefill steps."""
     text = " ".join(f"item{i} lorem ipsum dolor sit amet" for i in range(20))   # ~420 synthetic tokens
     body = {"messages": [{"role": "user", "content": text}], "temperature": 0, "max_tokens": 4}
     env = {"NEMO_TEST_PREFILL_DELAY_MS": "20", "NEMO_TEST_DECODE_DELAY_MS": "5"}
@@ -1838,7 +1841,7 @@ def t_drain():
             return r and r["phase"] == "generating" and r["generated"] >= n
         return wait_for(f, timeout=30)
 
-    S = Server("drain", ctx=4096, env=env, extra=["--idle-min", "10"])
+    S = Server("drain", ctx=4096, env=env, extra=["--prefill-block", "0", "--idle-min", "10"])
     try:
         evbuf = {"b": b""}
         es = socket.create_connection(("127.0.0.1", S.port), timeout=60)
@@ -1998,7 +2001,7 @@ def t_drain():
     dropped = [e for e in S.log_events() if e.get("ev") == "admin_drain" and e.get("phase") == "dropped"]
     CHECK(dropped and dropped[-1].get("reason") == "shutdown", f"admin_drain dropped at shutdown ({dropped})")
     # ---- 6. autoload off: an unload pending answers new requests 503 (the drain is not disturbed)
-    S = Server("drain_off", ctx=4096, env=env, extra=["--autoload", "off"])
+    S = Server("drain_off", ctx=4096, env=env, extra=["--prefill-block", "0", "--autoload", "off"])
     try:
         a = Streamer(S.port, dict(body, stream=True))
         a.start()

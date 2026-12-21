@@ -6,7 +6,7 @@
 #
 #   1. builds a real-text prompt file (README + docs/reports/*.md) unless --prompt-file is given;
 #   2. one uncounted warm-up run (--no-warmup skips it), then the variants INTERLEAVED per rep:
-#        base    64-token chunks (today)           b512 / b1024 / b2048 / b4096   --prefill-block N
+#        base    64-token chunks (block 0)          b512 / b1024 / b2048 / b4096   --prefill-block N
 #        mma     --mma-experts 16 (reference)      b2048mma    --prefill-block 2048 --mma-experts 16
 #      cold arena each run (--no-arena-warm), so the runs compare and the user's snapshot is untouched;
 #   3. OUT/summary.txt: prefill tok/s per rep, ratio to the same rep's reference, GB read during the
@@ -64,8 +64,8 @@ case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 
 flags_of() {   # sets F
   case "$1" in
-    base) F=() ;;
-    mma) F=(--mma-experts 16) ;;
+    base) F=(--prefill-block 0) ;;
+    mma) F=(--prefill-block 0 --mma-experts 16) ;;
     b*mma) local n="${1#b}"; n="${n%mma}"; case "$n" in ''|*[!0-9]*) return 1 ;; esac; F=(--prefill-block "$n" --mma-experts 16) ;;
     b*) case "${1#b}" in ''|*[!0-9]*) return 1 ;; esac; F=(--prefill-block "${1#b}") ;;
     *) return 1 ;;

@@ -1,7 +1,7 @@
 # REPORT: block prefill (`--prefill-block`)
 
-2026-12-21. Opt-in, default **off** until the real-weight A/B in §6 has been run. Everything below was
-checked on synthetic models only; the speed figures in §2 are projections, not measurements.
+2026-12-21. Default **1024** in the CLI, server and GUI. On real weights an 8K-token prompt went from 261 to
+479 tok/s with the same tokens (§6). The figures in §2 are the projections made before that run; they were too low.
 
 ## 1. Why prefill was slow
 
@@ -71,26 +71,40 @@ Expert outputs do not depend on how calls are batched, and each piece sums them 
 
 ## 5. Costs
 
-- **Progress and cancel wait for the block.** At 2048 tokens and 300 tok/s that is about 7 s.
+- **Progress and cancel wait for the block.** At 1024 tokens that is about 2 s.
 - Memory: the staging bound grows from 0.353 to 0.601 GiB at 2048 (0.461 at 512, 0.788 at 4096), chunk 64,
   256K+ context. The GUI estimator mirrors it, and `test_metal_equiv` checks the measured use against it.
 - Decode right after a prefill starts from a different arena content than before. The A/B measures it.
 - The first MoE layer of each block has no lookahead prefetch, as before with chunks.
 
-## 6. A/B to run (real weights)
+## 6. Real-weight results (2026-12-21, M5 Max 64 GB)
 
-```bash
-make -f tests/diag.mk nemo
-```
+`tools/prefill_block_ab.sh --variants b1024,b2048,b2048mma`: 8,192 tokens of real text, 24 GiB arena, cold
+arena each run, 2 interleaved repeats, 64 generated tokens, no swapping.
 
-```bash
-tools/prefill_block_ab.sh
-```
+| Variant | Prefill tok/s | x reference | Expert reads | Decode, first 64 tokens | Verdict |
+|---|---|---|---|---|---|
+| 64-token chunks | 260.8 / 261.9 | 1 | 424.7 GB | 63.0 / 63.4 | reference |
+| block 1024 | 479.0 / 479.4 | 1.84 | 137.8 GB | 62.7 / 62.4 (1.00 / 0.98) | **KEEP** |
+| block 2048 | 528.6 / 530.1 | 2.03 | 91.4 GB | 58.7 / 58.3 (0.93 / 0.92) | drop |
+| chunks + `--mma-experts 16` | 344.0 / 343.3 | 1.32 | 424.2 GB | 63.2 / 63.5 | reference |
+| block 2048 + `--mma-experts 16` | 901.9 / 889.6 | 2.6 | 91.6 GB | 57.0 / 57.0 (0.90) | drop |
 
-It compares today's prefill with blocks of 512-4096, and 2048 with `--mma-experts 16`, on 8K tokens of real
-text. It prints `KEEP` for a variant when every repeat has prefill >= 1.15 x and decode >= 0.97 x the reference and the
-generated tokens are the same. If 2048 says `KEEP`, make it the default; prefer the smallest block within 5 % of
-the fastest, since cancel latency grows with it. `IDS DIFFER` is a bug: do not turn it on.
+Follow-up runs with 600 generated tokens (one each): 2048 885 tok/s and **1024 841 tok/s**, both with
+`--mma-experts 16`; 1024's decode over all 600 tokens was 61.3 tok/s against 62.1 for its reference.
+
+- Tokens were identical with and without blocks in every run, also over the 599 decoded tokens of the long runs
+  (2048 against chunks; 1024 and 2048 against chunks with `--mma-experts`).
+- The decode loss is a warm-up: the block's eviction drops experts decode wants, and they come back within
+  about 50 tokens. It costs about 0.1 s once at 2048 and 0.02 s or less at 1024.
+
+**Decision:** default `prefill_block = 1024` (CLI, server, GUI; the library's `EngineConfig` stays 0). It passes the
+rule set before the run; 2048 fails its decode part. 1024 also halves the cancel wait (~2 s).
+
+**`--mma-experts 16` stays off**, pending the user's decision. `tools/expert_mma_ab.sh snap numerics greedy quality`:
+argmax 64/64 on all three prompts, greedy 128/128 identical on all three, mean NLL -0.9 % (that text is very easy:
+perplexity 1.05), MCQ 12/12. But in an extra 8K-token run its output left the default's at token 104, at a top-2 margin of 0.067;
+the rule in REPORT-perf-expert-mma.md §7 allows 0.05.
 
 ## 7. Also fixed
 

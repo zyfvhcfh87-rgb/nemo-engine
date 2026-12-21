@@ -283,7 +283,7 @@ final class ConfigTests: XCTestCase {
         XCTAssertFalse(d.prefetchFirstMoe)
         XCTAssertTrue(d.demoteUnusedPrefetch)
         XCTAssertFalse(d.mtpAppendKvOnly)
-        XCTAssertEqual(d.prefillBlock, 0)
+        XCTAssertEqual(d.prefillBlock, 1024)
         var c = NemoConfig()
         c.model.advanced.prefetchVote = 3
         c.model.advanced.prefetchVoteMinN = 32

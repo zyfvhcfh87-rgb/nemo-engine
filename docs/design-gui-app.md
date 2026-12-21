@@ -191,7 +191,7 @@ REPORT-perf-prefix-ckpt.md / REPORT-perf2-ckpt-auto.md) ·
 `--prefetch-budget` (0 = off; most-voted-first, ≤ B reads per MoE layer per prefill forward,
 REPORT-perf2-prefetch-budget.md) · `--prefetch-first-moe` (off) · `--demote-unused-prefetch` (on, `--spec auto`
 included) · `--mtp-append` (key `mtp_append_kv_only`, false = `full`; true = `kv`) ·
-`--prefill-block` (0 = off; long prompts run layer by layer over blocks of ≤ N tokens, REPORT-prefill-block.md). The prefetch knobs are IO
+`--prefill-block` (1024, 0 = off; long prompts run layer by layer over blocks of ≤ N tokens, REPORT-prefill-block.md). The prefetch knobs are IO
 scheduling only (logits bitwise equal); their defaults are the pre-A/B behaviour.
 **Not exposed** (diagnostics): `--lm-head-check`, `--dense-check`, `--logits-dump/-ref`, `--mtp-probe`, `--io-nocache`,
 `--no-demand-request`, `--expert-waves`, `--grouped-experts`, `--tiled-dense`, `--dense-wide`, `--kernel-events`.
