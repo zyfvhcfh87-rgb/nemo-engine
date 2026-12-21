@@ -815,7 +815,7 @@ public:
     std::vector<TokenRange> split_forward_ranges(int64_t p0, int64_t end, const std::vector<int64_t>& splits,
                                                  const std::vector<int64_t>& saves) const;
     // The shortest forward a split may create without moving tokens to another kernel route than
-    // a full chunk takes: the backend's mma_dense_min (Metal tensor-unit projections), else 1.
+    // a full chunk takes: the backend's larger mma_dense_min / mma_experts_min (Metal), else 1.
     int split_min_piece() const;
 
     // Introspection

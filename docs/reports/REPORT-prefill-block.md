@@ -1,7 +1,7 @@
 # REPORT: block prefill (`--prefill-block`)
 
 2026-12-21. Default **1024** in the CLI, server and GUI. On real weights an 8K-token prompt went from 261 to
-479 tok/s with the same tokens (§6). The figures in §2 are the projections made before that run; they were too low.
+479 tok/s with the same tokens, and to 750-840 with `--mma-experts 16`, also a default now (§6). The figures in §2 are the projections made before that run; they were too low.
 
 ## 1. Why prefill was slow
 
@@ -44,7 +44,7 @@ fit tops out at ~350-370 tok/s: past that the GPU is the limit, not the SSD.
 
 At 280 expert calls per token (28 layers x 10) that is about 1.3 ms per token against 0.2-0.3 ms. The projection for
 2048-token blocks with both on is ~500 tok/s. Outputs are not bit-identical to the default route's, which is why
-`--mma-experts` is off by default.
+`--mma-experts` was off by default then; now 16 (§6).
 
 ## 3. Same outputs
 
@@ -101,10 +101,13 @@ Follow-up runs with 600 generated tokens (one each): 2048 885 tok/s and **1024 8
 **Decision:** default `prefill_block = 1024` (CLI, server, GUI; the library's `EngineConfig` stays 0). It passes the
 rule set before the run; 2048 fails its decode part. 1024 also halves the cancel wait (~2 s).
 
-**`--mma-experts 16` stays off**, pending the user's decision. `tools/expert_mma_ab.sh snap numerics greedy quality`:
+**`--mma-experts 16` is on by default too**, by the user's choice (off: `--mma-experts off` / `mma_experts` 0). `tools/expert_mma_ab.sh snap numerics greedy quality`:
 argmax 64/64 on all three prompts, greedy 128/128 identical on all three, mean NLL -0.9 % (that text is very easy:
 perplexity 1.05), MCQ 12/12. But in an extra 8K-token run its output left the default's at token 104, at a top-2 margin of 0.067;
-the rule in REPORT-perf-expert-mma.md §7 allows 0.05.
+the rule in REPORT-perf-expert-mma.md §7 allows 0.05. The user saw this result and chose the speed. Saved prefix
+states now record the setting, so a file written with the other kernels is not reused.
+Check of the final defaults (8K prompt, plain command line, two runs): 750 / 796 tok/s, against 468 with
+`--mma-experts off` in the same session. Both runs gave the same 63 decoded tokens as the exact kernels.
 
 ## 7. Also fixed
 

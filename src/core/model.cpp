@@ -2826,6 +2826,8 @@ std::string NemoModel::prefix_state_config() const {
     ki("sw_dense_min", cfg_.backend_opts.sw_dense_min);
     ki("mma_dense_min", cfg_.backend_opts.mma_dense_min);
     ki("mma_dense_xs", cfg_.backend_opts.mma_dense_xs ? 1 : 0);
+    ki("mma_experts_min", cfg_.backend_opts.mma_experts_min);
+    ki("mma_experts_xs", cfg_.backend_opts.mma_experts_xs ? 1 : 0);
     ki("expert_waves", cfg_.expert_waves ? 1 : 0);
     return s;
 }
@@ -3078,7 +3080,7 @@ void NemoModel::prefix_checkpoint_restore(int slot, int i) {
 }
 
 int NemoModel::split_min_piece() const {
-    const int mm = be_ ? be_->mma_dense_min() : 0;
+    const int mm = be_ ? std::max(be_->mma_dense_min(), be_->mma_experts_min()) : 0;
     return mm > 1 ? mm : 1;
 }
 

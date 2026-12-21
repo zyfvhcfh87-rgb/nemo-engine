@@ -4782,6 +4782,13 @@ static void test_prefix_model() {
         NemoModel m5(ws, model_dir(), p, cfg);
         CHECK(same(m4.prefill(P1, 0), m5.prefill(P1, 0)));
     }
+    // ---- another expert kernel route (--mma-experts) rounds differently: a different descriptor ----
+    {
+        EngineConfig c2 = cfg;
+        c2.backend_opts.mma_experts_min = 16;
+        NemoModel m6(ws, model_dir(), p, c2);
+        CHECK_STR(load(m6, F), "config");
+    }
     // ---- another geometry (capacity) is a different descriptor ----
     {
         EngineConfig c2 = cfg;
@@ -5260,7 +5267,8 @@ static void test_prefetch_config() {
         const std::vector<std::string> tail = {"prefix_checkpoints", "prefix_spill", "prefix_spill_file",
                                                "prefix_spill_min_tokens", "prefetch_vote", "prefetch_vote_min_n",
                                                "prefetch_top_b", "prefetch_budget", "prefetch_first_moe",
-                                               "demote_unused_prefetch", "mtp_append_kv_only", "prefill_block"};
+                                               "demote_unused_prefetch", "mtp_append_kv_only", "prefill_block",
+                                               "mma_experts", "mma_experts_xs"};
         CHECK(keys.size() >= tail.size() && std::vector<std::string>(keys.end() - long(tail.size()), keys.end()) == tail);
     }
     // block prefill (REPORT-prefill-block.md): 1024 by default (the engine library: off), key and flag, 0..8192, reload tier
@@ -5275,6 +5283,19 @@ static void test_prefetch_config() {
         ServeConfig f = serve_defaults();
         parse_args({"--weights-dir", "/w", "--prefill-block", "4096"}, &f);
         CHECK(f.eng.prefill_block == 4096);
+        // tensor-unit experts (REPORT-perf-expert-mma.md): 16 by default (the engine library: off), 0 = off
+        ServeConfig em = serve_defaults();
+        em.eng.weights_dir = "/w";
+        CHECK(em.eng.mma_experts == 16 && !em.eng.mma_experts_xs && BackendOptions{}.mma_experts_min == 0);
+        CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"mma_experts":0,"mma_experts_xs":true}}})"), &em).errors.empty());
+        CHECK(em.eng.mma_experts == 0 && em.eng.mma_experts_xs);
+        ServeConfig rt = serve_defaults();
+        CHECK(apply_config_doc(config_json(em), &rt).errors.empty());
+        CHECK(rt.eng.mma_experts == 0 && rt.eng.mma_experts_xs);
+        CHECK(contains(put_config(P4J(R"({"model":{"advanced":{"mma_experts":0}}})"), &cur, &next).needs_reload, "model.advanced.mma_experts"));
+        ServeConfig off = serve_defaults();
+        parse_args({"--weights-dir", "/w", "--mma-experts", "off"}, &off);
+        CHECK(off.eng.mma_experts == 0);
         for (const char* v : {"-1", "8193"}) {
             ServeConfig x = serve_defaults();
             bool threw = false;
@@ -5313,6 +5334,7 @@ static void test_prefetch_config() {
         {"prefetch_budget", "1.5"},      {"prefetch_budget", "true"},      {"prefetch_first_moe", "1"},
         {"demote_unused_prefetch", "\"off\""}, {"mtp_append_kv_only", "\"kv\""},
         {"prefill_block", "8193"},       {"prefill_block", "-1"},          {"prefill_block", "\"2048\""},
+        {"mma_experts", "-1"},           {"mma_experts", "\"off\""},        {"mma_experts_xs", "1"},
     };
     for (const auto& [k, v] : bad) {
         ServeConfig x = serve_defaults();

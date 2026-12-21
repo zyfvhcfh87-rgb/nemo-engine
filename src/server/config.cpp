@@ -380,6 +380,9 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross
                 d.field(adv, "model.advanced", "mtp_append_kv_only", boolean([&e](bool b) { e.mtp_append = b ? "kv" : "full"; }));
                 // block prefill (REPORT-prefill-block.md): same outputs, fewer expert reads on long prompts
                 d.field(adv, "model.advanced", "prefill_block", int_in(0, 8192, [&e](int64_t x) { e.prefill_block = int(x); }));
+                // tensor-unit routed experts (REPORT-perf-expert-mma.md); 0 = off, the SIMD kernels
+                d.field(adv, "model.advanced", "mma_experts", int_in(0, 65536, [&e](int64_t x) { e.mma_experts = int(x); }));
+                d.field(adv, "model.advanced", "mma_experts_xs", boolean([&e](bool b) { e.mma_experts_xs = b; }));
                 // perf2-prefix-spill (opt-in): a long slot cache dropped by a request is spilled to disk
                 // and restored when its prompt returns (serve plain decoding only)
                 d.field(adv, "model.advanced", "prefix_spill", boolean([&e](bool b) { e.prefix_spill = b; }));
@@ -557,6 +560,8 @@ json::Value config_json(const ServeConfig& c) {
     adv->set("demote_unused_prefetch", e.demote_unused);
     adv->set("mtp_append_kv_only", e.mtp_append == "kv");
     adv->set("prefill_block", int64_t(e.prefill_block));
+    adv->set("mma_experts", int64_t(e.mma_experts));
+    adv->set("mma_experts_xs", e.mma_experts_xs);
     Value& g = sec("gen");
     g.set("temperature", c.gen.temperature);
     g.set("top_p", c.gen.top_p);

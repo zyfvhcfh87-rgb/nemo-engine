@@ -64,10 +64,10 @@ case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 
 flags_of() {   # sets F
   case "$1" in
-    base) F=(--prefill-block 0) ;;
+    base) F=(--prefill-block 0 --mma-experts off) ;;
     mma) F=(--prefill-block 0 --mma-experts 16) ;;
     b*mma) local n="${1#b}"; n="${n%mma}"; case "$n" in ''|*[!0-9]*) return 1 ;; esac; F=(--prefill-block "$n" --mma-experts 16) ;;
-    b*) case "${1#b}" in ''|*[!0-9]*) return 1 ;; esac; F=(--prefill-block "${1#b}") ;;
+    b*) case "${1#b}" in ''|*[!0-9]*) return 1 ;; esac; F=(--prefill-block "${1#b}" --mma-experts off) ;;
     *) return 1 ;;
   esac
 }

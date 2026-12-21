@@ -62,7 +62,7 @@ public enum EngineArgs {
         "arena_policy", "arena_slru_protected", "prefix_persist", "prefix_persist_file", "prefix_checkpoints",
         "prefix_spill", "prefix_spill_file", "prefix_spill_min_tokens",
         "prefetch_vote", "prefetch_vote_min_n", "prefetch_top_b", "prefetch_budget", "prefetch_first_moe",
-        "demote_unused_prefetch", "mtp_append_kv_only", "prefill_block",
+        "demote_unused_prefetch", "mtp_append_kv_only", "prefill_block", "mma_experts", "mma_experts_xs",
     ].map { "model.advanced." + $0 }
 
     /// P1–P3 servers (src/server/config.cpp before P4) read only io_threads, prefetch, prefetch_depth,

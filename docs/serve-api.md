@@ -680,7 +680,9 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.prefetch_first_moe` | bool; prefetch the first MoE layer from the previous prefill chunk's routing | `false` | `--prefetch-first-moe on\|off` | reload |
 | `model.advanced.demote_unused_prefetch` | bool; mispredicted prefetches become the next eviction victims at the end of their layer. Honoured in every `spec` mode (an explicit `false` also applies under `auto`) | `true` | `--demote-unused-prefetch on\|off` | reload |
 | `model.advanced.mtp_append_kv_only` | bool; cache-only MTP rows (`spec: auto` / `mtp`), bitwise the same rows | `false` | `--mtp-append full\|kv` | reload |
-| `model.advanced.prefill_block` | 0–8192, 0 = off; prompts (or their parts between prefix checkpoints) of ≥ 256 tokens run layer by layer over blocks of up to N tokens, so each MoE layer's experts are read once per block. Logits and caches bitwise those of the chunked prefill; progress events and a cancel wait for the end of a block; + 0.16 GiB staging at 1024. Below 2 × `chunk` it has no effect (REPORT-prefill-block.md) | `1024` | `--prefill-block` | reload |
+| `model.advanced.prefill_block` | 0–8192, 0 = off; prompts (or their parts between prefix checkpoints) of ≥ 256 tokens run layer by layer over blocks of up to N tokens, so each MoE layer's experts are read once per block. Logits and caches bitwise those of the chunked prefill (with `mma_experts` N: unless the prompt's last piece has fewer than N tokens); progress events and a cancel wait for the end of a block; + 0.16 GiB staging at 1024. Below 2 × `chunk` it has no effect (REPORT-prefill-block.md) | `1024` | `--prefill-block` | reload |
+| `model.advanced.mma_experts` | 0–65536, 0 = off; Metal: the MoE experts of forwards of ≥ N tokens (prefill) run on the GPU tensor units. About 1.6x faster 8K prefill with blocks; it rounds differently from the exact kernels, so a near-tied token can change (REPORT-prefill-block.md §6) | `16` | `--mma-experts` | reload |
+| `model.advanced.mma_experts_xs` | bool; the inputs of those experts as fp16 hi + lo | `false` | `--mma-experts-xs` | reload |
 | `gen.temperature` | 0–2 | `1.0` | `--temp` | live |
 | `gen.top_p` | (0, 1] | `1.0` | `--top-p` | live |
 | `gen.min_p` | [0, 1) | `0.005` | `--min-p` | live |
@@ -810,7 +812,7 @@ prefix (`prefix_path` `k`, `cached_tokens` = that position). They are taken duri
 boundaries: at the end of the system/tools head (the first `[INST]`), at the starts of the last two messages,
 and near the end of the prompt (the last chunk boundary ≥ 8 tokens before it). Least recently used ones are
 evicted; the head is refreshed by every request that reuses it. The result is bitwise what a full prefill
-computes on the CPU backend; on Metal with the tensor-unit projections a split shorter than `mma_dense`
+computes on the CPU backend; on Metal with the tensor units a split shorter than `mma_dense` / `mma_experts`
 tokens moves to the chunk grid so every piece keeps the kernel route a full chunk takes (the same chunking
 caveat as paths `a`/`b`). Memory: one GDP state copy per checkpoint (31.65 MB on the real model), N × slots
 copies reserved at load; the load-time arena clamp counts them, the `arena_mb: "auto"` estimate does not. Log events: `prefix` with
@@ -824,7 +826,7 @@ prefix), so a prompt that diverges inside the cached one re-prefills only from t
 token 0. Paths `a` (extension) and `b` (the previous prompt + more, or the same prompt again) keep priority when
 they reuse at least as much. On the CPU backend the result is bitwise a full prefill (greedy and sampled
 replies); on Metal the target state follows the planner rule above, and the MTP rows of the re-prefilled tail
-can round differently only where a batch crosses `mma_dense` rows. That can change drafts (and so the later
+can round differently only where a batch crosses `mma_dense` / `mma_experts` rows. That can change drafts (and so the later
 verify batch shapes), but not the prefilled target state or the first token's logits (the same caveat as auto
 paths `a`/`b`). Memory under `auto`: N checkpoint copies + the auto
 prefix snapshot (one more copy) per slot. Neither checkpoints nor auto prefixes are written by

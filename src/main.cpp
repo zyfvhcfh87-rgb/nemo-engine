@@ -137,7 +137,7 @@ const char* kUsage =
     "                             work; the router always is) (default off)\n"
     "  --mma-experts N|off        metal: routed MXFP4 experts of forwards of >= N tokens (prefill chunks) on the\n"
     "                             GPU tensor units, 16-call tiles, exact bf16 weights / fp16 inputs / f32\n"
-    "                             accumulate; not bitwise the SIMD kernels (default off)\n"
+    "                             accumulate; not bitwise the SIMD kernels (default 16)\n"
     "  --mma-experts-xs on|off    with --mma-experts: expert inputs as fp16 hi + lo (~f32 inputs) (default off)\n"
     "  --lm-head int8|bf16        lm-head readout weights (default int8: per-128-column scales, quantized\n"
     "                             at load, ~half the readout time, logits ~1e-2 rel-L2 off; bf16 = exact)\n"

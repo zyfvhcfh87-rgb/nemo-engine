@@ -32,6 +32,7 @@
 #   --mcq [FILE]         also run multiple choice (default file tools/eval_data/mcq_sample.jsonl)
 #   --compare            also run --dense bf16 (int8 vs bf16 dense delta table)
 #   --variant NAME=FLAGS another run with FLAGS (repeatable; NAME: letters, digits, _ -)
+#   --base FLAGS         flags of the base run (default none: the engine defaults)
 #   --baseline FILE      reference summary JSON for the base ppl run (same corpus / ctx-len / stride)
 #   --gate REL           exit 3 when base mean NLL > reference * (1 + REL)
 #   --out DIR            result dir (default build/eval-runs/<YYYYmmdd-HHMMSS>)
@@ -78,6 +79,7 @@ while [ $# -gt 0 ]; do
       n="${v%%=*}"
       [ "$n" != "$v" ] && [ -n "$n" ] && [ "${n//[A-Za-z0-9_-]/}" = "" ] && [ "$n" != base ] || die "bad --variant '$v' (NAME=FLAGS)"
       VARIANTS+=("$v"); shift 2 ;;
+    --base) VARIANTS[0]="base=${2?}"; shift 2 ;;
     --baseline) BASELINE="${2:?}"; shift 2 ;;
     --gate) GATE="${2:?}"; shift 2 ;;
     --out) OUT="${2:?}"; shift 2 ;;

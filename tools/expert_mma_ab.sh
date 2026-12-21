@@ -7,7 +7,7 @@
 # (exit 2) otherwise. --dry-run prints every command and runs nothing.
 #
 # One binary; the flag selects the path:
-#   off  --mma-experts off                              grouped SIMD kernels (the default, unchanged)
+#   off  --mma-experts off                              grouped SIMD kernels (the reference; the CLI default is now 16)
 #   on   --mma-experts $THR                             fp16 x, exact bf16 W, f32 accumulate
 #   xs   --mma-experts $THR --mma-experts-xs on         x as fp16 hi + lo (~f32 inputs)
 # Prompts: en = tools/mtp_prompt_en.txt (195 tok), code = tools/spec_prompt_code.txt (512),
@@ -229,10 +229,10 @@ m_long() {
 }
 m_quality() {
   local q=("$ROOT/tools/eval_quality.sh" --weights-dir "$W" --nemo "$NEMO" --mcq --out "$OUT/quality"
-           --variant "on=--mma-experts $THR" --variant "xs=--mma-experts $THR --mma-experts-xs on")
+           --base "--mma-experts off" --variant "on=--mma-experts $THR" --variant "xs=--mma-experts $THR --mma-experts-xs on")
   [ "$LOCK" = 1 ] || q+=(--no-lock)
   [ "$DRY" = 1 ] && q+=(--dry-run)
-  # base run = the default (off). No --mma-experts here: eval_quality.sh appends these flags
+  # base run = --mma-experts off. No --mma-experts here: eval_quality.sh appends these flags
   # after each variant's, so a later --mma-experts would override the variants.
   q+=(-- --kernels-dir "$KDIR")
   if [ "$DRY" = 1 ]; then printf '%q ' "${q[@]}"; echo; "${q[@]}" | sed 's/^/#   /'; return 0; fi

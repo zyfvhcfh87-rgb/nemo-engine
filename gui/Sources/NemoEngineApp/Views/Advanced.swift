@@ -181,6 +181,7 @@ struct EngineKnobs: View {
             GridRow { Text("Demote unused prefetches"); Toggle("", isOn: a.demoteUnusedPrefetch).labelsHidden() }
             GridRow { Text("Cache-only MTP rows"); Toggle("", isOn: a.mtpAppendKvOnly).labelsHidden() }
             GridRow { Text("Long-prompt block, tokens (0 = off)"); IntField(title: "Prefill block", value: a.prefillBlock) }
+            GridRow { Text("Fast expert math from N tokens (0 = off)"); IntField(title: "Fast expert math", value: a.mmaExperts) }
         }
         .padding(.vertical, 6)
         IssueRows(issues: model.issues.filter { $0.key.hasPrefix("model.advanced.") })

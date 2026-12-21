@@ -2,6 +2,11 @@
 
 Branch `perf-expert-mma` on top of `09ed57e`. Everything here was measured on **synthetic** tensors only: a probe with a ~1 GB pool of MXFP4 expert spans in the real layout, plus the synthetic test suites. Nothing in this round opened real weights or ran `nemo`. The real-weight A/B is scripted for the parent in `tools/expert_mma_ab.sh` (§7). Machine: Apple M5 Max, other worktrees active (box ~83% free). Expect ±5–10% run-to-run variance on probe timings.
 
+**Update 2026-12-21: on by default** (`--mma-experts 16`; `model.advanced.mma_experts`, 0 = off) in the CLI, server and
+GUI, by the user's choice after the real-weight runs in REPORT-prefill-block.md §6. The §7 gates passed; one extra
+8K-token run diverged at a top-2 margin of 0.067, above the 0.05 the rule allows, and the user accepted that. The
+library's `BackendOptions` stays 0. The text below describes the original round.
+
 ## Result
 
 The new path is behind `--mma-experts N` and is **off by default**. When on, a forward of ≥ N tokens runs every routed-expert call on the tensor units:
