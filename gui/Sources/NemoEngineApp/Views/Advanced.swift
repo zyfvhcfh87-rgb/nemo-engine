@@ -180,6 +180,7 @@ struct EngineKnobs: View {
             GridRow { Text("Prefetch first MoE layer"); Toggle("", isOn: a.prefetchFirstMoe).labelsHidden() }
             GridRow { Text("Demote unused prefetches"); Toggle("", isOn: a.demoteUnusedPrefetch).labelsHidden() }
             GridRow { Text("Cache-only MTP rows"); Toggle("", isOn: a.mtpAppendKvOnly).labelsHidden() }
+            GridRow { Text("Long-prompt block, tokens (0 = off)"); IntField(title: "Prefill block", value: a.prefillBlock) }
         }
         .padding(.vertical, 6)
         IssueRows(issues: model.issues.filter { $0.key.hasPrefix("model.advanced.") })

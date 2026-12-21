@@ -87,6 +87,19 @@ StagingBound prefill_staging_bound(const StagingShape& s) {
     const uint64_t nc = N * uint64_t(std::max(0, s.top_k));
     D += uint64_t(std::max(0, s.n_moe)) * (2 * al256(nc * 32) + 2 * al256(nc * 16) + 2 * al256(nc * 4));
     D += uint64_t(std::max(0, s.n_gdp) + std::max(0, s.n_dsa) + std::max(0, s.n_moe) + 4) * 4096;
+    const uint64_t B = s.block_rows > 0 ? uint64_t(s.block_rows) : 0, bnc = B * uint64_t(std::max(0, s.top_k));
+    if (B) {
+        // Block prefill waits for the GPU after every MoE layer, so the staging of at most all DSA
+        // layers + one MoE layer is alive at once: per chunk piece the lse and 4 KiB of slack per
+        // layer, the call tables of the whole block, and 4 KiB per experts() op.
+        const uint64_t pieces = (B + N - 1) / N + 1;
+        const uint64_t ops = bnc / uint64_t(kBlockExpertCalls) + 512 / uint64_t(kBlockWaveExperts) + 2;
+        uint64_t Db = uint64_t(std::max(0, s.n_dsa)) * pieces * al256(N * uint64_t(std::max(0, s.dsa_hq)) * 4);
+        Db += pieces * uint64_t(std::max(0, s.n_gdp) + std::max(0, s.n_dsa) + 4) * 4096;
+        if (s.n_moe > 0) Db += 2 * al256(bnc * 32) + 2 * al256(bnc * 16) + 2 * al256(bnc * 4) + (ops + pieces) * 4096;
+        D = std::max(D, Db);
+        b.workspace = ((B * uint64_t(s.block_row) + N * uint64_t(s.block_part)) * 4 + 64 * 256 + 16383) / 16384 * 16384;
+    }
     b.shared_demand = D;
     b.readout = rows_out * uint64_t(std::max(0, s.vocab)) * 4;
     // stage(): a buffer is retired only when a request does not fit (cap_i < used_i + next need),
@@ -99,7 +112,7 @@ StagingBound prefill_staging_bound(const StagingShape& s) {
     // GDP mixer conv / gate / output planes (6 per call, 256-B aligned), one call at a time.
     if (s.n_gdp > 0 && s.gdp_row > 0) b.gdp = private_peak(N * uint64_t(s.gdp_row) * 4 + 6 * 256, kMiB);
     // Routed-expert hidden h: NC x hidden x 4 per experts() call.
-    if (s.n_moe > 0 && s.expert_hidden > 0) b.experts = private_peak(nc * uint64_t(s.expert_hidden) * 4, kMiB);
+    if (s.n_moe > 0 && s.expert_hidden > 0) b.experts = private_peak(std::max(nc, std::min(bnc, uint64_t(kBlockExpertCalls))) * uint64_t(s.expert_hidden) * 4, kMiB);
     if (s.n_dsa > 0 && s.indexer) {
         // indexer scores: passes of rows x ld(keys) x 4 <= dsa_scores_cap (one row at least)
         const uint64_t ld = (ctx + 3) & ~uint64_t(3);
@@ -119,11 +132,11 @@ StagingBound prefill_staging_bound(const StagingShape& s) {
     // split-K tensor-unit projections: n x rows x splits x 4 with rows x splits < 64 x 256
     b.mma = private_peak(N * 65536, 16 * kMiB);
     b.margin = 32 * kMiB;
-    b.total = b.shared + b.gdp + b.experts + b.dsa_scores + b.dsa_topk + b.mqa + b.mma + b.margin;
+    b.total = b.shared + b.gdp + b.experts + b.dsa_scores + b.dsa_topk + b.mqa + b.mma + b.workspace + b.margin;
     return b;
 }
 
-StagingShape released_staging_shape(int chunk, int64_t ctx) {
+StagingShape released_staging_shape(int chunk, int64_t ctx, int block) {
     StagingShape s;
     s.chunk = chunk;
     s.ctx = ctx;
@@ -140,7 +153,41 @@ StagingShape released_staging_shape(int chunk, int64_t ctx) {
     s.vocab = 262144;
     s.mqa_split_keys = BackendOptions{}.mqa_split_keys;
     s.dsa_scores_cap = BackendOptions{}.dsa_scores_bytes;
+    if (block >= 2 * chunk) {
+        s.block_rows = int(std::min<int64_t>(ctx, int64_t(block) + EngineConfig{}.prefill_block_min - 1));
+        // dim 3072 x 3 residual streams, 512 experts, latent 768 (NemoModel::staging_shape's sums)
+        s.block_row = 3 * 3072 + 3 * 512 + 768 + 10 * 768 + 3072;
+        // 7 x dim + GDP projections + DSA buffers + 2 x latent + shared expert + dense FFN (<= 16384)
+        s.block_part = 7 * 3072 + (18528 + 24 * 64) + (2 * 16 * 256 + 2 * 256 + 128 + 3072 + 4 * 128 + 4 + 2048) + 2 * 768 +
+                       4096 + 16384;
+    }
     return s;
+}
+
+std::vector<PrefillStep> group_prefill_blocks(const std::vector<TokenRange>& fw, const std::vector<int64_t>& stops,
+                                              int block, int block_min) {
+    std::vector<PrefillStep> out;
+    int64_t widest = 0;
+    for (const TokenRange& r : fw) widest = std::max(widest, r.n());
+    const bool on = block > 0 && int64_t(block) >= 2 * widest;
+    const int64_t B = block, lo = std::max(1, std::min(block_min, block));
+    for (size_t i = 0; i < fw.size();) {
+        size_t j = i + 1;   // [i, j): up to the next stop
+        while (j < fw.size() && !std::binary_search(stops.begin(), stops.end(), fw[j - 1].end)) ++j;
+        const int64_t rows = fw[j - 1].end - fw[i].begin;
+        if (!on || rows < lo) {
+            for (; i < j; ++i) out.push_back({i, 1});
+        } else if (rows < B + lo) {
+            out.push_back({i, j - i});
+            i = j;
+        } else {
+            size_t k = i + 1;
+            while (k < j && fw[k].end - fw[i].begin <= B) ++k;
+            out.push_back({i, k - i});
+            i = k;
+        }
+    }
+    return out;
 }
 
 uint64_t auto_arena_bytes(uint64_t ram_bytes, uint64_t dense_bytes, uint64_t planned_bytes, uint64_t staging_bytes) {
@@ -890,6 +937,7 @@ NemoModel::NemoModel(const WeightStore& ws, const std::string& weights_dir, Mode
     : ws_(ws), p_(std::move(p)), cfg_(cfg) {
     load_t0_ = std::chrono::steady_clock::now();
     if (cfg_.n_slots <= 0 || cfg_.capacity <= 0 || cfg_.prefill_chunk <= 0) throw std::invalid_argument("EngineConfig: bad sizes");
+    if (cfg_.prefill_block < 0 || cfg_.prefill_block_min <= 0) throw std::invalid_argument("EngineConfig: bad prefill_block");
     if (cfg_.prefix_checkpoints < 0 || cfg_.prefix_checkpoints > 64)
         throw std::invalid_argument("EngineConfig: prefix_checkpoints must be 0..64");
     start_dense_warm();   // overlaps everything below (binding, load-time FP8, caches, backend)
@@ -1333,7 +1381,22 @@ StagingShape NemoModel::staging_shape() const {
         s.indexer = true;
     }
     if (mtp_ && mtp_->is_moe && s.n_moe == 0) s.n_moe = 1;
+    // forward_block's allocations, row by row (test_metal_equiv: mapped <= StagingBound::workspace)
+    s.block_rows = block_max_rows();
+    const int64_t D = p_.dim, L = p_.expert_latent, k = std::max(1, p_.top_k);
+    s.block_row = int64_t(p_.n_residuals) * D + 3 * int64_t(p_.n_experts) + L + k * L + D;
+    if (sched_.n_indexer < sched_.n_dsa) s.block_row += p_.dsa.topk;   // dsa.sharing: selections of the whole block
+    const ref::DsaDims& d = p_.dsa;
+    s.block_part = 7 * D + s.gdp_row + int64_t(g.H) * g.DV + 2 * int64_t(d.HQ) * d.HD + 2 * int64_t(d.HD) + d.DI + D +
+                   int64_t(d.HI) * d.DI + d.HI + d.topk + 2 * L +
+                   int64_t(p_.expert_hidden) * std::max(1, p_.n_shared) + std::max(1, p_.hidden_dim);
     return s;
+}
+
+int NemoModel::block_max_rows() const {
+    if (cfg_.prefill_block < 2 * cfg_.prefill_chunk) return 0;
+    const int lo = std::min(cfg_.prefill_block_min, cfg_.prefill_block);
+    return int(std::min<int64_t>(cfg_.capacity, int64_t(cfg_.prefill_block) + lo - 1));
 }
 
 void NemoModel::register_regions() {
@@ -1713,18 +1776,26 @@ void dsa_kv_rows(Backend& be, PageArena& A, const DsaW& w, const ref::DsaDims& d
 // MoE activations of one chunk, in the workspace.
 struct NemoModel::MoeBufs {
     float *rl, *pl, *pl2, *lat, *ys, *r, *rn, *routed, *shared, *sh_h;
-    MoeBufs(PageArena& a, const ModelParams& p, int n) {
-        const size_t N = size_t(n), E = size_t(p.n_experts), L = size_t(p.expert_latent), D = size_t(p.dim);
+    // part: rows of the pieces r / rn / routed / sh_h are used in (block prefill: one chunk; else n)
+    MoeBufs(PageArena& a, const ModelParams& p, int n, int part) {
+        const size_t N = size_t(n), P = size_t(part), E = size_t(p.n_experts), L = size_t(p.expert_latent), D = size_t(p.dim);
         rl = a.make<float>(N * E);
         pl = a.make<float>(N * E);
         pl2 = a.make<float>(N * E);
         lat = a.make<float>(N * L);
         ys = a.make<float>(N * size_t(std::max(1, p.top_k)) * L);
-        r = a.make<float>(N * L);
-        rn = a.make<float>(N * L);
-        routed = a.make<float>(N * D);
+        r = a.make<float>(P * L);
+        rn = a.make<float>(P * L);
+        routed = a.make<float>(P * D);
         shared = a.make<float>(N * D);
-        sh_h = a.make<float>(N * size_t(p.expert_hidden) * size_t(std::max(1, p.n_shared)));
+        sh_h = a.make<float>(P * size_t(p.expert_hidden) * size_t(std::max(1, p.n_shared)));
+    }
+    // moe_issue's outputs for the chunk starting at row `o`
+    MoeBufs at(const ModelParams& p, size_t o) const {
+        MoeBufs m = *this;
+        for (float** x : {&m.rl, &m.pl, &m.pl2}) *x += o * size_t(p.n_experts);
+        m.lat += o * size_t(p.expert_latent);
+        return m;
     }
 };
 
@@ -1812,7 +1883,7 @@ const NemoModel::MoeW* NemoModel::next_moe(int block_index, int skip) const {
     return nullptr;
 }
 
-uint64_t NemoModel::moe_issue(const MoeW& w, const MoeW* next, const MoeW* next2, int n, const float* sc, MoeBufs& b) {
+uint64_t NemoModel::moe_issue(const MoeW& w, const MoeW* next, const MoeW* next2, int n, const float* sc, const MoeBufs& b) {
     // The BF16 gate through matmul: on CPU ref::matvec == router::router_logits (same f32
     // multiply-add sequence), so the CPU golden is unchanged.
     // One group on the shortcut input: this router, the lookahead routers (N+1's on N's
@@ -1824,15 +1895,25 @@ uint64_t NemoModel::moe_issue(const MoeW& w, const MoeW* next, const MoeW* next2
 }
 
 void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, int n, uint64_t ticket, MoeBufs& b,
-                           float* out, const MatmulEpilogue* out_ep) {
+                           float* out, const MatmulEpilogue* out_ep, const std::vector<TokenRange>* parts) {
+    const std::vector<TokenRange> one{{0, n}};
+    const std::vector<TokenRange>& pieces = parts ? *parts : one;
     const int D = p_.dim, E = p_.n_experts, L = p_.expert_latent, moe_layer = w.layer_id;
     ForwardObserver* obs = cfg_.observer;
     const auto t_wait0 = std::chrono::steady_clock::now();
     sync_to(ticket);   // router logits are on the host now; the mixer may still be running
     const auto t_routed = std::chrono::steady_clock::now();
+    // Rows [0, n) on the host: a block's routing (thousands of rows) is spread over helper threads.
+    const int workers = parts ? std::max(1, std::min(6, n / 64)) : 1;
+    auto each_worker = [&](const std::function<void(int, int, int)>& fn) {   // (worker, first row, end row)
+        if (workers == 1) return fn(0, 0, n);
+        route_pool_.run(workers, [&](int k) { fn(k, int(int64_t(n) * k / workers), int(int64_t(n) * (k + 1) / workers)); });
+    };
     std::vector<router::Selection> sel(static_cast<size_t>(n));
-    for (int t = 0; t < n; ++t)
-        sel[size_t(t)] = router::select_experts_f32(b.rl + size_t(t) * size_t(E), w.bias.data(), size_t(E), p_.top_k, p_.bias_space);
+    each_worker([&](int, int t0, int t1) {
+        for (int t = t0; t < t1; ++t)
+            sel[size_t(t)] = router::select_experts_f32(b.rl + size_t(t) * size_t(E), w.bias.data(), size_t(E), p_.top_k, p_.bias_space);
+    });
     std::set<int> used_set;
     for (const auto& s : sel)
         for (const auto& [e, wt] : s) used_set.insert(e);
@@ -1847,11 +1928,16 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
     // prefetch_budget (prefetch_budget_on(n)): the same selection, vote-descending, at most the
     // layer's remaining read budget (prefetch_selected).
     auto lookahead = [&](const MoeW* nx, const float* lg) {
-        std::vector<uint32_t> votes(size_t(E), 0);
-        for (int t = 0; t < n; ++t)
-            for (const auto& [e, wt] : router::select_experts_f32(lg + size_t(t) * size_t(E), nx->bias.data(), size_t(E),
-                                                                  pf_width, p_.bias_space))
-                ++votes[size_t(e)];
+        std::vector<std::vector<uint32_t>> part_votes(size_t(workers), std::vector<uint32_t>(size_t(E), 0));
+        each_worker([&](int k, int t0, int t1) {
+            for (int t = t0; t < t1; ++t)
+                for (const auto& [e, wt] : router::select_experts_f32(lg + size_t(t) * size_t(E), nx->bias.data(), size_t(E),
+                                                                      pf_width, p_.bias_space))
+                    ++part_votes[size_t(k)][size_t(e)];
+        });
+        std::vector<uint32_t> votes = std::move(part_votes[0]);
+        for (size_t k = 1; k < part_votes.size(); ++k)
+            for (size_t e = 0; e < votes.size(); ++e) votes[e] += part_votes[k][e];
         prefetch_selected(nx->layer_id, n, votes, vote_on ? cfg_.prefetch_vote : 1, vote_on ? cfg_.prefetch_top_b : 0);
         if (cfg_.record_events) look_votes_[nx->layer_id] = std::move(votes);
     };
@@ -1861,9 +1947,52 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
     };
     const ExpertShape es{elay_.w1, elay_.w1s, elay_.w2, elay_.w2s, p_.expert_hidden, L, p_.clamp_scale, n};
     const bool deferred = be_->deferred();
+    // Canonical call layout: piece by piece; inside one, ascending expert id, then ascending token.
+    // moe_combine walks a piece's calls in order, so every token accumulates in ascending expert id
+    // whatever batches or waves compute the calls, and a piece's combine is that of the same chunk
+    // forwarded alone (bitwise the same result). Call c writes ys row c.
     std::vector<ExpertCall> calls;
-    std::vector<int32_t> tok;   // per call: token
+    std::vector<int32_t> tok;   // per call: token, relative to its piece
     std::vector<float> wt;      // per call: mixing weight * routed_scale (moe.py:188)
+    std::vector<size_t> rank_of(size_t(E), 0);   // expert id -> index in `used`
+    for (size_t i = 0; i < used.size(); ++i) rank_of[size_t(used[i])] = i;
+    std::vector<std::vector<uint32_t>> calls_of(used.size());   // used[i] -> its calls, ascending
+    std::vector<size_t> piece_call{0};                          // piece -> its first call
+    {
+        std::vector<std::vector<std::pair<int, float>>> by(used.size());   // used[i] -> (token, weight) of a piece
+        for (const TokenRange& r : pieces) {
+            for (int64_t t = r.begin; t < r.end; ++t)
+                for (const auto& [e, swt] : sel[size_t(t)]) by[rank_of[size_t(e)]].push_back({int(t), swt});
+            for (size_t i = 0; i < used.size(); ++i) {
+                for (const auto& [t, swt] : by[i]) {
+                    calls_of[i].push_back(uint32_t(calls.size()));
+                    calls.push_back({nullptr, b.lat + size_t(t) * size_t(L), b.ys + calls.size() * size_t(L)});
+                    tok.push_back(int32_t(t - r.begin));
+                    wt.push_back(swt * p_.routed_scale);
+                }
+                by[i].clear();
+            }
+            piece_call.push_back(calls.size());
+        }
+    }
+    std::vector<ExpertCall> wcalls;   // one batch's calls, expert-major
+    auto add_calls = [&](int e, const uint8_t* span) {
+        for (uint32_t c : calls_of[rank_of[size_t(e)]]) {
+            calls[c].span = span;
+            wcalls.push_back(calls[c]);
+        }
+    };
+    auto run_calls = [&] {   // one op; a block's batch is split so an op's scratch stays bounded
+        const size_t cap = parts ? size_t(kBlockExpertCalls) : std::max<size_t>(1, wcalls.size());
+        for (size_t c = 0; c < wcalls.size(); c += cap)
+            be_->experts(es, wcalls.data() + c, int(std::min(cap, wcalls.size() - c)));
+    };
+    // Block prefill: misses evict in scan order from here on (forward_block ends the scan).
+    if (parts) {
+        std::vector<std::pair<int, uint32_t>> uses;
+        for (size_t i = 0; i < used.size(); ++i) uses.emplace_back(used[i], uint32_t(calls_of[i].size()));
+        arena_->scan_layer(moe_layer, uses);
+    }
     MoeWaveInfo info;
     info.layer_id = moe_layer;
     info.n = n;
@@ -1932,30 +2061,32 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
         };
         request_upto(W);
         for (size_t b0 = 0; b0 < used.size(); b0 += B) {
-            const size_t b1 = std::min(used.size(), b0 + B), c0 = calls.size();
+            const size_t b1 = std::min(used.size(), b0 + B);
+            wcalls.clear();
             request_upto(b0 + W);
             const auto t_io0 = std::chrono::steady_clock::now();
             for (size_t i = b0; i < b1; ++i) {
                 const int e = used[i];
                 if (cfg_.record_events) events_.push_back({ArenaEvent::Fetch, moe_layer, e, 1});
+                const uint64_t full0 = arena_->stats().exhausted;
                 const uint8_t* sp = arena_->fetch(moe_layer, e, /*pin=*/true);
+                if (!sp && arena_->stats().exhausted > full0) {
+                    // Every slot is still loading (a lookahead prefetch as large as the arena): let
+                    // the reads land -- Ready slots are evictable -- and retry once.
+                    arena_->wait_idle();
+                    sp = arena_->fetch(moe_layer, e, /*pin=*/true);
+                }
                 if (!sp) {
                     for (size_t j = b0; j < i; ++j) arena_->release(moe_layer, used[j]);
                     throw std::runtime_error("model: arena fetch failed for layer " + std::to_string(moe_layer) + " expert " + std::to_string(e));
                 }
-                for (int t = 0; t < n; ++t)
-                    for (const auto& [se, swt] : sel[size_t(t)])
-                        if (se == e) {
-                            calls.push_back({sp, b.lat + size_t(t) * size_t(L), b.ys + calls.size() * size_t(L)});
-                            tok.push_back(t);
-                            wt.push_back(swt * p_.routed_scale);
-                        }
+                add_calls(e, sp);
             }
             info.io_wait_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_io0).count();
             ++info.waves;
             request_upto(b1 + W);   // next window's reads overlap this batch's compute
             try {
-                be_->experts(es, calls.data() + c0, int(calls.size() - c0));
+                run_calls();
             } catch (...) {
                 for (size_t i = b0; i < b1; ++i) arena_->release(moe_layer, used[i]);
                 throw;
@@ -1971,31 +2102,32 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
         arena_->end_layer(moe_layer);
     } else {
         // ---- deferred path: expert-union waves -----------------------------------------------
-        // Canonical call layout first: ascending expert id, then ascending token -- exactly the
-        // synchronous path's order, so moe_combine accumulates every token in ascending expert
-        // id whatever the wave split (bitwise the same result). Call c writes ys row c.
-        std::vector<size_t> cbeg(used.size() + 1, 0);
-        for (size_t i = 0; i < used.size(); ++i) {
-            cbeg[i] = calls.size();
-            for (int t = 0; t < n; ++t)
-                for (const auto& [se, swt] : sel[size_t(t)])
-                    if (se == used[i]) {
-                        calls.push_back({nullptr, b.lat + size_t(t) * size_t(L), b.ys + calls.size() * size_t(L)});
-                        tok.push_back(t);
-                        wt.push_back(swt * p_.routed_scale);
-                    }
-        }
-        cbeg[used.size()] = calls.size();
-        std::vector<size_t> rank_of(size_t(E), 0);   // expert id -> index in `used`
-        for (size_t i = 0; i < used.size(); ++i) rank_of[size_t(used[i])] = i;
         // One wave = every expert of the union the arena can hold at once: resident ones are held,
         // ALL misses are read in parallel, then ONE experts() op (grouped kernel) covers the whole
         // wave. Only if the arena runs out of evictable slots (union + pins > arena) is the rest
         // deferred to a further wave, after this one's GPU work and pins are retired.
-        std::vector<int> todo = used;
+        // Block prefill: the union can be the whole layer. Its missing experts are requested up
+        // front (all reads in flight), then it is computed in batches of kBlockWaveExperts, resident
+        // ones first, so the GPU works while the rest lands; the lookahead prefetch queues behind.
+        std::vector<int> todo = used, later;
         std::vector<const uint8_t*> ptrs;
-        std::vector<ExpertCall> wcalls;
         bool prefetched = false, retried = false;
+        if (parts) {
+            std::stable_partition(todo.begin(), todo.end(), [&](int e) { return arena_->resident(moe_layer, e); });
+            info.misses += int(arena_->request(moe_layer, todo));
+            prefetch_next();
+            prefetched = true;
+        }
+        size_t next_id = 0;
+        auto next_batch = [&] {   // block prefill: the next batch of `later`
+            const size_t e = std::min(later.size(), next_id + size_t(kBlockWaveExperts));
+            todo.assign(later.begin() + long(next_id), later.begin() + long(e));
+            next_id = e;
+        };
+        if (parts) {
+            later.swap(todo);
+            next_batch();
+        }
         while (!todo.empty()) {
             ExpertWave wave;
             const auto t_io0 = std::chrono::steady_clock::now();
@@ -2037,15 +2169,9 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
             retried = false;
             ++info.waves;
             wcalls.clear();
-            for (size_t k = 0; k < wave.ids.size(); ++k) {
-                const size_t r = rank_of[size_t(wave.ids[k])];
-                for (size_t c = cbeg[r]; c < cbeg[r + 1]; ++c) {
-                    calls[c].span = ptrs[k];
-                    wcalls.push_back(calls[c]);
-                }
-            }
+            for (size_t k = 0; k < wave.ids.size(); ++k) add_calls(wave.ids[k], ptrs[k]);
             try {
-                be_->experts(es, wcalls.data(), int(wcalls.size()));
+                run_calls();
             } catch (...) {
                 for (int e : wave.ids) arena_->release(moe_layer, e);
                 throw;
@@ -2055,20 +2181,27 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
             pins_.push_back(PendingPins{be_->submit(), moe_layer, wave.ids});
             todo = std::move(wave.deferred);
             if (!todo.empty()) sync_all();
+            else if (parts) next_batch();
         }
         arena_->end_layer(moe_layer);
     }
     info.n_union = int(used.size());
     info.n_calls = int(calls.size());
     if (obs) obs->moe_wave(info);
-    be_->moe_combine(n, L, int(calls.size()), tok.data(), wt.data(), b.ys, b.r);
-    be_->rmsnorm(n, L, b.r, w.lat_norm.data(), p_.norm_eps, b.rn);
-    // out = routed + shared (+ the caller's wide_write): fused into the up projection's store.
-    MatmulEpilogue ep = out_ep ? *out_ep : MatmulEpilogue{};
-    ep.add = b.shared;
-    ep.add_out = out;
     if (w.up.rows() != D) throw std::logic_error("moe_finish: up projection rows != dim");
-    mm_ep(*be_, w.up, b.rn, n, b.routed, ep);
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        const int m = int(pieces[i].n());
+        const size_t off = size_t(pieces[i].begin), c0 = piece_call[i];
+        be_->moe_combine(m, L, int(piece_call[i + 1] - c0), tok.data() + c0, wt.data() + c0, b.ys + c0 * size_t(L), b.r);
+        be_->rmsnorm(m, L, b.r, w.lat_norm.data(), p_.norm_eps, b.rn);
+        // out = routed + shared (+ the caller's wide_write): fused into the up projection's store.
+        MatmulEpilogue ep = out_ep ? *out_ep : MatmulEpilogue{};
+        if (ep.ww_streams) ep.ww_streams += off * size_t(ep.ww_S) * size_t(D);
+        ep.add = b.shared + off * size_t(D);
+        ep.add_out = out;
+        mm_ep(*be_, w.up, b.rn, m, b.routed, ep);
+    }
+    if (parts) sync_all();   // releases this layer's pins and staging (prefill_staging_bound counts on it)
 }
 
 // =====================================================================================
@@ -2160,7 +2293,7 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
         std::unique_ptr<DsaBufs> dsa;
         if (sched_.n_dsa > 0) dsa = std::make_unique<DsaBufs>(A, p_.dsa, n, D);
         std::unique_ptr<MoeBufs> moe;
-        if (!sched_.moe_tensor_ids.empty()) moe = std::make_unique<MoeBufs>(A, p_, n);
+        if (!sched_.moe_tensor_ids.empty()) moe = std::make_unique<MoeBufs>(A, p_, n, n);
         float* ffn_h = A.make<float>(N * size_t(std::max(1, p_.hidden_dim)));
 
         // A block's residual write (wide_write of its mixer / FFN output), fused into the
@@ -2267,10 +2400,234 @@ void NemoModel::forward(const int32_t* tokens, int n, int slot, std::vector<floa
         obs->forward_end(slot, p0, n, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - fwd_t0).count());
 }
 
+// =====================================================================================
+// block prefill (EngineConfig::prefill_block, REPORT-prefill-block.md)
+// =====================================================================================
+// forward() over the chunks `parts` of one block, layer by layer: a layer runs every chunk before
+// the next layer starts. A layer reads only its own state (KV / indexer rows, GDP state) and its
+// input rows, and the chunks go through it in order, so each chunk sees exactly what it would see
+// in a whole-model forward of its own: the same ops on the same rows, only reordered. The MoE
+// layers are where the order pays: the block is routed at once and each expert is read once.
+//   per MoE block: routers of all chunks -> mixer + shared expert of all chunks (the GPU works on
+//   them while the host routes and reads) -> moe_finish(parts): scan-order eviction, all misses
+//   requested, expert batches, combine + up projection per chunk, wait.
+// Host memory: the streams, router logits, latents and expert outputs of the whole block; the rest
+// is one chunk's (blk_act_, sized for the largest block up front).
+void NemoModel::forward_block(const int32_t* tokens, const std::vector<TokenRange>& parts, int slot,
+                              std::vector<float>* hidden_all, const float* const* emb) {
+    const int n = int(parts.back().end);
+    int C = 0;
+    for (const TokenRange& r : parts) C = std::max(C, int(r.n()));
+    if (slot < 0 || slot >= cfg_.n_slots) throw std::out_of_range("model: bad slot");
+    const int64_t p0 = pos_[size_t(slot)];
+    if (p0 + n > cfg_.capacity) throw std::length_error("model: slot capacity exceeded");
+    OpProfile* prof = cfg_.profile ? &prof_ : nullptr;
+    ForwardObserver* obs = cfg_.observer;
+    const auto fwd_t0 = std::chrono::steady_clock::now();
+    if (obs) obs->forward_begin(slot, p0, n);
+    try {
+        const int D = p_.dim, S = p_.n_residuals;
+        const float eps = p_.norm_eps;
+        const size_t N = size_t(n), P = size_t(C), SD = size_t(S) * size_t(D);
+        join_dense_warm();
+        wait_restore();
+        sync_all();
+        if (!first_fwd_done_) {
+            first_fwd_done_ = true;
+            first_fwd_prep_us_ = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - fwd_t0).count();
+            load_mark("first_fwd_prep", first_fwd_prep_us_);
+        }
+        cap_.valid = false;
+        cap_.blocks.clear();
+        if (cfg_.record_events) {
+            look_pred_.clear();
+            look_votes_.clear();
+            look_res_.clear();
+        }
+        pf_budget_used_.clear();
+        ++pf_fwd_seq_;
+        if (first_moe_prefetch_on(n) && !first_moe_votes_.empty()) {
+            const int l0 = sched_.moe_tensor_ids.front();
+            prefetch_selected(l0, n, first_moe_votes_, cfg_.prefetch_vote, cfg_.prefetch_top_b);
+            if (cfg_.record_events) look_votes_[l0] = first_moe_votes_;
+        }
+        if (!blk_act_) {
+            blk_act_ = std::make_unique<PageArena>(size_t(prefill_staging_bound(staging_shape()).workspace));
+            Backend* be = be_.get();
+            blk_act_->on_chunk([be](void* b, size_t len) { be->register_region(b, len); });
+        }
+        blk_act_->reset();
+        PageArena& A = *blk_act_;
+        float* streams = A.make<float>(N * SD);
+        std::unique_ptr<MoeBufs> moe;
+        if (!sched_.moe_tensor_ids.empty()) moe = std::make_unique<MoeBufs>(A, p_, n, C);
+        const bool idx_shared = sched_.n_indexer < sched_.n_dsa;   // dsa.sharing: later layers reuse selections
+        int32_t* idx_all = idx_shared ? A.make<int32_t>(N * size_t(p_.dsa.topk)) : nullptr;
+        bool idx_ready = false;
+        std::unique_ptr<DsaBufs> dsa;
+        if (sched_.n_dsa > 0) dsa = std::make_unique<DsaBufs>(A, p_.dsa, C, D);
+        float *x_in = A.make<float>(P * D), *sc = A.make<float>(P * D), *mix = A.make<float>(P * D);
+        float *xffn = A.make<float>(P * D), *u = A.make<float>(P * D), *hs = A.make<float>(P * D);
+        const ref::GdpDims& g = p_.gdp;
+        GdpProj pj{};
+        float* gy = nullptr;
+        if (sched_.n_gdp > 0) {
+            float *q = A.make<float>(P * size_t(g.cq())), *k = A.make<float>(P * size_t(g.ck())),
+                  *v = A.make<float>(P * size_t(g.cv())), *bt = A.make<float>(P * size_t(g.H * g.NH)),
+                  *a = A.make<float>(P * size_t(g.H)), *z = A.make<float>(P * size_t(g.H * g.DV));
+            pj = GdpProj{q, k, v, bt, a, z};
+            gy = A.make<float>(P * size_t(g.H * g.DV));
+        }
+        float* ffn_h = A.make<float>(P * size_t(std::max(1, p_.hidden_dim)));
+        {
+            std::vector<float> e(static_cast<size_t>(D));
+            for (int t = 0; t < n; ++t) {
+                const float* src = emb ? emb[t] : nullptr;
+                if (!src) {
+                    embed(tokens[t], e.data());
+                    src = e.data();
+                }
+                for (int s = 0; s < S; ++s) std::copy(src, src + D, streams + size_t(t) * SD + size_t(s) * size_t(D));
+            }
+        }
+        auto ww_ep = [&](const auto& conn, float* rows) {
+            MatmulEpilogue e;
+            e.ww_streams = rows;
+            e.ww_S = S;
+            e.ww_write = conn.write.data();
+            e.ww_retention = conn.retention.data();
+            e.ww_max_forget = p_.max_forget;
+            return e;
+        };
+        for (size_t bi = 0; bi < blocks_w_.size(); ++bi) {
+            const BlockW& w = blocks_w_[bi];
+            const Block& b = *w.b;
+            const bool is_moe = b.ffn == FfnKind::Moe;
+            const MoeW *nxt = nullptr, *nxt2 = nullptr;
+            uint64_t route = 0;
+            if (is_moe) {
+                Attrib at(obs, b.ffn_tensor_id, LayerKind::Moe);
+                nxt = next_moe(int(bi));
+                nxt2 = cfg_.prefetch_depth >= 2 ? next_moe(int(bi), 1) : nullptr;
+                for (const TokenRange& r : parts) {   // PRE-mixer streams of every chunk
+                    const size_t o = size_t(r.begin);
+                    be_->wide_read_norm(int(r.n()), S, D, streams + o * SD, w.sc_read.data(), w.sc_norm.data(), eps, sc);
+                    route = moe_issue(w.moe, nxt, nxt2, int(r.n()), sc, moe->at(p_, o));
+                }
+            }
+            auto mixer = [&](const TokenRange& r) {
+                const int m = int(r.n());
+                float* rows = streams + size_t(r.begin) * SD;
+                be_->wide_read_norm(m, S, D, rows, w.ac.read.data(), w.attn_norm.data(), eps, x_in);
+                const MatmulEpilogue we = ww_ep(w.ac, rows);
+                if (b.mixer == MixerKind::Gdp) {
+                    mm_group(*be_, {{&w.gdp.wq, const_cast<float*>(pj.q)}, {&w.gdp.wk, const_cast<float*>(pj.k)},
+                                     {&w.gdp.wv, const_cast<float*>(pj.v)}, {&w.gdp.w_beta, const_cast<float*>(pj.b)},
+                                     {&w.gdp.w_decay, const_cast<float*>(pj.a)}, {&w.gdp.wo_gate, const_cast<float*>(pj.z)}},
+                             x_in, m);
+                    const ref::GdpState st{gdp_->S(slot, b.gdp_slot), gdp_->conv_q(slot, b.gdp_slot),
+                                           gdp_->conv_k(slot, b.gdp_slot), gdp_->conv_v(slot, b.gdp_slot)};
+                    be_->gdp_mixer(g, w.gdp.gp, m, pj, st, gy);
+                    mm_ep(*be_, w.gdp.wo, gy, m, mix, we);
+                } else {
+                    if (idx_all) dsa->idx = idx_all + size_t(r.begin) * size_t(p_.dsa.topk);
+                    if (!w.dsa.has_indexer) dsa->idx_n = idx_ready ? m : 0;
+                    dsa_mixer(*be_, *dsa, w.dsa, p_.dsa, p_.dsa_norm_eps, p_.kv_scale_floor, *kv_, b.dsa_slot, idx_.get(),
+                              b.indexer_slot, slot, p0 + r.begin, m, x_in, D, mix, &we);
+                }
+            };
+            auto submit_some = [&](size_t i) {   // keep the GPU fed while the rest is encoded
+                if (i % 4 == 3) be_->submit();
+            };
+            {
+                const bool is_gdp = b.mixer == MixerKind::Gdp;
+                ProfScope ps(prof, is_gdp ? OpProfile::GdpMixer : OpProfile::DsaMixer, n, obs, int(bi), b.mixer_id,
+                             is_gdp ? LayerKind::Gdp : LayerKind::Dsa);
+                for (size_t i = 0; i < parts.size(); ++i) {
+                    mixer(parts[i]);
+                    submit_some(i);
+                }
+                if (!is_gdp && w.dsa.has_indexer) idx_ready = true;
+            }
+            if (b.ffn == FfnKind::None) continue;
+            if (b.ffn == FfnKind::Dense) {
+                ProfScope ps(prof, OpProfile::DenseFfn, n, obs, int(bi), b.ffn_tensor_id, LayerKind::Dense);
+                for (size_t i = 0; i < parts.size(); ++i) {
+                    const int m = int(parts[i].n());
+                    float* rows = streams + size_t(parts[i].begin) * SD;
+                    be_->wide_read_norm(m, S, D, rows, w.fc.read.data(), w.ffn_norm.data(), eps, xffn);
+                    const MatmulEpilogue we = ww_ep(w.fc, rows);
+                    dense_ffn(w.ffn_w1, w.ffn_w2, xffn, m, ffn_h, u, &we);
+                    submit_some(i);
+                }
+            } else {
+                ProfScope ps(prof, OpProfile::MoeFfn, n, obs, int(bi), b.ffn_tensor_id, LayerKind::Moe);
+                for (size_t i = 0; i < parts.size(); ++i) {
+                    const size_t o = size_t(parts[i].begin);
+                    const int m = int(parts[i].n());
+                    be_->wide_read_norm(m, S, D, streams + o * SD, w.fc.read.data(), w.ffn_norm.data(), eps, xffn);
+                    dense_ffn(w.moe.sh_w1, w.moe.sh_w2, xffn, m, moe->sh_h, moe->shared + o * size_t(D));
+                    submit_some(i);
+                }
+                be_->submit();
+                const MatmulEpilogue we = ww_ep(w.fc, streams);
+                moe_finish(w.moe, nxt, nxt2, n, route, *moe, u, &we, &parts);
+            }
+        }
+        arena_->end_scan();
+        // ---- readout: the last row's logits; every row's hidden when asked ----------------------
+        {
+            ProfScope ps(prof, OpProfile::Readout, n, obs, -1, -1, LayerKind::Readout);
+            if (hidden_all) hidden_all->resize(N * size_t(D));
+            const float* last = hs;
+            for (const TokenRange& r : parts) {
+                if (!hidden_all && r.end != n) continue;
+                const int m = int(r.n());
+                be_->wide_read_norm(m, S, D, streams + size_t(r.begin) * SD, readout_.data(), final_norm_.data(), eps, hs);
+                last = hs + size_t(m - 1) * size_t(D);
+                if (r.end == n) {
+                    logits_of(last, logits_.data());
+                    if (output_ref_) mm(*be_, output_ref_, last, 1, logits_ref_.data());
+                }
+                sync_all();
+                if (hidden_all) std::copy(hs, hs + size_t(m) * size_t(D), hidden_all->begin() + long(size_t(r.begin) * size_t(D)));
+            }
+            last_h_[size_t(slot)].assign(last, last + D);
+            pos_[size_t(slot)] = p0 + n;
+        }
+    } catch (...) {
+        arena_->end_scan();
+        abort_pending();
+        throw;
+    }
+    if (obs)
+        obs->forward_end(slot, p0, n, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - fwd_t0).count());
+}
+
+void NemoModel::forward_step(const int32_t* tokens, const std::vector<TokenRange>& fw, const PrefillStep& st, int slot,
+                             std::vector<float>* hidden_all, const float* const* emb) {
+    if (st.count == 0 || st.first + st.count > fw.size()) throw std::invalid_argument("model: bad prefill step");
+    if (st.count == 1) return forward(tokens, int(fw[st.first].n()), slot, nullptr, hidden_all, emb);
+    std::vector<TokenRange> parts;
+    for (size_t i = st.first; i < st.first + st.count; ++i)
+        parts.push_back({fw[i].begin - fw[st.first].begin, fw[i].end - fw[st.first].begin});
+    forward_block(tokens, parts, slot, hidden_all, emb);
+}
+
+// The forwards `fw` of one prompt (tokens / emb: the row at fw[0].begin), grouped into blocks, with
+// a prefix checkpoint right after each position of `saves`.
+void NemoModel::prefill_forwards(const int32_t* tokens, const std::vector<TokenRange>& fw, const std::vector<int64_t>& saves,
+                                 int slot, const float* const* emb) {
+    for (const PrefillStep& st : prefill_steps(fw, saves)) {
+        const size_t o = size_t(fw[st.first].begin - fw.front().begin);
+        forward_step(tokens + o, fw, st, slot, nullptr, emb ? emb + o : nullptr);
+        if (std::binary_search(saves.begin(), saves.end(), fw[st.first + st.count - 1].end)) prefix_checkpoint_save(slot);
+    }
+}
+
 const std::vector<float>& NemoModel::prefill(const std::vector<int32_t>& tokens, int slot) {
     if (tokens.empty()) throw std::invalid_argument("model: empty prompt");
-    for (const TokenRange& r : chunk_ranges(0, int64_t(tokens.size()), cfg_.prefill_chunk))
-        forward(tokens.data() + r.begin, int(r.n()), slot, nullptr, nullptr);
+    prefill_forwards(tokens.data(), chunk_ranges(0, int64_t(tokens.size()), cfg_.prefill_chunk), {}, slot, nullptr);
     return logits_;
 }
 
@@ -2283,8 +2640,7 @@ const std::vector<float>& NemoModel::prefill(const std::vector<int32_t>& tokens,
     if (emb.empty()) return prefill(tokens, slot);
     if (tokens.empty()) throw std::invalid_argument("model: empty prompt");
     if (emb.size() != tokens.size()) throw std::invalid_argument("model: one embedding override slot per token");
-    for (const TokenRange& r : chunk_ranges(0, int64_t(tokens.size()), cfg_.prefill_chunk))
-        forward(tokens.data() + r.begin, int(r.n()), slot, nullptr, nullptr, emb.data() + r.begin);
+    prefill_forwards(tokens.data(), chunk_ranges(0, int64_t(tokens.size()), cfg_.prefill_chunk), {}, slot, emb.data());
     return logits_;
 }
 
@@ -2735,19 +3091,8 @@ const std::vector<float>& NemoModel::prefill_split(const std::vector<int32_t>& t
     const int64_t p0 = pos_[size_t(slot)], end = p0 + int64_t(tokens.size());
     // the plan is checked whole before the first forward
     const std::vector<TokenRange> fw = split_forward_ranges(p0, end, splits, saves);
-    size_t si = 0;
-    if (si < saves.size() && saves[si] == p0) {
-        prefix_checkpoint_save(slot);
-        ++si;
-    }
-    for (const TokenRange& r : fw) {
-        const size_t o = size_t(r.begin - p0);
-        forward(tokens.data() + o, int(r.n()), slot, nullptr, nullptr, emb.empty() ? nullptr : emb.data() + o);
-        if (si < saves.size() && saves[si] == r.end) {
-            prefix_checkpoint_save(slot);
-            ++si;
-        }
-    }
+    if (!saves.empty() && saves.front() == p0) prefix_checkpoint_save(slot);
+    prefill_forwards(tokens.data(), fw, saves, slot, emb.empty() ? nullptr : emb.data());
     return logits_;
 }
 
@@ -2895,7 +3240,7 @@ void NemoModel::mtp_forward(int slot, const float* h, const int32_t* tokens, int
         std::unique_ptr<MoeBufs> mb;
         uint64_t route = 0;
         const bool shortcut = M.is_moe && !M.sc_norm.empty();
-        if (M.is_moe) mb = std::make_unique<MoeBufs>(A, p_, n);
+        if (M.is_moe) mb = std::make_unique<MoeBufs>(A, p_, n, n);
         if (shortcut && !(mtp_debug_ & kMtpDbgShortcutPostAttn)) {
             float* rin = A.make<float>(ND);
             be_->rmsnorm(n, D, x, M.sc_norm.data(), eps, rin);
@@ -3205,16 +3550,20 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
     const size_t D = size_t(m_.params().dim);
     std::vector<float> hid, hb;
     std::vector<float> h0 = R > 0 ? m_.last_hidden(slot_) : std::vector<float>();
-    auto append_rows = [&](const TokenRange& r) {
+    auto append_chunk = [&](const TokenRange& r, const float* h) {   // h: the hidden rows of [r.begin, r.end)
         const int64_t rows = std::min(r.end, n - 1) - r.begin;   // h_{begin..}, x_{begin+1..}
         if (!h0.empty()) {
             hb.assign(h0.begin(), h0.end());
-            hb.insert(hb.end(), hid.begin(), hid.begin() + std::ptrdiff_t(size_t(std::max<int64_t>(rows, 0)) * D));
+            hb.insert(hb.end(), h, h + size_t(std::max<int64_t>(rows, 0)) * D);
             m_.mtp_append(slot_, hb.data(), prompt.data() + r.begin, int(rows + 1));
             h0.clear();
         } else if (rows > 0) {
-            m_.mtp_append(slot_, hid.data(), prompt.data() + r.begin + 1, int(rows));
+            m_.mtp_append(slot_, h, prompt.data() + r.begin + 1, int(rows));
         }
+    };
+    auto append_rows = [&](const PrefillStep& st) {   // chunk by chunk, also behind a block
+        const int64_t b0 = fw[st.first].begin;
+        for (size_t i = st.first; i < st.first + st.count; ++i) append_chunk(fw[i], hid.data() + size_t(fw[i].begin - b0) * D);
     };
     // Prefix checkpoints (ckpt plan): a save at R comes before the first forward (MTP rows R-1,
     // truncated above); every other one right after the forward ending there AND its MTP rows,
@@ -3224,9 +3573,10 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
         m_.prefix_checkpoint_save(slot_, true);
         ++si;
     }
-    for (const TokenRange& r : fw) {   // [R, n)
+    for (const PrefillStep& st : m_.prefill_steps(fw, saves)) {   // [R, n)
+        const TokenRange r{fw[st.first].begin, fw[st.first + st.count - 1].end};
         try {
-            m_.forward(prompt.data() + r.begin, int(r.n()), slot_, nullptr, &hid);
+            m_.forward_step(prompt.data() + r.begin, fw, st, slot_, &hid);
         } catch (...) {
             // The tracer's stop hook (serve cancel / SIGTERM) throws at forward_end, AFTER the
             // forward completed (pos advanced, hid holds the chunk): append this chunk's MTP
@@ -3234,13 +3584,13 @@ std::vector<int32_t> AutoSession::start(const std::vector<int32_t>& prompt, Samp
             // Any other failure leaves pos behind; nothing to add (the caller resets).
             if (m_.pos(slot_) == r.end && hid.size() == size_t(r.n()) * D) {
                 try {
-                    append_rows(r);
+                    append_rows(st);
                 } catch (...) {
                 }
             }
             throw;
         }
-        append_rows(r);
+        append_rows(st);
         if (si < saves.size() && saves[si] == r.end) {
             m_.prefix_checkpoint_save(slot_, true);
             ++si;
@@ -3545,10 +3895,15 @@ std::vector<int32_t> MtpSession::start(const std::vector<int32_t>& prompt, Sampl
     // all-row logits (forward then reads out just its last row, the same per-row matvec).
     // Each chunk's MTP rows go in right behind it: row p-1 uses (h_{p-1}, x_p), p = 1..n-1,
     // cache-only (mtp_append: no MTP FFN/MoE, no readout -- their outputs were discarded).
-    for (const TokenRange& r : chunk_ranges(0, n, m_.config().prefill_chunk)) {
-        m_.forward(prompt.data() + r.begin, int(r.n()), slot_, nullptr, &hid);
-        const int64_t rows = std::min(r.end, n - 1) - r.begin;   // h_{begin..}, x_{begin+1..}
-        m_.mtp_append(slot_, hid.data(), prompt.data() + r.begin + 1, int(rows));
+    const std::vector<TokenRange> fw = chunk_ranges(0, n, m_.config().prefill_chunk);
+    for (const PrefillStep& st : m_.prefill_steps(fw)) {
+        const int64_t b0 = fw[st.first].begin;
+        m_.forward_step(prompt.data() + b0, fw, st, slot_, &hid);
+        for (size_t i = st.first; i < st.first + st.count; ++i) {
+            const TokenRange& r = fw[i];
+            const int64_t rows = std::min(r.end, n - 1) - r.begin;   // h_{begin..}, x_{begin+1..}
+            m_.mtp_append(slot_, hid.data() + size_t(r.begin - b0) * size_t(m_.params().dim), prompt.data() + r.begin + 1, int(rows));
+        }
     }
     std::vector<int32_t> seq = prompt;
     seq.push_back(first_token_sampler.sample(m_.last_logits().data(), V));

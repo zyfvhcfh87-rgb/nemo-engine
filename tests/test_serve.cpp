@@ -4128,6 +4128,17 @@ static void test_arena_automax() {
         CHECK_EQ(prefill_staging_bytes(released_staging_shape(256, 1048576)), uint64_t(906002432)); // was 8 GiB
         // short contexts: the old formula UNDER-counted (GDP planes + expert hidden were staged, ~0.45 GB)
         CHECK(prefill_staging_bytes(released_staging_shape(64, 32768)) > 8ull * 64 * 32768 * 4);
+        // block prefill: the terms above + a workspace and larger expert tables; off (0) or below two
+        // chunks = exactly as before (the GUI mirrors these bytes: MemoryEstimatorTests)
+        CHECK_EQ(b.workspace, uint64_t(0));
+        CHECK_EQ(prefill_staging_bytes(released_staging_shape(64, 1048576, 127)), uint64_t(378724352));
+        const StagingBound b2k = prefill_staging_bound(released_staging_shape(64, 1048576, 2048));   // <= 2303 rows
+        CHECK_EQ(b2k.workspace, uint64_t(225181696));
+        CHECK_EQ(b2k.shared_demand, uint64_t(10513920));
+        CHECK_EQ(b2k.experts, 48 * M);                                                               // 2048 calls per op
+        CHECK_EQ(b2k.total, uint64_t(645716992));
+        CHECK_EQ(prefill_staging_bytes(released_staging_shape(64, 1048576, 512)), uint64_t(495197184));
+        CHECK_EQ(prefill_staging_bytes(released_staging_shape(64, 1048576, 4096)), uint64_t(846404608));
         // serve reads out one row: the readout term shrinks to 1 MiB
         StagingShape one = released_staging_shape(64, 1048576);
         one.logits_rows = 1;
@@ -5249,12 +5260,33 @@ static void test_prefetch_config() {
         const std::vector<std::string> tail = {"prefix_checkpoints", "prefix_spill", "prefix_spill_file",
                                                "prefix_spill_min_tokens", "prefetch_vote", "prefetch_vote_min_n",
                                                "prefetch_top_b", "prefetch_budget", "prefetch_first_moe",
-                                               "demote_unused_prefetch", "mtp_append_kv_only"};
+                                               "demote_unused_prefetch", "mtp_append_kv_only", "prefill_block"};
         CHECK(keys.size() >= tail.size() && std::vector<std::string>(keys.end() - long(tail.size()), keys.end()) == tail);
+    }
+    // block prefill (REPORT-prefill-block.md): off by default, key and flag, 0..8192, reload tier
+    {
+        ServeConfig b = serve_defaults();
+        CHECK(b.eng.prefill_block == 0 && EngineConfig{}.prefill_block == 0);
+        CHECK(apply_config_doc(P4J(R"({"model":{"advanced":{"prefill_block":2048}}})"), &b).errors.empty());
+        CHECK(b.eng.prefill_block == 2048 && config_json(b).find("model")->find("advanced")->find("prefill_block")->as_int() == 2048);
+        ServeConfig cur = serve_defaults(), next;
+        CHECK(contains(put_config(P4J(R"({"model":{"advanced":{"prefill_block":1024}}})"), &cur, &next).needs_reload, "model.advanced.prefill_block"));
+        CHECK(next.eng.prefill_block == 1024 && cur.eng.prefill_block == 0);
+        ServeConfig f = serve_defaults();
+        parse_args({"--weights-dir", "/w", "--prefill-block", "4096"}, &f);
+        CHECK(f.eng.prefill_block == 4096);
+        for (const char* v : {"-1", "8193"}) {
+            ServeConfig x = serve_defaults();
+            bool threw = false;
+            try {
+                parse_args({"--weights-dir", "/w", "--prefill-block", v}, &x);
+            } catch (const app::UsageError&) { threw = true; }
+            CHECK(threw);
+        }
     }
     // the GUI default document (keys absent) keeps every default
     CHECK(apply_config_doc(P4J(kGuiDefaultDoc), &c).errors.empty());
-    CHECK(c.eng.prefetch_budget == 0 && c.eng.demote_unused && c.eng.mtp_append == "full" && c.eng.prefetch_vote_min_n == 16);
+    CHECK(c.eng.prefill_block == 0 && c.eng.prefetch_budget == 0 && c.eng.demote_unused && c.eng.mtp_append == "full" && c.eng.prefetch_vote_min_n == 16);
     // every key maps onto the engine options and round-trips
     const char* doc = R"({"model":{"advanced":{"prefetch_vote":3,"prefetch_vote_min_n":32,"prefetch_top_b":64,
         "prefetch_budget":48,"prefetch_first_moe":true,"demote_unused_prefetch":false,"mtp_append_kv_only":true}}})";
@@ -5280,6 +5312,7 @@ static void test_prefetch_config() {
         {"prefetch_top_b", "-1"},        {"prefetch_budget", "513"},       {"prefetch_budget", "-1"},
         {"prefetch_budget", "1.5"},      {"prefetch_budget", "true"},      {"prefetch_first_moe", "1"},
         {"demote_unused_prefetch", "\"off\""}, {"mtp_append_kv_only", "\"kv\""},
+        {"prefill_block", "8193"},       {"prefill_block", "-1"},          {"prefill_block", "\"2048\""},
     };
     for (const auto& [k, v] : bad) {
         ServeConfig x = serve_defaults();

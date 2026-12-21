@@ -24,7 +24,7 @@ public enum EngineArgs {
     /// Flags of `app::parse_common_option` (src/app/engine_host.cpp), shared with chat / bench.
     public static let commonFlags: [String: Bool] = [
         "--weights-dir": true, "--backend": true, "--log-file": true, "--log-level": true, "--kernel-events": true,
-        "--summary-file": true, "--chunk": true, "--ctx": true, "--arena-mb": true, "--memory-target-gb": true,
+        "--summary-file": true, "--chunk": true, "--prefill-block": true, "--ctx": true, "--arena-mb": true, "--memory-target-gb": true,
         "--memory-reserve-gb": true, "--io-threads": true,
         "--no-prefetch": false, "--prefetch-depth": true, "--prefetch-width": true, "--prefetch-vote": true,
         "--prefetch-vote-min-n": true, "--prefetch-top-b": true, "--prefetch-budget": true, "--prefetch-first-moe": true,
@@ -62,7 +62,7 @@ public enum EngineArgs {
         "arena_policy", "arena_slru_protected", "prefix_persist", "prefix_persist_file", "prefix_checkpoints",
         "prefix_spill", "prefix_spill_file", "prefix_spill_min_tokens",
         "prefetch_vote", "prefetch_vote_min_n", "prefetch_top_b", "prefetch_budget", "prefetch_first_moe",
-        "demote_unused_prefetch", "mtp_append_kv_only",
+        "demote_unused_prefetch", "mtp_append_kv_only", "prefill_block",
     ].map { "model.advanced." + $0 }
 
     /// P1–P3 servers (src/server/config.cpp before P4) read only io_threads, prefetch, prefetch_depth,

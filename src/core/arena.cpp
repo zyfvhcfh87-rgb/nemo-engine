@@ -10,6 +10,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 
 #include <fcntl.h>
@@ -398,7 +399,73 @@ void ExpertArena::unlink_locked(int s) {
     list_of(sl).erase(sl.lru);
 }
 
+void ExpertArena::scan_layer(int layer, const std::vector<std::pair<int, uint32_t>>& uses) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (trace_) {
+        trace_locked(arena_trace::ScanLayer, 0, layer, uint32_t(uses.size()));
+        for (const auto& [e, n] : uses)
+            trace_locked(arena_trace::Id, 0, layer, uint32_t(e) | std::min<uint32_t>(n, 65535) << 16);
+    }
+    const std::vector<int>& ml = cfg_.moe_layers;
+    const size_t n_layers = ml.size();
+    const size_t cur = size_t(std::find(ml.begin(), ml.end(), layer) - ml.begin());
+    scan_.clear();
+    scan_head_ = 0;
+    if (cur == n_layers) return;
+    scan_uses_.resize(n_layers);
+    std::unordered_map<int, uint32_t>& hot = scan_uses_[cur];
+    for (auto& [e, n] : hot) n /= 2;
+    std::unordered_set<int> member;
+    for (const auto& [e, n] : uses) {
+        hot[e] += std::min<uint32_t>(n, 65535);
+        member.insert(e);
+    }
+    std::unordered_map<int, size_t> pos;
+    for (size_t i = 0; i < n_layers; ++i) pos[ml[i]] = i;
+    struct Rank { size_t back; uint32_t uses; uint64_t stamp; ScanCand c; };
+    std::vector<Rank> r;
+    r.reserve(map_.size());
+    for (const auto& [key, s] : map_) {
+        const int l = int(uint32_t(key >> 32)), e = int(uint32_t(key));
+        const auto p = pos.find(l);
+        const size_t lp = p == pos.end() ? cur : p->second;   // a layer the scan never visits: first out
+        if (l == layer && member.count(e)) continue;          // needed right now
+        const auto u = scan_uses_[lp].find(e);
+        const bool known = p != pos.end() && u != scan_uses_[lp].end();
+        r.push_back({(cur + n_layers - lp) % n_layers, known ? u->second : 0, slots_[size_t(s)].use, {s, key}});
+    }
+    std::sort(r.begin(), r.end(), [](const Rank& a, const Rank& b) {
+        return std::tie(a.back, a.uses, a.stamp) < std::tie(b.back, b.uses, b.stamp);
+    });
+    for (const Rank& x : r) scan_.push_back(x.c);
+}
+
+void ExpertArena::end_scan() {
+    std::lock_guard<std::mutex> lk(mu_);
+    trace_locked(arena_trace::ScanEnd, 0, 0, 0);
+    scan_.clear();
+    scan_head_ = 0;
+}
+
+int ExpertArena::scan_victim_locked(uint64_t gen_guard) {
+    for (size_t i = scan_head_; i < scan_.size(); ++i) {
+        const Slot& sl = slots_[size_t(scan_[i].slot)];
+        if (sl.st == St::Empty || sl.key != scan_[i].key) {   // evicted since the order was built
+            if (i == scan_head_) ++scan_head_;
+            continue;
+        }
+        if (sl.st != St::Ready || sl.pins > 0 || sl.waiters > 0) continue;
+        if (gen_guard != 0 && sl.gen == gen_guard) continue;
+        return scan_[i].slot;
+    }
+    return -1;
+}
+
 int ExpertArena::victim_locked(uint64_t gen_guard) {
+    if (!scan_.empty()) {
+        const int s = scan_victim_locked(gen_guard);
+        if (s >= 0) return s;
+    }
     auto pick = [&](const std::list<int>& l) {
         for (auto it = l.rbegin(); it != l.rend(); ++it) {
             const Slot& sl = slots_[*it];
@@ -642,7 +709,12 @@ void ExpertArena::wave_begin(int layer, const std::vector<int>& ids, ExpertWave&
             if (it == map_.end()) continue;
             const int s = it->second;
             Slot& sl = slots_[s];
-            ++st_.hits;
+            if (sl.requested) {   // started by request() for this very use: a miss
+                ++st_.misses;
+                sl.requested = false;
+            } else {
+                ++st_.hits;
+            }
             if (sl.prefetched) {
                 ++st_.prefetch_hits;
                 sl.prefetched = false;

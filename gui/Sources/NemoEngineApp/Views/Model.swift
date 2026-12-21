@@ -202,7 +202,7 @@ struct MemoryTable: View {
                                                dense: model.config.model.dense, chunk: model.config.model.chunk,
                                                targetGB: model.config.model.memoryTargetGB,
                                                lmHead: model.config.model.lmHead, spec: model.config.model.spec,
-                                               checkpoints: model.config.model.advanced.prefixCheckpoints)
+                                               checkpoints: model.config.model.advanced.prefixCheckpoints, prefillBlock: model.config.model.advanced.prefillBlock)
         Grid(alignment: .trailing, horizontalSpacing: 14, verticalSpacing: 4) {
             GridRow {
                 Text("Preset").gridColumnAlignment(.leading)

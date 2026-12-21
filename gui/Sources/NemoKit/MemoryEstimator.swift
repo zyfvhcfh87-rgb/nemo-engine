@@ -78,24 +78,38 @@ public enum StagingBound {
         return c > minCap ? c + c / 2 : c
     }
     /// Bytes; `logitsRows` nil = every chunk row read out (eval / probe worst case, what the engine's clamp counts).
-    public static func bytes(chunk: Int, ctx: Int, logitsRows: Int? = nil) -> Int64 {
+    /// `block`: `model.advanced.prefill_block` (0, or below two chunks: no extra terms).
+    public static func bytes(chunk: Int, ctx: Int, logitsRows: Int? = nil, block: Int = 0) -> Int64 {
         guard chunk > 0, ctx > 0 else { return 0 }
         let n = Int64(chunk), keys = Int64(ctx), rows = Int64(logitsRows ?? chunk)
         let nc = n * 10
         var d = 8 * al256(n * 16 * 4)                                              // sparse MQA lse
         d += 28 * (2 * al256(nc * 32) + 2 * al256(nc * 16) + 2 * al256(nc * 4))    // expert call tables + combine
         d += Int64(32 + 8 + 28 + 4) * 4096                                         // per-op alignment slack
+        // Block prefill: the most rows one block holds (it absorbs a rest of < 256), 8 K expert calls' tables, workspace.
+        let b = block >= 2 * chunk ? min(keys, Int64(block) + 255) : 0
+        var workspace: Int64 = 0
+        if b > 0 {
+            let pieces = (b + n - 1) / n + 1, bnc = b * 10, ops = bnc / 2048 + 512 / 64 + 2
+            var db = 8 * pieces * al256(n * 16 * 4) + pieces * Int64(32 + 8 + 4) * 4096
+            db += 2 * al256(bnc * 32) + 2 * al256(bnc * 16) + 2 * al256(bnc * 4) + (ops + pieces) * 4096
+            d = max(d, db)
+            let perRow: Int64 = 3 * 3072 + 3 * 512 + 768 + 10 * 768 + 3072
+            let dsa: Int64 = 2 * 16 * 256 + 2 * 256 + 128 + 3072 + 4 * 128 + 4 + 2048
+            let perPart: Int64 = 7 * 3072 + 20_064 + dsa + 2 * 768 + 4096 + 16384
+            workspace = ((b * perRow + n * perPart) * 4 + 64 * 256 + 16383) / 16384 * 16384
+        }
         let readout = rows * 262_144 * 4
         let shared = 2 * d + 2 * cap(max(d, readout), 4 * mib)
         let gdp = privatePeak(n * 18_528 * 4 + 6 * 256, mib)
-        let experts = privatePeak(nc * 4096 * 4, mib)
+        let experts = privatePeak(max(nc, min(b * 10, 2048)) * 4096 * 4, mib)
         let ld = (keys + 3) & ~3
         let scores = privatePeak(max(min(n * ld * 4, 64 * mib), ld * 4), mib)
         let perQ: Int64 = 16 * 16 * 257 * 4
         let mrows = min(n, max(1, (32 * mib) / perQ))
         let mqa = privatePeak(al256(mrows * 16 * 16 * 256 * 4) + mrows * 16 * 16 * 4, mib)
         let mma = privatePeak(n * 65_536, 16 * mib)
-        return shared + gdp + experts + scores + mib + mqa + mma + 32 * mib
+        return shared + gdp + experts + scores + mib + mqa + mma + workspace + 32 * mib
     }
 }
 
@@ -205,15 +219,17 @@ public struct MemoryEstimator: Sendable {
     }
 
     /// Worst-case prefill scratch (engine `prefill_staging_bytes`): ~0.35 GiB at chunk 64 from 256K on.
-    public func stagingBytes(ctx: Int, chunk: Int) -> Int64 { StagingBound.bytes(chunk: chunk, ctx: ctx) }
+    public func stagingBytes(ctx: Int, chunk: Int, prefillBlock: Int = 0) -> Int64 {
+        StagingBound.bytes(chunk: chunk, ctx: ctx, block: prefillBlock)
+    }
 
     /// `arena = min(24 GiB, floor(0.60 × RAM − GPU dense − slots × planned caches − prefill staging))`, floor 8 GiB, in
     /// MiB — the engine's `auto_arena_bytes`, which it applies at load on the numbers it measures (perf2-budget-exact).
     public func autoArenaMB(ctx: Int, slots: Int = 1, dense: Quant? = nil, lmHead: Quant = .int8, spec: SpecMode = .off,
-                            checkpoints: Int = 0, chunk: Int = 64) -> Int {
+                            checkpoints: Int = 0, chunk: Int = 64, prefillBlock: Int = 0) -> Int {
         let planned = Double(plannedKV(ctx: ctx, spec: spec, checkpoints: checkpoints)) * Double(max(1, slots))
         let a = ((MemoryConstants.guardFraction * Double(ramBytes) - Double(gpuDenseBytes(dense, lmHead: lmHead)) - planned
-            - Double(stagingBytes(ctx: ctx, chunk: chunk))) / MemoryConstants.gib).rounded(.down)
+            - Double(stagingBytes(ctx: ctx, chunk: chunk, prefillBlock: prefillBlock))) / MemoryConstants.gib).rounded(.down)
         let clamped = max(8.0, min(24.0, a))
         return Int(clamped) * 1024
     }
@@ -234,14 +250,14 @@ public struct MemoryEstimator: Sendable {
     /// `model.memory_target_gb` (auto-max only). The same accounting as the engine's `ArenaBudgetInfo`.
     public func estimate(ctx: Int, arena: ArenaSetting, slots: Int = 1, dense: Quant? = nil, chunk: Int = 64,
                          targetGB: Double = 0, lmHead: Quant = .int8, spec: SpecMode = .off,
-                         checkpoints: Int = 0) -> MemoryEstimate {
+                         checkpoints: Int = 0, prefillBlock: Int = 0) -> MemoryEstimate {
         let isAuto: Bool
         let arenaMB: Int
         switch arena {
         case .auto:
             isAuto = true
             arenaMB = autoArenaMB(ctx: ctx, slots: slots, dense: dense, lmHead: lmHead, spec: spec,
-                                  checkpoints: checkpoints, chunk: chunk)
+                                  checkpoints: checkpoints, chunk: chunk, prefillBlock: prefillBlock)
         case .autoMax:
             isAuto = false
             arenaMB = autoMaxRequestMB(ctx: ctx, slots: slots, targetGB: targetGB, spec: spec, checkpoints: checkpoints)
@@ -268,7 +284,7 @@ public struct MemoryEstimator: Sendable {
             arenaBytes: arenaBytes, arenaIsAuto: isAuto, plannedSetBytes: planned, slots: Int(n),
             coldPrefillSeconds: Double(ctx) * MemoryConstants.prefillMsPerToken / 1000.0, level: level)
         e.arenaIsAutoMax = arena.isAutoMax
-        e.stagingBytes = stagingBytes(ctx: ctx, chunk: chunk)
+        e.stagingBytes = stagingBytes(ctx: ctx, chunk: chunk, prefillBlock: prefillBlock)
         e.recommendedWorkingSetBytes = Int64(MemoryConstants.recommendedWorkingSetFraction * Double(ramBytes))
         return e
     }
@@ -276,10 +292,10 @@ public struct MemoryEstimator: Sendable {
     /// One row per context preset (the live table in the Model tab).
     public func presetTable(arena: ArenaSetting = .auto, slots: Int = 1, dense: Quant? = nil, chunk: Int = 64,
                             targetGB: Double = 0, lmHead: Quant = .int8, spec: SpecMode = .off,
-                            checkpoints: Int = 0) -> [(preset: ContextPreset, estimate: MemoryEstimate)] {
+                            checkpoints: Int = 0, prefillBlock: Int = 0) -> [(preset: ContextPreset, estimate: MemoryEstimate)] {
         ContextPreset.all.map {
             ($0, estimate(ctx: $0.tokens, arena: arena, slots: slots, dense: dense, chunk: chunk, targetGB: targetGB,
-                          lmHead: lmHead, spec: spec, checkpoints: checkpoints))
+                          lmHead: lmHead, spec: spec, checkpoints: checkpoints, prefillBlock: prefillBlock))
         }
     }
 }

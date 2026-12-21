@@ -1935,6 +1935,98 @@ static void test_arena_trace_replay() {
     std::remove(tpath.c_str());
 }
 
+// Block prefill (EngineConfig::prefill_block): scan_layer(cur, uses) makes misses evict what the
+// layer-by-layer scan needs LAST: experts of `cur` outside the block's union, then the layer that
+// finished most recently, and so on back; the next layer's experts go last. Inside a layer the
+// least-used expert (tokens, over the recent blocks) goes first. end_scan() returns to the policy.
+static void test_arena_scan_eviction() {
+    const Synth& s = *g_s;
+    using Uses = std::vector<std::pair<int, uint32_t>>;
+    auto wave = [&](ExpertArena& a, int L, const std::vector<int>& ids) {
+        ExpertWave w;
+        std::vector<const uint8_t*> ptrs;
+        a.wave_begin(L, ids, w);
+        CHECK(a.wave_finish(w, ptrs) && ptrs.size() == ids.size());
+        for (size_t i = 0; i < ptrs.size(); ++i) CHECK(bytes_match(s, L, w.ids[i], ptrs[i]));
+        for (int e : w.ids) a.release(L, e);
+    };
+    const int L0 = s.layers[0], L1 = s.layers[1], L2 = s.layers[2];
+    auto fill = [&](ExpertArena& a) {
+        a.scan_layer(L0, Uses{{0, 9}, {1, 4}, {2, 1}});
+        wave(a, L0, {0, 1, 2});
+        a.scan_layer(L1, Uses{{0, 9}, {1, 1}, {2, 4}});
+        wave(a, L1, {0, 1, 2});
+        a.scan_layer(L2, Uses{{0, 1}, {1, 1}, {2, 1}});
+        wave(a, L2, {0, 1, 2});
+        CHECK(a.stats().evictions == 0);
+    };
+    for (ArenaPolicy pol : {ArenaPolicy::Lru, ArenaPolicy::Slru}) {
+        ExpertArena a(pol == ArenaPolicy::Slru ? cfg_slru(s, 9, 0.5) : cfg_slots(s, 9), resolver(s),
+                      std::make_shared<PreadReader>(g_synth));
+        fill(a);
+        // next block, L0: 0 is reused, 3 is new -> the least-used non-member of L0 (2, one token) goes
+        a.scan_layer(L0, Uses{{0, 5}, {3, 1}});
+        wave(a, L0, {0, 3});
+        CHECK(!a.resident(L0, 2) && a.resident(L0, 1) && a.resident(L0, 0));
+        // L1 needs 4 new experts, all of its old ones still wanted: L0 (just finished) pays, coldest
+        // first; L2 (next) keeps everything
+        a.scan_layer(L1, Uses{{0, 1}, {1, 1}, {2, 1}, {5, 1}, {6, 1}});
+        wave(a, L1, {0, 1, 2, 5, 6});
+        CHECK(a.resident(L1, 0) && a.resident(L1, 1) && a.resident(L1, 2));
+        CHECK(a.resident(L2, 0) && a.resident(L2, 1) && a.resident(L2, 2));
+        CHECK(a.resident(L0, 0) && !a.resident(L0, 1) && !a.resident(L0, 3));   // 0: most used
+        // a pinned victim is skipped
+        CHECK(a.fetch(L0, 0, true) != nullptr);
+        a.scan_layer(L1, Uses{{0, 1}, {1, 1}, {2, 1}, {5, 1}, {6, 1}, {7, 1}});
+        wave(a, L1, {0, 1, 2, 5, 6, 7});
+        CHECK(a.resident(L0, 0) && a.resident(L1, 7));
+        a.release(L0, 0);
+        CHECK(a.check_invariants().empty());
+    }
+    // the same accesses under plain LRU drop L1's / L2's experts just before their turn
+    {
+        ExpertArena a(cfg_slots(s, 9), resolver(s), std::make_shared<PreadReader>(g_synth));
+        fill(a);
+        a.end_scan();
+        wave(a, L0, {0, 3});
+        wave(a, L1, {0, 1, 2, 5, 6});
+        CHECK(!a.resident(L2, 0));
+    }
+    // a wave counts an expert that request() started as a miss, once
+    {
+        ExpertArena a(cfg_slots(s, 9), resolver(s), std::make_shared<PreadReader>(g_synth));
+        CHECK(a.request(L0, {1, 2}) == 2);
+        wave(a, L0, {1, 2});
+        CHECK(a.stats().misses == 2 && a.stats().hits == 0);
+        wave(a, L0, {1, 2});
+        CHECK(a.stats().misses == 2 && a.stats().hits == 2);
+    }
+    // recorded and replayed: same counters, same eviction order
+    {
+        const std::string tpath = g_synth + ".scan.bin";
+        ArenaConfig rec = cfg_slots(s, 9);
+        rec.trace_path = tpath;
+        ArenaStats st0;
+        std::vector<std::pair<int, int>> o0;
+        {
+            ExpertArena a(rec, resolver(s), std::make_shared<PreadReader>(g_synth));
+            fill(a);
+            a.scan_layer(L0, Uses{{0, 5}, {3, 1}});
+            wave(a, L0, {0, 3});
+            a.scan_layer(L1, Uses{{0, 1}, {1, 1}, {5, 1}, {6, 1}});
+            wave(a, L1, {0, 1, 5, 6});
+            a.end_scan();
+            wave(a, L2, {4, 5});
+            st0 = a.stats();
+            o0 = a.lru_order();
+        }
+        ExpertArena b(cfg_slots(s, 9), resolver(s), std::make_shared<PreadReader>(g_synth));
+        const ArenaStats st1 = arena_replay::replay(arena_replay::load_trace(tpath, nullptr), b).marks.back();
+        CHECK(st1.misses == st0.misses && st1.evictions == st0.evictions && b.lru_order() == o0);
+        std::remove(tpath.c_str());
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: test_router_arena <router_golden.txt> <synthetic experts file>\n");
@@ -1989,6 +2081,7 @@ int main(int argc, char** argv) {
     run("slru: snapshot segments; lru<->slru restore; truncation", test_slru_snapshot);
     run("slru: op fuzz -- determinism, bytes, invariants", test_slru_fuzz_determinism);
     run("trace: record -> replay reproduces every counter", test_arena_trace_replay);
+    run("block scan: furthest layer first, least-used expert, replayable", test_arena_scan_eviction);
 
     std::printf("%d/%d tests passed, %d checks, %d failed checks\n", g_tests - g_tests_failed, g_tests, g_checks,
                 g_fail);

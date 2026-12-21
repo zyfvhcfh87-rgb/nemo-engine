@@ -154,7 +154,7 @@ final class AppModel {
         estimator.estimate(ctx: config.model.ctx, arena: config.model.arenaMB, slots: max(1, min(2, config.model.slots)),
                            dense: config.model.dense, chunk: config.model.chunk, targetGB: config.model.memoryTargetGB,
                            lmHead: config.model.lmHead, spec: config.model.spec,
-                           checkpoints: config.model.advanced.prefixCheckpoints)
+                           checkpoints: config.model.advanced.prefixCheckpoints, prefillBlock: config.model.advanced.prefillBlock)
     }
 
     /// What the connected server can do (P4 vs earlier), from its status.

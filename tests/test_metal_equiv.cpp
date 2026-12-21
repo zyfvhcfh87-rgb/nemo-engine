@@ -3929,11 +3929,13 @@ static void test_staging_bound() {
     WeightStore ws(dir);
     const ModelParams pp = ModelParams::load(dir + "/params.json");
     const int V = pp.vocab_size;
-    struct Shape { int chunk; uint64_t cap; int64_t ctx; int prompt; };
+    struct Shape { int chunk; uint64_t cap; int64_t ctx; int prompt; int block = 0; };
     // the last shape grows the private scores buffer past its 1 MiB minimum (64 rows x 5,000 keys)
     for (const Shape& z : {Shape{16, uint64_t(64) << 20, 1024, 700}, Shape{16, uint64_t(8) << 10, 1024, 700},
                            Shape{64, uint64_t(64) << 20, 1024, 700}, Shape{64, uint64_t(8) << 10, 1024, 700},
-                           Shape{64, uint64_t(64) << 20, 8192, 5000}}) {
+                           Shape{64, uint64_t(64) << 20, 8192, 5000},
+                           // block prefill: 700 = one stretched block; 5000 = 2 x 2048 + 904
+                           Shape{64, uint64_t(64) << 20, 1024, 700, 512}, Shape{64, uint64_t(64) << 20, 8192, 5000, 2048}}) {
         {
             const int chunk = z.chunk;
             const uint64_t cap = z.cap;
@@ -3941,6 +3943,7 @@ static void test_staging_bound() {
             c.n_slots = 1;
             c.capacity = z.ctx;
             c.backend_opts.dsa_scores_bytes = cap;
+            c.prefill_block = z.block;
             NemoModel m(ws, dir, pp, c);
             const StagingShape sh = m.staging_shape();
             const StagingBound b = prefill_staging_bound(sh);
@@ -3973,7 +3976,8 @@ static void test_staging_bound() {
             CHECK(ss.dsa_topk <= b.dsa_topk && ss.mqa_part <= b.mqa && ss.mma_part <= b.mma);
             // the measured total stays under the planned term the clamp subtracts
             CHECK(uint64_t(ss.stage_peak) + ss.gdp_scratch + ss.expert_h + ss.dsa_scores + ss.dsa_topk + ss.mqa_part +
-                      ss.mma_part <= b.total);
+                      ss.mma_part + m.block_workspace_bytes() <= b.total);
+            CHECK((m.block_workspace_bytes() > 0) == (z.block > 0) && m.block_workspace_bytes() <= b.workspace);
         }
     }
     // without the eval readout (serve: last-row logits only) the staged demand is a few KiB
@@ -4145,6 +4149,61 @@ static void test_prefix_spill_metal() {
     ::unlink(F.c_str());
 }
 
+// Block prefill (EngineConfig::prefill_block) on Metal: layer-major over many chunks == the chunked
+// prefill BITWISE (every mixer / dense op keeps its chunk-sized call, experts are per-call exact),
+// logits + GDP + KV + decode, for the exact, the serve (int8 + wide + tensor-unit dense) and the
+// tensor-unit expert routes, on an arena smaller than one layer's union and with async IO.
+static void test_prefill_block_metal() {
+    const std::string dir = dir_of("model");
+    WeightStore ws(dir);
+    const ModelParams p = ModelParams::load(dir + "/params.json");
+    const int V = p.vocab_size;
+    const std::vector<int32_t> P = make_prompt(700, 4242, V);   // chunks of 64, the last one 60
+    for (int route = 0; route < 3; ++route) {
+        EngineConfig base = cfg_of(BackendKind::Metal, 64);
+        base.n_slots = 1;
+        base.capacity = 1024;
+        if (route >= 1) {
+            base.dense_quant = DenseQuant::Int8;
+            base.dense_wide = true;
+            base.backend_opts.mma_dense_min = 16;
+        }
+        if (route == 2) base.backend_opts.mma_experts_min = 16;
+        auto run = [&](EngineConfig c, std::vector<uint8_t>* state, uint64_t* read) {
+            NemoModel m(ws, dir, p, c);
+            std::vector<std::vector<float>> out{m.prefill(P, 0)};
+            const GdpStateStore& g = m.gdp_state();
+            state->assign(g.block(0, 0), g.block(0, 0) + g.slot_stride());
+            for (int l = 0; l < m.kv().n_layers(); ++l) {
+                const KVView v = m.kv().view(l, 0, {0, 700});
+                state->insert(state->end(), v.k, v.k + 700 * v.row_bytes);
+                state->insert(state->end(), v.v, v.v + 700 * v.row_bytes);
+            }
+            for (int i = 0; i < 4; ++i) out.push_back(m.decode_step(0, 1100 + i));
+            m.arena().wait_idle();
+            CHECK(m.arena().pinned_slots() == 0 && m.arena().check_invariants().empty());
+            *read = m.arena().stats().bytes_read;
+            return out;
+        };
+        std::vector<uint8_t> s0, s1;
+        uint64_t r0 = 0, r1 = 0;
+        const auto ref = run(base, &s0, &r0);
+        struct Case { int block; uint64_t slots; int io; };
+        for (const Case& z : {Case{256, 48, 0}, Case{512, 48, 3}, Case{2048, 6, 2}, Case{2048, 600, 2}}) {
+            EngineConfig c = base;
+            c.prefill_block = z.block;
+            c.arena_budget = z.slots * 16384;
+            c.io_threads = z.io;
+            const auto got = run(c, &s1, &r1);
+            const bool same = got == ref, st = s0 == s1;
+            CHECK(same && st);
+            std::printf("    route %d block %4d, %3llu slots, %d io threads: logits + decode bitwise %s, KV + GDP bitwise %s; "
+                        "expert reads %.1f -> %.1f MB\n", route, z.block, (unsigned long long)z.slots, z.io, same ? "yes" : "NO",
+                        st ? "yes" : "NO", double(r0) / 1e6, double(r1) / 1e6);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_metal_equiv <scratch dir> [test name substring]\n"); return 2; }
     g_dir = argv[1];
@@ -4184,6 +4243,7 @@ int main(int argc, char** argv) {
         {"lockstep (raw top-8 model): every forward op, both backends", [] { test_lockstep("model_sel"); }},
         {"lockstep (FP8 DSA projections, GDP lower bound)", [] { test_lockstep("model_f8"); test_lockstep("model_lb"); }},
         {"end to end: metal vs cpu logits, prefill chunk {1,64} + decode", test_end_to_end},
+        {"block prefill == chunked prefill bitwise on Metal, all routes", test_prefill_block_metal},
         {"metal path, raw model: arena order, MTP greedy/oracle/sampled rollback", [] { test_metal_properties("model_sel", false); }},
         {"metal path, conditioned model: + MTP transcripts == cpu", [] { test_metal_properties("model", true); }},
         {"metal path: spec auto prefix resume (paths a/b) == fresh", test_metal_auto_resume},

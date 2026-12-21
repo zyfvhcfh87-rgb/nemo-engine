@@ -96,7 +96,7 @@ std::vector<uint64_t> belady_misses(const std::vector<Rec>& recs, size_t cap) {
         if (r.op == at::WaveBegin) {
             for (uint32_t k = 0; k < r.arg; ++k) seq.push_back(key_of(r.layer, int(recs[i + 1 + k].arg)));
             i += r.arg;
-        } else if (r.op == at::Prefetch || r.op == at::Request) {
+        } else if (r.op == at::Prefetch || r.op == at::Request || r.op == at::ScanLayer) {
             i += r.arg;
         } else if (r.op == at::Fetch || r.op == at::TryFetch) {
             seq.push_back(key_of(r.layer, int(r.arg)));

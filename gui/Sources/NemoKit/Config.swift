@@ -136,6 +136,7 @@ public struct NemoConfig: Sendable, Equatable {
         public var prefetchFirstMoe = false
         public var demoteUnusedPrefetch = true
         public var mtpAppendKvOnly = false    // cache-only MTP rows (bitwise the same)
+        public var prefillBlock = 0           // 0–8192; 0 = off; long prompts run layer by layer over blocks of ≤ N tokens
         public var prefixSpill = true         // spill a long prefix cache to disk before a request replaces it (spec off)
         public var prefixSpillFile = ""       // "" = ~/.cache/nemo-engine/prefix-spill.bin; bank entry k: <file>.<k>
         public var prefixSpillMinTokens = 1024  // only caches at least this long are spilled (1–1048576)
@@ -241,7 +242,7 @@ extension NemoConfig {
             ("prefetch_vote", .int(Int64(a.prefetchVote))), ("prefetch_vote_min_n", .int(Int64(a.prefetchVoteMinN))),
             ("prefetch_top_b", .int(Int64(a.prefetchTopB))), ("prefetch_budget", .int(Int64(a.prefetchBudget))),
             ("prefetch_first_moe", .bool(a.prefetchFirstMoe)), ("demote_unused_prefetch", .bool(a.demoteUnusedPrefetch)),
-            ("mtp_append_kv_only", .bool(a.mtpAppendKvOnly)),
+            ("mtp_append_kv_only", .bool(a.mtpAppendKvOnly)), ("prefill_block", .int(Int64(a.prefillBlock))),
         ]
         let modelJ: [(String, JSONValue)] = [
             ("weights_dir", .string(model.weightsDir)), ("backend", .string(model.backend.rawValue)),
@@ -388,6 +389,7 @@ extension NemoConfig {
         r.read(adv, "model.advanced.prefetch_first_moe", &a.prefetchFirstMoe)
         r.read(adv, "model.advanced.demote_unused_prefetch", &a.demoteUnusedPrefetch)
         r.read(adv, "model.advanced.mtp_append_kv_only", &a.mtpAppendKvOnly)
+        r.read(adv, "model.advanced.prefill_block", &a.prefillBlock)
         model.advanced = a
 
         r.read(ge, "gen.temperature", &gen.temperature)

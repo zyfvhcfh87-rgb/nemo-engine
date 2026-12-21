@@ -680,6 +680,7 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.prefetch_first_moe` | bool; prefetch the first MoE layer from the previous prefill chunk's routing | `false` | `--prefetch-first-moe on\|off` | reload |
 | `model.advanced.demote_unused_prefetch` | bool; mispredicted prefetches become the next eviction victims at the end of their layer. Honoured in every `spec` mode (an explicit `false` also applies under `auto`) | `true` | `--demote-unused-prefetch on\|off` | reload |
 | `model.advanced.mtp_append_kv_only` | bool; cache-only MTP rows (`spec: auto` / `mtp`), bitwise the same rows | `false` | `--mtp-append full\|kv` | reload |
+| `model.advanced.prefill_block` | 0–8192, 0 = off; prompts (or their parts between prefix checkpoints) of ≥ 256 tokens run layer by layer over blocks of up to N tokens, so each MoE layer's experts are read once per block. Logits and caches bitwise those of the chunked prefill; progress events and a cancel wait for the end of a block; + 0.249 GiB staging at 2048. Below 2 × `chunk` it has no effect (REPORT-prefill-block.md) | `0` | `--prefill-block` | reload |
 | `gen.temperature` | 0–2 | `1.0` | `--temp` | live |
 | `gen.top_p` | (0, 1] | `1.0` | `--top-p` | live |
 | `gen.min_p` | [0, 1) | `0.005` | `--min-p` | live |
@@ -752,7 +753,8 @@ buffers, like the DSA scores. The bound is
 DSA scores ≤ 64 MiB cap, top-k state, split-K MQA partials, MMA partials), plus a 32 MiB margin. It no longer grows
 with ctx once the 64 MiB scores cap is reached: chunk 64 = 0.353 GiB (378 724 352 B) at 256K–1M (was 0.5 / 1 / 2 GiB),
 chunk 128 = 0.516 GiB (was up to 4), chunk 256 = 0.844 GiB (was up to 8); at 32K it is 0.271 GiB, where the old
-`8 × chunk × ctx × 4 B` (0.0625 GiB) under-counted. `test_metal_equiv` checks every measured term against it.
+`8 × chunk × ctx × 4 B` (0.0625 GiB) under-counted. `prefill_block` adds its activation workspace and larger expert
+tables: 0.461 / 0.601 / 0.788 GiB in total at 512 / 2048 / 4096 (chunk 64, 256K–1M). `test_metal_equiv` checks every measured term against it.
 
 **Extended clamp** (sampled after the dense weights are loaded and their dead pages dropped, before the arena exists):
 `avail = (free + inactive + speculative) × page_size`;
@@ -784,7 +786,7 @@ still be slow until it ends.
 `staging_bytes`, `mtp_bytes`, `headroom_bytes`, `clamp_reason` (`""`, `headroom`, `max_buffer`, `headroom_below_min`,
 `request_below_min`, `target_below_planned`), `budget_dense_bytes` (the GPU dense set `auto` subtracted),
 `auto_ram_bytes` (`auto` only) and `staging_bound` (every term of the staging bound: `shared_demand`, `readout`,
-`shared`, `gdp`, `experts`, `dsa_scores`, `dsa_topk`, `mqa`, `mma`, `margin`, `total`; `budget_policy` is `auto` for
+`shared`, `gdp`, `experts`, `dsa_scores`, `dsa_topk`, `mqa`, `mma`, `workspace` (block prefill), `margin`, `total`; `budget_policy` is `auto` for
 auto loads); `init` and the exit summary carry `gpu_memory` (`gpu_dense_bytes` — what
 the GPU reads: int8 dense + int8 head ≈ 3.5 GiB, not dense.bin's 12.72 GiB —, `gpu_bound_bytes`, `planned_staging_bytes`,
 `staging_peak_bytes`, `scratch_private_bytes`, `stage_demand_peak_bytes`, Metal limits, `wired_limit_mb`,

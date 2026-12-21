@@ -53,6 +53,7 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
     else if (a == "--kernel-events") o.kernel_events = val();
     else if (a == "--summary-file") o.summary_file = val();
     else if (a == "--chunk") o.chunk = int(to_i64(a, val()));
+    else if (a == "--prefill-block") o.prefill_block = int(to_i64(a, val()));
     else if (a == "--ctx") {
         o.ctx = to_i64(a, val());
         o.ctx_set = true;
@@ -232,6 +233,8 @@ void validate_opts(Opts& o) {
     if ((!o.logits_dump.empty() || !o.logits_ref.empty()) && (o.cmd != "bench" || o.mtp == "on"))
         throw UsageError("--logits-dump / --logits-ref are bench options and need --mtp off");
     if (o.chunk <= 0 || o.ctx <= 0 || o.arena_mb <= 0 || o.io_threads < 0 || o.warm_threads < 0) throw UsageError("sizes must be positive");
+    if (o.prefill_block < 0 || o.prefill_block > 8192)
+        throw UsageError("--prefill-block must be 0..8192 tokens (0 = off; below 2 x --chunk it has no effect)");
     if (o.arena_mb > kArenaMaxMB)
         throw UsageError("--arena-mb must be at most 38912 MiB (38 GiB): the expert arena is one no-copy MTLBuffer and "
                          "Metal's maxBufferLength is 38.88 GiB on the M5 Max (39 GiB is refused)");
@@ -400,9 +403,9 @@ GpuMemory gpu_memory(const Engine& E) {
 static diag::Json staging_bound_json(const StagingShape& sh, BackendKind k) {
     const StagingBound b = k == BackendKind::Metal ? prefill_staging_bound(sh) : StagingBound{};
     diag::Json j;
-    j.i64("chunk", sh.chunk).i64("ctx", sh.ctx).u64("shared_demand", b.shared_demand).u64("readout", b.readout)
+    j.i64("chunk", sh.chunk).i64("block_rows", sh.block_rows).i64("ctx", sh.ctx).u64("shared_demand", b.shared_demand).u64("readout", b.readout)
         .u64("shared", b.shared).u64("gdp", b.gdp).u64("experts", b.experts).u64("dsa_scores", b.dsa_scores)
-        .u64("dsa_topk", b.dsa_topk).u64("mqa", b.mqa).u64("mma", b.mma).u64("margin", b.margin).u64("total", b.total);
+        .u64("dsa_topk", b.dsa_topk).u64("mqa", b.mqa).u64("mma", b.mma).u64("workspace", b.workspace).u64("margin", b.margin).u64("total", b.total);
     return j;
 }
 
@@ -760,6 +763,7 @@ void load(Engine& E) {
     cfg.n_slots = std::max(1, E.n_slots);
     cfg.capacity = o.ctx;
     cfg.prefill_chunk = o.chunk;
+    cfg.prefill_block = o.prefill_block;
     cfg.arena_budget = uint64_t(o.arena_mb) << 20;
     cfg.arena_auto_max = o.arena_size_policy == "auto-max";
     cfg.arena_auto = o.arena_size_policy == "auto";
@@ -981,7 +985,7 @@ void load(Engine& E) {
     j.str("cmd", o.cmd).str("backend", E.m->backend().name()).str("weights_dir", o.weights_dir).obj("mmap", mm).obj("mqa", mq).obj("dsa_indexer", di)
         .obj("gpu_memory", gpu_memory_json(gm))
         .obj("arena", ar).obj("kv", kv).u64("gdp_bytes", E.gdp_bytes()).obj("schedule", sj).obj("mtp", mt)
-        .obj("params", pj).obj("sampler", smp).i64("prefill_chunk", o.chunk)
+        .obj("params", pj).obj("sampler", smp).i64("prefill_chunk", o.chunk).i64("prefill_block", o.prefill_block)
         .str("lm_head", o.lm_head).str("lm_head_dtype", E.m->lm_head_weight().dt).str("dense", o.dense)
         .str("dense_skip", o.dense_skip).b("dense_wide", o.dense_wide)
         .b("kernel_events", kev).b("tokenizer", bool(E.tok)).u64("hw_memsize", sysctl_u64("hw.memsize"))

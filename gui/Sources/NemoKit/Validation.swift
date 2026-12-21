@@ -151,7 +151,7 @@ public enum Validator {
         if (2048...1_048_576).contains(m.ctx) {
             let est = MemoryEstimator(ramBytes: x.ramBytes).estimate(
                 ctx: m.ctx, arena: m.arenaMB, slots: max(1, min(2, m.slots)), dense: m.dense, chunk: m.chunk,
-                targetGB: m.memoryTargetGB, lmHead: m.lmHead, spec: m.spec, checkpoints: m.advanced.prefixCheckpoints)
+                targetGB: m.memoryTargetGB, lmHead: m.lmHead, spec: m.spec, checkpoints: m.advanced.prefixCheckpoints, prefillBlock: m.advanced.prefillBlock)
             switch est.level {
             case .red:
                 warn("model.arena_mb",
@@ -189,6 +189,7 @@ public enum Validator {
         range("model.advanced.prefetch_vote_min_n", a.prefetchVoteMinN, 1...65536, "Prefetch filter minimum tokens")
         range("model.advanced.prefetch_top_b", a.prefetchTopB, 0...512, "Prefetch top-B")
         range("model.advanced.prefetch_budget", a.prefetchBudget, 0...512, "Prefetch read budget")
+        range("model.advanced.prefill_block", a.prefillBlock, 0...8192, "Prefill block")
         if !(a.arenaSlruProtected >= 0.05 && a.arenaSlruProtected <= 0.95) {
             err("model.advanced.arena_slru_protected", "SLRU protected share must be 0.05–0.95")
         }

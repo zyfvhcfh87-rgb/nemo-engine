@@ -2661,6 +2661,173 @@ static void test_auto_prefix_ckpt() {
     }
 }
 
+// =====================================================================================
+// block prefill (EngineConfig::prefill_block): layer-major over many chunks, one expert pass
+// =====================================================================================
+static std::vector<int> block_rows(const std::vector<TokenRange>& fw, const std::vector<int64_t>& stops, int block, int min_rows) {
+    std::vector<int> v;
+    size_t next = 0;
+    for (const PrefillStep& st : group_prefill_blocks(fw, stops, block, min_rows)) {
+        CHECK(st.first == next && st.count > 0);   // every chunk once, in order
+        next = st.first + st.count;
+        v.push_back(int(fw[next - 1].end - fw[st.first].begin));
+    }
+    CHECK(next == fw.size());
+    return v;
+}
+static void test_prefill_block_plan() {
+    using V = std::vector<int>;
+    const int C = 64;
+    auto fw = [&](int64_t b, int64_t n) { return chunk_ranges(b, n, C); };
+    CHECK(block_rows(fw(0, 200), {}, 0, 256) == (V{64, 64, 64, 8}));         // off
+    CHECK(block_rows(fw(0, 255), {}, 2048, 256) == (V{64, 64, 64, 63}));     // short prompt: as before
+    CHECK(block_rows(fw(0, 256), {}, 2048, 256) == (V{256}));
+    CHECK(block_rows(fw(0, 5000), {}, 2048, 256) == (V{2048, 2048, 904}));
+    CHECK(block_rows(fw(0, 4096 + 100), {}, 2048, 256) == (V{2048, 2148}));  // a short rest joins the last block
+    CHECK(block_rows(fw(700, 300), {}, 2048, 256) == (V{300}));              // resumed prompt
+    CHECK(block_rows(fw(0, 1000), {}, 100, 256) == (V{64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 40}));   // block < 2 chunks
+    // a checkpoint save is a hard boundary
+    std::vector<TokenRange> cut = fw(0, 1000);
+    const std::vector<TokenRange> rest = fw(1000, 500);
+    cut.insert(cut.end(), rest.begin(), rest.end());
+    CHECK(block_rows(cut, {1000}, 2048, 256) == (V{1000, 500}));
+    CHECK(block_rows(cut, {}, 2048, 256) == (V{1500}));                      // a split without a save is not
+    CHECK(block_rows(fw(0, 320), {256}, 2048, 256) == (V{256, 64}));
+}
+
+static void test_prefill_block() {
+    for (const std::string& dir : {model_dir(), shared_dir()}) {
+        WeightStore ws(dir);
+        const ModelParams p = ModelParams::load(dir + "/params.json");
+        const int V = p.vocab_size;
+        const std::vector<int32_t> P = make_prompt(150, 777, V);
+        EngineConfig base = small_cfg();   // chunk 8, 40 slots
+        base.prefix_checkpoints = 3;
+        NemoModel ref(ws, dir, p, base);
+        const std::vector<float> lr = ref.prefill(P, 0);
+        struct Case { int block, min_rows; uint64_t slots; int io; bool prefetch; };
+        for (const Case& z : {Case{32, 16, 40, 0, true}, Case{64, 16, 40, 3, true}, Case{512, 16, 40, 0, false},
+                              Case{64, 16, 7, 2, true}, Case{64, 16, 300, 0, true}}) {
+            EngineConfig c = base;
+            c.prefill_block = z.block;
+            c.prefill_block_min = z.min_rows;
+            c.arena_budget = z.slots * 16384;
+            c.io_threads = z.io;
+            c.prefetch = z.prefetch;
+            WaveLog log;
+            c.observer = &log;
+            NemoModel m(ws, dir, p, c);
+            const std::vector<float> lb = m.prefill(P, 0);
+            CHECK(same_bits(lb.data(), lr.data(), size_t(V)));
+            CHECK(state_equal(m, 0, ref, 0, 150));
+            int widest = 0;
+            for (const MoeWaveInfo& w : log.w) widest = std::max(widest, w.n);
+            CHECK(widest == std::min(z.block, 150));   // blocks really ran, none past the limit
+            // split plan: saves inside, then a restore resumes bitwise
+            m.reset(0);
+            const std::vector<float> ls = m.prefill_split(P, 0, {61, 100}, {61, 100});
+            CHECK(same_bits(ls.data(), lr.data(), size_t(V)) && state_equal(m, 0, ref, 0, 150));
+            CHECK(m.prefix_checkpoint_positions(0) == (std::vector<int64_t>{61, 100}));
+            m.prefix_checkpoint_restore(0, m.prefix_checkpoint_find(0, 61));
+            const std::vector<float> lt = m.prefill(std::vector<int32_t>(P.begin() + 61, P.end()), 0);
+            CHECK(same_bits(lt.data(), lr.data(), size_t(V)) && state_equal(m, 0, ref, 0, 150));
+            // decode continues bitwise
+            NemoModel r2(ws, dir, p, base);
+            std::vector<float> a = lb, b = r2.prefill(P, 0);
+            for (int i = 0; i < 4; ++i) {
+                const int32_t t = argmax(b.data(), V);
+                a = m.decode_step(0, t);
+                b = r2.decode_step(0, t);
+                CHECK(same_bits(a.data(), b.data(), size_t(V)));
+            }
+            m.arena().wait_idle();
+            CHECK(m.arena().check_invariants().empty() && m.arena().pinned_slots() == 0 && m.arena().stats().io_errors == 0);
+        }
+    }
+    // the point of it: far fewer expert reads for the same prompt at the same arena
+    {
+        WeightStore ws(model_dir());
+        const ModelParams p = ModelParams::load(model_dir() + "/params.json");
+        const std::vector<int32_t> P = make_prompt(200, 778, p.vocab_size);
+        auto reads = [&](int block) {
+            EngineConfig c = small_cfg();
+            c.arena_budget = 200ull * 16384;
+            c.prefill_block = block;
+            c.prefill_block_min = 16;
+            NemoModel m(ws, model_dir(), p, c);
+            m.prefill(P, 0);
+            return m.arena().stats().bytes_read;
+        };
+        const uint64_t r0 = reads(0), r1 = reads(200);
+        CHECK(r1 * 4 < r0);
+        std::printf("    200-token prompt, 200 of 464 experts resident: %.1f MB read in chunks of 8, %.1f MB as one block\n",
+                    double(r0) / 1e6, double(r1) / 1e6);
+    }
+    // MTP sessions and embedding overrides take the block path too
+    {
+        WeightStore ws(model_dir());
+        const ModelParams p = ModelParams::load(model_dir() + "/params.json");
+        const std::vector<int32_t> P = make_prompt(90, 779, p.vocab_size);
+        EngineConfig c = small_cfg(), cb = small_cfg();
+        cb.prefill_block = 48;
+        cb.prefill_block_min = 16;
+        NemoModel m0(ws, model_dir(), p, c), m1(ws, model_dir(), p, cb);
+        const SamplerParams greedy{0.f, 1.f, 0.f};
+        auto run = [&](NemoModel& m) {
+            Sampler smp(greedy, 1);
+            MtpSession s(m, 0, greedy, 7);
+            const std::vector<int32_t> seq = s.start(P, smp);
+            return std::make_pair(seq, m.mtp_len(0));
+        };
+        CHECK(run(m0) == run(m1) && state_equal(m0, 0, m1, 0, 90));
+        const KVView x = m0.mtp_kv().view(0, 0, {0, 89}), y = m1.mtp_kv().view(0, 0, {0, 89});
+        CHECK(!std::memcmp(x.k, y.k, 89 * x.row_bytes) && !std::memcmp(x.v, y.v, 89 * x.row_bytes));
+        // --spec auto: same prefill, and a stop inside the prompt lands on the end of the block with
+        // every MTP row of it appended, so the session resumes from there bitwise
+        {
+            StopAtObserver stop;
+            EngineConfig cs = cb;
+            cs.observer = &stop;
+            NemoModel m2(ws, model_dir(), p, cs);
+            auto start = [&](NemoModel& m, size_t reuse) {
+                Sampler smp(greedy, 1);
+                AutoSession s(m, 0, greedy, 7, 8);
+                return s.start(P, smp, reuse);
+            };
+            auto mtp_same = [&](NemoModel& m) {
+                const KVView a = m0.mtp_kv().view(0, 0, {0, 89}), b = m.mtp_kv().view(0, 0, {0, 89});
+                return m0.mtp_len(0) == 89 && m.mtp_len(0) == 89 && !std::memcmp(a.k, b.k, 89 * a.row_bytes) &&
+                       !std::memcmp(a.v, b.v, 89 * a.row_bytes) && m0.last_hidden(0) == m.last_hidden(0);
+            };
+            m0.reset(0);
+            const std::vector<int32_t> s0 = start(m0, 0);
+            CHECK(start(m2, 0) == s0 && state_equal(m0, 0, m2, 0, 90) && mtp_same(m2));
+            m2.reset(0);
+            stop.at = 10;
+            bool threw = false;
+            try {
+                start(m2, 0);
+            } catch (const std::runtime_error&) { threw = true; }
+            CHECK(threw && m2.pos(0) == 48 && m2.mtp_len(0) >= 47);
+            CHECK(start(m2, 48) == s0 && state_equal(m0, 0, m2, 0, 90) && mtp_same(m2));
+        }
+        std::vector<std::vector<float>> rows(P.size(), std::vector<float>(size_t(p.dim), 0.25f));
+        std::vector<const float*> emb;
+        for (size_t i = 0; i < P.size(); ++i) emb.push_back(i % 3 == 1 ? rows[i].data() : nullptr);
+        m0.reset(0);
+        m1.reset(0);
+        const std::vector<float> e0 = m0.prefill(P, 0, emb), e1 = m1.prefill(P, 0, emb);
+        CHECK(same_bits(e0.data(), e1.data(), e0.size()));
+    }
+    // a negative block size is refused at construction
+    CHECK_THROWS([] {
+        WeightStore ws(model_dir());
+        EngineConfig c = small_cfg();
+        c.prefill_block = -1;
+        NemoModel m(ws, model_dir(), ModelParams::load(model_dir() + "/params.json"), c);
+    }());
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_orchestrator <scratch dir>\n"); return 2; }
     g_dir = argv[1];
@@ -2700,6 +2867,8 @@ int main(int argc, char** argv) {
         {"arena budget clamp: avail - planned - reserve, floor 8 GiB", test_arena_budget_clamp},
         {"sampler + MTP: determinism, greedy == golden, rollback", test_mtp},
         {"prefix checkpoints: split prefill, restore + tail bitwise, LRU", test_prefix_checkpoints},
+        {"block prefill: grouping plan (stops, short prompts, remainder)", test_prefill_block_plan},
+        {"block prefill == chunked prefill BITWISE; fewer expert reads", test_prefill_block},
         {"MTP chaining contract: megatron + shortcut head vs reference", test_mtp_contract},
         {"spec decode: prompt lookup drafting + shared verify target", test_lookup},
         {"adaptive spec: auto lookup/mtp/plain gating + greedy identity", test_auto},

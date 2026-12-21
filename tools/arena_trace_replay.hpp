@@ -52,7 +52,7 @@ inline std::vector<Rec> load_trace(const std::string& path, uint32_t* n_slots) {
     // Drop a list call whose Id records were cut off.
     for (size_t i = r.size(); i-- > 0;) {
         const uint8_t op = r[i].op;
-        if (op == at::WaveBegin || op == at::Prefetch || op == at::Request) {
+        if (op == at::WaveBegin || op == at::Prefetch || op == at::Request || op == at::ScanLayer) {
             if (i + 1 + r[i].arg > r.size()) r.resize(i);
             break;
         }
@@ -147,6 +147,14 @@ inline Result replay(const std::vector<Rec>& recs, ExpertArena& a, bool with_pre
             if (with_prefetch) a.request(L, ids);
             break;
         case at::EndLayer: a.end_layer(L); break;
+        case at::ScanLayer: {
+            take_ids();
+            std::vector<std::pair<int, uint32_t>> uses;
+            for (int v : ids) uses.emplace_back(int(uint32_t(v) & 0xFFFF), uint32_t(v) >> 16);
+            a.scan_layer(L, uses);
+            break;
+        }
+        case at::ScanEnd: a.end_scan(); break;
         case kMark: rr.marks.push_back(a.stats()); break;
         default: break;   // stray Id / unknown op: ignore
         }

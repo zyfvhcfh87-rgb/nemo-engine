@@ -73,6 +73,11 @@ final class MemoryEstimatorTests: XCTestCase {
         XCTAssertGreaterThan(StagingBound.bytes(chunk: 64, ctx: 32768), 8 * 64 * 32768 * 4)   // the old rule under-counted
         XCTAssertLessThan(StagingBound.bytes(chunk: 64, ctx: 1_048_576, logitsRows: 1), StagingBound.bytes(chunk: 64, ctx: 1_048_576))
         XCTAssertEqual(StagingBound.bytes(chunk: 0, ctx: 1_048_576), 0)
+        // block prefill (model.advanced.prefill_block)
+        XCTAssertEqual(StagingBound.bytes(chunk: 64, ctx: 1_048_576, block: 127), 378_724_352)
+        XCTAssertEqual(StagingBound.bytes(chunk: 64, ctx: 1_048_576, block: 512), 495_197_184)
+        XCTAssertEqual(StagingBound.bytes(chunk: 64, ctx: 1_048_576, block: 2048), 645_716_992)
+        XCTAssertEqual(StagingBound.bytes(chunk: 64, ctx: 1_048_576, block: 4096), 846_404_608)
     }
 
     func testAutoArenaRule() {

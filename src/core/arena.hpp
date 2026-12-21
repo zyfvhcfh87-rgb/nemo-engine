@@ -176,6 +176,9 @@ enum Op : uint8_t {
     Request = 9,     // arg = count, then Id records
     EndLayer = 10,
     Id = 11,         // arg = expert
+    // 12: reserved (tools/arena_trace_replay.hpp phase marks, never in a trace)
+    ScanLayer = 13,  // arg = count, then Id records with arg = expert | min(uses, 65535) << 16
+    ScanEnd = 14,
 };
 constexpr size_t kHeaderBytes = 32;
 constexpr size_t kRecordBytes = 8;
@@ -299,6 +302,19 @@ public:
     // `layer` has finished fetching for this forward (see demote_unused_prefetch).
     void end_layer(int layer);
 
+    // ---- block scan (block prefill, EngineConfig::prefill_block) -------------------------------
+    // A block prefill visits the MoE layers in order, once per block, so recency is the wrong
+    // signal: the layer that just finished is the one needed LAST. Between scan_layer(L, uses) and
+    // end_scan(), a miss evicts, first to last: experts of L outside `uses` (this block is past
+    // them), the layer before L, the one before that, ... and the layer after L at the very end.
+    // Inside a layer the least-used expert goes first (`uses` = (expert, tokens) of this block;
+    // earlier blocks count half each time the layer comes round), ties by recency. Pinned / held /
+    // loading slots are never victims. When none of these slots is evictable the configured
+    // policy picks. Call it after routing L and before its first fetch / request / wave.
+    // No-op without ArenaConfig::moe_layers.
+    void scan_layer(int layer, const std::vector<std::pair<int, uint32_t>>& uses);
+    void end_scan();
+
     void wait_idle();  // block until no read is in flight
 
     // ---- warm-start snapshot (v1, little-endian: 96 B header + 16 B/record, LRU->MRU) ----
@@ -375,6 +391,7 @@ private:
     void unlink_locked(int s);              // remove a mapped slot from its list
     void balance_locked();                  // Slru: protected over cap -> probation MRU
     int victim_locked(uint64_t gen_guard);  // -1 if none
+    int scan_victim_locked(uint64_t gen_guard);   // the block-scan order; -1 if it has none
     // Claim a slot for `key` (state Loading). -1 if none evictable. used = a demand miss.
     int claim_locked(uint64_t key, uint64_t nbytes, uint64_t gen_guard, bool used);
     // Trace (no-op unless cfg_.trace_path): one record / a list call.
@@ -407,6 +424,10 @@ private:
     size_t restore_pending_ = 0;  // restore reads not yet completed
     uint64_t use_seq_ = 0;        // monotonic touch stamp source
     uint64_t gen_ = 0;
+    struct ScanCand { int slot; uint64_t key; };
+    std::vector<ScanCand> scan_;    // victims of the current scan_layer, first candidate first (empty: no scan)
+    size_t scan_head_ = 0;          // candidates before it are gone (evicted since)
+    std::vector<std::unordered_map<int, uint32_t>> scan_uses_;   // per moe_layers entry: expert -> decayed uses
     ArenaStats st_;
     std::unordered_map<int, std::vector<uint64_t>> pf_keys_;  // layer -> keys prefetched since its last end_layer
     struct TraceSink;

@@ -137,12 +137,17 @@ struct StagingShape {
     int vocab = 0;
     int mqa_split_keys = 0;         // BackendOptions::mqa_split_keys (0: no split-K partials)
     uint64_t dsa_scores_cap = uint64_t(64) << 20;   // BackendOptions::dsa_scores_bytes
+    // Block prefill (EngineConfig::prefill_block; 0 rows = off, every term as without it): the most
+    // rows one block holds, and its activation workspace: rows x block_row + chunk x block_part floats.
+    int block_rows = 0;
+    int64_t block_row = 0, block_part = 0;
 };
 struct StagingBound {
     uint64_t shared_demand = 0;     // D: bytes staged per forward without the readout (256-aligned)
     uint64_t readout = 0;           // the host logits readout request (logits_rows x vocab x 4)
     uint64_t shared = 0;            // 2 D + 2 C(max request): stage buffers held at the peak
     uint64_t gdp = 0, experts = 0, dsa_scores = 0, dsa_topk = 0, mqa = 0, mma = 0;   // private, growth transient incl.
+    uint64_t workspace = 0;         // block prefill's activation workspace (0: off)
     uint64_t margin = 0;            // fixed safety margin
     uint64_t total = 0;
 };
@@ -151,7 +156,7 @@ inline uint64_t prefill_staging_bytes(const StagingShape& s) { return prefill_st
 // The released NemoChonk Nano dims (32 GDP layers H 24 / DK 128 / DV 64 / NH 3, 8 DSA layers HQ 16 /
 // HD 256 / top-k 2048 with indexers, 28 MoE layers top-10 x 4096, vocab 262144, Metal defaults):
 // what the GUI estimator and docs use before a load.
-StagingShape released_staging_shape(int chunk, int64_t ctx);
+StagingShape released_staging_shape(int chunk, int64_t ctx, int block = 0);
 
 // Legacy `arena_mb: "auto"` (serve default; --arena-mb auto), resolved by NemoModel at load with
 // the exact numbers it has then: min(24 GiB, floor_GiB(0.60 x RAM - GPU dense - planned caches -
@@ -315,6 +320,17 @@ struct EngineConfig {
     bool gdp_prefix_bank = false;
     int64_t capacity = 4096;             // tokens per slot (KV / indexer reservation)
     int prefill_chunk = 64;
+    // Block prefill (REPORT-prefill-block.md): prompts (or the parts of them between prefix
+    // checkpoint saves) of >= prefill_block_min tokens run LAYER by layer over blocks of up to
+    // prefill_block tokens instead of whole-model over one prefill_chunk at a time. Mixers and
+    // dense ops still run in prefill_chunk pieces (the same kernels on the same rows), but each
+    // MoE layer routes the whole block and streams every expert it needs once, with the arena
+    // evicting in scan order (ExpertArena::scan_layer). Logits and caches are bitwise those of
+    // the chunked prefill (Metal with mma_experts_min: as long as the prompt's last piece has at
+    // least that many tokens). 0 = off. Costs ~100 KB of workspace per block token, and a stop
+    // request waits for the block. Below 2 x prefill_chunk it has no effect.
+    int prefill_block = 0;
+    int prefill_block_min = 256;
     uint64_t arena_budget = 64ull << 20;
     // Extended arena policy (see clamp_arena_budget_ext). arena_auto_max: request
     // auto_max_request_bytes(memory_target_gb, planned) instead of arena_budget. Either flag or
@@ -462,6 +478,19 @@ struct CkptPrefillPlan {
 };
 CkptPrefillPlan plan_checkpoint_prefill(int64_t r0, int64_t end, int chunk, int min_piece, std::vector<int64_t> hints,
                                         int64_t tail_min);
+
+// Block prefill plan: which consecutive chunks of `fw` run as one block. A step of count 1 is a
+// plain forward. Blocks hold <= `block` rows, except the last of a segment, which absorbs a rest of
+// < block_min rows (so <= block + block_min - 1). A chunk ending at one of `stops` (sorted: prefix
+// checkpoint saves, which need the whole model at that position) ends its block. Segments of
+// < block_min rows, block <= 0 and block < 2 chunks: one step per chunk.
+struct PrefillStep {
+    size_t first = 0, count = 0;   // fw[first, first + count)
+};
+std::vector<PrefillStep> group_prefill_blocks(const std::vector<TokenRange>& fw, const std::vector<int64_t>& stops,
+                                              int block, int block_min);
+constexpr int kBlockWaveExperts = 64;     // block prefill: experts per IO wave / GPU batch of a MoE layer
+constexpr int kBlockExpertCalls = 2048;   // ... and (token, expert) calls per experts() op (bounds its scratch)
 
 // Result of the arena memory-budget clamp (docs/research/residency-set-spike.md §6): computed
 // after dense load/warm from host_statistics64 avail = free+inactive+speculative, minus
@@ -650,6 +679,16 @@ public:
     // overrides (see prefill above), emb[0..n).
     void forward(const int32_t* tokens, int n, int slot, std::vector<float>* logits_all,
                  std::vector<float>* hidden_all, const float* const* emb = nullptr);
+
+    // Block prefill: the steps for the forwards `fw` (EngineConfig::prefill_block), and one step of
+    // them. tokens / emb: the step's first token; hidden_all as in forward().
+    std::vector<PrefillStep> prefill_steps(const std::vector<TokenRange>& fw, const std::vector<int64_t>& stops = {}) const {
+        return group_prefill_blocks(fw, stops, cfg_.prefill_block, cfg_.prefill_block_min);
+    }
+    void forward_step(const int32_t* tokens, const std::vector<TokenRange>& fw, const PrefillStep& st, int slot,
+                      std::vector<float>* hidden_all = nullptr, const float* const* emb = nullptr);
+    // Workspace the block prefill mapped so far (0: no block ran); <= StagingBound::workspace.
+    size_t block_workspace_bytes() const { return blk_act_ ? blk_act_->mapped_bytes() : 0; }
 
     // ---- vision encoder (vision round, REPORT-vision.md) ---------------------------------
     // Lazy: nothing about the tower is bound, faulted, registered or allocated until the
@@ -871,10 +910,18 @@ private:
     // lookahead logits) and the down projection of the shortcut input, then submit -> ticket.
     // moe_finish: wait for that ticket, route on the host, prefetch, expert batches through
     // the arena, combine, latent norm, up projection, + shared (already computed) -> out.
-    uint64_t moe_issue(const MoeW& w, const MoeW* next, const MoeW* next2, int n, const float* sc, MoeBufs& b);
+    uint64_t moe_issue(const MoeW& w, const MoeW* next, const MoeW* next2, int n, const float* sc, const MoeBufs& b);
     // out = up(...) + shared; out_ep (optional): its wide_write, fused into the same op (dense-wide round).
+    // parts (block prefill): the block's chunks as row ranges [0, n); null = one chunk. Then
+    // `out` / out_ep's streams are advanced per part, and everything has completed on return.
     void moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, int n, uint64_t ticket, MoeBufs& b, float* out,
-                    const MatmulEpilogue* out_ep = nullptr);
+                    const MatmulEpilogue* out_ep = nullptr, const std::vector<TokenRange>* parts = nullptr);
+    // One block: chunks `parts` (row ranges from 0) of tokens [0, n), layer by layer.
+    void forward_block(const int32_t* tokens, const std::vector<TokenRange>& parts, int slot,
+                       std::vector<float>* hidden_all, const float* const* emb);
+    void prefill_forwards(const int32_t* tokens, const std::vector<TokenRange>& fw, const std::vector<int64_t>& saves,
+                          int slot, const float* const* emb);
+    int block_max_rows() const;        // most rows a block can hold with this config (0: off)
     // The (skip+1)-th MoE block after block_index (nullptr if none or prefetch is off).
     const MoeW* next_moe(int block_index, int skip = 0) const;
     // Selective prefetch gates (EngineConfig::prefetch_vote / _top_b / _vote_min_n / _first_moe).
@@ -921,6 +968,8 @@ private:
     // Page-aligned, registered with the backend (bound in place, never staged):
     std::unique_ptr<PageArena> wmem_;              // load-time FP8 codes + block scales
     std::unique_ptr<PageArena> act_;               // activation workspace (reset per forward / MTP step)
+    std::unique_ptr<PageArena> blk_act_;           // block prefill's workspace (one mapping, first block)
+    RowPool route_pool_;                           // block prefill: host routing helpers
     struct PendingPins { uint64_t ticket; int layer; std::vector<int> experts; };
     std::vector<PendingPins> pins_;                // expert pins held until the GPU finished with them
     LayerSchedule sched_;
