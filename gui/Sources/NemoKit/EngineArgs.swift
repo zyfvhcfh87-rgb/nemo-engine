@@ -31,7 +31,7 @@ public enum EngineArgs {
         "--mtp-append": true,
         "--no-demand-request": false,
         "--demote-unused-prefetch": true, "--io-nocache": false, "--arena-warm": true, "--no-arena-warm": false,
-        "--arena-warm-file": true, "--arena-warm-save": true, "--arena-warm-interval": true,
+        "--arena-warm-file": true, "--arena-warm-save": true, "--arena-warm-interval": true, "--arena-restore-pct": true,
         "--arena-warm-prefetched": true, "--dense-warm-threads": true, "--resident-at-load": true,
         "--expert-waves": true, "--grouped-experts": true, "--tiled-dense": true, "--sw-dense": true,
         "--mma-dense": true, "--mma-xs": true, "--mma-experts": true, "--mma-experts-xs": true, "--lm-head": true, "--lm-head-check": false, "--dense": true,
@@ -58,7 +58,7 @@ public enum EngineArgs {
     public static let advancedConfigKeys: [String] = [
         "io_threads", "prefetch", "prefetch_depth", "prefetch_width", "dense_skip", "dense_warm_threads",
         "resident_at_load", "sw_dense", "mma_dense", "mma_xs", "spec_depth", "lookup_ngram", "lookup_min_ngram",
-        "mtp2_thresh", "mtp2_q2_thresh", "arena_warm_file", "arena_warm_interval", "kernels_dir", "tekken", "stall_factor",
+        "mtp2_thresh", "mtp2_q2_thresh", "arena_warm_file", "arena_warm_interval", "arena_restore_pct", "kernels_dir", "tekken", "stall_factor",
         "arena_policy", "arena_slru_protected", "prefix_persist", "prefix_persist_file", "prefix_checkpoints",
         "prefix_spill", "prefix_spill_file", "prefix_spill_min_tokens",
         "prefetch_vote", "prefetch_vote_min_n", "prefetch_top_b", "prefetch_budget", "prefetch_first_moe",

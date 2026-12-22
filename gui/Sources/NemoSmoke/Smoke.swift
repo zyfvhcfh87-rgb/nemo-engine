@@ -172,6 +172,10 @@ struct Smoke {
         CHECK(s.state == "ready" && s.model?.loaded == true, "/admin/status ready + loaded")
         CHECK(s.model?.ctx == 2048, "status ctx from config.json (\(String(describing: s.model?.ctx)))")
         CHECK(s.model?.backend == "cpu", "status backend cpu")
+        let effective = try await client.config()
+        CHECK(c.model.advanced.arenaRestorePct == 50 && s.model?.warm?.restorePct == 50
+              && effective["model"]?["advanced"]?["arena_restore_pct"]?.intValue == 50,
+              "GUI, running model and server config agree on half restore")
         CHECK(s.listen?.port == port, "status listen.port")
         // P1–P3: no timer, unload_at null. P4: a ready, idle model has unload_at ≈ now + 15 min (unix seconds).
         let caps = ServerCapabilities(status: s)

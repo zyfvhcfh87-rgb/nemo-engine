@@ -275,6 +275,20 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(expandTilde("~other/p", home: "/Users/x"), "~other/p")
     }
 
+    func testRestorePercentageRoundTrip() throws {
+        let old = try ConfigDocument(parsing: Data(#"{"model":{"advanced":{}}}"#.utf8))
+        XCTAssertEqual(old.config.model.advanced.arenaRestorePct, 50)
+        var c = NemoConfig()
+        XCTAssertEqual(c.model.advanced.arenaRestorePct, 50)
+        for pct in [0, 25, 50, 100] {
+            c.model.advanced.arenaRestorePct = pct
+            let back = try ConfigDocument(parsing: Data(ConfigDocument(config: c).serialized().utf8))
+            XCTAssertEqual(back.issues, [])
+            XCTAssertEqual(back.json["model"]?["advanced"]?["arena_restore_pct"]?.intValue, Int64(pct))
+            XCTAssertEqual(back.config, c)
+        }
+    }
+
     /// perf2-prefetch-budget: the prefill prefetch-selection keys — defaults = the server's previous behaviour
     /// (demote on, the rest off), round trip, wrong types keep the default, and the server parser knows each key.
     func testPrefetchSelectionKeysRoundTrip() throws {

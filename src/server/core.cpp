@@ -819,6 +819,9 @@ void Core::publish_model_facts() {
         const ArenaWarmInfo& wi = E_.m->warm_start_info();
         f.warm_ok = wi.ok;
         f.warm_restored = wi.restored;
+        f.restore_pct = E_.o.arena_restore_pct;
+        f.warm_bytes = wi.warm_bytes;
+        f.warm_failed = wi.warm_failed;
         f.dense = E_.ws ? E_.ws->dense_bytes() : 0;
         if (E_.has_arena()) {
             f.arena_capacity = E_.m->arena().capacity_bytes();
@@ -1429,6 +1432,9 @@ Value Core::status_json() const {
     Value w = Value::object();
     w.set("ok", facts_.warm_ok);
     w.set("restored", uint64_t(facts_.warm_restored));
+    w.set("restore_pct", int64_t(facts_.loaded ? facts_.restore_pct : cfg_.eng.arena_restore_pct));
+    w.set("bytes", facts_.warm_bytes);
+    w.set("failed", facts_.warm_failed);
     m.set("warm", w);
     m.set("error", facts_.error.empty() ? Value() : Value(facts_.error));
     s.set("model", m);

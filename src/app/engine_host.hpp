@@ -114,6 +114,7 @@ struct Opts {
     bool arena_warm = true;
     std::string arena_warm_file;          // empty = ~/.cache/nemo-engine/arena-warmstart.bin
     bool arena_warm_save = true;
+    int arena_restore_pct = kDefaultArenaRestorePct;
     double arena_warm_interval = 0.0;     // chat: per-turn save interval seconds (default 60)
     bool arena_warm_interval_set = false;
     bool arena_warm_prefetched = true;

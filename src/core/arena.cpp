@@ -1035,7 +1035,7 @@ bool ExpertArena::save_snapshot(const std::string& path, uint64_t manifest_hash,
 ArenaRestoreResult ExpertArena::restore_snapshot(const std::string& path, uint64_t manifest_hash,
                                                  uint64_t experts_bytes,
                                                  std::shared_ptr<ExpertReader> warm_reader,
-                                                 bool load_prefetched) {
+                                                 bool load_prefetched, int restore_pct) {
     ArenaRestoreResult res;
     const auto t0 = std::chrono::steady_clock::now();
     auto reject = [&](const std::string& e) {
@@ -1043,6 +1043,7 @@ ArenaRestoreResult ExpertArena::restore_snapshot(const std::string& path, uint64
         res.error = e;
         return res;
     };
+    if (restore_pct < 0 || restore_pct > 100) return reject("restore percentage outside 0..100");
     if (!warm_reader) return reject("no warm reader");
     if (path.empty()) return reject("empty snapshot path");
 
@@ -1141,8 +1142,10 @@ ArenaRestoreResult ExpertArena::restore_snapshot(const std::string& path, uint64
         return reject(std::string("record validation: ") + e.what());
     }
 
-    const size_t max_keep = slots_.size();
-    const uint32_t m = uint32_t(std::min<uint64_t>(h_n_entries, max_keep));
+    // Validate even the discarded records above. The saved eviction order is cold to
+    // hot (SLRU probation then protected). Select its tail without resizing the arena.
+    const uint64_t wanted = uint64_t(h_n_entries) * uint64_t(restore_pct) / 100;
+    const uint32_t m = uint32_t(std::min<uint64_t>(wanted, slots_.size()));
 
     struct Job {
         int s;

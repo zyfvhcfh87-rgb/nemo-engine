@@ -961,13 +961,34 @@ def test_arena_warmstart_cli():
     ids1 = greedy_ids(log1)
     CHECK(len(ids1) >= 20, f"cold: captured greedy token ids ({len(ids1)})")
 
-    # Warm run (same command): restore at load, zero misses/reads, identical greedy output.
+    # Omitted percentage restores the hottest half. Zero validates without
+    # issuing restore reads. The saved snapshot stays fixed across these cases.
+    frozen = open(snap, "rb").read()
+    entries = s1["arena_warm"]["saved_entries"]
+    CHECK(entries > 1, "multiple experts to restore")
+    for pct, flags in [(50, []), (0, ["--arena-restore-pct", "0"])]:
+        log = out(f"warm_{pct}.jsonl")
+        rc, so, _ = run([ARGS.nemo, "bench"] + base + flags + [
+            "--arena-warm-file", snap, "--arena-warm-save", "off", "--log-file", log])
+        w = last_json(so)["arena_warm"]
+        a = next(e["arena"] for e in read_log(log) if e["ev"] == "init")
+        CHECK(rc == 0 and w["ok"] and not w["saved"] and not w["warm_failed"], f"{pct}% valid snapshot")
+        CHECK(a["warm_restore_pct"] == w["restore_pct"] == pct, f"{pct}% reported")
+        CHECK(a["warm_entries"] == w["restored"] == entries * pct // 100, f"{pct}% slots")
+        CHECK(a["warm_bytes"] == w["warm_bytes"] == w["expected_bytes"], f"{pct}% bytes")
+        CHECK(greedy_ids(log) == ids1 and open(snap, "rb").read() == frozen, f"{pct}% exact IDs and intact snapshot")
+    for value in ("-1", "101", "25.5", "4294967296"):
+        rc, _, _ = run([ARGS.nemo, "bench"] + base + ["--arena-warm-file", snap, "--arena-restore-pct", value])
+        CHECK(rc == 2, f"reject invalid percentage {value}")
+
+    # Explicit full restore retains the original zero-miss behavior.
     log2 = out("warm_hot.jsonl")
-    rc, so, se = run([ARGS.nemo, "bench"] + base + ["--arena-warm-file", snap, "--log-file", log2])
+    rc, so, se = run([ARGS.nemo, "bench"] + base + ["--arena-warm-file", snap, "--arena-restore-pct", "100", "--log-file", log2])
     s2 = last_json(so)
     CHECK(rc == 0, f"warmstart warm rc 0 (got {rc}; {se[-200:]})")
     check_summary(s2, "warmstart warm")
     aw = s2.get("arena_warm", {})
+    CHECK(aw["restore_pct"] == 100 and aw["restored"] == entries, "explicit 100% override")
     CHECK(aw.get("ok") is True and aw.get("restored", 0) > 0 and aw.get("saved") is True, "warm: restored + saved")
     CHECK(aw.get("warm_failed", 1) == 0 and aw.get("warm_bytes", 0) == aw.get("expected_bytes", -1), "warm: all bytes landed")
     CHECK(s2["arena"]["misses"] == 0 and s2["arena"]["prefetch_issued"] == 0 and s2["arena"]["bytes_read"] == 0,

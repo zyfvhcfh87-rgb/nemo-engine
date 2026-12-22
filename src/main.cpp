@@ -121,6 +121,7 @@ const char* kUsage =
     "  --arena-warm-file PATH     snapshot path (default ~/.cache/nemo-engine/arena-warmstart.bin;\n"
     "                             the manifest hash makes a shared path safe)\n"
     "  --arena-warm-save on|off   save the snapshot on clean exit (default on; never on error/interrupt)\n"
+    "  --arena-restore-pct N      restore the hottest N percent of saved entries (0..100, default 50)\n"
     "  --arena-warm-interval S    chat: save at most once per S seconds between turns (default 60; 0 = exit only)\n"
     "  --arena-warm-prefetched on|off  restore prefetched-only entries (default on)\n"
     "  --dense-warm-threads N     prefault dense.bin on N threads during load, joined by the first forward\n"

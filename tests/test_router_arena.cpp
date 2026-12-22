@@ -1260,7 +1260,7 @@ static void test_arena_snapshot_roundtrip() {
     // Restore into a fresh arena with a counting reader.
     auto cr = std::make_shared<CountingReader>(g_synth);
     ExpertArena b(cfg_slots(s, 32), resolver(s), cr);
-    ArenaRestoreResult rr = b.restore_snapshot(path, mhash, ebytes, cr, true);
+    ArenaRestoreResult rr = b.restore_snapshot(path, mhash, ebytes, cr, true, 100);
     CHECK(rr.ok && !rr.missing && rr.error.empty());
     CHECK(rr.entries == used && rr.created_us == snap_u64(raw, 56));
     uint64_t sum_spans = 0;
@@ -1291,7 +1291,7 @@ static void test_arena_snapshot_roundtrip() {
     // load_prefetched=false drops flag bit0: the prefetched-only entry is a plain hit.
     auto cr2 = std::make_shared<CountingReader>(g_synth);
     ExpertArena c(cfg_slots(s, 32), resolver(s), cr2);
-    CHECK(c.restore_snapshot(path, mhash, ebytes, cr2, false).ok);
+    CHECK(c.restore_snapshot(path, mhash, ebytes, cr2, false, 100).ok);
     c.wait_restore();
     for (auto [l, e] : order) CHECK(bytes_match(s, l, e, c.fetch(l, e)));
     CHECK(c.stats().prefetch_hits == 0 && c.stats().misses == 0);
@@ -1299,7 +1299,7 @@ static void test_arena_snapshot_roundtrip() {
     // Restore into a non-empty arena is rejected.
     ExpertArena d(cfg_slots(s, 32), resolver(s), std::make_shared<PreadReader>(g_synth));
     d.fetch(1, 0);
-    CHECK(!d.restore_snapshot(path, mhash, ebytes, std::make_shared<PreadReader>(g_synth), true).ok);
+    CHECK(!d.restore_snapshot(path, mhash, ebytes, std::make_shared<PreadReader>(g_synth), true, 100).ok);
     std::remove(path.c_str());
     std::remove(path2.c_str());
 }
@@ -1323,7 +1323,7 @@ static void test_arena_snapshot_corrupt() {
         CHECK(ok_write);
         auto cr = std::make_shared<CountingReader>(g_synth);
         ExpertArena a(cfg_slots(s, 16), resolver(s), cr);
-        ArenaRestoreResult rr = a.restore_snapshot(path, mh, eb, cr, true);
+        ArenaRestoreResult rr = a.restore_snapshot(path, mh, eb, cr, true, 100);
         CHECK(!rr.ok && !rr.missing);
         CHECK(a.used_slots() == 0 && a.check_invariants().empty() && a.stats().warm_restored == 0);
         const uint8_t* p = a.fetch(1, 0);  // first fetch is a normal miss
@@ -1351,11 +1351,27 @@ static void test_arena_snapshot_corrupt() {
     { std::vector<uint8_t> b = base; b[96 + 12] |= 0x10; with_fnv(b); expect_reject("unknown flag bit", b, mhash, ebytes); }
     { std::vector<uint8_t> b = base; snap_put_u32(b, 96, n_slots); with_fnv(b); expect_reject("record slot out of range", b, mhash, ebytes); }
 
+    // Corrupt a discarded cold record and recompute the checksum. Even a zero
+    // restore must validate the entire body before submitting any reads.
+    {
+        auto b = base;
+        b[96 + 12] |= 0x10;
+        with_fnv(b);
+        CHECK(write_bytes(path, b));
+        for (int pct : {0, 25, 50}) {
+            auto reader = std::make_shared<CountingReader>(g_synth);
+            ExpertArena cold(cfg_slots(s, 16), resolver(s), reader);
+            auto res = cold.restore_snapshot(path, mhash, ebytes, reader, true, pct);
+            CHECK(!res.ok && res.error == "unknown flag bits" && reader->reads == 0);
+            CHECK(cold.used_slots() == 0 && cold.check_invariants().empty());
+        }
+    }
+
     // Missing file: silent cold start.
     std::remove(path.c_str());
     auto cr = std::make_shared<CountingReader>(g_synth);
     ExpertArena a(cfg_slots(s, 16), resolver(s), cr);
-    ArenaRestoreResult rr = a.restore_snapshot(path, mhash, ebytes, cr, true);
+    ArenaRestoreResult rr = a.restore_snapshot(path, mhash, ebytes, cr, true, 100);
     CHECK(!rr.ok && rr.missing && a.used_slots() == 0);
     CHECK(bytes_match(s, 1, 0, a.fetch(1, 0)) && a.stats().misses == 1 && a.stats().warm_failed == 0);
 }
@@ -1374,12 +1390,65 @@ static void test_arena_snapshot_budget() {
         a.wait_idle();
         CHECK(a.save_snapshot(path, mhash, ebytes));
     }
+    {
+        auto reader = std::make_shared<CountingReader>(g_synth);
+        ExpertArena b(cfg_slots(s, 32), resolver(s), reader);
+        const auto rr = b.restore_snapshot(path, mhash, ebytes, reader);
+        b.wait_restore();
+        CHECK(rr.ok && rr.entries == 16 && reader->reads == 16);
+        const std::vector<std::pair<int, int>> expected(keys.end() - 16, keys.end());
+        CHECK(b.lru_order() == expected);
+    }
+    // Cap saved entries before clamping to the actual arena. Cold slots remain
+    // available to demand reads. Validate accounting and truncation rounding.
+    struct Case { int pct, capacity, keep; };
+    for (const Case x : {Case{0, 32, 0}, {25, 64, 8}, {33, 32, 10}, {50, 32, 16},
+                         {75, 32, 24}, {100, 32, 32}, {50, 12, 12}, {25, 16, 8}}) {
+        auto reader = std::make_shared<CountingReader>(g_synth);
+        ExpertArena b(cfg_slots(s, x.capacity), resolver(s), reader);
+        const auto rr = b.restore_snapshot(path, mhash, ebytes, reader, true, x.pct);
+        b.wait_restore();
+        const std::vector<std::pair<int, int>> expected(keys.end() - x.keep, keys.end());
+        CHECK(rr.ok && rr.entries == uint32_t(x.keep) && reader->reads == x.keep);
+        CHECK(b.lru_order() == expected && b.slot_count() == size_t(x.capacity));
+        const auto st = b.stats();
+        CHECK(st.warm_bytes == rr.bytes && st.warm_bytes == reader->bytes && st.warm_restored == rr.entries);
+        CHECK(st.warm_failed == 0 && st.bytes_read == 0 && st.misses == 0 && st.prefetch_issued == 0);
+        if (x.keep < x.capacity) {
+            CHECK(b.fetch(1, 0) != nullptr);
+            CHECK(b.stats().misses == 1 && b.stats().evictions == 0);
+        }
+        CHECK(b.check_invariants().empty() && b.pinned_slots() == 0);
+    }
+    // An unsuccessful MRU read frees its slot and is retried by demand.
+    {
+        struct FailFirst final : CountingReader {
+            using CountingReader::CountingReader;
+            bool first = true;
+            bool read(uint64_t off, uint64_t n, uint8_t* dst) override {
+                if (!first) return CountingReader::read(off, n, dst);
+                first = false;
+                return false;
+            }
+        };
+        auto reader = std::make_shared<FailFirst>(g_synth);
+        ExpertArena b(cfg_slots(s, 32), resolver(s), reader);
+        for (int pct : {-1, 101}) CHECK(!b.restore_snapshot(path, mhash, ebytes, reader, true, pct).ok);
+        const auto rr = b.restore_snapshot(path, mhash, ebytes, reader, true, 25);
+        b.wait_restore();
+        const auto st = b.stats();
+        CHECK(rr.ok && rr.entries == 8 && st.warm_failed == 1 && st.warm_restored == 8);
+        CHECK(st.warm_bytes == reader->bytes && rr.bytes == reader->bytes + s.spans.at(keys.back()).n);
+        CHECK(st.bytes_read == 0 && b.used_slots() == 7 && !b.resident(5, 7));
+        CHECK(bytes_match(s, 5, 7, b.fetch(5, 7)));
+        CHECK(b.used_slots() == 8 && b.stats().misses == 1 && b.check_invariants().empty());
+    }
     // Into 16 slots: keep the MRU 16 (body tail), in the same LRU order.
     std::vector<std::pair<int, int>> tail(keys.end() - 16, keys.end());
     {
         auto cr = std::make_shared<CountingReader>(g_synth);
         ExpertArena b(cfg_slots(s, 16), resolver(s), cr);
-        ArenaRestoreResult rr = b.restore_snapshot(path, mhash, ebytes, cr, true);
+        ArenaRestoreResult rr = b.restore_snapshot(path, mhash, ebytes, cr, true, 100);
         CHECK(rr.ok && rr.entries == 16);
         b.wait_restore();
         CHECK(b.used_slots() == 16 && b.lru_order() == tail);
@@ -1395,7 +1464,7 @@ static void test_arena_snapshot_budget() {
     {
         auto cr = std::make_shared<CountingReader>(g_synth);
         ExpertArena c(cfg_slots(s, 64), resolver(s), cr);
-        ArenaRestoreResult rr = c.restore_snapshot(path, mhash, ebytes, cr, true);
+        ArenaRestoreResult rr = c.restore_snapshot(path, mhash, ebytes, cr, true, 100);
         CHECK(rr.ok && rr.entries == 32);
         c.wait_restore();
         CHECK(c.used_slots() == 32 && c.slot_count() == 64 && c.lru_order() == keys);
@@ -1408,7 +1477,7 @@ static void test_arena_snapshot_budget() {
     {
         auto cr = std::make_shared<CountingReader>(g_synth);
         ExpertArena d(cfg_slots(s, 16), resolver(s), cr);
-        CHECK(d.restore_snapshot(path, mhash, ebytes, cr, true).ok);
+        CHECK(d.restore_snapshot(path, mhash, ebytes, cr, true, 100).ok);
         d.wait_restore();
         CHECK(d.lru_order() == tail);
         const std::pair<int, int> victim0 = tail.front();
@@ -1519,12 +1588,12 @@ static void test_arena_snapshot_large_slot_counts() {
     CHECK(read_bytes(path).size() == 195408);
     // same geometry: everything comes back
     auto same = make(12207);
-    ArenaRestoreResult rr = same->restore_snapshot(path, 7, 14848ull * 64, rd, true);
+    ArenaRestoreResult rr = same->restore_snapshot(path, 7, 14848ull * 64, rd, true, 100);
     same->wait_restore();
     CHECK(rr.ok && rr.entries == 12207 && same->used_slots() == 12207);
     // 22 GiB geometry: truncated to capacity, the most recently used entries kept
     auto small = make(7067);
-    rr = small->restore_snapshot(path, 7, 14848ull * 64, rd, true);
+    rr = small->restore_snapshot(path, 7, 14848ull * 64, rd, true, 100);
     small->wait_restore();
     CHECK(rr.ok && rr.entries == 7067 && small->used_slots() == 7067);
     CHECK(small->resident((12207 - 1) / kExperts, (12207 - 1) % kExperts));   // the last fetch (MRU) survived
@@ -1733,10 +1802,18 @@ static void test_slru_snapshot() {
         for (size_t i = 0; zero && i < 5; ++i) zero = lraw[96 + 16 * i + 13] == 0;
         CHECK(zero);
     }
+    {
+        auto cr = std::make_shared<CountingReader>(g_synth);
+        ExpertArena b(cfg_slru(s, 8, 0.5), resolver(s), cr);
+        CHECK(b.restore_snapshot(path, mh, eb, cr, true, 50).ok);
+        b.wait_restore();
+        CHECK(b.lru_order() == std::vector<P>(order.end() - 3, order.end()));
+        CHECK(b.protected_slots() == 3 && b.check_invariants().empty());
+    }
     {   // SLRU -> SLRU: same segments, same eviction order, same promotion state
         auto cr = std::make_shared<CountingReader>(g_synth);
         ExpertArena b(cfg_slru(s, 8, 0.5), resolver(s), cr);
-        CHECK(b.restore_snapshot(path, mh, eb, cr, true).ok);
+        CHECK(b.restore_snapshot(path, mh, eb, cr, true, 100).ok);
         b.wait_restore();
         CHECK(b.lru_order() == order && b.protected_slots() == 3 && b.check_invariants().empty());
         CHECK(b.segment(1, 0) == 1 && b.segment(1, 3) == 0 && b.segment(5, 7) == 0);
@@ -1749,14 +1826,14 @@ static void test_slru_snapshot() {
     {   // SLRU snapshot -> LRU arena: one list in the saved eviction order
         auto cr = std::make_shared<CountingReader>(g_synth);
         ExpertArena c(cfg_slots(s, 8), resolver(s), cr);
-        CHECK(c.restore_snapshot(path, mh, eb, cr, true).ok);
+        CHECK(c.restore_snapshot(path, mh, eb, cr, true, 100).ok);
         c.wait_restore();
         CHECK(c.lru_order() == order && c.protected_slots() == 0 && c.check_invariants().empty());
     }
     {   // legacy / LRU snapshot -> SLRU: probation; used unless prefetched-only
         auto cr = std::make_shared<CountingReader>(g_synth);
         ExpertArena d(cfg_slru(s, 8, 0.5), resolver(s), cr);
-        CHECK(d.restore_snapshot(lpath, mh, eb, cr, true).ok);
+        CHECK(d.restore_snapshot(lpath, mh, eb, cr, true, 100).ok);
         d.wait_restore();
         CHECK(d.protected_slots() == 0 && d.check_invariants().empty());
         d.fetch(1, 0);
@@ -1765,7 +1842,7 @@ static void test_slru_snapshot() {
     {   // into a smaller SLRU arena: MRU-truncated, protected rebalanced under the smaller cap
         auto cr = std::make_shared<CountingReader>(g_synth);
         ExpertArena e(cfg_slru(s, 4, 0.5), resolver(s), cr);   // cap 2
-        ArenaRestoreResult rr = e.restore_snapshot(path, mh, eb, cr, true);
+        ArenaRestoreResult rr = e.restore_snapshot(path, mh, eb, cr, true, 100);
         CHECK(rr.ok && rr.entries == 4);
         e.wait_restore();
         CHECK(e.protected_slots() == 2 && e.check_invariants().empty());

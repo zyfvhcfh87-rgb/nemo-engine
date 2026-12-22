@@ -347,6 +347,7 @@ ConfigReport apply_config_doc(const json::Value& doc, ServeConfig* c, bool cross
                 d.field(adv, "model.advanced", "mtp2_thresh", number_in(0, 1, [&e](double x) { e.mtp2_thresh = float(x); }));
                 d.field(adv, "model.advanced", "mtp2_q2_thresh", number_in(0, 1, [&e](double x) { e.mtp2_q2_thresh = float(x); }));
                 d.field(adv, "model.advanced", "arena_warm_file", path_or_start(c->start_arena_warm_file, [&e](const std::string& s) { e.arena_warm_file = s; }));
+                d.field(adv, "model.advanced", "arena_restore_pct", int_in(0, 100, [&e](int64_t x) { e.arena_restore_pct = int(x); }));
                 d.field(adv, "model.advanced", "arena_warm_interval", number_in(0, 86400, [&e](double x) {
                     e.arena_warm_interval = x;
                     e.arena_warm_interval_set = true;
@@ -540,6 +541,7 @@ json::Value config_json(const ServeConfig& c) {
     adv->set("mtp2_q2_thresh", float_json(e.mtp2_q2_thresh));
     // path knobs: "" while they are the startup value (flag or engine default), as the GUI writes them
     adv->set("arena_warm_file", e.arena_warm_file == c.start_arena_warm_file ? std::string() : e.arena_warm_file);
+    adv->set("arena_restore_pct", int64_t(e.arena_restore_pct));
     adv->set("arena_warm_interval", e.arena_warm_interval);
     adv->set("kernels_dir", e.kernels_dir == c.start_kernels_dir ? std::string() : e.kernels_dir);
     adv->set("tekken", e.tekken == c.start_tekken ? std::string() : e.tekken);

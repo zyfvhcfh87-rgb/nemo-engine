@@ -924,7 +924,17 @@ static void test_arena_warmstart() {
     CHECK(cold.inv.empty());
     CHECK(cold.wi.saved && cold.wi.saved_entries > 0 && cold.wi.saved_entries <= 2048);
 
-    run(cfg, false, warm);
+    Out half;
+    run(cfg, false, half);
+    CHECK(cfg.arena_restore_pct == 50 && half.wi.ok);
+    CHECK(half.wi.restored == cold.wi.saved_entries / 2 && half.wi.restored > 0);
+    CHECK(half.wi.warm_failed == 0 && half.wi.warm_bytes == half.wi.expected_bytes);
+    CHECK(half.st.warm_restored == half.wi.restored && half.st.io_errors == 0);
+    CHECK(half.inv.empty() && same_logits(cold, half));
+
+    EngineConfig full = cfg;
+    full.arena_restore_pct = 100;
+    run(full, false, warm);
     CHECK(warm.wi.enabled && warm.wi.ok && !warm.wi.missing && warm.wi.restored > 0);
     CHECK(warm.wi.restored == cold.wi.saved_entries);
     CHECK(warm.wi.warm_failed == 0 && warm.wi.warm_bytes == warm.wi.expected_bytes);

@@ -1224,7 +1224,7 @@ void NemoModel::init_rest(const std::string& weights_dir) {
                 const auto t0 = std::chrono::steady_clock::now();
                 const ArenaRestoreResult rr = arena_->restore_snapshot(
                     warm_info_.path, manifest_hash_, ws.experts_bytes(), warm_reader_,
-                    cfg_.arena_warmstart_prefetched);
+                    cfg_.arena_warmstart_prefetched, cfg_.arena_restore_pct);
                 warm_info_.restore_us =
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                 warm_info_.ok = rr.ok;

@@ -164,6 +164,11 @@ struct EngineKnobs: View {
             GridRow { Text("Lookup n-gram / min"); HStack { IntField(title: "Lookup n-gram", value: a.lookupNgram, width: 60); IntField(title: "Lookup min n-gram", value: a.lookupMinNgram, width: 60) } }
             GridRow { Text("MTP2 thresholds"); HStack { DoubleField(title: "MTP2 threshold", value: a.mtp2Thresh); DoubleField(title: "MTP2 q2 threshold", value: a.mtp2Q2Thresh) } }
             GridRow { Text("Arena snapshot file"); TextField("~/.cache/nemo-engine/arena-warmstart.bin", text: a.arenaWarmFile) }
+            GridRow {
+                Text("Restore hottest entries (%)")
+                IntField(title: "Snapshot restore percentage", value: a.arenaRestorePct)
+                    .help("Restore 0–100% of saved experts on load. The default is 50%. The arena keeps its full capacity.")
+            }
             GridRow { Text("Snapshot interval (s)"); DoubleField(title: "Snapshot interval", value: a.arenaWarmInterval) }
             GridRow { Text("Kernels dir"); TextField("bundled Resources", text: a.kernelsDir) }
             GridRow { Text("Tokenizer (tekken.json)"); TextField("<weights>/tekken.json", text: a.tekken) }
