@@ -312,6 +312,10 @@ public:
     // loading slots are never victims. When none of these slots is evictable the configured
     // policy picks. Call it after routing L and before its first fetch / request / wave.
     // No-op without ArenaConfig::moe_layers.
+    // On long blocks a recently frequent expert gets a bonus above the maximum
+    // block length (8192 + tail). Keep it in the replayable 16-bit use score.
+    // A score at least this large puts the slot after the regular scan candidates.
+    static constexpr uint32_t kRecentBonus = 1u << 14;
     void scan_layer(int layer, const std::vector<std::pair<int, uint32_t>>& uses);
     void end_scan();
 

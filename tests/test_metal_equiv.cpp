@@ -601,6 +601,21 @@ static void test_glue_ops() {
                     bits_differ(hm.data(), hc.data(), N), N, da);
     }
     {
+        // Production top-10 shape, then a divisible call count with unequal
+        // per-token lengths. Both paths must preserve floating point order.
+        const int n = 64, L = 768, NC = n * 10;
+        std::vector<int32_t> tok(NC);
+        for (int i = 0; i < NC; ++i) tok[size_t(i)] = (17 * i) % n;
+        const std::vector<float> wt = G.vec(size_t(NC)), ys = G.vec(size_t(NC) * L);
+        std::vector<float> rc(size_t(n) * L), rm(rc.size());
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass) tok[0] = tok[1];
+            cpu->moe_combine(n, L, NC, tok.data(), wt.data(), ys.data(), rc.data());
+            mtl->moe_combine(n, L, NC, tok.data(), wt.data(), ys.data(), rm.data());
+            CHECK(bits_differ(rm.data(), rc.data(), rc.size()) == 0);
+        }
+    }
+    {
         const int n = 4, L = 32, NC = 13;
         Rng r(3);
         std::vector<int32_t> tok(NC);

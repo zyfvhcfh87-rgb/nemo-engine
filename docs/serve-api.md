@@ -652,7 +652,7 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.io_threads` | 0–64 | `4` | `--io-threads` | reload |
 | `model.advanced.prefetch` | bool | `true` | `--no-prefetch` | reload |
 | `model.advanced.prefetch_depth` | 1–2 | `1` | `--prefetch-depth` | reload |
-| `model.advanced.prefetch_width` | 0–512 | `0` | `--prefetch-width` | reload |
+| `model.advanced.prefetch_width` | 0–512. Zero predicts top_k. Smaller positive widths narrow single-row lookahead only. | `0` | `--prefetch-width` | reload |
 | `model.advanced.dense_skip` | class list | `router,idx_k` (serve/GUI default; chat CLI default `router`) | `--dense-skip` | reload |
 | `model.advanced.dense_warm_threads` | 0–64 (P4) | `8` | `--dense-warm-threads` | reload |
 | `model.advanced.resident_at_load` | bool (P4) | `true` | `--resident-at-load` | reload |
@@ -680,7 +680,7 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.prefetch_first_moe` | bool; prefetch the first MoE layer from the previous prefill chunk's routing | `false` | `--prefetch-first-moe on\|off` | reload |
 | `model.advanced.demote_unused_prefetch` | bool; mispredicted prefetches become the next eviction victims at the end of their layer. Honoured in every `spec` mode (an explicit `false` also applies under `auto`) | `true` | `--demote-unused-prefetch on\|off` | reload |
 | `model.advanced.mtp_append_kv_only` | bool; cache-only MTP rows (`spec: auto` / `mtp`), bitwise the same rows | `false` | `--mtp-append full\|kv` | reload |
-| `model.advanced.prefill_block` | 0–8192, 0 = off; prompts (or their parts between prefix checkpoints) of ≥ 256 tokens run layer by layer over blocks of up to N tokens, so each MoE layer's experts are read once per block. Logits and caches bitwise those of the chunked prefill (with `mma_experts` N: unless the prompt's last piece has fewer than N tokens); progress events and a cancel wait for the end of a block; + 0.16 GiB staging at 1024. Below 2 × `chunk` it has no effect (REPORT-prefill-block.md) | `1024` | `--prefill-block` | reload |
+| `model.advanced.prefill_block` | 0–8192, 0 = off; prompts (or their parts between prefix checkpoints) of ≥ 256 tokens run layer by layer over blocks of up to N tokens, so each MoE layer's experts are read once per block. At [2048](reports/REPORT-local-prefill-decode.md), long scans can finish with two shorter passes and retain experts popular near the end of a block. Logits and caches bitwise those of the chunked prefill (with `mma_experts` N: unless the prompt's last piece has fewer than N tokens); progress events and a cancel wait for the end of a block; + 0.16 GiB staging at 1024. Below 2 × `chunk` it has no effect (REPORT-prefill-block.md) | `1024` | `--prefill-block` | reload |
 | `model.advanced.mma_experts` | 0–65536, 0 = off; Metal: the MoE experts of forwards of ≥ N tokens (prefill) run on the GPU tensor units. About 1.6x faster 8K prefill with blocks; it rounds differently from the exact kernels, so a near-tied token can change (REPORT-prefill-block.md §6) | `16` | `--mma-experts` | reload |
 | `model.advanced.mma_experts_xs` | bool; the inputs of those experts as fp16 hi + lo | `false` | `--mma-experts-xs` | reload |
 | `gen.temperature` | 0–2 | `1.0` | `--temp` | live |

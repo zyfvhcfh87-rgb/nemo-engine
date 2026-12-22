@@ -432,7 +432,9 @@ void ExpertArena::scan_layer(int layer, const std::vector<std::pair<int, uint32_
         if (l == layer && member.count(e)) continue;          // needed right now
         const auto u = scan_uses_[lp].find(e);
         const bool known = p != pos.end() && u != scan_uses_[lp].end();
-        r.push_back({(cur + n_layers - lp) % n_layers, known ? u->second : 0, slots_[size_t(s)].use, {s, key}});
+        const uint32_t score = known ? u->second : 0;
+        const size_t back = (cur + n_layers - lp) % n_layers;
+        r.push_back({back + (score >= kRecentBonus ? n_layers : 0), score, slots_[size_t(s)].use, {s, key}});
     }
     std::sort(r.begin(), r.end(), [](const Rank& a, const Rank& b) {
         return std::tie(a.back, a.uses, a.stamp) < std::tie(b.back, b.uses, b.stamp);

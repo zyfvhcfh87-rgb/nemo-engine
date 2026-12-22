@@ -1951,6 +1951,20 @@ static void test_arena_scan_eviction() {
         for (int e : w.ids) a.release(L, e);
     };
     const int L0 = s.layers[0], L1 = s.layers[1], L2 = s.layers[2];
+    {
+        ExpertArena a(cfg_slots(s, 3), resolver(s), std::make_shared<PreadReader>(g_synth));
+        a.scan_layer(L2, Uses{{0, 1}});
+        wave(a, L2, {0});
+        a.scan_layer(L0, Uses{{0, ExpertArena::kRecentBonus + 3}});
+        wave(a, L0, {0});
+        a.scan_layer(L1, Uses{{0, 1}, {1, 1}});
+        wave(a, L1, {0, 1});
+        CHECK(a.resident(L0, 0) && !a.resident(L2, 0));
+        // A retention bonus is never a pin.
+        a.scan_layer(L1, Uses{{0, 1}, {1, 1}, {2, 1}});
+        wave(a, L1, {0, 1, 2});
+        CHECK(!a.resident(L0, 0) && a.check_invariants().empty());
+    }
     auto fill = [&](ExpertArena& a) {
         a.scan_layer(L0, Uses{{0, 9}, {1, 4}, {2, 1}});
         wave(a, L0, {0, 1, 2});

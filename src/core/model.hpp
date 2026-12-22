@@ -349,7 +349,7 @@ struct EngineConfig {
     int io_threads = 0;                  // 0: synchronous PreadReader; >0: ThreadedPreadReader
     bool prefetch = true;
     int prefetch_depth = 1;              // MoE layers of router lookahead (1: N+1; 2: also N+2)
-    int prefetch_width = 0;              // experts predicted per token per lookahead layer (0: top_k)
+    int prefetch_width = 0;              // 0: top_k. A positive width below top_k narrows single-row lookahead only.
     bool demand_request = true;          // arena.request(): a layer's misses read in parallel, Demand priority
     bool demote_unused_prefetch = false; // mispredicted prefetches -> LRU end at end of their layer
     // Selective lookahead (perf-prefetch-mtp round, REPORT-perf-prefetch-mtp.md). The lookahead

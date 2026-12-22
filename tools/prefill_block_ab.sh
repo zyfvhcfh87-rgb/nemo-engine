@@ -7,7 +7,8 @@
 #   1. builds a real-text prompt file (README + docs/reports/*.md) unless --prompt-file is given;
 #   2. one uncounted warm-up run (--no-warmup skips it), then the variants INTERLEAVED per rep:
 #        base    64-token chunks (block 0)          b512 / b1024 / b2048 / b4096   --prefill-block N
-#        mma     --mma-experts 16 (reference)      b2048mma    --prefill-block 2048 --mma-experts 16
+#        mma     64-token chunks, MMA              b1024mma   current CLI reference for bNmma
+#        b2048mma   --prefill-block 2048 --mma-experts 16
 #      cold arena each run (--no-arena-warm), so the runs compare and the user's snapshot is untouched;
 #   3. OUT/summary.txt: prefill tok/s per rep, ratio to the same rep's reference, GB read during the
 #      prefill, decode tok/s right after it, generated ids == reference, verdict.
@@ -31,7 +32,7 @@ set -o pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NEMO="$ROOT/build/nemo"; W=""; BACKEND=metal; OUT="$ROOT/build/prefill_block_ab"
 PROMPT=8192; PFILE=""; TOKENS=64; CTX=16384; ARENA=24576; REPS=2; LOCK=1; DRY=0; WARM=1
-VARIANTS="base b512 b1024 b2048 b4096 mma b2048mma"
+VARIANTS="base b512 b1024 b2048 b4096 mma b1024mma b2048mma"
 EXTRA=()
 die() { echo "prefill_block_ab: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
@@ -74,7 +75,11 @@ flags_of() {   # sets F
 ORDERED=(base)
 for v in $VARIANTS; do
   flags_of "$v" || die "unknown variant '$v' (base, mma, bN, bNmma)"
-  case "$v" in b*mma) case " ${ORDERED[*]} " in *" mma "*) ;; *) ORDERED+=(mma) ;; esac ;; esac
+  case "$v" in b*mma)
+    for ref in mma b1024mma; do
+      case " ${ORDERED[*]} " in *" $ref "*) ;; *) ORDERED+=("$ref") ;; esac
+    done ;;
+  esac
   case " ${ORDERED[*]} " in *" $v "*) ;; *) ORDERED+=("$v") ;; esac
 done
 
@@ -124,40 +129,62 @@ out, reps, variants = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 def load(v, r):
     try:
         s = json.load(open(os.path.join(out, f"{v}.{r}.json")))
-        pre, ids = {}, []
+        pre, ids, active, block = None, [], None, None
         for line in open(os.path.join(out, f"{v}.{r}.jsonl"), encoding="utf-8"):
             e = json.loads(line)
-            if e.get("ev") == "phase" and e.get("name") == "prefill":
+            if e.get("ev") == "init":
+                active = e.get("arena", {}).get("mma_experts_active")
+                block = e["prefill_block"]
+            elif e.get("ev") == "phase" and e.get("name") == "prefill":
                 pre = e.get("arena", {})
+                ids.append(e["first_token"])
             elif e.get("ev") == "token":
-                ids += e.get("ids", [])
-    except (OSError, ValueError):
+                ids.extend(e["ids"])
+        want = 0 if v in ("base", "mma") else int(v[1:].split("mma")[0])
+        if block != want:
+            print(f"{v} rep {r}: expected block {want}, got {block}")
+            return None
+        if (pre is None or not ids or len(ids) != s["generated_tokens"] or s["status"] != "ok"
+                or s["errors"] or s["arena"]["io_errors"] or s["arena_budget"]["clamped"]):
+            return None
+        if s["backend"] == "metal" and active != (16 if v.endswith("mma") else 0):
+            print(f"{v} rep {r}: unexpected MMA threshold {active}")
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
         return None
-    return {"tok_s": s.get("prefill_tok_s", 0.0), "dec": s.get("decode_tok_s", 0.0), "gb": pre.get("bytes_read", 0) / 1e9, "ids": ids}
+    return {"tok_s": s["prefill_tok_s"], "dec": s["decode_tok_s"], "gb": pre.get("bytes_read", 0) / 1e9, "ids": ids}
 res = {v: [load(v, r) for r in range(1, reps + 1)] for v in variants}
-print(f"{'variant':<9} {'ref':<5} {'prefill tok/s (reps)':<24} {'x ref':<16} {'GB read':>8} {'decode tok/s':<18} {'x ref':<16} {'ids==ref':>8}  verdict")
+print(f"{'variant':<9} {'ref':<9} {'prefill tok/s (reps)':<24} {'x ref':<16} {'GB read':>8} {'decode tok/s':<18} {'x ref':<16} {'ids==ref':>8}  verdict")
+invalid = False
 for v in variants:
-    rv = "mma" if v.endswith("mma") else "base"
+    rv = "base"
+    if v.startswith("b") and v.endswith("mma"):
+        rv = "mma" if v == "b1024mma" else "b1024mma"
     rs, ref = res[v], res[rv]
     if not all(rs) or not all(ref):
-        print(f"{v:<9} (missing result)")
+        print(f"{v:<9} (missing or invalid result)")
+        invalid = True
         continue
     ratio = lambda k: [x[k] / y[k] if y[k] else 0.0 for x, y in zip(rs, ref)]
     pr, dr = ratio("tok_s"), ratio("dec")
-    ids_ok = bool(ref[0]["ids"]) and all(x["ids"] == ref[0]["ids"] for x in rs)
-    if v == "base":
-        verdict = "ref"
-    elif not ids_ok and v != "mma":
-        verdict = "IDS DIFFER"
+    ids_ok = all(x["ids"] == y["ids"] for x, y in zip(rs, ref))
+    if any(x["ids"] != rs[0]["ids"] for x in rs):
+        verdict = "UNSTABLE IDS"
+        invalid = True
     elif v == "mma":
-        verdict = "ref (ids may differ from base)"
-        pr = [x["tok_s"] / y["tok_s"] if y and y["tok_s"] else 0.0 for x, y in zip(rs, res["base"])]
+        verdict = "control (ids may differ from SIMD)"
+    elif not ids_ok:
+        verdict = "IDS DIFFER"
+        invalid = True
+    elif v in ("base", "b1024mma"):
+        verdict = "ref"
     else:
         verdict = "KEEP" if min(pr) >= 1.15 and min(dr) >= 0.97 else "drop"
     f = lambda xs, p: " / ".join(p % x for x in xs)
-    print(f"{v:<9} {rv if v != 'mma' else 'base':<5} {f([x['tok_s'] for x in rs], '%.1f'):<24} {f(pr, '%.2f'):<16} {rs[0]['gb']:>8.2f} "
+    print(f"{v:<9} {rv:<9} {f([x['tok_s'] for x in rs], '%.1f'):<24} {f(pr, '%.2f'):<16} {rs[0]['gb']:>8.2f} "
           f"{f([x['dec'] for x in rs], '%.1f'):<18} {f(dr, '%.2f'):<16} {str(ids_ok):>8}  {verdict}")
-print("KEEP: every rep's prefill >= 1.15 x and decode >= 0.97 x the same rep's reference, ids equal.")
-print("'IDS DIFFER' blocks everything: the block path must never change tokens.")
+print("KEEP: each rep prefill >= 1.15 x, decode >= 0.97 x, all ids including first equal to same-route reference.")
+sys.exit(int(invalid))
 EOF
+if [ $? -ne 0 ]; then FAILED=1; fi
 exit $FAILED

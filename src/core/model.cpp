@@ -177,6 +177,14 @@ std::vector<PrefillStep> group_prefill_blocks(const std::vector<TokenRange>& fw,
         const int64_t rows = fw[j - 1].end - fw[i].begin;
         if (!on || rows < lo) {
             for (; i < j; ++i) out.push_back({i, 1});
+        } else if (B == 2048 && lo <= 512 && j == fw.size() && fw[i].begin - fw.front().begin >= B &&
+                   widest <= 512 && rows >= 1024 + lo && rows < 2048 + lo) {
+            // End a long scan with two shorter passes. Keep chunk boundaries and never
+            // split across a checkpoint or strand a sub-minimum suffix.
+            size_t k = i + 1;
+            while (k < j && fw[k].end - fw[i].begin <= 1024) ++k;
+            out.push_back({i, k - i});
+            i = k;
         } else if (rows < B + lo) {
             out.push_back({i, j - i});
             i = j;
@@ -1919,8 +1927,10 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
         for (const auto& [e, wt] : s) used_set.insert(e);
     const std::vector<int> used(used_set.begin(), used_set.end());
     // ---- 1+2: predict + prefetch the next MoE layer(s) before computing this one ---------
-    // Width: top-(pf_width) of the predicted router (>= top_k) trades extra reads for coverage.
-    const int pf_width = std::min(E, std::max(p_.top_k, cfg_.prefetch_width > 0 ? cfg_.prefetch_width : p_.top_k));
+    // An explicit narrow prediction applies to single-row forwards only. Keep the
+    // prefill/verify union intact. Actual routing above always selects top_k.
+    const int width = cfg_.prefetch_width > 0 ? cfg_.prefetch_width : p_.top_k;
+    const int pf_width = std::min(E, n == 1 ? width : std::max(p_.top_k, width));
     // Selective lookahead (EngineConfig::prefetch_vote / prefetch_top_b): a prefill-sized
     // chunk keeps only the experts enough of its tokens predict; smaller forwards (and the
     // default settings) take the plain union, as before. Ids stay in ascending order.
@@ -1990,7 +2000,19 @@ void NemoModel::moe_finish(const MoeW& w, const MoeW* next, const MoeW* next2, i
     // Block prefill: misses evict in scan order from here on (forward_block ends the scan).
     if (parts) {
         std::vector<std::pair<int, uint32_t>> uses;
-        for (size_t i = 0; i < used.size(); ++i) uses.emplace_back(used[i], uint32_t(calls_of[i].size()));
+        // Larger scans evict early layers needed on the first decode steps. An expert
+        // used repeatedly in the trailing chunk gets a decaying retention bonus.
+        std::vector<int> recent;
+        if (cfg_.prefill_block == 2048 && n >= 1024) {
+            recent.assign(size_t(E), 0);
+            for (int t = n - 64; t < n; ++t)
+                for (const auto& e : sel[size_t(t)]) ++recent[size_t(e.first)];
+        }
+        for (size_t i = 0; i < used.size(); ++i) {
+            uint32_t score = uint32_t(calls_of[i].size());
+            if (!recent.empty() && recent[size_t(used[i])] >= 3) score += ExpertArena::kRecentBonus;
+            uses.emplace_back(used[i], score);
+        }
         arena_->scan_layer(moe_layer, uses);
     }
     MoeWaveInfo info;

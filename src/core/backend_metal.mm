@@ -215,7 +215,7 @@ public:
                   "dense_matvec_i8_wide_ep_t2", "dense_matvec_i8_wide_ep_t4", "dense_matvec_fp8_wide_ep_t2",
                   "dense_matvec_fp8_wide_ep_t4", "dense_matvec_bf16_wide_ep_t2", "dense_matvec_bf16_wide_ep_t4"});
             load(root + "/kernels/backend/glue_kernels.metal",
-                 {"wide_read_norm", "wide_read_norm2", "wide_write", "rmsnorm_rows", "rmsnorm_rows_strided", "layer_norm_rows", "vec_add", "moe_combine", "vec_copy16"});
+                 {"wide_read_norm", "wide_read_norm2", "wide_write", "rmsnorm_rows", "rmsnorm_rows_strided", "layer_norm_rows", "vec_add", "moe_combine", "moe_combine_indexed", "vec_copy16"});
             load(root + "/kernels/vision/vision_kernels.metal",
                  {"vision_rope_pairs", "vision_silu_mul", "vision_gelu_tanh", "vision_attn_hd8", "vision_attn_hd16",
                   "vision_attn_hd32", "vision_attn_hd64", "vision_attn_hd128"});
@@ -1277,10 +1277,28 @@ public:
         Call c(*this);
         // n_calls == 0 (cannot happen in the model: top_k >= 1) still zeroes r: bind r as dummies.
         const Arg o = c.out(r, N * LL * 4);
-        const Arg ta = NC ? c.in(tok, NC * 4) : o, wa = NC ? c.in(wt, NC * 4) : o, ya = NC ? c.in(ys, NC * LL * 4) : o;
+        // Build the inverse map in original call order. Reuse tok's staging budget.
+        // Irregular inputs and small forwards retain the original scan.
+        std::vector<int32_t> order;
+        if (N >= 8 && NC && NC % N == 0) {
+            const size_t width = NC / N;
+            order.resize(NC);
+            std::vector<size_t> counts(N);
+            for (size_t j = 0; j < NC; ++j) {
+                const size_t t = size_t(tok[j]);
+                if (t >= N || counts[t] == width) {
+                    order.clear();
+                    break;
+                }
+                order[t * width + counts[t]++] = int32_t(j);
+            }
+        }
+        const Arg ta = NC ? c.in(order.empty() ? tok : order.data(), NC * 4) : o;
+        const Arg wa = NC ? c.in(wt, NC * 4) : o, ya = NC ? c.in(ys, NC * LL * 4) : o;
         const CombineParams p{u32(n), u32(L), u32(int64_t(NC))};
         c.run([&](id<MTLComputeCommandEncoder> e) {
-            dispatch(e, "moe_combine", {ta, wa, ya, o}, &p, sizeof p, MTLSizeMake((LL + 63) / 64, N, 1), MTLSizeMake(64, 1, 1));
+            dispatch(e, order.empty() ? "moe_combine" : "moe_combine_indexed", {ta, wa, ya, o}, &p, sizeof p,
+                     MTLSizeMake((LL + 63) / 64, N, 1), MTLSizeMake(64, 1, 1));
         });
     }
 
