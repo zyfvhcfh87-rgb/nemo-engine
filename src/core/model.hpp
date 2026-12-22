@@ -392,6 +392,7 @@ struct EngineConfig {
     // clean exit and restore it at load by re-reading the spans from experts.bin with a
     // private F_NOCACHE reader BEFORE make_resident. Library default off (tests unchanged).
     bool arena_warmstart = false;
+    int arena_restore_pct = kDefaultArenaRestorePct;         // fraction of saved records to reread, in percent
     std::string arena_warmstart_file;    // empty -> default_arena_warmstart_path()
     int warm_io_threads = 8;             // private restore reader threads
     double arena_warmstart_interval_s = 0;  // chat: min seconds between per-turn saves (0 = exit only)

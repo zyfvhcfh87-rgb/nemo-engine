@@ -28,6 +28,15 @@ final class ValidationTests: XCTestCase {
         XCTAssertEqual(i, [], "\(i)")
     }
 
+    func testRestorePercentage() {
+        var c = base()
+        for pct in [-1, 0, 25, 100, 101] {
+            c.model.advanced.arenaRestorePct = pct
+            let errors = keys(Validator.validate(c, context: ctx()))
+            XCTAssertEqual(errors.contains("model.advanced.arena_restore_pct"), !(0...100).contains(pct))
+        }
+    }
+
     func testPort() {
         var c = base()
         c.network.port = 80

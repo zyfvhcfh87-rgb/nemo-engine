@@ -301,6 +301,8 @@ private:
         double load_ms = 0;
         bool warm_ok = false;
         uint64_t warm_restored = 0;
+        int restore_pct = kDefaultArenaRestorePct;
+        uint64_t warm_bytes = 0, warm_failed = 0;
         uint64_t dense = 0, arena_capacity = 0, arena_used = 0, kv_used = 0, kv_reserved = 0;
         bool arena_clamped = false;
         // perf-arena-automax: the load-time budget + GPU memory picture

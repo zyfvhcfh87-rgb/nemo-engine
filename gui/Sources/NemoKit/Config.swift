@@ -120,6 +120,7 @@ public struct NemoConfig: Sendable, Equatable {
         public var mtp2Q2Thresh = 0.35
         public var arenaWarmFile = ""         // "" = ~/.cache/nemo-engine/arena-warmstart.bin (shared with the CLI)
         public var arenaWarmInterval = 60.0
+        public var arenaRestorePct = 50
         public var kernelsDir = ""            // "" = the app bundle's Resources (or the engine's built-in root)
         public var tekken = ""                // "" = <weights_dir>/tekken.json
         public var stallFactor = 3.0
@@ -235,6 +236,7 @@ extension NemoConfig {
             ("lookup_min_ngram", .int(Int64(a.lookupMinNgram))),
             ("mtp2_thresh", .double(a.mtp2Thresh)), ("mtp2_q2_thresh", .double(a.mtp2Q2Thresh)),
             ("arena_warm_file", .string(a.arenaWarmFile)), ("arena_warm_interval", .double(a.arenaWarmInterval)),
+            ("arena_restore_pct", .int(Int64(a.arenaRestorePct))),
             ("kernels_dir", .string(a.kernelsDir)), ("tekken", .string(a.tekken)), ("stall_factor", .double(a.stallFactor)),
             ("arena_policy", .string(a.arenaPolicy.rawValue)), ("arena_slru_protected", .double(a.arenaSlruProtected)),
             ("prefix_persist", .bool(a.prefixPersist)), ("prefix_persist_file", .string(a.prefixPersistFile)),
@@ -374,6 +376,7 @@ extension NemoConfig {
         r.read(adv, "model.advanced.mtp2_q2_thresh", &a.mtp2Q2Thresh)
         r.read(adv, "model.advanced.arena_warm_file", &a.arenaWarmFile)
         r.read(adv, "model.advanced.arena_warm_interval", &a.arenaWarmInterval)
+        r.read(adv, "model.advanced.arena_restore_pct", &a.arenaRestorePct)
         r.read(adv, "model.advanced.kernels_dir", &a.kernelsDir)
         r.read(adv, "model.advanced.tekken", &a.tekken)
         r.read(adv, "model.advanced.stall_factor", &a.stallFactor)

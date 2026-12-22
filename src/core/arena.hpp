@@ -37,6 +37,8 @@
 
 namespace nemo {
 
+inline constexpr int kDefaultArenaRestorePct = 50;
+
 // ---- IO backends --------------------------------------------------------------
 
 // Read priority. Demand = a compute thread is (about to be) blocked on these bytes;
@@ -332,9 +334,10 @@ public:
     // Validate the snapshot against the current weights/arena and start re-reading the
     // saved spans through warm_reader asynchronously (MRU-first). Any mismatch/corruption
     // rejects the whole file and leaves the arena empty (cold). Wait with wait_restore().
+    // Restore floor(saved entries * restore_pct / 100), capped by actual capacity.
     ArenaRestoreResult restore_snapshot(const std::string& path, uint64_t manifest_hash,
                                         uint64_t experts_bytes, std::shared_ptr<ExpertReader> warm_reader,
-                                        bool load_prefetched = true);
+                                        bool load_prefetched = true, int restore_pct = kDefaultArenaRestorePct);
     void wait_restore();  // block until every restore read has completed
 
     // Introspection (tests / telemetry).

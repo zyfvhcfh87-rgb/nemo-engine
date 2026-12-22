@@ -122,8 +122,8 @@ by the GUI. Prompt text is never logged unless "Log prompts" (debug aid) is on; 
   response simply arrives ~6 s later. `autoload = false` ("manual load"): `503` + `retry-after: 5`, message "model
   unloaded — load it from the NemoEngine menu". Load failure while requests wait → they get 503, state `error`.
 - **Warm-start interplay.** Snapshot saved at unload, at shutdown, and at most every 60 s after a request
-  (`--arena-warm-interval`). Reload restores the hot set (~0.85 s for ~24 GB on a quiet box, 1.5–3.5 s under load) so
-  decode is warm from the first token.
+  (`--arena-warm-interval`). By default, reload reads the hottest half of the saved experts. The Advanced
+  setting accepts 0–100%. It applies on reload and leaves runtime arena capacity unchanged.
 - **What is lost.** KV/prefix cache. The first request after a reload pays full prefill (~3 ms/token: 512 tok ≈ 1.5–1.9
   s, a 20K-token agent prompt ≈ 1 min). The setting's help text says so; heavy agent users should pick 30–60 min.
   Opt-in since perf-prefix-persist (item 7c): `model.advanced.prefix_persist` writes each slot's prefix cache (ids,
@@ -180,7 +180,7 @@ Tiers: **live** (next request), **reload** (model reload ~6 s, KV lost; GUI show
 `--mma-dense` (16) · `--mma-xs` (off) · `--spec-depth` (0 → auto 6 / lookup 3 / mtp 1) · `--lookup-ngram` (3) /
 `--lookup-min-ngram` (2) · `--mtp2-thresh` (0.6) / `--mtp2-q2-thresh` (0.35) · `--arena-warm-file`
 (`~/.cache/nemo-engine/arena-warmstart.bin`, shared with the CLI; the manifest hash makes that safe) ·
-`--arena-warm-interval` (60) · `--kernels-dir` · `--tekken` · `--stall-factor` (3) · `--arena-policy` (lru; slru =
+`--arena-warm-interval` (60) · `--arena-restore-pct` (50, hottest saved entries) · `--kernels-dir` · `--tekken` · `--stall-factor` (3) · `--arena-policy` (lru; slru =
 segmented LRU, REPORT-perf-arena-slru.md) · `--arena-slru-protected` (0.67) · `--prefix-persist` (on; keep the
 prefix cache across idle / pressure unloads, spec off) ·
 `--prefix-persist-file` · `--prefix-checkpoints` (4; message-boundary GDP checkpoints, `spec` off or auto,

@@ -3052,6 +3052,7 @@ static void test_config_p4() {
               c.eng.mtp2_q2_thresh == d0.mtp2_q2_thresh && c.eng.stall_factor == d0.stall_factor);
         CHECK(c.eng.kernels_dir == d0.kernels_dir && c.eng.tekken == d0.tekken && c.eng.arena_warm_file == d0.arena_warm_file);
         CHECK(c.eng.arena_warm_interval == 60.0 && c.eng.arena_warm_interval_set);
+        CHECK(c.eng.arena_restore_pct == 50);
         // config_json writes the GUI's values back (floats in their shortest form)
         const Value j = config_json(c);
         const Value& a = *j.find("model")->find("advanced");
@@ -3069,7 +3070,7 @@ static void test_config_p4() {
         "io_threads":2,"prefetch":false,"prefetch_depth":2,"prefetch_width":16,"dense_skip":"none","dense_warm_threads":0,
         "resident_at_load":false,"sw_dense":"all","mma_dense":0,"mma_xs":true,"spec_depth":5,"lookup_ngram":5,
         "lookup_min_ngram":3,"mtp2_thresh":0.7,"mtp2_q2_thresh":0.25,"arena_warm_file":"/tmp/p4w.bin",
-        "arena_warm_interval":5,"kernels_dir":"~/p4k","tekken":"/tmp/p4t.json","stall_factor":4.5,
+        "arena_warm_interval":5,"arena_restore_pct":25,"kernels_dir":"~/p4k","tekken":"/tmp/p4t.json","stall_factor":4.5,
         "arena_policy":"slru","arena_slru_protected":0.5}},
         "idle":{"minutes":0,"autoload":false,"load_on_start":"lazy"}})";
     const char* home = std::getenv("HOME");
@@ -3098,6 +3099,7 @@ static void test_config_p4() {
         const app::Opts& f = c2.eng;
         CHECK(c2.slots == 2 && !c2.respect_dev_lock && f.io_threads == 2 && !f.prefetch && f.prefetch_depth == 2);
         CHECK(f.prefetch_width == 16 && f.dense_skip == "none" && f.warm_threads == 0 && !f.resident_at_load);
+        CHECK(e.arena_restore_pct == 25 && f.arena_restore_pct == 25);
         CHECK(f.sw_dense == "all" && f.mma_dense == 0 && f.mma_xs && f.spec_depth == 5 && f.lookup_ngram == 5);
         CHECK(f.lookup_min_ngram == 3 && f.mtp2_thresh == 0.7f && f.mtp2_q2_thresh == 0.25f && f.stall_factor == 4.5);
         CHECK(f.arena_warm_file == e.arena_warm_file && f.kernels_dir == e.kernels_dir && f.tekken == e.tekken);
@@ -3150,7 +3152,7 @@ static void test_config_p4() {
         ConfigReport r = apply_config_doc(P4J(R"({"model":{"slots":3,"respect_dev_lock":"yes","advanced":{
             "io_threads":65,"prefetch":1,"prefetch_depth":3,"prefetch_width":-1,"dense_skip":7,"dense_warm_threads":65,
             "sw_dense":"wide","mma_dense":-1,"spec_depth":99,"lookup_ngram":0,"mtp2_thresh":1.5,"mtp2_q2_thresh":"x",
-            "arena_warm_file":3,"arena_warm_interval":-1,"kernels_dir":false,"stall_factor":0.5,
+            "arena_warm_file":3,"arena_restore_pct":101,"arena_warm_interval":-1,"kernels_dir":false,"stall_factor":0.5,
             "arena_policy":"arc","arena_slru_protected":1.0}},
             "idle":{"minutes":721,"autoload":"on","load_on_start":"later"}})"), &c);
         for (const char* k : {"model.slots", "model.respect_dev_lock", "model.advanced.io_threads", "model.advanced.prefetch",
@@ -3158,7 +3160,7 @@ static void test_config_p4() {
                               "model.advanced.dense_warm_threads", "model.advanced.sw_dense", "model.advanced.mma_dense",
                               "model.advanced.spec_depth", "model.advanced.lookup_ngram", "model.advanced.mtp2_thresh",
                               "model.advanced.mtp2_q2_thresh", "model.advanced.arena_warm_file",
-                              "model.advanced.arena_warm_interval", "model.advanced.kernels_dir", "model.advanced.stall_factor",
+                              "model.advanced.arena_restore_pct", "model.advanced.arena_warm_interval", "model.advanced.kernels_dir", "model.advanced.stall_factor",
                               "model.advanced.arena_policy", "model.advanced.arena_slru_protected",
                               "idle.minutes", "idle.autoload", "idle.load_on_start"}) {
             if (!has_err(r, k)) std::fprintf(stderr, "      missing error for %s\n", k);

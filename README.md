@@ -74,7 +74,10 @@ Each token touches 10 of 512 experts in each of 28 MoE layers. Reading them all 
   projections are quantized to int8 at load.
 - **Expert arena.** A 24 GiB LRU of hot experts. Each expert is one contiguous 3.3 MB span on disk, so a miss is a
   single read, and each layer's router predicts and prefetches the next layer's experts. A warm-start snapshot
-  restores the arena between runs.
+  restores the hottest 50% of saved experts by default. Set `--arena-restore-pct` or
+  `model.advanced.arena_restore_pct` to an integer from 0 to 100. Zero skips restore reads and 100 restores
+  the full set up to available slots. The [Nano measurements](docs/reports/REPORT-partial-restore-sweep.md)
+  cover launch time, prefill and decode.
 - **Hybrid attention.** Sparse-attention (DSA) layers select the top 2048 keys through an fp8 indexer;
   linear-attention (GDP) layers carry constant-size state. Only 8 layers hold a KV cache, so a 1M-token window
   needs only a few GB of it.

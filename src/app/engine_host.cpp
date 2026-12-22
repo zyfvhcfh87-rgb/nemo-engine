@@ -97,6 +97,11 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
     else if (a == "--no-arena-warm") o.arena_warm = false;
     else if (a == "--arena-warm-file") o.arena_warm_file = val();
     else if (a == "--arena-warm-save") o.arena_warm_save = on_off(a, val());
+    else if (a == "--arena-restore-pct") {
+        const int64_t pct = to_i64(a, val());
+        if (pct < 0 || pct > 100) throw UsageError("--arena-restore-pct must be in 0..100");
+        o.arena_restore_pct = int(pct);
+    }
     else if (a == "--arena-warm-interval") {
         o.arena_warm_interval = to_f64(a, val());
         o.arena_warm_interval_set = true;
@@ -690,6 +695,7 @@ Json summary_json(Engine& E) {
         if (wi.enabled) {
             Json wj;
             wj.b("enabled", wi.enabled).str("path", wi.path).b("ok", wi.ok).b("missing", wi.missing)
+                .i64("restore_pct", E.o.arena_restore_pct)
                 .str("error", wi.error).u64("restored", wi.restored).u64("expected_bytes", wi.expected_bytes)
                 .u64("warm_bytes", wi.warm_bytes).u64("warm_failed", wi.warm_failed)
                 .u64("created_us", wi.created_unix_us).num("restore_ms", wi.restore_us / 1e3)
@@ -803,6 +809,7 @@ void load(Engine& E) {
     cfg.arena_warmstart_interval_s = o.arena_warm_interval;
     cfg.arena_warmstart_prefetched = o.arena_warm_prefetched;
     cfg.arena_warmstart_save = o.arena_warm_save;
+    cfg.arena_restore_pct = o.arena_restore_pct;
     cfg.expert_waves = o.expert_waves;
     cfg.warm_threads = o.warm_threads;
     cfg.resident_at_load = o.resident_at_load;
@@ -944,6 +951,7 @@ void load(Engine& E) {
             .i64("mma_experts", o.mma_experts).b("mma_experts_xs", o.mma_experts_xs)
             .i64("mma_experts_active", E.m->backend().mma_experts_min())   // 0: route off / kernels unavailable
             .b("warmstart", wi.enabled).str("warmstart_path", wi.path).b("warm_ok", wi.ok)
+            .i64("warm_restore_pct", cfg.arena_restore_pct)
             .b("warm_missing", wi.missing).str("warm_error", wi.error)
             .u64("warm_entries", wi.restored).u64("warm_expected_bytes", wi.expected_bytes)
             .u64("warm_bytes", wi.warm_bytes).u64("warm_failed", wi.warm_failed)

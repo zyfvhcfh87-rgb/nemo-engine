@@ -1698,11 +1698,13 @@ def t_config_advanced():
     try:
         code, _, cfg = admin(S.port, "GET", "/admin/config")
         a0 = cfg["model"]["advanced"]
+        CHECK(a0["arena_restore_pct"] == status(S)["model"]["warm"]["restore_pct"] == 50,
+              "omitted restore percentage defaults to half")
         CHECK(code == 200 and a0["io_threads"] == 4 and a0["arena_warm_file"] == "" and a0["mtp2_thresh"] == 0.6
               and cfg["model"]["slots"] == 1 and cfg["model"]["respect_dev_lock"] is True,
               f"GET config: advanced + slots + respect_dev_lock ({a0})")
         new = {"io_threads": 2, "prefetch_width": 8, "mtp2_thresh": 0.5, "mtp2_q2_thresh": 0.3, "arena_warm_file": w2,
-               "stall_factor": 5, "dense_warm_threads": 0, "lookup_ngram": 4}
+               "stall_factor": 5, "dense_warm_threads": 0, "lookup_ngram": 4, "arena_restore_pct": 100}
         code, _, rep = admin(S.port, "PUT", "/admin/config", {"model": {"advanced": new, "respect_dev_lock": False}})
         want = sorted(["model.advanced." + k for k in new] + ["model.respect_dev_lock"])
         CHECK(code == 200 and sorted(rep["needs_reload"]) == want and rep["errors"] == [], f"PUT advanced -> reload tier ({rep})")
@@ -1738,6 +1740,9 @@ def t_config_advanced():
         S.wait_state("ready")
         code, _, cfg = admin(S.port, "GET", "/admin/config")
         CHECK(cfg["model"]["advanced"]["arena_warm_file"] == "", "'' round-trips")
+        warm = status(S)["model"]["warm"]
+        CHECK(warm["ok"] and warm["restore_pct"] == 100 and warm["restored"] > 0
+              and warm["bytes"] > 0 and warm["failed"] == 0, f"full restore after reload ({warm})")
         # tekken is restart tier; validation errors name the key
         code, _, rep = admin(S.port, "PUT", "/admin/config", {"model": {"advanced": {"tekken": "/tmp/other.json"}}})
         CHECK(code == 200 and rep["needs_restart"] == ["model.advanced.tekken"], f"tekken -> restart ({rep})")

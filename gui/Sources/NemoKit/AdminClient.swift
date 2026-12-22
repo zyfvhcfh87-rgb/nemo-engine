@@ -48,6 +48,9 @@ public struct AdminStatus: Sendable, Equatable, Decodable {
     public struct Warm: Sendable, Equatable, Decodable {
         public var ok: Bool?
         public var restored: Int64?
+        public var restorePct: Int64?
+        public var bytes: Int64?
+        public var failed: Int64?
     }
     public struct Model: Sendable, Equatable, Decodable {
         public var loaded: Bool

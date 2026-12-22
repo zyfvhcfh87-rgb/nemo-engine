@@ -511,7 +511,7 @@ With the key on, the long cache goes to disk first and comes back when its conve
 {"state":"busy","reason":null,"pid":4242,"uptime_s":5121,"build":"d7028a0",
  "listen":{"host":"127.0.0.1","port":6366},
  "model":{"loaded":true,"id":"nemochonk-nano","ctx":1048576,"backend":"metal","spec":"off","load_ms":5830,
-          "warm":{"ok":true,"restored":7086},"error":null},
+          "warm":{"ok":true,"restore_pct":50,"restored":3000,"bytes":10027008000,"failed":0},"error":null},
  "memory":{"footprint":31200000000,"rss":41600000000,"dense":13660000000,"arena_capacity":20401094656,
            "arena_used":20401094656,"arena_clamped":false,"kv_used":84300000,"kv_reserved":6228541440,
            "hw_memsize":68719476736},
@@ -539,7 +539,7 @@ The numbers above are illustrative.
 | `build` | git commit the binary was built from |
 | `model.ctx`, `backend`, `spec` | loaded values, or the configured ones while unloaded |
 | `model.load_ms` | last load time; `null` while unloaded |
-| `model.warm` | whether the warm-start snapshot restored, and how many experts |
+| `model.warm` | snapshot acceptance (`ok`), configured percentage (`restore_pct`), restore reads submitted (`restored`), successful bytes (`bytes`) and failed reads (`failed`). At 0% a valid snapshot has `ok: true` with no reads |
 | `model.error` | last load failure message, else `null` |
 | `memory.footprint`, `rss` | live process numbers, bytes |
 | `memory.dense`, `arena_*`, `kv_*` | engine snapshot taken after each state change and request, not during one |
@@ -663,6 +663,7 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.lookup_ngram`, `lookup_min_ngram` | 1–64, `lookup_ngram` ≥ `lookup_min_ngram` (P4) | `3`, `2` | `--lookup-ngram`, `--lookup-min-ngram` | reload |
 | `model.advanced.mtp2_thresh`, `mtp2_q2_thresh` | 0–1 (P4) | `0.6`, `0.35` | `--mtp2-thresh`, `--mtp2-q2-thresh` | reload |
 | `model.advanced.arena_warm_file` | path; `""` = the startup value (P4) | `""` | `--arena-warm-file` | reload |
+| `model.advanced.arena_restore_pct` | Integer 0–100. Validate the whole snapshot, then restore the hottest saved entries, rounded down and capped at available slots. Zero skips expert reads. Arena size and writeback are independent. | `50` | `--arena-restore-pct` | reload |
 | `model.advanced.arena_warm_interval` | 0–86400 s (P4) | `60` | `--arena-warm-interval` | reload |
 | `model.advanced.kernels_dir` | path; `""` = the startup value (P4) | `""` | `--kernels-dir` | reload |
 | `model.advanced.tekken` | path; `""` = the startup value (P4) | `""` | `--tekken` | restart |
