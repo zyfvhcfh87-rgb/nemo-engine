@@ -567,6 +567,17 @@ static void test_prefetch_select() {
     bool union_ok = true;
     for (const MoeWaveInfo& w : u.waves) union_ok = union_ok && w.n_pred == w.n_cand && w.n_pred_hit == w.n_cand_hit;
     CHECK(union_ok);
+    EngineConfig narrow = base;
+    narrow.prefetch_width = 1;
+    const Run nr = run(narrow);
+    CHECK(nr.inv.empty() && same_logits(u, nr) && nr.waves.size() == u.waves.size());
+    bool reduced = false;
+    for (size_t i = 0; i < std::min(nr.waves.size(), u.waves.size()); ++i) {
+        const MoeWaveInfo& w = u.waves[i];
+        CHECK(nr.waves[i].n_pred == (w.n == 1 ? std::min(1, w.n_pred) : w.n_pred));
+        reduced |= nr.waves[i].n_pred < w.n_pred;
+    }
+    CHECK(reduced);
 
     struct Variant { const char* name; int vote, top_b, min_n; bool first, demote; int io; };
     const Variant vs[] = {
@@ -2683,7 +2694,12 @@ static void test_prefill_block_plan() {
     CHECK(block_rows(fw(0, 255), {}, 2048, 256) == (V{64, 64, 64, 63}));     // short prompt: as before
     CHECK(block_rows(fw(0, 256), {}, 2048, 256) == (V{256}));
     CHECK(block_rows(fw(0, 5000), {}, 2048, 256) == (V{2048, 2048, 904}));
-    CHECK(block_rows(fw(0, 4096 + 100), {}, 2048, 256) == (V{2048, 2148}));  // a short rest joins the last block
+    CHECK(block_rows(fw(0, 4096 + 100), {}, 2048, 256) == (V{2048, 1024, 1124}));
+    CHECK(block_rows(fw(0, 8192), {}, 2048, 256) == (V{2048, 2048, 2048, 1024, 1024}));
+    CHECK(block_rows(fw(0, 8192), {4096}, 2048, 256) == (V{2048, 2048, 2048, 1024, 1024}));
+    CHECK(block_rows(fw(0, 8192), {}, 1024, 256) == V(8, 1024));
+    CHECK(block_rows(fw(0, 2048), {}, 2048, 256) == (V{2048}));
+    CHECK(block_rows(fw(0, 3327), {}, 2048, 256) == (V{2048, 1279}));
     CHECK(block_rows(fw(700, 300), {}, 2048, 256) == (V{300}));              // resumed prompt
     CHECK(block_rows(fw(0, 1000), {}, 100, 256) == (V{64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 40}));   // block < 2 chunks
     // a checkpoint save is a hard boundary

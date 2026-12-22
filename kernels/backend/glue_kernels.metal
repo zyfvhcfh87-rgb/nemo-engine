@@ -333,3 +333,19 @@ kernel void moe_combine(device const int* tok [[buffer(0)]], device const float*
         if (uint(tok[c]) == t) acc = acc + wt[c] * ys[ulong(c) * p.L + i];
     r[ulong(t) * p.L + i] = acc;
 }
+
+// One fixed-width, ascending list of routed calls per token.
+#pragma METAL fp contract(off)
+kernel void moe_combine_indexed(device const int* order [[buffer(0)]], device const float* wt [[buffer(1)]],
+                                device const float* ys [[buffer(2)]], device float* r [[buffer(3)]],
+                                constant CombineParams& p [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x, t = gid.y;
+    if (i >= p.L || t >= p.n) return;
+    const uint width = p.n_calls / p.n;
+    float acc = 0.0f;
+    for (uint j = 0; j < width; ++j) {
+        const uint c = uint(order[t * width + j]);
+        acc = acc + wt[c] * ys[ulong(c) * p.L + i];
+    }
+    r[ulong(t) * p.L + i] = acc;
+}
