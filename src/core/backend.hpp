@@ -100,6 +100,13 @@ struct BackendOptions {
     // (MetalPerformancePrimitives); without it the backend silently keeps the kernels above.
     int mma_dense_min = 16;
     bool mma_dense_xs = false;
+    // Metal: the same projections for mma_dense_small <= n < mma_dense_min tokens (<= kMmaSmallMaxN
+    // when mma_dense_min is 0): speculative-verify forwards of long lookup drafts, short prefill
+    // tails. Same kernels compiled with 16-token x 128-row tiles, X always as fp16 hi + lo
+    // (REPORT-spec-verify.md). Cheaper than the wide SIMD kernels from ~5 tokens up; not bitwise
+    // them, so a verified token can round differently from a plain step's. 0 = off (default).
+    int mma_dense_small = 0;
+    static constexpr int kMmaSmallMaxN = 16;
     // Metal: routed experts (experts()) of forwards of >= mma_experts_min tokens (ExpertShape::tokens;
     // prefill chunks) run on the GPU tensor units (kernels/mxfp4/mxfp4_mma_kernels.metal,
     // perf-expert-mma round, REPORT-perf-expert-mma.md): tiles of <= 16 calls of one expert x 128
@@ -379,6 +386,9 @@ public:
     // Metal tensor-unit prefill projections (BackendOptions::mma_dense_min): the threshold in
     // effect, 0 when the route is off or unavailable (no Metal 4 / MetalPerformancePrimitives).
     virtual int mma_dense_min() const { return 0; }
+    // Metal small-batch tensor-unit projections (BackendOptions::mma_dense_small): the threshold
+    // in effect, 0 when the route is off or unavailable.
+    virtual int mma_dense_small() const { return 0; }
     // Metal tensor-unit routed experts (BackendOptions::mma_experts_min): the threshold in effect,
     // 0 when the route is off or unavailable.
     virtual int mma_experts_min() const { return 0; }

@@ -1077,6 +1077,7 @@ class SpecTarget {
 public:
     SpecTarget(NemoModel& m, int slot, SamplerParams sp) : m_(m), slot_(slot), sp_(sp) {}
     void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out);
+    const std::vector<int>* const* verify_ids() const { return ids_ptr_; }   // candidate ids per p row (SpecSession)
     void commit(const VerifyResult& r);
     int64_t L() const { return L_; }                      // committed length at the last verify
     const std::vector<float>& hidden() const { return hidden_; }
@@ -1092,6 +1093,8 @@ private:
     std::vector<int32_t> in_;
     std::vector<float> lg_, hidden_;
     std::vector<std::vector<float>> p_;
+    std::vector<int> ids_[kMaxDraft + 1];                     // ascending candidate ids of each p_ row
+    const std::vector<int>* ids_ptr_[kMaxDraft + 1] = {};
     std::vector<double> scratch_;
     std::vector<std::vector<double>> scratch_rows_;   // per-row scratch for the parallel prob rows
     // Persistent helpers for rows 1..n of the processed distributions (perf-verify-gate round:
@@ -1112,6 +1115,7 @@ public:
     void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) override {
         t_.verify(seq, d, p_out);
     }
+    const std::vector<int>* const* verify_ids() const override { return t_.verify_ids(); }
     void commit(const std::vector<int32_t>& /*seq_after*/, const VerifyResult& r) override { t_.commit(r); }
     uint64_t reforwards() const { return t_.rollbacks(); }
 
@@ -1310,6 +1314,7 @@ public:
     // SpecSession (+ the same-signature DraftProvider::propose / TargetVerifier::verify).
     void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) override;
     void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) override;
+    const std::vector<int>* const* verify_ids() const override { return t_.verify_ids(); }
     void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override;
     // Role-half rollback hooks (commit() == commit_target(); commit_draft()).
     void commit_target(const std::vector<int32_t>& seq_after, const VerifyResult& r) override;

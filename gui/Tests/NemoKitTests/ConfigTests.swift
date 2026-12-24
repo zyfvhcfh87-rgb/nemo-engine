@@ -300,6 +300,9 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(d.prefillBlock, 1024)
         XCTAssertEqual(d.mmaExperts, 16)
         XCTAssertFalse(d.mmaExpertsXs)
+        XCTAssertEqual(d.mmaDenseSmall, 0)
+        XCTAssertEqual(d.mmaDense, 16)
+        XCTAssertEqual(NemoConfig().model.spec, .off)
         var c = NemoConfig()
         c.model.advanced.prefetchVote = 3
         c.model.advanced.prefetchVoteMinN = 32
@@ -311,6 +314,7 @@ final class ConfigTests: XCTestCase {
         c.model.advanced.prefillBlock = 2048
         c.model.advanced.mmaExperts = 0
         c.model.advanced.mmaExpertsXs = true
+        c.model.advanced.mmaDenseSmall = 6
         let text = ConfigDocument(config: c).serialized()
         let back = try ConfigDocument(parsing: Data(text.utf8))
         XCTAssertEqual(back.issues, [])
@@ -322,10 +326,12 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(a?["prefill_block"], 2048)
         XCTAssertEqual(a?["mma_experts"], 0)
         XCTAssertEqual(a?["mma_experts_xs"], true)
+        XCTAssertEqual(a?["mma_dense_small"], 6)
         // an older document without the keys decodes to the defaults
         let old = try ConfigDocument(parsing: Data(#"{"model":{"advanced":{"io_threads":2}}}"#.utf8))
         XCTAssertEqual(old.issues, [])
         XCTAssertEqual(old.config.model.advanced.prefetchBudget, 0)
+        XCTAssertEqual(old.config.model.advanced.mmaDenseSmall, 0)
         XCTAssertTrue(old.config.model.advanced.demoteUnusedPrefetch)
         let bad = try ConfigDocument(parsing: Data(#"{"model":{"advanced":{"prefetch_budget":"64","demote_unused_prefetch":"off"}}}"#.utf8))
         XCTAssertEqual(bad.config.model.advanced.prefetchBudget, 0)
@@ -335,7 +341,7 @@ final class ConfigTests: XCTestCase {
         let src = try Repo.text("src/server/config.cpp")
         for k in ["prefetch_vote", "prefetch_vote_min_n", "prefetch_top_b", "prefetch_budget", "prefetch_first_moe",
                   "demote_unused_prefetch", "mtp_append_kv_only", "prefill_block",
-                  "mma_experts", "mma_experts_xs"] {
+                  "mma_experts", "mma_experts_xs", "mma_dense_small"] {
             XCTAssertTrue(src.contains(#"d.field(adv, "model.advanced", "\#(k)""#), k)
         }
     }

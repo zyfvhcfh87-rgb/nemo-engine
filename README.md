@@ -83,6 +83,8 @@ Each token touches 10 of 512 experts in each of 28 MoE layers. Reading them all 
   needs only a few GB of it.
 - **MXFP4 kernels.** Expert weights stay packed as 4-bit floats and are dequantized inside the Metal matvec.
 - **Optional speculative decode.** The model's own MTP head or prompt-lookup drafts (`--spec`), off by default.
+  [Small-batch Metal settings and measurements](docs/reports/REPORT-spec-verify.md) cover faster repeated-text
+  verification, possible changes in sampled output and the loss of disk prefix caching with `--spec auto`.
 
 More in [docs/design-notes.md](docs/design-notes.md) (memory budget, streaming cost model).
 

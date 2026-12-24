@@ -6,8 +6,12 @@
 namespace nemo {
 
 VerifyResult speculative_verify(const DraftProposal& d, const float* const* p, int V, Rng& rng,
-                                std::vector<float>& residual) {
+                                std::vector<float>& residual, const std::vector<int>* const* p_ids) {
     if (d.n < 0 || d.n > kMaxDraft || V <= 0 || !p) throw std::invalid_argument("speculative_verify: bad args");
+    auto draw = [&](const float* probs, const std::vector<int>* ids) {
+        const double u = rng.uniform();
+        return ids ? sample_from_probs_ids(probs, *ids, u) : sample_from_probs(probs, V, u);
+    };
     VerifyResult r;
     r.n_drafted = d.n;
     for (int i = 0; i < d.n; ++i) {
@@ -23,18 +27,22 @@ VerifyResult speculative_verify(const DraftProposal& d, const float* const* p, i
         // Reject: sample from norm(max(0, p_i - q_i)).
         residual.resize(size_t(V));
         double mass = 0.0;
-        for (int x = 0; x < V; ++x) {
+        auto visit = [&](int x) {
             float v = p[i][x] - d.q[i][x];
             residual[size_t(x)] = v > 0.f ? v : 0.f;
             mass += residual[size_t(x)];
-        }
-        const float* src = mass > 0.0 ? residual.data() : p[i];
-        r.tokens[r.n_accepted] = sample_from_probs(src, V, rng.uniform());
+        };
+        const std::vector<int>* ids = p_ids ? p_ids[i] : nullptr;   // the draw reads these ids only
+        if (ids)
+            for (int x : *ids) visit(x);
+        else
+            for (int x = 0; x < V; ++x) visit(x);
+        r.tokens[r.n_accepted] = draw(mass > 0.0 ? residual.data() : p[i], ids);
         r.n_tokens = r.n_accepted + 1;
         return r;
     }
     if (!p[d.n]) throw std::invalid_argument("speculative_verify: missing bonus distribution");
-    r.tokens[d.n] = sample_from_probs(p[d.n], V, rng.uniform());
+    r.tokens[d.n] = draw(p[d.n], p_ids ? p_ids[d.n] : nullptr);
     r.n_tokens = d.n + 1;
     r.all_accepted = true;
     return r;
@@ -93,7 +101,7 @@ int MtpDecoder::step(std::vector<int32_t>& seq) {
     if (d.n < 0 || d.n > depth_) throw std::logic_error("MtpDecoder: provider returned too many drafts");
     const float* p[kMaxDraft + 1] = {};
     s_.verify(seq, d, p);
-    last_ = speculative_verify(d, p, V_, rng_, residual_);
+    last_ = speculative_verify(d, p, V_, rng_, residual_, s_.verify_ids());
     seq.insert(seq.end(), last_.tokens, last_.tokens + last_.n_tokens);
     stats_.add(last_);
     s_.commit(seq, last_);

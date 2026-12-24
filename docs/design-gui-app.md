@@ -193,7 +193,11 @@ REPORT-perf2-prefetch-budget.md) · `--prefetch-first-moe` (off) · `--demote-un
 included) · `--mtp-append` (key `mtp_append_kv_only`, false = `full`; true = `kv`) ·
 `--prefill-block` (1024, 0 = off; long prompts run layer by layer over blocks of ≤ N tokens, REPORT-prefill-block.md) ·
 `--mma-experts` (16, 0 = off; prefill experts on the GPU tensor units: faster, not bitwise the SIMD kernels) ·
-`--mma-experts-xs` (off; config only, no control in the view). The prefetch knobs are IO
+`--mma-experts-xs` (off, config only) ·
+`--mma-dense-small` (0 = off, 1–16 enables small-batch Metal projections below the regular dense threshold).
+The [measured opt-in combination](reports/REPORT-spec-verify.md) uses expert threshold 5 and small-batch
+dense threshold 6. Both can change logits and sampled output on draft checks and short prompt tails.
+The prefetch knobs are IO
 scheduling only (logits bitwise equal); their defaults are the pre-A/B behaviour.
 **Not exposed** (diagnostics): `--lm-head-check`, `--dense-check`, `--logits-dump/-ref`, `--mtp-probe`, `--io-nocache`,
 `--no-demand-request`, `--expert-waves`, `--grouped-experts`, `--tiled-dense`, `--dense-wide`, `--kernel-events`.
@@ -434,8 +438,9 @@ per launch, passed GUI → server in env `NEMO_ADMIN_TOKEN`), and every endpoint
    MiB per slot, allocated only for serve + auto) that also keeps the last hidden state; the MTP head's KV rows are
    truncated to the reuse point and only the new tail's rows are appended (`AutoSession::start(prompt, first, reuse)`).
    A slot whose MTP rows do not cover the cached prefix (filled by plain / mtp / lookup) starts auto cold.
-   `--spec auto|mtp|lookup` sessions call `reset(slot)` in `start()` (`model.cpp:2166, 2210, 2550`): **no reuse**, every
-   request re-prefills. Hence `spec = off` by default; the GUI labels the other modes "disables prompt cache".
+   Auto reuses in-memory prefixes and checkpoints while the model is loaded. It disables disk persistence
+   and spill, so reloading the model requires a fresh prefill. Only `mtp` and `lookup` reset on every request.
+   The default remains `off`.
 4. **Sampling.** A fresh `Sampler{SamplerParams, seed}` per request (the engine has no global sampler state; `Generator`
    builds one from `Opts`). Seed: request `seed`, else `gen.seed`, else random.
 5. **Decode loop.** `prefill()` → sample → `decode_step()` per token; a sampled token is inspected **before** it is

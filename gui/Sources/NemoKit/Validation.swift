@@ -192,6 +192,7 @@ public enum Validator {
         range("model.advanced.prefetch_budget", a.prefetchBudget, 0...512, "Prefetch read budget")
         range("model.advanced.prefill_block", a.prefillBlock, 0...8192, "Prefill block")
         range("model.advanced.mma_experts", a.mmaExperts, 0...4096, "MMA experts threshold")
+        range("model.advanced.mma_dense_small", a.mmaDenseSmall, 0...16, "Small-batch dense threshold")
         if !(a.arenaSlruProtected >= 0.05 && a.arenaSlruProtected <= 0.95) {
             err("model.advanced.arena_slru_protected", "SLRU protected share must be 0.05–0.95")
         }

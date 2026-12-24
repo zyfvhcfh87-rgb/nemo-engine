@@ -49,6 +49,7 @@ The round-by-round speed story is in [`../decode-speed-round*.md`](..); the desi
 | [REPORT-orchestrator.md](REPORT-orchestrator.md) | Decode orchestrator |
 | [REPORT-mtp.md](REPORT-mtp.md) | MTP draft chaining on real weights (lever 1) |
 | [REPORT-mtp-skip.md](REPORT-mtp-skip.md) | Skipping the MTP head during prefill (lever 2) |
+| [REPORT-spec-verify.md](REPORT-spec-verify.md) | Candidate-ID verification and opt-in Metal thresholds on Nano, with sampled output drift and reload measurements |
 | [REPORT-spec-decode.md](REPORT-spec-decode.md) | Speculative decoding that wins (speed lever B) |
 | [REPORT-adaptive-spec.md](REPORT-adaptive-spec.md) | Adaptive speculative decoding (`--spec auto`) |
 | [REPORT-spec-chat.md](REPORT-spec-chat.md) | `--spec auto` under sampled chat, MTP depth-2 thresholds |

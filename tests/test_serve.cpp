@@ -4790,6 +4790,10 @@ static void test_prefix_model() {
         c2.backend_opts.mma_experts_min = 16;
         NemoModel m6(ws, model_dir(), p, c2);
         CHECK_STR(load(m6, F), "config");
+        EngineConfig c3 = cfg;   // --mma-dense-small: likewise
+        c3.backend_opts.mma_dense_small = 5;
+        NemoModel m7(ws, model_dir(), p, c3);
+        CHECK_STR(load(m7, F), "config");
     }
     // ---- another geometry (capacity) is a different descriptor ----
     {
@@ -5270,7 +5274,7 @@ static void test_prefetch_config() {
                                                "prefix_spill_min_tokens", "prefetch_vote", "prefetch_vote_min_n",
                                                "prefetch_top_b", "prefetch_budget", "prefetch_first_moe",
                                                "demote_unused_prefetch", "mtp_append_kv_only", "prefill_block",
-                                               "mma_experts", "mma_experts_xs"};
+                                               "mma_experts", "mma_experts_xs", "mma_dense_small"};
         CHECK(keys.size() >= tail.size() && std::vector<std::string>(keys.end() - long(tail.size()), keys.end()) == tail);
     }
     // block prefill (REPORT-prefill-block.md): 1024 by default (the engine library: off), key and flag, 0..8192, reload tier
@@ -5298,6 +5302,31 @@ static void test_prefetch_config() {
         ServeConfig off = serve_defaults();
         parse_args({"--weights-dir", "/w", "--mma-experts", "off"}, &off);
         CHECK(off.eng.mma_experts == 0);
+        // Defaults, the measured opt-in pair, config round trip and reload classification.
+        ServeConfig sv = serve_defaults();
+        sv.eng.weights_dir = "/w";
+        CHECK(sv.eng.spec.empty() && sv.eng.mtp == "off" && sv.eng.arena_restore_pct == 50);
+        CHECK(sv.eng.mma_dense == 16 && sv.eng.mma_experts == 16);
+        CHECK(sv.eng.mma_dense_small == 0 && BackendOptions{}.mma_dense_small == 0);
+        CHECK(apply_config_doc(P4J(R"({"model":{"spec":"auto","advanced":{"mma_experts":5,"mma_dense_small":6}}})"), &sv).errors.empty());
+        ServeConfig sr = serve_defaults();
+        CHECK(apply_config_doc(config_json(sv), &sr).errors.empty());
+        CHECK(sr.eng.spec == "auto" && sr.eng.mma_dense == 16 && sr.eng.mma_experts == 5 && sr.eng.mma_dense_small == 6);
+        CHECK(contains(put_config(P4J(R"({"model":{"advanced":{"mma_dense_small":6}}})"), &cur, &next).needs_reload,
+                       "model.advanced.mma_dense_small"));
+        ServeConfig sf = serve_defaults();
+        parse_args({"--weights-dir", "/w", "--mma-experts", "5", "--mma-dense-small", "6"}, &sf);
+        CHECK(sf.eng.mma_dense_small == 6 && sf.eng.mma_experts == 5 && sf.eng.mma_dense == 16);
+        parse_args({"--weights-dir", "/w", "--mma-dense-small", "off"}, &sf);
+        CHECK(sf.eng.mma_dense_small == 0);
+        for (const char* v : {"-1", "17", "4294967302"}) {
+            ServeConfig x = serve_defaults();
+            bool threw = false;
+            try {
+                parse_args({"--weights-dir", "/w", "--mma-dense-small", v}, &x);
+            } catch (const app::UsageError&) { threw = true; }
+            CHECK(threw);
+        }
         for (const char* v : {"-1", "8193"}) {
             ServeConfig x = serve_defaults();
             bool threw = false;
@@ -5337,6 +5366,7 @@ static void test_prefetch_config() {
         {"demote_unused_prefetch", "\"off\""}, {"mtp_append_kv_only", "\"kv\""},
         {"prefill_block", "8193"},       {"prefill_block", "-1"},          {"prefill_block", "\"2048\""},
         {"mma_experts", "-1"},           {"mma_experts", "\"off\""},        {"mma_experts_xs", "1"},
+        {"mma_dense_small", "17"},       {"mma_dense_small", "-1"},
     };
     for (const auto& [k, v] : bad) {
         ServeConfig x = serve_defaults();

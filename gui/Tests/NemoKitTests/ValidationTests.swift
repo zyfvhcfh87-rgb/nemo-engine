@@ -28,6 +28,17 @@ final class ValidationTests: XCTestCase {
         XCTAssertEqual(i, [], "\(i)")
     }
 
+    func testSmallBatchDenseThreshold() {
+        var c = base()
+        c.model.spec = .auto
+        c.model.advanced.mmaExperts = 5
+        for n in [-1, 0, 1, 6, 16, 17] {
+            c.model.advanced.mmaDenseSmall = n
+            let errors = keys(Validator.validate(c, context: ctx()))
+            XCTAssertEqual(errors.contains("model.advanced.mma_dense_small"), !(0...16).contains(n))
+        }
+    }
+
     func testRestorePercentage() {
         var c = base()
         for pct in [-1, 0, 25, 100, 101] {

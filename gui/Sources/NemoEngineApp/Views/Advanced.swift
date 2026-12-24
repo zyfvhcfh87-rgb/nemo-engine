@@ -187,6 +187,8 @@ struct EngineKnobs: View {
             GridRow { Text("Cache-only MTP rows"); Toggle("", isOn: a.mtpAppendKvOnly).labelsHidden() }
             GridRow { Text("Long-prompt block, tokens (0 = off)"); IntField(title: "Prefill block", value: a.prefillBlock) }
             GridRow { Text("Fast expert math from N tokens (0 = off)"); IntField(title: "Fast expert math", value: a.mmaExperts) }
+            GridRow { Text("Small-batch dense MMA from N tokens (0 = off)"); IntField(title: "Small-batch dense MMA", value: a.mmaDenseSmall) }
+                .help("For long lookup drafts, try expert 5 and small-batch dense 6. Both can change logits and sampled output, including on short prompt tails. Auto speculation disables disk prefix persistence and spill.")
         }
         .padding(.vertical, 6)
         IssueRows(issues: model.issues.filter { $0.key.hasPrefix("model.advanced.") })

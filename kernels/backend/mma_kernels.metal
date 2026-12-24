@@ -36,8 +36,13 @@ using namespace mpp::tensor_ops;
 struct MmaParams { uint rows; uint cols; uint n; uint s_rows; uint s_cols; uint klen; };
 struct MmaReduceParams { uint count; uint splits; };
 
+// Tile shape. The host compiles this file twice: 64 x 64 (prefill chunks) and, with
+// BackendOptions::mma_dense_small, 16 tokens x 128 rows (speculative-verify sized calls: a
+// quarter of the tile's tokens, so a 5..16-token call wastes less of the tensor op).
+#ifndef MMA_TM
 #define MMA_TM 64    // tokens per tile
 #define MMA_TN 64    // weight rows per tile
+#endif
 #define MMA_KC 32    // K step
 #define MMA_NT 128   // threads (4 simdgroups)
 #define MMA_XV (MMA_TM * MMA_KC / 4 / MMA_NT)    // float4 of X per thread per step (4)

@@ -34,7 +34,7 @@ public enum EngineArgs {
         "--arena-warm-file": true, "--arena-warm-save": true, "--arena-warm-interval": true, "--arena-restore-pct": true,
         "--arena-warm-prefetched": true, "--dense-warm-threads": true, "--resident-at-load": true,
         "--expert-waves": true, "--grouped-experts": true, "--tiled-dense": true, "--sw-dense": true,
-        "--mma-dense": true, "--mma-xs": true, "--mma-experts": true, "--mma-experts-xs": true, "--lm-head": true, "--lm-head-check": false, "--dense": true,
+        "--mma-dense": true, "--mma-dense-small": true, "--mma-xs": true, "--mma-experts": true, "--mma-experts-xs": true, "--lm-head": true, "--lm-head-check": false, "--dense": true,
         "--dense-skip": true, "--dense-wide": true, "--dense-check": false, "--mtp": true, "--mtp-depth": true,
         "--spec": true, "--spec-depth": true, "--lookup-ngram": true, "--lookup-min-ngram": true,
         "--mtp2-thresh": true, "--mtp2-q2-thresh": true, "--temp": true, "--top-p": true, "--min-p": true,
@@ -63,6 +63,7 @@ public enum EngineArgs {
         "prefix_spill", "prefix_spill_file", "prefix_spill_min_tokens",
         "prefetch_vote", "prefetch_vote_min_n", "prefetch_top_b", "prefetch_budget", "prefetch_first_moe",
         "demote_unused_prefetch", "mtp_append_kv_only", "prefill_block", "mma_experts", "mma_experts_xs",
+        "mma_dense_small",
     ].map { "model.advanced." + $0 }
 
     /// P1–P3 servers (src/server/config.cpp before P4) read only io_threads, prefetch, prefetch_depth,

@@ -135,6 +135,8 @@ struct Opts {
                                           // multi = forwards of 2..8 tokens (speculative verify) | all = also n = 1 decode | off
     int mma_dense = 16;                   // metal: tensor-unit int8/fp8 projections for forwards of >= N tokens (0 = off)
     bool mma_xs = false;                  // metal: tensor-unit int8/fp8 projections carry x as fp16 hi + lo
+    int mma_dense_small = 0;              // metal: 16-token tensor-unit tiles for int8/fp8/router projections of
+                                          // N..15-token forwards (verify; 0 = off; REPORT-spec-verify.md)
     bool wide_small_tb = false;           // metal: 2- / 4-token wide dense passes for n = 2 / 3..4 (verify; bitwise TB 8)
     int mma_experts = 16;                 // metal: tensor-unit routed experts for forwards of >= N tokens (0 = off).
                                           // On by the user's choice (REPORT-prefill-block.md §6); not bitwise the SIMD
