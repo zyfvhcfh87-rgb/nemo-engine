@@ -2761,6 +2761,192 @@ static bool state_equal(const NemoModel& a, int sa, const NemoModel& b, int sb, 
     return ha.size() == hb.size() && same_bits(ha.data(), hb.data(), ha.size() * 4);
 }
 
+// Speculative-verify round (REPORT-spec-verify.md): the same tensor-unit kernels with 16-token x
+// 128-row tiles for mma_dense_small <= n < mma_dense_min (verify-sized calls).
+//   numerics:     vs f64 with exact x (X is always hi + lo): f32 accumulation; vs the TB kernels
+//   independence: repeat; a token's row does not depend on the other tokens of the call or on n
+//   routing:      n below / above the range and unaligned X are bitwise the other routes;
+//                 matmul_group / matmul_ep take the route per weight; dense_min 0 caps it at 16
+//   model:        verify forwards of 7 tokens (dense + experts from 5) vs the SIMD kernels, then a
+//                 rollback; lookup sessions draft, repeat bitwise
+static void test_dense_mma_small() {
+    std::vector<std::unique_ptr<Pages>> keep;   // outlives the backends (test_dense_mma)
+    auto pages = [&keep](size_t bytes) -> Pages& {
+        keep.push_back(std::make_unique<Pages>(bytes));
+        return *keep.back();
+    };
+    BackendOptions so = metal_opts(), no = metal_opts(), oo = metal_opts(), off = metal_opts();
+    so.mma_dense_small = 5;
+    oo.mma_dense_small = 5;
+    oo.mma_dense_min = 0;
+    off.mma_dense_min = 0;
+    auto sm = make_backend(BackendKind::Metal, so), base = make_backend(BackendKind::Metal, no),
+         only = make_backend(BackendKind::Metal, oo), tb = make_backend(BackendKind::Metal, off);
+    CHECK(base->mma_dense_small() == 0 && tb->mma_dense_small() == 0);   // the default: off
+    if (sm->mma_dense_small() == 0) {
+        std::printf("    SKIP: tensor-unit route unavailable on this device / OS (kernels never routed to)\n");
+        return;
+    }
+    CHECK(sm->mma_dense_small() == 5 && only->mma_dense_small() == 5 && only->mma_dense_min() == 0);
+    const auto bes = {sm.get(), base.get(), only.get(), tb.get()};
+    auto reg = [&](Pages& pg) -> Pages& {
+        for (Backend* b : bes) b->register_region(pg.p, pg.n);
+        return pg;
+    };
+    Gauss G(777);
+    auto run = [](Backend& be, const ref::DenseW& W, const float* X, int n) {
+        std::vector<float> Y(size_t(n) * size_t(W.rows), 7.f);
+        be.matmul(W, X, n, Y.data());
+        return Y;
+    };
+    // W rounded as the kernel rounds it (int8: fp16(code * scale); fp8, bf16: exact), exact X, f64
+    auto ref_mm = [](const ref::DenseW& W, const float* X, int n) {
+        const int R = W.rows, C = W.cols, bm = R / W.s_rows, bn = C / W.s_cols;
+        std::vector<float> Y(size_t(n) * size_t(R));
+        std::vector<double> w(static_cast<size_t>(C));
+        for (int r = 0; r < R; ++r) {
+            for (int c = 0; c < C; ++c) {
+                const size_t i = size_t(r) * size_t(C) + size_t(c);
+                if (W.dt == ref::WDType::BF16) {
+                    uint16_t h;
+                    std::memcpy(&h, W.p + 2 * i, 2);
+                    w[size_t(c)] = double(ref::bf16_to_f32(h));
+                    continue;
+                }
+                const float s = W.scale[size_t(r / bm) * size_t(W.s_cols) + size_t(c / bn)];
+                w[size_t(c)] = W.dt == ref::WDType::I8 ? double(_Float16(float(int8_t(W.p[i])) * s))
+                                                       : double(ref::fp8_e4m3_decode(W.p[i])) * double(s);
+            }
+            for (int t = 0; t < n; ++t) {
+                double a = 0;
+                for (int c = 0; c < C; ++c) a += double(X[size_t(t) * size_t(C) + size_t(c)]) * w[size_t(c)];
+                Y[size_t(t) * size_t(R) + size_t(r)] = float(a);
+            }
+        }
+        return Y;
+    };
+    struct Case { int R, C; };
+    // row tails of the 128-row tile, split K 1..8, C = 96 .. 3072
+    const std::vector<Case> cases = {{4, 256}, {100, 768}, {136, 96}, {300, 3072}, {1536, 3072}, {16640, 256}};
+    Err r_ex, r_i8, t_ex, t_i8;
+    int det = 0, indep = 0, routes = 0, ncase = 0;
+    for (const Case& cs : cases) {
+        const int R = cs.R, C = cs.C, Gp = std::gcd(128, C);
+        const size_t RC = size_t(R) * size_t(C);
+        Pages &wi = reg(pages(RC)), &si = reg(pages(size_t(R) * size_t(C / Gp) * 4)), &wf = reg(pages(RC)),
+              &sf = reg(pages(size_t(R) * size_t(C / 32) * 4)), &wb = reg(pages(RC * 2)), &xp = reg(pages(size_t(17) * size_t(C) * 4 + 16));
+        float* X = reinterpret_cast<float*>(xp.p);
+        const std::vector<float> xv = G.vec(size_t(17) * size_t(C) + 4);
+        std::copy(xv.begin(), xv.end(), X);
+        const std::vector<uint8_t> w = rand_bf16(G, RC, 0.02f);
+        std::memcpy(wb.p, w.data(), w.size());
+        ref::quantize_i8_rows(wb.p, R, C, Gp, reinterpret_cast<int8_t*>(wi.p), reinterpret_cast<float*>(si.p));
+        float* fsc = reinterpret_cast<float*>(sf.p);
+        for (int r = 0; r < R; ++r)
+            for (int b = 0; b < C / 32; ++b) {
+                float blk[32];
+                for (float& x : blk) x = G() * 0.02f;
+                fsc[size_t(r) * size_t(C / 32) + size_t(b)] = ref::quantize_group(blk, 32, wf.p + size_t(r) * size_t(C) + size_t(b) * 32);
+            }
+        const std::vector<ref::DenseW> Ws = {{wi.p, ref::WDType::I8, R, C, reinterpret_cast<float*>(si.p), R, C / Gp, true},
+                                             {wf.p, ref::WDType::F8E4M3, R, C, fsc, R, C / 32, true},
+                                             {wb.p, ref::WDType::BF16, R, C, nullptr, 1, 1, true}};
+        for (const ref::DenseW& W : Ws) {
+            const size_t LR = size_t(R);
+            const std::vector<float> y15 = run(*sm, W, X, 15);
+            const bool i8 = W.dt == ref::WDType::I8;
+            for (int n : {5, 7, 15}) {
+                const std::vector<float> y = n == 15 ? y15 : run(*sm, W, X, n);
+                ++ncase;
+                (i8 ? r_i8 : r_ex).merge(cmp(y, ref_mm(W, X, n)));
+                (i8 ? t_i8 : t_ex).merge(cmp(y, run(*tb, W, X, n)));
+                det += y == run(*sm, W, X, n);
+                const std::vector<float> yo = run(*sm, W, X + size_t(2) * size_t(C), 5);   // tokens 2..6, another call
+                indep += std::equal(y.begin(), y.end(), y15.begin()) &&
+                         std::equal(yo.begin(), yo.end(), y15.begin() + long(2 * LR));
+            }
+            routes += run(*sm, W, X, 4) == run(*base, W, X, 4) && run(*sm, W, X, 16) == run(*base, W, X, 16) &&
+                      run(*sm, W, X, 7) != run(*base, W, X, 7) && run(*sm, W, X + 1, 7) == run(*base, W, X + 1, 7) &&
+                      run(*only, W, X, 7) == run(*sm, W, X, 7) && run(*only, W, X, 17) == run(*tb, W, X, 17) &&
+                      run(*only, W, X, 16) != run(*tb, W, X, 16);
+        }
+        // grouped and fused-epilogue entry points: the route per weight, the same bits
+        const ref::DenseW* gw[3] = {&Ws[0], &Ws[1], &Ws[2]};
+        std::vector<float> gy[3];
+        float* gp[3];
+        for (int i = 0; i < 3; ++i) gy[i].assign(size_t(7) * size_t(R), 0.f), gp[i] = gy[i].data();
+        sm->matmul_group(gw, gp, 3, X, 7);
+        bool same = true;
+        for (int i = 0; i < 3; ++i) same &= gy[i] == run(*sm, *gw[i], X, 7);
+        MatmulEpilogue ep;
+        std::vector<float> ye(size_t(7) * size_t(R), 0.f), add = G.vec(size_t(7) * size_t(R)), out(ye), want = run(*sm, Ws[0], X, 7);
+        ep.add = add.data();
+        ep.add_out = out.data();
+        sm->matmul_ep(Ws[0], X, 7, ye.data(), ep);
+        for (size_t i = 0; i < want.size(); ++i) same &= ye[i] == want[i] && out[i] == add[i] + want[i];
+        CHECK(same);
+    }
+    CHECK(det == ncase && indep == ncase && routes == int(cases.size()) * 3);
+    CHECK(r_ex.max_rel < 1e-4 && r_ex.l2 < 1e-5 && r_i8.max_rel < 1e-4 && r_i8.l2 < 1e-5 && t_ex.l2 < 1e-5 && t_i8.l2 < 1e-3);
+    std::printf("    16 x 128 tiles [rows 4..16640 x cols 96..3072] int8 / fp8 / bf16, n in {5,7,15}: %d cases\n      vs f64 "
+                "reference rel-L2 %.1e (exact W), %.1e (int8); vs TB kernels %.1e, %.1e\n      repeat bitwise %d/%d; token "
+                "independent of its call %d/%d; routing (n 4 / 16 / 17, unaligned, dense_min 0) %d/%zu\n",
+                ncase, r_ex.l2, r_i8.l2, t_ex.l2, t_i8.l2, det, ncase, indep, ncase, routes, cases.size() * 3);
+
+    const std::string dir = dir_of("model");
+    WeightStore ws(dir);
+    const ModelParams p = ModelParams::load(dir + "/params.json");
+    const int V = p.vocab_size;
+    auto q = [](bool on) {
+        EngineConfig c = cfg_of(BackendKind::Metal, 64);
+        c.dense_quant = DenseQuant::Int8;
+        c.dense_wide = true;
+        c.lm_head = LmHead::Int8;
+        c.backend_opts.mma_dense_small = on ? 6 : 0;
+        c.backend_opts.mma_experts_min = on ? 5 : 0;
+        return c;
+    };
+    NemoModel m0(ws, dir, p, q(false)), m1(ws, dir, p, q(true));
+    CHECK(m1.backend().mma_dense_small() == 6 && m1.backend().mma_experts_min() == 5);
+    const std::vector<int32_t> prompt = make_prompt(48, 515, V), tail = make_prompt(7, 99, V);
+    std::vector<float> lg[2], after[2];
+    NemoModel* ms[2] = {&m0, &m1};
+    for (int v = 0; v < 2; ++v) {
+        std::vector<float> hid;
+        ms[v]->prefill(prompt, 0);
+        ms[v]->snapshot_gdp(0);
+        ms[v]->forward_verify(tail.data(), 7, 0, &lg[v], &hid);
+        ms[v]->rollback_verify(0, 3);
+        after[v] = ms[v]->decode_step(0, tail[3]);
+    }
+    const Err ev = cmp(lg[1], lg[0]), ea = cmp(after[1], after[0]);
+    CHECK(lg[0] != lg[1] && ev.max_rel < kFlipElem && ev.l2 < kFlipL2 && ea.max_rel < kFlipElem && ea.l2 < kFlipL2);
+    bool rep = true;
+    uint64_t deep = 0;
+    std::vector<int32_t> loop = prompt;   // prompt + its own greedy continuation + prompt: lookup has something to repeat
+    {
+        const Trace t = run_trace(m1, 0, prompt, 24);
+        loop.insert(loop.end(), t.tokens.begin(), t.tokens.end());
+        loop.insert(loop.end(), prompt.begin(), prompt.end());
+    }
+    for (const SamplerParams& sp : {SamplerParams{0.f, 1.f, 0.f}, SamplerParams{}}) {
+        std::vector<int32_t> out[2];
+        for (std::vector<int32_t>& o : out) {
+            LookupSession sess(m1, 0, sp, 3, 1);
+            Sampler first(sp, 3);
+            o = sess.start(loop, first);
+            MtpDecoder dec(sess, V, 5, 6);
+            while (o.size() < loop.size() + 40) dec.step(o);
+            deep += dec.stats().drafted;
+        }
+        rep &= out[0] == out[1];
+    }
+    CHECK(rep && deep > 0);
+    std::printf("    model (int8, dense from 6, experts from 5 tokens): 7-token verify vs SIMD kernels max rel %.2e rel-L2 %.2e, next "
+                "step after a rollback %.2e; lookup runs repeat bitwise %s (%llu drafts)\n",
+                ev.max_rel, ev.l2, ea.l2, rep ? "yes" : "NO", static_cast<unsigned long long>(deep));
+}
+
 static void test_prefix_ckpt() {
     const std::string dir = dir_of("model");
     WeightStore ws(dir);
@@ -4270,6 +4456,7 @@ int main(int argc, char** argv) {
         {"dense model: int8 projections across backends, chunking, check", test_dense_model},
         {"wide small TB (verify n = 2..4): bitwise TB 8, model, timing", test_wide_small_tb},
         {"prefill mma: tensor-unit int8/fp8 projections, tails, split K, model", test_dense_mma},
+        {"verify mma: 16-token tensor-unit tiles (mma_dense_small), routing, model", test_dense_mma_small},
         {"prefix checkpoints: GPU GDP copies, split prefill, restore + tail bitwise", test_prefix_ckpt},
         {"prefix checkpoints under spec auto: path k == fresh (TB + serve config)", test_metal_auto_prefix_ckpt},
         {"GDP decay lower bound on both backends", test_lower_bound},

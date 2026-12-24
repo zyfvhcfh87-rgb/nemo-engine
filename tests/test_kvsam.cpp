@@ -960,6 +960,22 @@ static void test_mtp_verify_vs_bruteforce() {
         Rng r1(seed), r2(seed);
         VerifyResult got = speculative_verify(dp, pp, V, r1, scratch);
         BfStep want = bf_verify(P, Q, D, r2);
+        {   // candidate id lists (sampler_probs_ids): the same decision and the same draws as the dense
+            // scans; stale residual entries outside the lists must not matter. Odd cases: mixed null rows.
+            std::vector<std::vector<int>> ids(size_t(n) + 1);
+            const std::vector<int>* ip[kMtpDepth + 1] = {};
+            for (int i = 0; i <= n; ++i) {
+                for (int x = 0; x < V; ++x)
+                    if (P[size_t(i)][size_t(x)] > 0.f || x % 7 == c % 7) ids[size_t(i)].push_back(x);   // a superset
+                if (c % 2 == 0 || i % 2 == 0) ip[i] = &ids[size_t(i)];
+            }
+            std::vector<float> stale(size_t(V), 9.f);
+            Rng r3(seed);
+            const VerifyResult g3 = speculative_verify(dp, pp, V, r3, stale, ip);
+            CHECK(g3.n_tokens == got.n_tokens && g3.n_accepted == got.n_accepted && g3.all_accepted == got.all_accepted &&
+                  std::equal(got.tokens, got.tokens + got.n_tokens, g3.tokens) &&
+                  std::memcmp(r1.state(), r3.state(), 4 * sizeof(uint64_t)) == 0);
+        }
         bool match = got.n_accepted == want.k && got.n_tokens == int(want.toks.size()) &&
                      got.all_accepted == (want.k == n) && got.n_drafted == n &&
                      std::equal(want.toks.begin(), want.toks.end(), got.tokens) &&

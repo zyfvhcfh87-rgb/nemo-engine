@@ -116,6 +116,12 @@ bool parse_common_option(const std::string& a, const std::function<std::string()
         const std::string v = val();
         o.mma_dense = v == "off" ? 0 : int(to_i64(a, v));
     }
+    else if (a == "--mma-dense-small") {
+        const std::string v = val();
+        const int64_t n = v == "off" ? 0 : to_i64(a, v);
+        if (n < 0 || n > BackendOptions::kMmaSmallMaxN) throw UsageError("--mma-dense-small expects off or 0..16");
+        o.mma_dense_small = int(n);
+    }
     else if (a == "--mma-xs") o.mma_xs = on_off(a, val());
     else if (a == "--wide-small-tb") o.wide_small_tb = on_off(a, val());
     else if (a == "--mma-experts") {
@@ -231,6 +237,8 @@ void validate_opts(Opts& o) {
     if (o.lm_head != "bf16" && o.lm_head != "int8") throw UsageError("--lm-head must be bf16 or int8");
     if (o.sw_dense != "off" && o.sw_dense != "multi" && o.sw_dense != "all") throw UsageError("--sw-dense must be off, multi or all");
     if (o.mma_dense < 0) throw UsageError("--mma-dense must be off or a token count >= 1");
+    if (o.mma_dense_small < 0 || o.mma_dense_small > BackendOptions::kMmaSmallMaxN)
+        throw UsageError("--mma-dense-small must be off or 1..16 tokens");
     if (o.mma_experts < 0) throw UsageError("--mma-experts must be off or a token count >= 1");
     if (o.lm_head_check && o.lm_head != "int8") throw UsageError("--lm-head-check needs --lm-head int8");
     if (o.dense != "bf16" && o.dense != "int8") throw UsageError("--dense must be bf16 or int8");
@@ -635,7 +643,7 @@ Json summary_json(Engine& E) {
             .str("tekken", o.tekken.empty() ? o.weights_dir + "/tekken.json" : o.tekken).str("log_file", o.log_file);
         Json c;
         c.str("dense", o.dense).str("dense_skip", o.dense_skip).str("lm_head", o.lm_head).i64("mma_dense", o.mma_dense)
-            .b("mma_xs", o.mma_xs).i64("mma_experts", o.mma_experts).b("mma_experts_xs", o.mma_experts_xs)
+            .b("mma_xs", o.mma_xs).i64("mma_dense_small", o.mma_dense_small).i64("mma_experts", o.mma_experts).b("mma_experts_xs", o.mma_experts_xs)
             .b("dense_wide", o.dense_wide).str("sw_dense", o.sw_dense).b("tiled_dense", o.tile_dense)
             .i64("chunk", o.chunk).i64("ctx", o.ctx);
         j.obj("config", c);
@@ -818,6 +826,7 @@ void load(Engine& E) {
     cfg.backend_opts.sw_dense_min = o.sw_dense == "off" ? 0 : o.sw_dense == "all" ? 1 : 2;
     cfg.backend_opts.mma_dense_min = o.mma_dense;
     cfg.backend_opts.mma_dense_xs = o.mma_xs;
+    cfg.backend_opts.mma_dense_small = o.mma_dense_small;
     cfg.backend_opts.wide_small_tb = o.wide_small_tb;
     cfg.backend_opts.mma_experts_min = o.mma_experts;
     cfg.backend_opts.mma_experts_xs = o.mma_experts_xs;
@@ -948,6 +957,7 @@ void load(Engine& E) {
             .u64("protected_cap", a.protected_cap()).str("trace", o.arena_trace)
             .b("expert_waves", o.expert_waves).b("grouped_experts", o.grouped_experts).b("tiled_dense", o.tile_dense)
             .str("sw_dense", o.sw_dense).i64("mma_dense", o.mma_dense).b("mma_xs", o.mma_xs)
+            .i64("mma_dense_small", o.mma_dense_small).i64("mma_dense_small_active", E.m->backend().mma_dense_small())
             .i64("mma_experts", o.mma_experts).b("mma_experts_xs", o.mma_experts_xs)
             .i64("mma_experts_active", E.m->backend().mma_experts_min())   // 0: route off / kernels unavailable
             .b("warmstart", wi.enabled).str("warmstart_path", wi.path).b("warm_ok", wi.ok)
@@ -1131,6 +1141,7 @@ public:
         s_.verify(seq, d, p_out);
         e_.mtp_phase_us[1] += us_since(t0);
     }
+    const std::vector<int>* const* verify_ids() const override { return s_.verify_ids(); }
     void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override {
         e_.phase("commit");
         const Clock::time_point t0 = Clock::now();

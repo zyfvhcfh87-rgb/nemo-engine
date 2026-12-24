@@ -140,6 +140,7 @@ public struct NemoConfig: Sendable, Equatable {
         public var prefillBlock = 1024        // 0–8192; 0 = off; long prompts run layer by layer over blocks of ≤ N tokens
         public var mmaExperts = 16            // 0 = off; prefill experts on the GPU tensor units for forwards of ≥ N tokens
         public var mmaExpertsXs = false       // their inputs as fp16 hi + lo
+        public var mmaDenseSmall = 0          // 0–16; 0 = off; dense math of N..15-token draft checks on the GPU tensor units
         public var prefixSpill = true         // spill a long prefix cache to disk before a request replaces it (spec off)
         public var prefixSpillFile = ""       // "" = ~/.cache/nemo-engine/prefix-spill.bin; bank entry k: <file>.<k>
         public var prefixSpillMinTokens = 1024  // only caches at least this long are spilled (1–1048576)
@@ -248,6 +249,7 @@ extension NemoConfig {
             ("prefetch_first_moe", .bool(a.prefetchFirstMoe)), ("demote_unused_prefetch", .bool(a.demoteUnusedPrefetch)),
             ("mtp_append_kv_only", .bool(a.mtpAppendKvOnly)), ("prefill_block", .int(Int64(a.prefillBlock))),
             ("mma_experts", .int(Int64(a.mmaExperts))), ("mma_experts_xs", .bool(a.mmaExpertsXs)),
+            ("mma_dense_small", .int(Int64(a.mmaDenseSmall))),
         ]
         let modelJ: [(String, JSONValue)] = [
             ("weights_dir", .string(model.weightsDir)), ("backend", .string(model.backend.rawValue)),
@@ -398,6 +400,7 @@ extension NemoConfig {
         r.read(adv, "model.advanced.prefill_block", &a.prefillBlock)
         r.read(adv, "model.advanced.mma_experts", &a.mmaExperts)
         r.read(adv, "model.advanced.mma_experts_xs", &a.mmaExpertsXs)
+        r.read(adv, "model.advanced.mma_dense_small", &a.mmaDenseSmall)
         model.advanced = a
 
         r.read(ge, "gen.temperature", &gen.temperature)

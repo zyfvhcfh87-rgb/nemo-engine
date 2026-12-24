@@ -642,7 +642,7 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.memory_target_gb` | 0 (off) \| 8–1024 GiB: `auto-max` asks for min(38 GiB, target − planned caches) | `0` | `--memory-target-gb` | reload |
 | `model.memory_reserve_gb` | 4–16 GiB kept free by the extended clamp (`auto-max`, manual > 24576) | `6` | `--memory-reserve-gb` | reload |
 | `model.dense`, `model.lm_head` | `int8` \| `bf16` | `int8` | `--dense`, `--lm-head` | reload |
-| `model.spec` | `off` \| `auto` \| `mtp` \| `lookup`. `off` and `auto` keep the prefix cache (paths a / b / c; `auto` adds one GDP state copy, 30.2 MiB, per slot for its rollback snapshot); `mtp` and `lookup` disable it (every request re-prefills the whole prompt) | `off` | `--spec` | reload |
+| `model.spec` | `off` \| `auto` \| `mtp` \| `lookup`. `off` and `auto` keep the prefix cache (paths a / b / c; `auto` adds one 30.2 MiB GDP rollback copy per slot, disables disk persistence and spill, and starts with an empty prefix cache after reload); `mtp` and `lookup` disable it (every request re-prefills the whole prompt) | `off` | `--spec` | reload |
 | `model.chunk` | 16–256 | `64` | `--chunk` | reload |
 | `model.warm_start` | bool | `true` | `--arena-warm on\|off` | reload |
 | `model.slots` | `1` \| `2` (P4; 2 needs `ctx` ≤ 262144 and reserves a KV window per slot: a side request no longer evicts the main conversation's cache) | `1` | `--slots` | reload |
@@ -684,6 +684,7 @@ Tier: **live** = next request; **reload** = next model load; **restart** = serve
 | `model.advanced.prefill_block` | 0–8192, 0 = off; prompts (or their parts between prefix checkpoints) of ≥ 256 tokens run layer by layer over blocks of up to N tokens, so each MoE layer's experts are read once per block. At [2048](reports/REPORT-local-prefill-decode.md), long scans can finish with two shorter passes and retain experts popular near the end of a block. Logits and caches bitwise those of the chunked prefill (with `mma_experts` N: unless the prompt's last piece has fewer than N tokens); progress events and a cancel wait for the end of a block; + 0.16 GiB staging at 1024. Below 2 × `chunk` it has no effect (REPORT-prefill-block.md) | `1024` | `--prefill-block` | reload |
 | `model.advanced.mma_experts` | 0–65536, 0 = off; Metal: the MoE experts of forwards of ≥ N tokens (prefill) run on the GPU tensor units. About 1.6x faster 8K prefill with blocks; it rounds differently from the exact kernels, so a near-tied token can change (REPORT-prefill-block.md §6) | `16` | `--mma-experts` | reload |
 | `model.advanced.mma_experts_xs` | bool; the inputs of those experts as fp16 hi + lo | `false` | `--mma-experts-xs` | reload |
+| `model.advanced.mma_dense_small` | 0 disables it. At 1–16, eligible Metal projections use 16 × 128 tiles from N through 16 tokens unless regular dense MMA takes precedence. The [tested pair](reports/REPORT-spec-verify.md) uses this at 6 with `mma_experts` at 5. Both can change logits and sampled output on draft checks and short prompt tails. | `0` | `--mma-dense-small` | reload |
 | `gen.temperature` | 0–2 | `1.0` | `--temp` | live |
 | `gen.top_p` | (0, 1] | `1.0` | `--top-p` | live |
 | `gen.min_p` | [0, 1) | `0.005` | `--min-p` | live |

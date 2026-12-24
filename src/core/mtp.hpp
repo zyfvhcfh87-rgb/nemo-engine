@@ -74,8 +74,12 @@ int lookup_draft(const std::vector<int32_t>& seq, int max_n, int max_ngram, int 
 
 // Core decision. p[0..d.n] are the n+1 target distributions, d.q[0..d.n) the drafts'.
 // `residual` is reusable scratch of V floats.
+// p_ids (optional): p_ids[i] = the ascending candidate ids of p[i] (sampler_probs_ids: every id
+// outside the list has p = 0), or null for a dense row. The residual max(0, p - q) and both draws
+// then visit those ids only: the skipped entries are zeros, so the tokens and the randomness
+// consumed are those of the dense scans, bit for bit.
 VerifyResult speculative_verify(const DraftProposal& d, const float* const* p, int V, Rng& rng,
-                                std::vector<float>& residual);
+                                std::vector<float>& residual, const std::vector<int>* const* p_ids = nullptr);
 
 struct MtpStats {
     uint64_t steps = 0;
@@ -118,6 +122,9 @@ public:
     virtual ~SpecSession() = default;
     virtual void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) = 0;
     virtual void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) = 0;
+    // Candidate ids of the last verify()'s d.n + 1 distributions (speculative_verify's p_ids);
+    // null: dense rows.
+    virtual const std::vector<int>* const* verify_ids() const { return nullptr; }
     virtual void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) = 0;
 };
 
@@ -136,6 +143,7 @@ class TargetVerifier {
 public:
     virtual ~TargetVerifier() = default;
     virtual void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) = 0;
+    virtual const std::vector<int>* const* verify_ids() const { return nullptr; }   // == SpecSession::verify_ids
     // Target-side rollback (see the cache rollback contract above).
     virtual void commit_target(const std::vector<int32_t>& seq_after, const VerifyResult& r) = 0;
 };
@@ -146,6 +154,7 @@ public:
     ComposedSession(DraftProvider& d, TargetVerifier& t) : d_(d), t_(t) {}
     void propose(const std::vector<int32_t>& seq, int max_n, DraftProposal& out) override { d_.propose(seq, max_n, out); }
     void verify(const std::vector<int32_t>& seq, const DraftProposal& d, const float** p_out) override { t_.verify(seq, d, p_out); }
+    const std::vector<int>* const* verify_ids() const override { return t_.verify_ids(); }
     void commit(const std::vector<int32_t>& seq_after, const VerifyResult& r) override {
         t_.commit_target(seq_after, r);
         d_.commit_draft(seq_after, r);

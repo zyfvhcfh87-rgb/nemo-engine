@@ -2848,6 +2848,7 @@ std::string NemoModel::prefix_state_config() const {
     ki("sw_dense_min", cfg_.backend_opts.sw_dense_min);
     ki("mma_dense_min", cfg_.backend_opts.mma_dense_min);
     ki("mma_dense_xs", cfg_.backend_opts.mma_dense_xs ? 1 : 0);
+    if (cfg_.backend_opts.mma_dense_small > 0) ki("mma_dense_small", cfg_.backend_opts.mma_dense_small);   // off: older files stay valid
     ki("mma_experts_min", cfg_.backend_opts.mma_experts_min);
     ki("mma_experts_xs", cfg_.backend_opts.mma_experts_xs ? 1 : 0);
     ki("expert_waves", cfg_.expert_waves ? 1 : 0);
@@ -3102,7 +3103,8 @@ void NemoModel::prefix_checkpoint_restore(int slot, int i) {
 }
 
 int NemoModel::split_min_piece() const {
-    const int mm = be_ ? std::max(be_->mma_dense_min(), be_->mma_experts_min()) : 0;
+    int mm = be_ ? std::max(be_->mma_dense_min(), be_->mma_experts_min()) : 0;
+    if (be_ && be_->mma_dense_small() > 0 && be_->mma_dense_min() == 0) mm = std::max(mm, BackendOptions::kMmaSmallMaxN + 1);
     return mm > 1 ? mm : 1;
 }
 
@@ -3390,6 +3392,7 @@ void SpecTarget::verify(const std::vector<int32_t>& seq, const DraftProposal& d,
     for (size_t i = 0; i < in_.size(); ++i) {
         p_[i].resize(size_t(V));
         p_out[i] = p_[i].data();
+        ids_ptr_[i] = &ids_[i];
     }
     if (in_.size() >= 2) {
         // Rows are independent processed distributions; row 0 on this thread, rows 1..n on the
@@ -3397,10 +3400,10 @@ void SpecTarget::verify(const std::vector<int32_t>& seq, const DraftProposal& d,
         // sampler_probs is deterministic and each row owns its output + scratch.
         if (!pool_) pool_ = std::make_unique<RowPool>();
         pool_->run(int(in_.size()), [this, V](int i) {
-            sampler_probs(lg_.data() + size_t(i) * size_t(V), V, sp_, p_[size_t(i)].data(), &scratch_rows_[size_t(i)]);
+            sampler_probs_ids(lg_.data() + size_t(i) * size_t(V), V, sp_, p_[size_t(i)].data(), &scratch_rows_[size_t(i)], &ids_[i]);
         });
     } else {
-        sampler_probs(lg_.data(), V, sp_, p_[0].data(), &scratch_);
+        sampler_probs_ids(lg_.data(), V, sp_, p_[0].data(), &scratch_, &ids_[0]);
     }
     n_drafted_ = d.n;
 }
@@ -3870,7 +3873,7 @@ int AutoSession::step(std::vector<int32_t>& seq, Sampler& plain_sampler) {
     const auto tv0 = std::chrono::steady_clock::now();
     t_.verify(seq, d, p);
     phase_us_[1] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tv0).count();
-    const VerifyResult r = speculative_verify(d, p, V, verify_rng_, residual_);
+    const VerifyResult r = speculative_verify(d, p, V, verify_rng_, residual_, t_.verify_ids());
     seq.insert(seq.end(), r.tokens, r.tokens + r.n_tokens);
     stats_.add(r);
     const auto tc0 = std::chrono::steady_clock::now();
